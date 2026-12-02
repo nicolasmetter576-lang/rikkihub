@@ -43,4 +43,5 @@ dependencies {
     implementation(libs.jsoup)
     implementation(libs.quickjs)
     testImplementation(libs.junit)
+    testImplementation(kotlin("reflect"))
 }

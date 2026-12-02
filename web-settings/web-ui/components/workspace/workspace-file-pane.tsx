@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "~/components/ui/button";
 import { Spinner } from "~/components/ui/spinner";
 import { useWorkspaceEditorSession } from "@overlay/components/workspace/use-workspace-editor-session";
+import { useBranchFileRefresh } from "@overlay/components/workspace/workspace-book-branches";
 import { WorkspaceTextEditor } from "@overlay/components/workspace/workspace-text-editor";
 import {
   detectWorkspaceFileKind,
@@ -38,6 +39,7 @@ export function useWorkspaceFilePane(workspaceId: string) {
   const [fileLoading, setFileLoading] = React.useState(false);
   const [fileError, setFileError] = React.useState(false);
   const loadSeqRef = React.useRef(0);
+  useBranchFileRefresh(workspaceId, openFile?.kind === "text" ? openFile.path : undefined, session);
 
   const reset = () => {
     setOpenFile(null);
@@ -107,11 +109,15 @@ export function WorkspaceFilePaneBody({
   workspaceId,
   centered,
   onBackToList,
+  onOpenFile,
+  beforeBranchAction,
 }: {
   pane: WorkspaceFilePane;
   workspaceId: string;
   centered: boolean;
   onBackToList: () => void;
+  onOpenFile?: (path: string) => void;
+  beforeBranchAction?: () => Promise<boolean>;
 }) {
   const { t } = useTranslation("workspace");
   const { openFile, session } = pane;
@@ -162,6 +168,8 @@ export function WorkspaceFilePaneBody({
       centered={centered}
       tuiqiaoKey={`${workspaceId}:FILES:${openFile.path}`}
       onFileReplaced={() => void pane.reload()}
+      onOpenFile={onOpenFile}
+      beforeBranchAction={beforeBranchAction}
       previewContext={{
         workspaceId,
         area: "FILES",

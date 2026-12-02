@@ -5,10 +5,20 @@ import java.io.File
 /** 交给 [WorkspaceChanges.observer] 的一次文件改动；路径都是绝对路径。 */
 sealed interface WorkspaceChange {
     /** 已存在的 [file] 马上要被 [content] 整个换掉（[content] 按需才读）。 */
-    class Overwrite(val file: File, val content: () -> ByteArray) : WorkspaceChange
+    class Overwrite(
+        val file: File,
+        val previousBytes: (() -> ByteArray)? = null,
+        val previousSha256: String? = null,
+        val contentSha256: String? = null,
+        val content: () -> ByteArray,
+    ) : WorkspaceChange
 
     /** [Overwrite] 之后，[file] 已经整个换成了 [content]（写成功才发；写失败就没有这一条）。 */
-    class Written(val file: File, val content: () -> ByteArray) : WorkspaceChange
+    class Written(
+        val file: File,
+        val contentSha256: String? = null,
+        val content: () -> ByteArray,
+    ) : WorkspaceChange
 
     /** 新文件 [file] 刚建好，内容是 [content]（写成功才发；只管新建的文件，覆盖已有文件走 [Overwrite]、[Written]）。 */
     class Created(val file: File, val content: () -> ByteArray) : WorkspaceChange

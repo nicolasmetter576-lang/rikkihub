@@ -18,6 +18,13 @@ data class WorldInfoGlobalScanData(
 /** `scan_state`：ST:public/scripts/world-info.js:43 */
 internal enum class ScanState { NONE, INITIAL, RECURSION, MIN_ACTIVATIONS }
 
+internal class ScanSlice(val raw: String) {
+    private var lowered: String? = null
+    fun lower(): String = lowered ?: raw.lowercase().also { lowered = it }
+}
+
+private val EMPTY_SLICE = ScanSlice("")
+private const val INCLUDE_RECURSE_BIT = 1 shl 6
 private const val MATCHER = "\u0001"
 private const val JOINER = "\n$MATCHER"
 
@@ -32,10 +39,13 @@ internal class WorldInfoBuffer(
     private val settings: WorldInfoSettings,
     private val regexFactory: JsRegexFactory,
 ) {
+    private data class SliceKey(val clampedDepth: Int, val mask: Int)
+
     /** ST:public/scripts/world-info.js:243 #initDepthBuffer：空消息不占位，但会让数组在它之前的位置保持为空串。 */
     private val depthBuffer: List<String>
     private val recurseBuffer = ArrayList<String>()
     private val injectBuffer = ArrayList<String>()
+    private val sliceCache = HashMap<SliceKey, ScanSlice>()
     private var skew = 0
     private val startDepth = 0
 
@@ -60,65 +70,68 @@ internal class WorldInfoBuffer(
     }
 
     /** ST:public/scripts/world-info.js:271 get：到指定深度为止的消息 + 全局扫描数据 + 注入缓冲 + 递归缓冲。 */
-    fun get(entry: WorldInfoEntry, scanState: ScanState): String {
-        var depth = entry.scanDepth ?: getDepth()
-        if (depth <= startDepth) return ""
-        if (depth > WI_MAX_SCAN_DEPTH) depth = WI_MAX_SCAN_DEPTH
+    fun get(entry: WorldInfoEntry, scanState: ScanState): String = getSlice(entry, scanState).raw
 
-        val sb = StringBuilder(MATCHER)
-        val end = minOf(depth, depthBuffer.size)
-        for (i in startDepth until end) {
-            if (i > startDepth) sb.append(JOINER)
-            sb.append(depthBuffer[i])
-        }
+    fun getSlice(entry: WorldInfoEntry, scanState: ScanState): ScanSlice {
+        val rawDepth = entry.scanDepth ?: getDepth()
+        if (rawDepth <= startDepth) return EMPTY_SLICE
+        val clampedDepth = minOf(rawDepth.coerceAtMost(WI_MAX_SCAN_DEPTH), depthBuffer.size)
 
-        if (entry.matchPersonaDescription && globalScan.personaDescription.isNotEmpty()) {
-            sb.append(JOINER).append(globalScan.personaDescription)
-        }
-        if (entry.matchCharacterDescription && globalScan.characterDescription.isNotEmpty()) {
-            sb.append(JOINER).append(globalScan.characterDescription)
-        }
-        if (entry.matchCharacterPersonality && globalScan.characterPersonality.isNotEmpty()) {
-            sb.append(JOINER).append(globalScan.characterPersonality)
-        }
-        if (entry.matchCharacterDepthPrompt && globalScan.characterDepthPrompt.isNotEmpty()) {
-            sb.append(JOINER).append(globalScan.characterDepthPrompt)
-        }
-        if (entry.matchScenario && globalScan.scenario.isNotEmpty()) {
-            sb.append(JOINER).append(globalScan.scenario)
-        }
-        if (entry.matchCreatorNotes && globalScan.creatorNotes.isNotEmpty()) {
-            sb.append(JOINER).append(globalScan.creatorNotes)
-        }
-
-        if (injectBuffer.isNotEmpty()) {
-            sb.append(JOINER).append(injectBuffer.joinToString(JOINER))
-        }
-
+        var mask = 0
+        if (entry.matchPersonaDescription && globalScan.personaDescription.isNotEmpty()) mask = mask or (1 shl 0)
+        if (entry.matchCharacterDescription && globalScan.characterDescription.isNotEmpty()) mask = mask or (1 shl 1)
+        if (entry.matchCharacterPersonality && globalScan.characterPersonality.isNotEmpty()) mask = mask or (1 shl 2)
+        if (entry.matchCharacterDepthPrompt && globalScan.characterDepthPrompt.isNotEmpty()) mask = mask or (1 shl 3)
+        if (entry.matchScenario && globalScan.scenario.isNotEmpty()) mask = mask or (1 shl 4)
+        if (entry.matchCreatorNotes && globalScan.creatorNotes.isNotEmpty()) mask = mask or (1 shl 5)
         // Min activations should not include the recursion buffer
-        if (recurseBuffer.isNotEmpty() && scanState != ScanState.MIN_ACTIVATIONS) {
-            sb.append(JOINER).append(recurseBuffer.joinToString(JOINER))
+        if (recurseBuffer.isNotEmpty() && scanState != ScanState.MIN_ACTIVATIONS) mask = mask or INCLUDE_RECURSE_BIT
+
+        return sliceCache.getOrPut(SliceKey(clampedDepth, mask)) {
+            val sb = StringBuilder(MATCHER)
+            for (i in startDepth until clampedDepth) {
+                if (i > startDepth) sb.append(JOINER)
+                sb.append(depthBuffer[i])
+            }
+            if ((mask and (1 shl 0)) != 0) sb.append(JOINER).append(globalScan.personaDescription)
+            if ((mask and (1 shl 1)) != 0) sb.append(JOINER).append(globalScan.characterDescription)
+            if ((mask and (1 shl 2)) != 0) sb.append(JOINER).append(globalScan.characterPersonality)
+            if ((mask and (1 shl 3)) != 0) sb.append(JOINER).append(globalScan.characterDepthPrompt)
+            if ((mask and (1 shl 4)) != 0) sb.append(JOINER).append(globalScan.scenario)
+            if ((mask and (1 shl 5)) != 0) sb.append(JOINER).append(globalScan.creatorNotes)
+
+            if (injectBuffer.isNotEmpty()) {
+                sb.append(JOINER).append(injectBuffer.joinToString(JOINER))
+            }
+
+            if ((mask and INCLUDE_RECURSE_BIT) != 0) {
+                sb.append(JOINER).append(recurseBuffer.joinToString(JOINER))
+            }
+            ScanSlice(sb.toString())
         }
-        return sb.toString()
     }
 
     /**
      * ST:public/scripts/world-info.js:341 matchKeys
      * 关键词是 `/模式/标志` 时按正则匹配（覆盖大小写/整词设置），否则按条目/全局设置做子串或整词匹配。
      */
-    suspend fun matchKeys(haystack: String, needle: String, entry: WorldInfoEntry): Boolean {
+    suspend fun matchKeys(haystack: String, needle: String, entry: WorldInfoEntry): Boolean =
+        matchKeys(if (haystack.isEmpty()) EMPTY_SLICE else ScanSlice(haystack), needle, entry)
+
+    suspend fun matchKeys(slice: ScanSlice, needle: String, entry: WorldInfoEntry): Boolean {
         // If the needle is a regex, we do regex pattern matching and override all the other options
         val keyRegex = parseRegexFromString(needle, regexFactory)
         if (keyRegex != null) {
             return try {
-                keyRegex.test(haystack)
+                keyRegex.test(slice.raw)
             } catch (_: JsRegexTimeoutException) {
                 false
             }
         }
 
         // Otherwise we do normal matching of plaintext with the chosen entry settings
-        val hay = transformString(haystack, entry)
+        val caseSensitive = entry.caseSensitive ?: settings.caseSensitive
+        val hay = if (caseSensitive) slice.raw else slice.lower()
         val transformed = transformString(needle, entry)
         val matchWholeWords = entry.matchWholeWords ?: settings.matchWholeWords
 
@@ -149,10 +162,15 @@ internal class WorldInfoBuffer(
 
     fun addRecurse(message: String) {
         recurseBuffer += message
+        val it = sliceCache.keys.iterator()
+        while (it.hasNext()) {
+            if ((it.next().mask and INCLUDE_RECURSE_BIT) != 0) it.remove()
+        }
     }
 
     fun addInject(message: String) {
         injectBuffer += message
+        sliceCache.clear()
     }
 
     fun hasRecurse(): Boolean = recurseBuffer.isNotEmpty()
@@ -166,12 +184,12 @@ internal class WorldInfoBuffer(
 
     /** ST:public/scripts/world-info.js:427 getScore：条目命中的关键词数（只有正向逻辑计分）。 */
     suspend fun getScore(entry: WorldInfoEntry, scanState: ScanState): Int {
-        val bufferState = get(entry, scanState)
+        val bufferSlice = getSlice(entry, scanState)
         var primaryScore = 0
         var secondaryScore = 0
 
-        for (key in entry.key) if (matchKeys(bufferState, key, entry)) primaryScore++
-        for (key in entry.keysecondary) if (matchKeys(bufferState, key, entry)) secondaryScore++
+        for (key in entry.key) if (matchKeys(bufferSlice, key, entry)) primaryScore++
+        for (key in entry.keysecondary) if (matchKeys(bufferSlice, key, entry)) secondaryScore++
 
         // No keys == no score
         if (entry.key.isEmpty()) return 0
@@ -182,6 +200,7 @@ internal class WorldInfoBuffer(
                 WorldInfoLogic.AND_ANY -> return primaryScore + secondaryScore
                 WorldInfoLogic.AND_ALL ->
                     return if (secondaryScore == entry.keysecondary.size) primaryScore + secondaryScore else primaryScore
+                else -> {}
             }
         }
         return primaryScore

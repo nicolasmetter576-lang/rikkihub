@@ -31,6 +31,10 @@ import me.rerere.rikkihub.ui.context.LocalToaster
 import org.koin.compose.koinInject
 import androidx.compose.foundation.layout.RowScope
 
+import coil3.request.ImageRequest
+import coil3.size.Precision
+import androidx.compose.runtime.remember
+
 @Composable
 fun ImagePreviewDialog(
     images: List<String>,
@@ -40,6 +44,10 @@ fun ImagePreviewDialog(
     onDismissRequest: () -> Unit,
 ) {
     val context = LocalContext.current
+    val maxDimPx = remember(context) {
+        val dm = context.resources.displayMetrics
+        (maxOf(dm.widthPixels, dm.heightPixels) * 2).coerceIn(2048, 4096)
+    }
     val filesManager: FilesManager = koinInject()
     val state = rememberZoomablePagerState(initialPage = initialPage) { images.size }
     val toaster = LocalToaster.current
@@ -56,7 +64,15 @@ fun ImagePreviewDialog(
                 modifier = Modifier.fillMaxSize(),
                 pagerState = state,
                 imageLoader = { index ->
-                    val painter = rememberAsyncImagePainter(images[index])
+                    val imgModel = images[index]
+                    val request = remember(context, imgModel, maxDimPx) {
+                        ImageRequest.Builder(context)
+                            .data(imgModel)
+                            .size(maxDimPx, maxDimPx)
+                            .precision(Precision.INEXACT)
+                            .build()
+                    }
+                    val painter = rememberAsyncImagePainter(request)
                     return@ImagePager Pair(painter, painter.intrinsicSize)
                 },
             )

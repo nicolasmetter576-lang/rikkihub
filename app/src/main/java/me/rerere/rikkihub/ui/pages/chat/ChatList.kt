@@ -102,6 +102,7 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.displayModelOrNull
@@ -168,9 +169,21 @@ fun ChatList(
     // 会话内查找：从预览列表点开一个命中后进入，正文里标出命中，顶部一条查找栏可以上一个 / 下一个
     var findQuery by remember(conversation.id) { mutableStateOf<String?>(null) }
     var findIndex by remember(conversation.id) { mutableIntStateOf(0) }
-    val findHits = remember(conversation.messageNodes, findQuery) {
-        findQuery?.let { conversationFindHits(conversation.messageNodes, it) } ?: emptyList()
+    val findHits = if (findQuery == null) {
+        emptyList()
+    } else {
+        remember(conversation.messageNodes, findQuery) {
+            conversationFindHits(conversation.messageNodes, findQuery!!)
+        }
     }
+    val latestFindHits by rememberUpdatedState(findHits)
+    val handleFindStep = remember {
+        { delta: Int ->
+            val currentHits = latestFindHits
+            if (currentHits.isNotEmpty()) findIndex = Math.floorMod(findIndex + delta, currentHits.size)
+        }
+    }
+    val handleFindClose = remember { { findQuery = null } }
     CompositionLocalProvider(LocalWorkspaceImages provides workspaceImages) {
         AnimatedContent(
             targetState = previewMode,
@@ -228,10 +241,8 @@ fun ChatList(
                     findQuery = findQuery,
                     findHits = findHits,
                     findIndex = findIndex.coerceIn(0, (findHits.size - 1).coerceAtLeast(0)),
-                    onFindStep = { delta ->
-                        if (findHits.isNotEmpty()) findIndex = Math.floorMod(findIndex + delta, findHits.size)
-                    },
-                    onFindClose = { findQuery = null },
+                    onFindStep = handleFindStep,
+                    onFindClose = handleFindClose,
                 )
             }
         }
@@ -367,13 +378,41 @@ private fun ChatListNormal(
         lockWorkspace?.let { bookHistory.mutedFlow(it) } ?: kotlinx.coroutines.flow.flowOf(emptySet())
     }.collectAsStateWithLifecycle(emptySet())
     val turnCards = remember(turnRecords, turnMuted, conversation.messageNodes) {
-        me.rerere.rikkihub.ui.pages.extensions.workspace.book.turnCards(turnRecords, conversation.id.toString() in turnMuted, conversation.messageNodes)
+        if (turnRecords.isEmpty()) {
+            emptyMap()
+        } else {
+            me.rerere.rikkihub.ui.pages.extensions.workspace.book.turnCards(
+                turnRecords,
+                conversation.id.toString() in turnMuted,
+                conversation.messageNodes,
+            )
+        }
     }
     val turnScope = androidx.compose.runtime.rememberCoroutineScope()
     val assistant = remember(settings.assistants, conversation.assistantId) {
         settings.getAssistantById(conversation.assistantId)
     }
+    val modelsById = remember(settings.providers) {
+        buildMap<Uuid, Model> {
+            settings.providers.forEach { provider ->
+                provider.models.forEach { model ->
+                    put(model.id, model)
+                }
+            }
+        }
+    }
+    val isCliSession = conversation.cliSession != null
+    val workspaceCwd = conversation.workspaceCwd
+    val workspaceCwdScoped = conversation.workspaceCwdScoped
+    val conversationIdStr = conversation.id.toString()
     val lastMessageIndex = conversation.messageNodes.lastIndex
+    val latestOnRegenerate by rememberUpdatedState(onRegenerate)
+    val latestOnEdit by rememberUpdatedState(onEdit)
+    val latestOnForkMessage by rememberUpdatedState(onForkMessage)
+    val latestOnDelete by rememberUpdatedState(onDelete)
+    val latestOnUpdateMessage by rememberUpdatedState(onUpdateMessage)
+    val latestOnToggleFavorite by rememberUpdatedState(onToggleFavorite)
+    val stableOnUpdateMessage = remember { { newNode: MessageNode -> latestOnUpdateMessage(newNode) } }
 
     Box(
         modifier = Modifier
@@ -421,73 +460,88 @@ private fun ChatListNormal(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier
                     .fillMaxSize()
-                    .hazeSource(state = hazeState)
+                    .then(
+                        if (settings.displaySetting.enableBlurEffect) {
+                            Modifier.hazeSource(state = hazeState)
+                        } else {
+                            Modifier
+                        }
+                    )
                     .padding(top = innerPadding.calculateTopPadding()),
             ) {
             itemsIndexed(
                 items = conversation.messageNodes,
-                key = { index, item -> item.id },
+                key = { _, item -> item.id },
                 contentType = { _, _ -> "message" },
             ) { index, node ->
+                val nodeId = node.id
+                val handleSelectChange = remember(nodeId) {
+                    { _: Any ->
+                        if (!selectedItems.contains(nodeId)) {
+                            selectedItems.add(nodeId)
+                        } else {
+                            selectedItems.remove(nodeId)
+                        }
+                        Unit
+                    }
+                }
                 Column {
                     ListSelectableItem(
-                        key = node.id,
-                        onSelectChange = {
-                            if (!selectedItems.contains(node.id)) {
-                                selectedItems.add(node.id)
-                            } else {
-                                selectedItems.remove(node.id)
-                            }
-                        },
+                        key = nodeId,
+                        onSelectChange = handleSelectChange,
                         selectedKeys = selectedItems,
                         enabled = selecting,
                     ) {
+                        val resolvedModel = remember(node.currentMessage, modelsById) {
+                            node.currentMessage.displayModelOrNull(modelsById)
+                        }
+                        val handleItemRegenerate = remember(node) { { latestOnRegenerate(node.currentMessage) } }
+                        val handleItemEdit = remember(node) { { latestOnEdit(node.currentMessage) } }
+                        val handleItemFork = remember(node) { { latestOnForkMessage(node.currentMessage) } }
+                        val handleItemDelete = remember(node) { { latestOnDelete(node.currentMessage) } }
+                        val handleItemShare = remember(nodeId) {
+                            {
+                                selecting = true
+                                selectedItems.clear()
+                                val nodes = conversationUpdated.messageNodes
+                                val endIdx = nodes.indexOfFirst { it.id == nodeId }
+                                if (endIdx >= 0) {
+                                    for (i in 0..endIdx) {
+                                        selectedItems.add(nodes[i].id)
+                                    }
+                                }
+                            }
+                        }
+                        val handleItemToggleFavorite = remember(node) { { latestOnToggleFavorite?.invoke(node); Unit } }
                         CompositionLocalProvider(
                             LocalMessageDepthFromEnd provides (lastMessageIndex - index),
-                            LocalIsCliSession provides (conversation.cliSession != null),
+                            LocalIsCliSession provides isCliSession,
                             LocalFindHighlight provides findQuery?.takeIf { index in findNodes }?.let {
                                 FindHighlight(it, current = findHits.getOrNull(findIndex)?.nodeIndex == index)
                             },
                         ) {
                             ChatMessage(
                                 node = node,
-                                model = node.currentMessage.displayModelOrNull(settings.providers),
+                                model = resolvedModel,
                                 assistant = assistant,
                                 loading = loading && index == lastMessageIndex,
-                                onRegenerate = {
-                                    onRegenerate(node.currentMessage)
-                                },
-                                onEdit = {
-                                    onEdit(node.currentMessage)
-                                },
-                                onFork = {
-                                    onForkMessage(node.currentMessage)
-                                },
-                                onDelete = {
-                                    onDelete(node.currentMessage)
-                                },
-                                onShare = {
-                                    selecting = true  // 使用 CoroutineScope 延迟状态更新
-                                    selectedItems.clear()
-                                    selectedItems.addAll(conversation.messageNodes.map { it.id }
-                                        .subList(0, conversation.messageNodes.indexOf(node) + 1))
-                                },
-                                onUpdate = {
-                                    onUpdateMessage(it)
-                                },
+                                onRegenerate = handleItemRegenerate,
+                                onEdit = handleItemEdit,
+                                onFork = handleItemFork,
+                                onDelete = handleItemDelete,
+                                onShare = handleItemShare,
+                                onUpdate = stableOnUpdateMessage,
                                 isFavorite = node.isFavorite,
-                                onToggleFavorite = {
-                                    onToggleFavorite?.invoke(node)
-                                },
+                                onToggleFavorite = handleItemToggleFavorite,
                                 onTranslate = onTranslate,
                                 onClearTranslation = onClearTranslation,
                                 onToolApproval = onToolApproval,
                                 onToolAnswer = onToolAnswer,
                                 onPreviewWorkspaceFile = onPreviewWorkspaceFile,
                                 onOpenContextBreakdown = onOpenContextBreakdown,
-                                workspaceCwd = conversation.workspaceCwd,
-                                workspaceCwdScoped = conversation.workspaceCwdScoped,
-                                isCliSession = (conversation.cliSession != null),
+                                workspaceCwd = workspaceCwd,
+                                workspaceCwdScoped = workspaceCwdScoped,
+                                isCliSession = isCliSession,
                                 lastMessage = index == lastMessageIndex,
                             )
                         }
@@ -508,7 +562,7 @@ private fun ChatListNormal(
                                         me.rerere.rikkihub.ui.pages.extensions.workspace.book.TurnReviewRow(
                                             card,
                                             onReview = { review(card.record) },
-                                            onMute = { turnScope.launch { bookHistory.mute(lockWorkspace, conversation.id.toString(), true) } },
+                                            onMute = { turnScope.launch { bookHistory.mute(lockWorkspace, conversationIdStr, true) } },
                                         )
                                     }
                                 },
@@ -810,7 +864,13 @@ private fun ChatListPreview(
         modifier = Modifier
             .padding(top = innerPadding.calculateTopPadding())
             .fillMaxSize()
-            .hazeSource(state = hazeState),
+            .then(
+                if (settings.displaySetting.enableBlurEffect) {
+                    Modifier.hazeSource(state = hazeState)
+                } else {
+                    Modifier
+                }
+            ),
     ) {
         // 搜索框
         OutlinedTextField(

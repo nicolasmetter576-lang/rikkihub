@@ -65,9 +65,11 @@ internal class WorkspaceEditorDraftStore(
             // A stable token lets even an older Android saved Bundle recover the newest snapshot.
             // Never overwrite another file's draft when a caller supplies an existing token.
             if (target.isFile) {
-                val previous = restore(token)
-                if (previous == null && target.exists()) return null
-                if (previous != null && previous.fileKey != fileKey) return null
+                when (val header = readStoredFileKey(target)) {
+                    is StoredHeader.Key -> if (header.fileKey != fileKey) return null
+                    StoredHeader.ReadFailed -> if (target.exists()) return null
+                    StoredHeader.CorruptOrMissing -> Unit
+                }
             }
             if (!directory.isDirectory && !directory.mkdirs()) {
                 throw IOException("draft dir unavailable: $directory")
@@ -185,6 +187,67 @@ internal class WorkspaceEditorDraftStore(
         }
     }
 
+    /** 清扫上次进程残留的 .tmp 以及超过 [maxAgeMillis] 未更新的孤儿 .draft 文件。 */
+    fun pruneStaleDrafts(nowMillis: Long, maxAgeMillis: Long = 7L * 86_400_000L): Int {
+        var removed = 0
+        try {
+            val files = directory.listFiles() ?: return 0
+            val draftCutoff = nowMillis - maxAgeMillis
+            for (file in files) {
+                if (!file.isFile) continue
+                val staleTmp = file.name.endsWith(".tmp") && file.lastModified() < nowMillis
+                val staleDraft = file.name.endsWith(".draft") && file.lastModified() < draftCutoff
+                if ((staleTmp || staleDraft) && file.delete()) {
+                    removed++
+                }
+            }
+        } catch (e: Exception) {
+            onError(e)
+        }
+        return removed
+    }
+
+    private sealed interface StoredHeader {
+        data class Key(val fileKey: String) : StoredHeader
+        data object CorruptOrMissing : StoredHeader
+        data object ReadFailed : StoredHeader
+    }
+
+    private fun readStoredFileKey(file: File): StoredHeader {
+        if (!file.isFile) return StoredHeader.CorruptOrMissing
+        return try {
+            FileInputStream(file).use { fis ->
+                val inp = DataInputStream(BufferedInputStream(fis, 512))
+                if (inp.readInt() != MAGIC) {
+                    discard(file)
+                    return StoredHeader.CorruptOrMissing
+                }
+                val version = inp.readInt()
+                if (version !in 1..VERSION) {
+                    discard(file)
+                    return StoredHeader.CorruptOrMissing
+                }
+                val keyBytes = readBytes(inp, MAX_KEY_BYTES) ?: run {
+                    discard(file)
+                    return StoredHeader.CorruptOrMissing
+                }
+                val textLen = inp.readLong()
+                if (textLen < 0 || textLen > MAX_TEXT_BYTES || textLen > file.length()) {
+                    discard(file)
+                    return StoredHeader.CorruptOrMissing
+                }
+                StoredHeader.Key(String(keyBytes, Charsets.UTF_8))
+            }
+        } catch (e: EOFException) {
+            onError(e)
+            discard(file)
+            StoredHeader.CorruptOrMissing
+        } catch (e: Exception) {
+            onError(e)
+            StoredHeader.ReadFailed
+        }
+    }
+
     private fun discard(file: File): RestoredDraft? {
         try {
             file.delete()
@@ -212,6 +275,7 @@ internal class WorkspaceEditorDraftStore(
     }
 
     companion object {
+        const val DIR_NAME = "workspace_editor_drafts"
         private const val MAGIC = 0x524B4431 // "RKD1"
         private const val VERSION = 3
         private val REVISION_PATTERN = Regex("[0-9a-f]{64}")

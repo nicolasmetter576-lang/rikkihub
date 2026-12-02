@@ -1,13 +1,17 @@
 package me.rerere.rikkihub.data.sync.importer
 
+import androidx.room.withTransaction
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.decodeFromStream
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.provider.Modality
@@ -17,12 +21,17 @@ import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.data.repository.decodeUploadPercentUtf8
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.utils.JsonInstantPretty
+import org.koin.core.context.GlobalContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.UUID
@@ -52,107 +61,127 @@ object ChatboxImporter {
         providers: List<ProviderSetting>,
         shouldImportConversation: suspend (Uuid) -> Boolean = { true },
         saveImage: suspend (ChatboxImageResource) -> String? = { null },
+        database: AppDatabase? = GlobalContext.getOrNull()?.getOrNull(),
         onConversation: suspend (Conversation) -> Unit,
     ): ChatboxStreamingImportResult {
-        var parsedConversations = 0
-        val counters = ImportCounters()
+        val createdFiles = mutableListOf<File>()
+        val runImport: suspend () -> ChatboxStreamingImportResult = {
+            var parsedConversations = 0
+            val counters = ImportCounters()
 
-        ZipFile(file).use { zip ->
-            val manifest = zip.readJsonObject(MANIFEST_PATH, required = true)
-                ?: error("Invalid Chatbox backup: $MANIFEST_PATH not found")
-            validateManifest(manifest)
+            ZipFile(file).use { zip ->
+                val manifest = zip.readJsonObject(MANIFEST_PATH, required = true)
+                    ?: error("Invalid Chatbox backup: $MANIFEST_PATH not found")
+                validateManifest(manifest)
 
-            val settingsPath = manifest["data"]?.jsonObjectOrNull
-                ?.get("settings")?.jsonObjectOrNull
-                ?.get("path")?.asString
-                ?: DEFAULT_SETTINGS_PATH
-            val importedProviders = zip.readJsonObject(settingsPath, required = false)
-                ?.let(::parseProviders)
-                .orEmpty()
-                .distinctBy { it.id }
-                .filterNot { imported ->
-                    providers.any { existing ->
-                        existing.id != imported.id && providerIdentity(existing) == providerIdentity(imported)
+                val settingsPath = manifest["data"]?.jsonObjectOrNull
+                    ?.get("settings")?.jsonObjectOrNull
+                    ?.get("path")?.asString
+                    ?: DEFAULT_SETTINGS_PATH
+                val importedProviders = zip.readJsonObject(settingsPath, required = false)
+                    ?.let(::parseProviders)
+                    .orEmpty()
+                    .distinctBy { it.id }
+                    .filterNot { imported ->
+                        providers.any { existing ->
+                            existing.id != imported.id && providerIdentity(existing) == providerIdentity(imported)
+                        }
+                    }
+                val allProviders = importedProviders + providers.filterNot { existing ->
+                    importedProviders.any { it.id == existing.id }
+                }
+
+                val resourcesByStorageKey = buildMap {
+                    parseResources(manifest).forEach { resource ->
+                        resource.storageKeys.forEach { storageKey -> put(storageKey, resource) }
                     }
                 }
-            val allProviders = importedProviders + providers.filterNot { existing ->
-                importedProviders.any { it.id == existing.id }
-            }
+                val savedResourceUrls = mutableMapOf<String, String>()
+                val failedResourcePaths = mutableSetOf<String>()
 
-            val resourcesByStorageKey = buildMap {
-                parseResources(manifest).forEach { resource ->
-                    resource.storageKeys.forEach { storageKey -> put(storageKey, resource) }
-                }
-            }
-            val savedResourceUrls = mutableMapOf<String, String>()
-            val failedResourcePaths = mutableSetOf<String>()
-
-            suspend fun resolveImage(storageKey: String): String? {
-                savedResourceUrls[storageKey]?.let { return it }
-                val resource = resourcesByStorageKey[storageKey]
-                if (resource == null || resource.kind != "image") return null
-                resource.storageKeys.firstNotNullOfOrNull(savedResourceUrls::get)?.let { return it }
-                if (resource.path in failedResourcePaths) return null
-                val entry = zip.getEntry(resource.path)
-                if (entry == null || entry.isDirectory || !entry.hasAllowedSize(MAX_IMAGE_ENTRY_SIZE)) {
-                    failedResourcePaths += resource.path
-                    return null
-                }
-                val bytes = zip.readEntryBytes(entry, MAX_IMAGE_ENTRY_SIZE)
-                val url = saveImage(
-                    ChatboxImageResource(
-                        storageKey = storageKey,
-                        bytes = bytes,
-                        fileName = resource.path.substringAfterLast('/'),
-                        mimeType = resource.mimeType.ifBlank { "image/*" },
+                suspend fun resolveImage(storageKey: String): String? {
+                    savedResourceUrls[storageKey]?.let { return it }
+                    val resource = resourcesByStorageKey[storageKey]
+                    if (resource == null || resource.kind != "image") return null
+                    resource.storageKeys.firstNotNullOfOrNull(savedResourceUrls::get)?.let { return it }
+                    if (resource.path in failedResourcePaths) return null
+                    val entry = zip.getEntry(resource.path)
+                    if (entry == null || entry.isDirectory || !entry.hasAllowedSize(MAX_IMAGE_ENTRY_SIZE)) {
+                        failedResourcePaths += resource.path
+                        return null
+                    }
+                    val bytes = zip.readEntryBytes(entry, MAX_IMAGE_ENTRY_SIZE)
+                    val url = saveImage(
+                        ChatboxImageResource(
+                            storageKey = storageKey,
+                            bytes = bytes,
+                            fileName = resource.path.substringAfterLast('/'),
+                            mimeType = resource.mimeType.ifBlank { "image/*" },
+                        )
                     )
+                    if (url.isNullOrBlank()) {
+                        failedResourcePaths += resource.path
+                        return null
+                    }
+                    resolveLocalCreatedFile(url)?.let(createdFiles::add)
+                    resource.storageKeys.forEach { savedResourceUrls[it] = url }
+                    return url
+                }
+
+                parseSessionEntries(manifest).forEach { sessionEntry ->
+                    val session = zip.readJsonObject(sessionEntry.path, required = true)
+                        ?: error("Invalid Chatbox backup: ${sessionEntry.path} not found")
+                    val sessionId = session["id"]?.asString ?: sessionEntry.id
+                    if (sessionId.isBlank()) {
+                        counters.skippedSessions++
+                        return@forEach
+                    }
+
+                    val conversationId = stableUuid("chatbox:session:$sessionId")
+                    if (!shouldImportConversation(conversationId)) return@forEach
+
+                    val conversation = parseSession(
+                        session = session,
+                        sessionEntry = sessionEntry,
+                        assistantId = assistantId,
+                        providers = allProviders,
+                        resolveImage = ::resolveImage,
+                        counters = counters,
+                    )
+                    if (conversation == null) {
+                        counters.skippedSessions++
+                    } else {
+                        parsedConversations++
+                        onConversation(conversation)
+                    }
+                }
+
+                ChatboxStreamingImportResult(
+                    providers = importedProviders,
+                    parsedConversations = parsedConversations,
+                    importedImageParts = counters.importedImageParts,
+                    skippedImageParts = counters.skippedImageParts,
+                    skippedEmptyMessages = counters.skippedEmptyMessages,
+                    skippedForkMessages = counters.skippedForkMessages,
+                    skippedSessions = counters.skippedSessions,
+                    hasConversationSystemPrompt = counters.hasConversationSystemPrompt,
                 )
-                if (url.isNullOrBlank()) {
-                    failedResourcePaths += resource.path
-                    return null
-                }
-                resource.storageKeys.forEach { savedResourceUrls[it] = url }
-                return url
             }
+        }
 
-            parseSessionEntries(manifest).forEach { sessionEntry ->
-                val session = zip.readJsonObject(sessionEntry.path, required = true)
-                    ?: error("Invalid Chatbox backup: ${sessionEntry.path} not found")
-                val sessionId = session["id"]?.asString ?: sessionEntry.id
-                if (sessionId.isBlank()) {
-                    counters.skippedSessions++
-                    return@forEach
-                }
-
-                val conversationId = stableUuid("chatbox:session:$sessionId")
-                if (!shouldImportConversation(conversationId)) return@forEach
-
-                val conversation = parseSession(
-                    session = session,
-                    sessionEntry = sessionEntry,
-                    assistantId = assistantId,
-                    providers = allProviders,
-                    resolveImage = ::resolveImage,
-                    counters = counters,
-                )
-                if (conversation == null) {
-                    counters.skippedSessions++
-                } else {
-                    parsedConversations++
-                    onConversation(conversation)
+        return try {
+            if (database != null) {
+                database.withTransaction { runImport() }
+            } else {
+                runImport()
+            }
+        } catch (t: Throwable) {
+            withContext(NonCancellable) {
+                createdFiles.forEach { created ->
+                    runCatching { created.delete() }
                 }
             }
-
-            return ChatboxStreamingImportResult(
-                providers = importedProviders,
-                parsedConversations = parsedConversations,
-                importedImageParts = counters.importedImageParts,
-                skippedImageParts = counters.skippedImageParts,
-                skippedEmptyMessages = counters.skippedEmptyMessages,
-                skippedForkMessages = counters.skippedForkMessages,
-                skippedSessions = counters.skippedSessions,
-                hasConversationSystemPrompt = counters.hasConversationSystemPrompt,
-            )
+            throw t
         }
     }
 
@@ -591,6 +620,7 @@ object ChatboxImporter {
         }.toMap()
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     private fun ZipFile.readJsonObject(path: String, required: Boolean): JsonObject? {
         require(isSafeArchivePath(path)) { "Invalid Chatbox backup entry path: $path" }
         val entry = getEntry(path)
@@ -601,8 +631,54 @@ object ChatboxImporter {
         require(!entry.isDirectory && entry.hasAllowedSize(MAX_JSON_ENTRY_SIZE)) {
             "Invalid Chatbox backup JSON entry: $path"
         }
-        val json = readEntryBytes(entry, MAX_JSON_ENTRY_SIZE).toString(StandardCharsets.UTF_8)
-        return JsonInstant.parseToJsonElement(json).jsonObject
+        return getInputStream(entry).use { rawInput ->
+            JsonInstant.decodeFromStream(
+                JsonObject.serializer(),
+                BoundedEntryInputStream(rawInput, MAX_JSON_ENTRY_SIZE, entry.name),
+            )
+        }
+    }
+
+    private fun resolveLocalCreatedFile(url: String): File? {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("file:", ignoreCase = true)) return null
+        runCatching { File(URI(trimmed)) }.getOrNull()?.let { return it }
+        val rawPath = when {
+            trimmed.startsWith("file://", ignoreCase = true) -> trimmed.substring(7)
+            else -> trimmed.substring(5)
+        }
+        if (!rawPath.startsWith('/')) return null
+        return File(decodeUploadPercentUtf8(rawPath))
+    }
+
+    private class BoundedEntryInputStream(
+        private val delegate: InputStream,
+        private val maxSize: Long,
+        private val entryName: String,
+    ) : InputStream() {
+        private var totalBytes = 0L
+
+        override fun read(): Int {
+            val b = delegate.read()
+            if (b >= 0) {
+                totalBytes += 1
+                require(totalBytes <= maxSize) { "Chatbox backup entry is too large: $entryName" }
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val count = delegate.read(b, off, len)
+            if (count > 0) {
+                totalBytes += count
+                require(totalBytes <= maxSize) { "Chatbox backup entry is too large: $entryName" }
+            }
+            return count
+        }
+
+        override fun close() {
+            delegate.close()
+        }
     }
 
     private fun ZipFile.readEntryBytes(entry: ZipEntry, maxSize: Long): ByteArray {

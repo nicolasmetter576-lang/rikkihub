@@ -1,4 +1,5 @@
 [versions]
+libsu = "6.0.0"
 agp = "9.4.0"
 camerax = "1.6.2"
 jlatexmath = "1.5"
@@ -65,6 +66,7 @@ snakeyaml = "2.7"
 jtokkit = "1.1.0"
 
 [libraries]
+libsu-core = { module = "com.github.topjohnwu.libsu:core", version.ref = "libsu" }
 android-gradle-plugin = { module = "com.android.tools.build:gradle", version.ref = "agp" }
 kotlin-compose-gradle-plugin = { module = "org.jetbrains.kotlin:compose-compiler-gradle-plugin", version.ref = "kotlin" }
 kotlin-gradle-plugin = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin", version.ref = "kotlin" }
@@ -179,7 +181,6 @@ ktor-serialization-kotlinx-json = { module = "io.ktor:ktor-serialization-kotlinx
 ktor-server-cio = { module = "io.ktor:ktor-server-cio", version.ref = "ktor" }
 ktor-server-netty = { module = "io.ktor:ktor-server-netty", version.ref = "ktor" }
 ktor-server-auth = { module = "io.ktor:ktor-server-auth", version.ref = "ktor" }
-ktor-server-auth-jwt = { module = "io.ktor:ktor-server-auth-jwt", version.ref = "ktor" }
 jmdns = { module = "org.jmdns:jmdns", version.ref = "jmdns" }
 xz = { module = "org.tukaani:xz", version = "1.12" }
 zip4j = { module = "net.lingala.zip4j:zip4j", version = "2.11.6" }

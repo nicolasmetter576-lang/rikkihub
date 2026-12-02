@@ -1,5 +1,12 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+import me.rerere.rikkihub.ui.pages.notes.NoteList
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionOnScreen
+import me.rerere.rikkihub.RouteActivity
+import me.rerere.rikkihub.ui.floating.assistive.AssistiveChatCommand
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import androidx.compose.ui.platform.LocalContext
 import androidx.activity.ComponentActivity
@@ -107,6 +114,7 @@ import me.rerere.rikkihub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.service.ChatError
 import me.rerere.rikkihub.service.CompressState
@@ -237,7 +245,19 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     val startVoiceMode = rememberVoiceModeStarter(vm, setting)
 
     val inputState = vm.inputState
+    val routeActivity = LocalContext.current as? RouteActivity
+    if (routeActivity != null) {
+        val attachment by routeActivity.assistiveCaptureAttachment.collectAsStateWithLifecycle()
+        LaunchedEffect(attachment, id) {
+            val request = attachment?.takeIf { it.first == id } ?: return@LaunchedEffect
+            if (routeActivity.assistiveCaptureAttachment.compareAndSet(request, null)) {
+                val images = withContext(Dispatchers.IO) { filesManager.createChatFilesByContents(listOf(request.second)) }
+                inputState.addImages(images)
+            }
+        }
+    }
 
+    var inputInitialized by remember(id, files, text) { mutableStateOf(false) }
     // 初始化输入状态（处理传入的 files 和 text 参数）
     LaunchedEffect(files, text) {
         if (files.isNotEmpty()) {
@@ -265,6 +285,14 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
             if (decodedText.isNotEmpty()) {
                 inputState.setMessageText(decodedText)
             }
+        }
+        inputInitialized = true
+    }
+
+    if (inputInitialized && routeActivity != null) {
+        DisposableEffect(routeActivity, id, inputState) {
+            routeActivity.bindNoteInput(id, inputState)
+            onDispose { routeActivity.unbindNoteInput(id, inputState) }
         }
     }
 
@@ -304,6 +332,9 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                 refine = { vm.refineWithQubagu(it.id) },
             )
         }
+        val handlePreviewFile = remember { { path: String? -> previewFilePath = path } }
+        val handleDismissError = remember(vm) { { id: Uuid -> vm.dismissError(id) } }
+        val handleClearAllErrors = remember(vm) { { vm.clearAllErrors() } }
         CompositionLocalProvider(
             LocalChatWorkspaceId provides workspaceId,
             LocalActiveCharacter provides activeCharacter,
@@ -317,7 +348,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                                 navController = navController,
                                 currentId = conversation.id,
                                 vm = vm,
-                                settings = setting
+                                settings = setting,
                             )
                         }
                     ) {
@@ -337,10 +368,10 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                             bigScreen = true,
                             workspaceBound = workspaceId != null,
                             previewFilePath = previewFilePath,
-                            onPreviewFile = { previewFilePath = it },
+                            onPreviewFile = handlePreviewFile,
                             errors = errors,
-                            onDismissError = { vm.dismissError(it) },
-                            onClearAllErrors = { vm.clearAllErrors() },
+                            onDismissError = handleDismissError,
+                            onClearAllErrors = handleClearAllErrors,
                         )
                     }
                 }
@@ -354,7 +385,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                                 navController = navController,
                                 currentId = conversation.id,
                                 vm = vm,
-                                settings = setting
+                                settings = setting,
+                                drawerState = drawerState,
                             )
                         }
                     ) {
@@ -374,10 +406,10 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                             bigScreen = false,
                             workspaceBound = workspaceId != null,
                             previewFilePath = previewFilePath,
-                            onPreviewFile = { previewFilePath = it },
+                            onPreviewFile = handlePreviewFile,
                             errors = errors,
-                            onDismissError = { vm.dismissError(it) },
-                            onClearAllErrors = { vm.clearAllErrors() },
+                            onDismissError = handleDismissError,
+                            onClearAllErrors = handleClearAllErrors,
                         )
                     }
                 }
@@ -493,6 +525,7 @@ private fun ChatPageContent(
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val hazeState = rememberHazeState()
     var showFilesSheet by remember { mutableStateOf(false) }
+    var showNotesSheet by remember(conversation.id) { mutableStateOf(false) }
     var showInjectionSheet by remember { mutableStateOf(false) }
     var showSearchSheet by remember { mutableStateOf(false) }
     // 上次开着的搜索方式，「网络搜索」按钮点开时恢复它
@@ -567,6 +600,26 @@ private fun ChatPageContent(
         fileManagerRequest = "chat:${conversation.id}",
         onAttachmentAdded = { showFilesSheet = false },
     )
+    val routeActivity = context as? RouteActivity
+    if (routeActivity != null) {
+        val request by routeActivity.assistiveCommands.collectAsStateWithLifecycle()
+        LaunchedEffect(request, conversation.id) {
+            val pending = request ?: return@LaunchedEffect
+            if (pending.conversationId != conversation.id || pending.command == AssistiveChatCommand.DICTATE ||
+                !routeActivity.takeAssistiveCommand(pending)
+            ) return@LaunchedEffect
+            when (pending.command) {
+                AssistiveChatCommand.CAMERA -> {
+                    runCatching { attachmentPickerActions.onTakePicture() }.onFailure {
+                        routeActivity.showAssistiveMessage(R.string.assistive_action_unavailable)
+                    }
+                }
+                AssistiveChatCommand.SCROLL_BOTTOM ->
+                    chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
+                AssistiveChatCommand.DICTATE -> Unit
+            }
+        }
+    }
     val onUpdateAssistant: (Assistant) -> Unit = { updated ->
         // 面板改的是界面上的这份助手：只把改到的字段写到最新的助手上
         val base = assistant
@@ -618,11 +671,123 @@ private fun ChatPageContent(
 
     TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
 
+    val hasCustomBg = assistant.useGradientBackground || assistant.background != null
+    val canClear = canClearContext(conversation.messageNodes)
+    val latestConversation by rememberUpdatedState(conversation)
+    val latestLoadingJob by rememberUpdatedState(loadingJob)
+    val latestOnPreviewFile by rememberUpdatedState(onPreviewFile)
+    val handleCompressAndRetry = remember(vm) { { id: Uuid -> vm.compressAndRetry(id) } }
+    val handlePreviewWorkspaceFile = remember { { path: String -> latestOnPreviewFile(path) } }
+    val handleOpenContextBreakdown = remember { { showContextBreakdownSheet = true } }
+    val handleRegenerate = remember(vm) { { msg: UIMessage -> vm.regenerateAtMessage(msg) } }
+    val handleEdit = remember(inputState) {
+        { msg: UIMessage ->
+            inputState.editingMessage = msg.id
+            inputState.setContents(msg.parts)
+        }
+    }
+    val handleForkMessage = remember(scope, vm, navController) {
+        { msg: UIMessage ->
+            scope.launch {
+                val fork = vm.forkMessage(message = msg)
+                navigateToChatPage(navController, chatId = fork.id)
+            }
+            Unit
+        }
+    }
+    val handleDelete = remember(vm) {
+        { msg: UIMessage ->
+            val currentConversation = latestConversation
+            if (latestLoadingJob != null) {
+                vm.showDeleteBlockedWhileGeneratingError()
+            } else if (msg.isContextCheckpoint) {
+                val record = listContextRecords(currentConversation.messageNodes)
+                    .firstOrNull { r -> r.messageId == msg.id }
+                if (record != null && record.laterCheckpointNodeIds.isNotEmpty()) {
+                    pendingCascadeCheckpoint = record
+                } else {
+                    vm.deleteMessage(msg)
+                }
+            } else {
+                val affected = affectedCheckpointsForMessage(currentConversation.messageNodes, msg.id)
+                if (affected.isNotEmpty()) {
+                    pendingStaleDelete = msg to affected.size
+                } else {
+                    vm.deleteMessage(msg)
+                }
+            }
+        }
+    }
+    val handleUpdateMessage = remember(vm) {
+        { newNode: MessageNode ->
+            val currentConversation = latestConversation
+            vm.updateConversation(
+                currentConversation.copy(
+                    messageNodes = currentConversation.messageNodes.map { node ->
+                        if (node.id == newNode.id) newNode else node
+                    }
+                )
+            )
+            vm.saveConversationAsync()
+        }
+    }
+    val handleClickSuggestion = remember(inputState) {
+        { suggestion: String ->
+            inputState.editingMessage = null
+            inputState.setMessageText(suggestion)
+        }
+    }
+    val handleTranslate = remember(vm) {
+        { message: UIMessage, locale: java.util.Locale ->
+            vm.translateMessage(message, locale)
+        }
+    }
+    val handleClearTranslation = remember(vm) {
+        { message: UIMessage ->
+            vm.clearTranslationField(message.id)
+        }
+    }
+    val handleJumpToMessage = remember(scope, chatListState) {
+        { index: Int ->
+            previewMode = false
+            scope.launch {
+                chatListState.requestScrollToItem(index)
+            }
+            Unit
+        }
+    }
+    val handleToolApproval = remember(vm) {
+        { toolCallId: String, approved: Boolean, reason: String ->
+            vm.handleToolApproval(toolCallId, approved, reason)
+        }
+    }
+    val handleToolAnswer = remember(vm) {
+        { toolCallId: String, answer: String ->
+            vm.handleToolAnswer(toolCallId, answer)
+        }
+    }
+    val handleToggleFavorite = remember(vm) {
+        { node: MessageNode ->
+            vm.toggleMessageFavorite(node)
+        }
+    }
+    val handleConversationSystemPromptChange = remember(vm) {
+        { newPrompt: String? ->
+            vm.updateConversation(latestConversation.copy(customSystemPrompt = newPrompt))
+            vm.saveConversationAsync()
+        }
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.background,
         modifier = Modifier.fillMaxSize()
     ) {
-        AssistantBackground(setting = setting, modifier = Modifier.hazeSource(hazeState))
+        if (hasCustomBg) {
+            AssistantBackground(
+                setting = setting,
+                modifier = if (setting.displaySetting.enableBlurEffect) Modifier.hazeSource(hazeState) else Modifier,
+            )
+        }
         Scaffold(
             topBar = {
                 TopBar(
@@ -634,14 +799,14 @@ private fun ChatPageContent(
                     workspaceBound = workspaceBound,
                     cliState = when {
                         conversation.cliSession == null -> CliBarState.OFF
-                        conversation.currentMessages.lastOrNull()?.parts.orEmpty()
+                        conversation.messageNodes.lastOrNull()?.currentMessage?.parts.orEmpty()
                             .any { it is UIMessagePart.Tool && it.isPending } -> CliBarState.AWAITING_APPROVAL
                         cliProcess?.let { it.conversationId == conversation.id && it.busy } == true -> CliBarState.RUNNING
                         else -> CliBarState.DORMANT
                     },
                     cliModelName = cliRuntime?.currentModelName,
                     onOpenCli = { showCliSheet = true },
-                    canClearContext = remember(conversation.messageNodes) { canClearContext(conversation.messageNodes) },
+                    canClearContext = canClear,
                     onOpenCompressDialog = { showCompressDialog = true },
                     onOpenContextRecords = { showContextRecordsSheet = true },
                     onOpenContextBreakdown = { showContextBreakdownSheet = true },
@@ -663,7 +828,12 @@ private fun ChatPageContent(
                 val cacheWarmStatus by vm.cacheWarmStatus.collectAsStateWithLifecycle()
                 val cacheWarmPlaceholder = rememberCacheWarmPlaceholder(cacheWarmStatus, vm::cacheWarmNowMs)
                 val polishState by vm.promptPolisher.state.collectAsStateWithLifecycle()
-                Column {
+                Column(
+                    Modifier.onGloballyPositioned { coordinates ->
+                        val y = coordinates.positionOnScreen().y
+                        if (y.isFinite()) routeActivity?.reportAssistiveInputTop(conversation.id, y.toInt())
+                    },
+                ) {
                     CompressionStatusBar(
                         state = compressState,
                         onCancel = vm::cancelCompression,
@@ -686,6 +856,7 @@ private fun ChatPageContent(
                         },
                     )
                     ChatInput(
+                        assistiveConversationId = conversation.id,
                         placeholderText = cacheWarmPlaceholder,
                         onStartVoiceMode = onStartVoiceMode.takeIf { !cliEnabled },
                         voiceState = voiceState,
@@ -828,84 +999,22 @@ private fun ChatPageContent(
                     errors = errors,
                     onDismissError = onDismissError,
                     onClearAllErrors = onClearAllErrors,
-                    onCompressAndRetry = vm::compressAndRetry,
-                    onPreviewWorkspaceFile = { onPreviewFile(it) },
-                    onOpenContextBreakdown = { showContextBreakdownSheet = true },
-                    onRegenerate = {
-                        vm.regenerateAtMessage(it)
-                    },
-                    onEdit = {
-                        inputState.editingMessage = it.id
-                        inputState.setContents(it.parts)
-                    },
-                    onForkMessage = {
-                        scope.launch {
-                            val fork = vm.forkMessage(message = it)
-                            navigateToChatPage(navController, chatId = fork.id)
-                        }
-                    },
-                    onDelete = {
-                        if (loadingJob != null) {
-                            vm.showDeleteBlockedWhileGeneratingError()
-                        } else if (it.isContextCheckpoint) {
-                            val record = listContextRecords(conversation.messageNodes)
-                                .firstOrNull { r -> r.messageId == it.id }
-                            if (record != null && record.laterCheckpointNodeIds.isNotEmpty()) {
-                                pendingCascadeCheckpoint = record
-                            } else {
-                                vm.deleteMessage(it)
-                            }
-                        } else {
-                            val affected = affectedCheckpointsForMessage(conversation.messageNodes, it.id)
-                            if (affected.isNotEmpty()) {
-                                pendingStaleDelete = it to affected.size
-                            } else {
-                                vm.deleteMessage(it)
-                            }
-                        }
-                    },
-                    onUpdateMessage = { newNode ->
-                        vm.updateConversation(
-                            conversation.copy(
-                                messageNodes = conversation.messageNodes.map { node ->
-                                    if (node.id == newNode.id) {
-                                        newNode
-                                    } else {
-                                        node
-                                    }
-                                }
-                            ))
-                        vm.saveConversationAsync()
-                    },
-                    onClickSuggestion = { suggestion ->
-                        inputState.editingMessage = null
-                        inputState.setMessageText(suggestion)
-                    },
-                    onTranslate = { message, locale ->
-                        vm.translateMessage(message, locale)
-                    },
-                    onClearTranslation = { message ->
-                        vm.clearTranslationField(message.id)
-                    },
-                    onJumpToMessage = { index ->
-                        previewMode = false
-                        scope.launch {
-                            chatListState.requestScrollToItem(index)
-                        }
-                    },
-                    onToolApproval = { toolCallId, approved, reason ->
-                        vm.handleToolApproval(toolCallId, approved, reason)
-                    },
-                    onToolAnswer = { toolCallId, answer ->
-                        vm.handleToolAnswer(toolCallId, answer)
-                    },
-                    onToggleFavorite = { node ->
-                        vm.toggleMessageFavorite(node)
-                    },
-                    onConversationSystemPromptChange = { newPrompt ->
-                        vm.updateConversation(conversation.copy(customSystemPrompt = newPrompt))
-                        vm.saveConversationAsync()
-                    },
+                    onCompressAndRetry = handleCompressAndRetry,
+                    onPreviewWorkspaceFile = handlePreviewWorkspaceFile,
+                    onOpenContextBreakdown = handleOpenContextBreakdown,
+                    onRegenerate = handleRegenerate,
+                    onEdit = handleEdit,
+                    onForkMessage = handleForkMessage,
+                    onDelete = handleDelete,
+                    onUpdateMessage = handleUpdateMessage,
+                    onClickSuggestion = handleClickSuggestion,
+                    onTranslate = handleTranslate,
+                    onClearTranslation = handleClearTranslation,
+                    onJumpToMessage = handleJumpToMessage,
+                    onToolApproval = handleToolApproval,
+                    onToolAnswer = handleToolAnswer,
+                    onToggleFavorite = handleToggleFavorite,
+                    onConversationSystemPromptChange = handleConversationSystemPromptChange,
                 )
                 val workspaceId = assistant.workspaceId?.toString()
                 if (previewFilePath != null && workspaceId != null) {
@@ -932,6 +1041,10 @@ private fun ChatPageContent(
                 onUpdateAssistant = onUpdateAssistant,
                 onShowInjectionSheetChange = { showInjectionSheet = it },
                 onStartVoiceMode = onStartVoiceMode.takeIf { !cliEnabled },
+                onOpenNotes = {
+                    showFilesSheet = false
+                    showNotesSheet = true
+                },
                 onToggleSearch = onToggleSearch,
                 onOpenSearch = {
                     showFilesSheet = false
@@ -941,6 +1054,26 @@ private fun ChatPageContent(
                 onOpenContextBreakdown = { showContextBreakdownSheet = true },
                 onDismiss = { showFilesSheet = false },
             )
+        }
+
+        if (showNotesSheet && routeActivity != null) {
+            val targetId = conversation.id
+            val notesSheetState = rememberBottomSheetState(
+                initialValue = SheetValue.Hidden,
+                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            )
+            ModalBottomSheet(
+                sheetState = notesSheetState,
+                onDismissRequest = { showNotesSheet = false },
+            ) {
+                Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).padding(16.dp)) {
+                    Text(stringResource(R.string.notes), style = MaterialTheme.typography.titleMedium)
+                    NoteList(repository = koinInject(), onPaste = { paste ->
+                        routeActivity.pasteNotes(targetId, paste)
+                        showNotesSheet = false
+                    })
+                }
+            }
         }
 
         if (showCompressDialog) {
@@ -1231,6 +1364,7 @@ private fun ChatFilesPickerSheet(
     onUpdateAssistant: (Assistant) -> Unit,
     onShowInjectionSheetChange: (Boolean) -> Unit,
     onStartVoiceMode: (() -> Unit)?,
+    onOpenNotes: () -> Unit,
     onToggleSearch: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenCompressDialog: () -> Unit,
@@ -1284,6 +1418,7 @@ private fun ChatFilesPickerSheet(
             onPickVideo = attachmentPickerActions.onPickVideo,
             onPickAudio = attachmentPickerActions.onPickAudio,
             onSketch = attachmentPickerActions.onSketch,
+            onOpenNotes = onOpenNotes,
             onStartVoiceMode = if (
                 onStartVoiceMode != null &&
                 conversation.cliSession == null &&
@@ -1334,7 +1469,8 @@ private fun TopBar(
                 IconButton(
                     onClick = {
                         scope.launch { drawerState.open() }
-                    }
+                    },
+                    modifier = Modifier.testTag("chat_drawer_button"),
                 ) {
                     Icon(HugeIcons.Menu03, "Messages")
                 }

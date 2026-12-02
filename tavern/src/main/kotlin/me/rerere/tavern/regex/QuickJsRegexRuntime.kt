@@ -18,6 +18,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.tavern.core.JsMatch
 import me.rerere.tavern.core.JsRegex
 import me.rerere.tavern.core.JsRegexFactory
+import me.rerere.tavern.core.JsRegexSpec
 import me.rerere.tavern.core.JsRegexSyntaxException
 import me.rerere.tavern.core.JsRegexTimeoutException
 
@@ -33,24 +34,99 @@ import me.rerere.tavern.core.JsRegexTimeoutException
  */
 class QuickJsRegexRuntime(
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
-    private val cacheSize: Int = 256,
+    private val cacheSize: Int = 1024,
     private val evalTimeoutMillis: Long = 3_000,
-    private val memoryLimitBytes: Long = 96L * 1024 * 1024,
+    private val memoryLimitBytes: Long = 48L * 1024 * 1024,
     private val maxStackBytes: Long = 2L * 1024 * 1024,
 ) : JsRegexFactory, AutoCloseable {
     private val mutex = Mutex()
     private var js: QuickJs? = null
     private var nextId = 1
-    private val cache = object : LinkedHashMap<String, Int>(64, 0.75f, true) {}
+    @Volatile
+    private var lastUsedAtMs: Long = monotonicMs()
+    private val cache = object : LinkedHashMap<String, Int>(minOf(256, maxOf(16, cacheSize)), 0.75f, true) {}
 
     override suspend fun compile(source: String, flags: String): JsRegex {
-        mutex.withLock { idFor(source, flags) } // 立刻校验语法
+        mutex.withLock {
+            lastUsedAtMs = monotonicMs()
+            idFor(source, flags)
+        } // 立刻校验语法
         return Handle(source, flags)
     }
 
     override suspend fun compileFromString(input: String): JsRegex? {
-        val ok = mutex.withLock { idForString(input) } != null
+        val ok = mutex.withLock {
+            lastUsedAtMs = monotonicMs()
+            idForString(input)
+        } != null
         return if (ok) StringHandle(input) else null
+    }
+
+    override suspend fun matchAllBatch(specs: List<JsRegexSpec>, text: String): List<List<JsMatch>> {
+        if (specs.isEmpty()) return emptyList()
+        return mutex.withLock {
+            lastUsedAtMs = monotonicMs()
+            val engine = runtime()
+            val results = ArrayList<List<JsMatch>>(specs.size)
+            val chunkSize = minOf(64, maxOf(1, cacheSize))
+            engine.evalGuarded<Unit>("__rxText = ${lit(text)}; void 0;")
+            try {
+                var offset = 0
+                while (offset < specs.size) {
+                    val end = minOf(offset + chunkSize, specs.size)
+                    val chunkIds = IntArray(end - offset) { i ->
+                        val spec = specs[offset + i]
+                        try {
+                            idFor(spec.source, spec.flags)
+                        } catch (_: JsRegexSyntaxException) {
+                            -1
+                        }
+                    }
+                    if (chunkIds.all { it < 0 }) {
+                        repeat(chunkIds.size) { results.add(emptyList()) }
+                    } else {
+                        val idsJs = chunkIds.joinToString(",", prefix = "[", postfix = "]")
+                        try {
+                            val rawBatch = engine.evalGuarded<String>("__rxMatchBatch($idsJs)")
+                            val outer = Json.parseToJsonElement(rawBatch).jsonArray
+                            for (elem in outer) {
+                                results.add(parseMatchesArray(elem.jsonArray))
+                            }
+                        } catch (_: JsRegexTimeoutException) {
+                            for (id in chunkIds) {
+                                if (id < 0) {
+                                    results.add(emptyList())
+                                } else {
+                                    val single = try {
+                                        val rawOne = engine.evalGuarded<String>("JSON.stringify(__rxMatchOne($id, __rxText))")
+                                        parse(rawOne)
+                                    } catch (_: JsRegexTimeoutException) {
+                                        emptyList()
+                                    } catch (_: JsRegexSyntaxException) {
+                                        emptyList()
+                                    }
+                                    results.add(single)
+                                }
+                            }
+                        }
+                    }
+                    offset = end
+                }
+            } finally {
+                runCatching { engine.evaluate<Unit>("__rxText = ''; void 0;") }
+            }
+            results
+        }
+    }
+
+    internal suspend fun boundTextLengthForTest(): Int = mutex.withLock {
+        js?.evaluate<Int>("__rxText.length") ?: 0
+    }
+
+    suspend fun trimMemory(minIdleMs: Long = 0L) = mutex.withLock {
+        if (js != null && monotonicMs() - lastUsedAtMs >= minIdleMs) {
+            close()
+        }
     }
 
     override fun close() {
@@ -110,11 +186,13 @@ class QuickJsRegexRuntime(
         override val flags: String get() = ""
 
         override suspend fun test(text: String): Boolean = mutex.withLock {
+            lastUsedAtMs = monotonicMs()
             val id = idForString(input) ?: return@withLock false
             runtime().evalGuarded<Boolean>("__rxTest($id, ${lit(text)})")
         }
 
         override suspend fun matchAll(text: String): List<JsMatch> = mutex.withLock {
+            lastUsedAtMs = monotonicMs()
             val id = idForString(input) ?: return@withLock emptyList()
             parse(runtime().evalGuarded<String>("__rxMatchAll($id, ${lit(text)})"))
         }
@@ -122,11 +200,13 @@ class QuickJsRegexRuntime(
 
     private inner class Handle(override val source: String, override val flags: String) : JsRegex {
         override suspend fun test(text: String): Boolean = mutex.withLock {
+            lastUsedAtMs = monotonicMs()
             val id = idFor(source, flags)
             runtime().evalGuarded<Boolean>("__rxTest($id, ${lit(text)})")
         }
 
         override suspend fun matchAll(text: String): List<JsMatch> = mutex.withLock {
+            lastUsedAtMs = monotonicMs()
             val id = idFor(source, flags)
             val raw = runtime().evalGuarded<String>("__rxMatchAll($id, ${lit(text)})")
             parse(raw)
@@ -143,8 +223,11 @@ class QuickJsRegexRuntime(
 
     private fun lit(s: String): String = JsonPrimitive(s).toString()
 
-    private fun parse(raw: String): List<JsMatch> {
-        val arr = Json.parseToJsonElement(raw).jsonArray
+    private fun parse(raw: String): List<JsMatch> =
+        parseMatchesArray(Json.parseToJsonElement(raw).jsonArray)
+
+    private fun parseMatchesArray(arr: JsonArray): List<JsMatch> {
+        if (arr.isEmpty()) return emptyList()
         return arr.map { e ->
             val m = e.jsonArray
             JsMatch(
@@ -160,8 +243,11 @@ class QuickJsRegexRuntime(
     }
 
     private companion object {
+        fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
+
         val BOOTSTRAP = """
             var __rx = new Map();
+            var __rxText = '';
             function __rxCompile(id, src, flags) {
               try { __rx.set(id, new RegExp(src, flags)); return ''; }
               catch (e) { return String(e && e.message || e); }
@@ -186,12 +272,33 @@ class QuickJsRegexRuntime(
               if (m.groups) { for (var k of Object.keys(m.groups)) named.push([k, m.groups[k] === undefined ? null : m.groups[k]]); }
               return [m.index, m[0], Array.prototype.slice.call(m, 1), named];
             }
+            function __rxMatchOne(id, s) {
+              var r = __rx.get(id);
+              if (!r) return [];
+              r.lastIndex = 0;
+              try {
+                var out = [];
+                if (r.global) { for (var m of s.matchAll(r)) out.push(__rxRec(m)); }
+                else { var m1 = r.exec(s); if (m1) out.push(__rxRec(m1)); }
+                return out;
+              } catch (e) {
+                return [];
+              }
+            }
             function __rxMatchAll(id, s) {
               var r = __rx.get(id), out = [];
               r.lastIndex = 0;
               if (r.global) { for (var m of s.matchAll(r)) out.push(__rxRec(m)); }
               else { var m1 = r.exec(s); if (m1) out.push(__rxRec(m1)); }
               return JSON.stringify(out);
+            }
+            function __rxMatchBatch(ids) {
+              var res = new Array(ids.length);
+              for (var i = 0; i < ids.length; i++) {
+                var id = ids[i];
+                res[i] = id < 0 ? [] : __rxMatchOne(id, __rxText);
+              }
+              return JSON.stringify(res);
             }
             void 0;
         """.trimIndent()

@@ -227,7 +227,10 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxSize(),
                         ) {
-                            items(vm.results) { result ->
+                            items(
+                                items = vm.results,
+                                key = { "${it.conversationId}:${it.nodeId}" },
+                            ) { result ->
                                 SearchResultItem(
                                     result = result,
                                     onClick = {
@@ -300,28 +303,30 @@ private fun SearchResultItem(
 ) {
     val highlightColor = MaterialTheme.colorScheme.tertiaryContainer
     val untitled = stringResource(R.string.search_page_untitled)
-    val snippetText = buildAnnotatedString {
-        val snippet = result.snippet
-        var index = 0
-        while (index < snippet.length) {
-            val start = snippet.indexOf('[', index)
-            if (start == -1) {
-                append(snippet.substring(index))
-                break
+    val snippetText = remember(result.snippet, highlightColor) {
+        buildAnnotatedString {
+            val snippet = result.snippet
+            var index = 0
+            while (index < snippet.length) {
+                val start = snippet.indexOf('[', index)
+                if (start == -1) {
+                    append(snippet.substring(index))
+                    break
+                }
+                if (start > index) {
+                    append(snippet.substring(index, start))
+                }
+                val end = snippet.indexOf(']', start + 1)
+                if (end == -1) {
+                    append(snippet.substring(start))
+                    break
+                }
+                val matched = snippet.substring(start + 1, end)
+                withStyle(SpanStyle(background = highlightColor)) {
+                    append(matched)
+                }
+                index = end + 1
             }
-            if (start > index) {
-                append(snippet.substring(index, start))
-            }
-            val end = snippet.indexOf(']', start + 1)
-            if (end == -1) {
-                append(snippet.substring(start))
-                break
-            }
-            val matched = snippet.substring(start + 1, end)
-            withStyle(SpanStyle(background = highlightColor)) {
-                append(matched)
-            }
-            index = end + 1
         }
     }
     val formattedTime = remember(result.updateAt) {

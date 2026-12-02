@@ -6,8 +6,12 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import me.rerere.rikkihub.utils.ImageUtils
 import java.io.File
+import java.security.MessageDigest
+import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 
 /**
@@ -97,12 +101,99 @@ object MediaCreationFiles {
 
     /** 视频第一帧的缩略图，给没有封面文件的视频素材显示用。 */
     fun videoThumbnail(file: File, size: Int = 256): Bitmap? = file.withRetriever { retriever ->
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, size, size)
-        } else {
-            retriever.getFrameAtTime(0)
+        extractScaledFrame(retriever, size)
+    }
+
+    /**
+     * 带磁盘 LRU 缓存的无封面视频缩略图（WebP，长边 <= 320px，总目录上限 16 MiB）。
+     * 命中直接返回缓存文件供 Coil [AsyncImage] 复用内存与 Bitmap 池，避免列表滚动反复解码 MP4。
+     */
+    fun cachedVideoThumbnail(cacheDir: File, videoFile: File): File? {
+        if (!videoFile.isFile) return null
+        val thumbDir = File(cacheDir, VIDEO_THUMBS_DIR)
+        val key = sha256("${videoFile.absolutePath}|${videoFile.length()}|${videoFile.lastModified()}").take(32)
+        val target = File(thumbDir, "$key.webp")
+        if (target.isFile && target.length() > 0L) {
+            target.setLastModified(System.currentTimeMillis())
+            return target
+        }
+        val bitmap = videoFile.withRetriever { retriever ->
+            extractScaledFrame(retriever, VIDEO_THUMB_MAX_EDGE)
+        } ?: return null
+        try {
+            thumbDir.mkdirs()
+            val temp = File.createTempFile("tmp_", PARTIAL_SUFFIX, thumbDir)
+            try {
+                temp.outputStream().use { out ->
+                    check(bitmap.compress(FileUtils.lossyWebpFormat(), VIDEO_THUMB_WEBP_QUALITY, out)) {
+                        "Failed to encode video thumbnail"
+                    }
+                }
+                if (!temp.renameTo(target)) {
+                    target.delete()
+                    check(temp.renameTo(target)) { "Failed to move video thumbnail to $target" }
+                }
+            } finally {
+                temp.delete()
+            }
+            trimVideoThumbs(thumbDir)
+            return target
+        } catch (e: Exception) {
+            Log.w(TAG, "cachedVideoThumbnail: failed for ${videoFile.absolutePath}", e)
+            return null
+        } finally {
+            bitmap.recycle()
         }
     }
+
+    private fun extractScaledFrame(retriever: MediaMetadataRetriever, maxEdge: Int): Bitmap? {
+        val rawWidth = retriever.metadataInt(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+        val rawHeight = retriever.metadataInt(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+        val rotated = retriever.metadataInt(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION) in listOf(90, 270)
+        val orientedWidth = if (rotated) rawHeight else rawWidth
+        val orientedHeight = if (rotated) rawWidth else rawHeight
+
+        val frame = if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 &&
+            orientedWidth != null && orientedWidth > 0 &&
+            orientedHeight != null && orientedHeight > 0
+        ) {
+            val scale = minOf(1f, maxEdge.toFloat() / max(orientedWidth, orientedHeight))
+            val dstW = (orientedWidth * scale).roundToInt().coerceAtLeast(1)
+            val dstH = (orientedHeight * scale).roundToInt().coerceAtLeast(1)
+            retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, dstW, dstH)
+                ?: retriever.getFrameAtTime(0)
+        } else {
+            retriever.getFrameAtTime(0)
+        } ?: return null
+
+        val longest = max(frame.width, frame.height)
+        if (longest <= maxEdge || longest <= 0) return frame
+        val scale = maxEdge.toFloat() / longest
+        val dstW = (frame.width * scale).roundToInt().coerceAtLeast(1)
+        val dstH = (frame.height * scale).roundToInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(frame, dstW, dstH, true)
+        if (scaled !== frame) frame.recycle()
+        return scaled
+    }
+
+    @Synchronized
+    private fun trimVideoThumbs(dir: File) {
+        val files = dir.listFiles()?.filter { it.isFile && it.extension == "webp" } ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= MAX_VIDEO_THUMB_CACHE_BYTES) return
+        val byLastUsed = files.map { it to it.lastModified() }.sortedBy { it.second }
+        for ((file, _) in byLastUsed) {
+            if (total <= MAX_VIDEO_THUMB_CACHE_BYTES) break
+            val size = file.length()
+            if (file.delete()) total -= size
+        }
+    }
+
+    private fun sha256(input: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(input.toByteArray())
+            .joinToString("") { "%02x".format(it) }
 
     private fun MediaMetadataRetriever.lastFrame(): Bitmap? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -133,6 +224,11 @@ object MediaCreationFiles {
     /** 还没下载完的结果文件带这个后缀，下载完成后改名去掉。 */
     const val PARTIAL_SUFFIX = ".part"
 
+    private const val TAG = "MediaCreationFiles"
+    private const val VIDEO_THUMBS_DIR = "video_thumbs"
+    private const val VIDEO_THUMB_MAX_EDGE = 320
+    private const val VIDEO_THUMB_WEBP_QUALITY = 85
+    private const val MAX_VIDEO_THUMB_CACHE_BYTES = 16L * 1024 * 1024
     private const val MAX_IMAGE_SIZE = 4096
     private const val JPEG_QUALITY = 95
 }

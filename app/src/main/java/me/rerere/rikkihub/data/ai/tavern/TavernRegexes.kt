@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai.tavern
 
+import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -10,12 +11,16 @@ import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.splitRegexLiteral
 import me.rerere.tavern.core.JsRegexSyntaxException
 import me.rerere.tavern.macro.MacroEnvNames
+import me.rerere.tavern.regex.RegexMacroHost
 import me.rerere.tavern.regex.RegexParams
 import me.rerere.tavern.regex.RegexPlacement
 import me.rerere.tavern.regex.RegexScript
 import me.rerere.tavern.regex.SubstituteFindRegex
 import me.rerere.tavern.variable.VariableScope
 import me.rerere.tavern.variable.Variables
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
+import kotlin.uuid.Uuid
 
 /**
  * 正则在三个时机的入口（照上游：存储时改存储，显示时只改显示，提示词时只改发出去的文本）：
@@ -75,16 +80,49 @@ class TavernRegexes(private val runtime: TavernRuntime) {
     suspend fun preview(script: RegexScript, sample: String, settings: Settings, assistant: Assistant?, character: ActiveCharacter? = null): String =
         runtime.regexEngine.runRegexScript(script.copy(disabled = false), sample, hostFor(settings, assistant, character))
 
-    internal fun hostFor(settings: Settings, assistant: Assistant?, character: ActiveCharacter? = null) = MacroSession(
+    internal fun namesFor(
+        settings: Settings,
+        assistant: Assistant?,
+        character: ActiveCharacter? = null,
+    ): MacroEnvNames = MacroEnvNames.solo(
+        RikkihubMacros.userName(settings),
+        character?.name ?: assistant?.let(RikkihubMacros::charName) ?: "assistant",
+    )
+
+    internal fun hostFor(settings: Settings, assistant: Assistant?, character: ActiveCharacter? = null): RegexMacroHost = MacroSession(
         engine = runtime.macroEngine,
-        names = MacroEnvNames.solo(
-            RikkihubMacros.userName(settings),
-            character?.name ?: assistant?.let(RikkihubMacros::charName) ?: "assistant",
-        ),
+        names = namesFor(settings, assistant, character),
         variables = Variables(global = VariableScope(settings.tavern.globalVariables)),
         model = "",
         ownMacros = emptyMap(),
     ).regexHost
+
+    internal suspend fun displayPrepared(
+        text: String,
+        role: MessageRole,
+        depth: Int?,
+        scripts: List<RegexScript>,
+        names: MacroEnvNames,
+        globalVars: JsonObject,
+        isReasoning: Boolean = false,
+    ): String {
+        if (scripts.isEmpty() || text.isEmpty()) return text
+        val placement = placementFor(role, isReasoning) ?: return text
+        val host = MacroSession(
+            engine = runtime.macroEngine,
+            names = names,
+            variables = Variables(global = VariableScope(globalVars)),
+            model = "",
+            ownMacros = emptyMap(),
+        ).regexHost
+        return runtime.regexEngine.getRegexedString(
+            scripts,
+            text,
+            placement,
+            host,
+            RegexParams(isMarkdown = true, depth = depth),
+        )
+    }
 
     internal fun placementFor(role: MessageRole, isReasoning: Boolean): Int? = when {
         isReasoning -> RegexPlacement.REASONING
@@ -111,24 +149,250 @@ sealed interface RegexCheck {
 class TavernRegexOutputTransformer(private val runtime: TavernRuntime) : OutputMessageTransformer {
     private val regexes = TavernRegexes(runtime)
 
+    internal var timeSource: TimeSource = TimeSource.Monotonic
+
+    private data class PreviewCacheKey(
+        val scripts: List<RegexScript>,
+        val hostSignature: Int,
+        val placement: Int,
+        val text: String,
+    )
+
+    private data class ThrottleKey(
+        val messageId: Uuid,
+        val partIndex: Int,
+        val placement: Int,
+    )
+
+    private class ThrottleEntry(
+        val scripts: List<RegexScript>,
+        val hostSignature: Int,
+        val lastEvalMark: TimeMark,
+        val windowMs: Long,
+        val lastInput: String,
+        val lastOutput: String,
+    )
+
+    private val stateLock = Any()
+
+    private val previewPartCache = object : LinkedHashMap<PreviewCacheKey, String>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<PreviewCacheKey, String>?): Boolean =
+            size > PREVIEW_CACHE_SLOTS
+    }
+
+    private val throttleMap = object : LinkedHashMap<ThrottleKey, ThrottleEntry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ThrottleKey, ThrottleEntry>?): Boolean =
+            size > THROTTLE_SLOTS
+    }
+
     override suspend fun visualTransform(ctx: TransformerContext, messages: List<UIMessage>): List<UIMessage> {
+        if (messages.none { it.role == MessageRole.ASSISTANT }) return messages
         // 有本回合的准备结果就用它的脚本表和宏环境（含角色自带的脚本、角色名）
-        val scripts = (ctx.turn?.regexScripts ?: RegexScripts.of(ctx.settings, ctx.assistant))
+        val candidateScripts = (ctx.turn?.regexScripts ?: RegexScripts.of(ctx.settings, ctx.assistant))
             .filter { !it.disabled && !it.markdownOnly && !it.promptOnly }
-        if (scripts.isEmpty()) return messages
-        val host = ctx.turn?.macros?.regexHost ?: regexes.hostFor(ctx.settings, ctx.assistant)
-        return messages.map { message ->
+        if (candidateScripts.isEmpty()) return messages
+        val aiOutputScripts = candidateScripts.filter { RegexPlacement.AI_OUTPUT in it.placement }
+        val reasoningScripts = candidateScripts.filter { RegexPlacement.REASONING in it.placement }
+        if (aiOutputScripts.isEmpty() && reasoningScripts.isEmpty()) return messages
+
+        if (!ctx.isStreamingPreview) {
+            val host = ctx.turn?.macros?.regexHost ?: regexes.hostFor(ctx.settings, ctx.assistant)
+            var anyMessageChanged = false
+            val transformedMessages = messages.map { message ->
+                if (message.role != MessageRole.ASSISTANT) return@map message
+                var anyPartChanged = false
+                val updatedParts = message.parts.map { part ->
+                    when (part) {
+                        is UIMessagePart.Text -> {
+                            if (aiOutputScripts.isEmpty() || part.text.isEmpty()) {
+                                part
+                            } else {
+                                val next = apply(aiOutputScripts, part.text, RegexPlacement.AI_OUTPUT, host)
+                                if (next == part.text) part else {
+                                    anyPartChanged = true
+                                    part.copy(text = next)
+                                }
+                            }
+                        }
+
+                        is UIMessagePart.Reasoning -> {
+                            if (reasoningScripts.isEmpty() || part.reasoning.isEmpty()) {
+                                part
+                            } else {
+                                val next = apply(reasoningScripts, part.reasoning, RegexPlacement.REASONING, host)
+                                if (next == part.reasoning) part else {
+                                    anyPartChanged = true
+                                    part.copy(reasoning = next)
+                                }
+                            }
+                        }
+
+                        else -> part
+                    }
+                }
+                if (anyPartChanged) {
+                    anyMessageChanged = true
+                    message.copy(parts = updatedParts)
+                } else {
+                    message
+                }
+            }
+            return if (anyMessageChanged) transformedMessages else messages
+        }
+
+        val hostSignature = computeHostSignature(ctx)
+        var lazyPreviewHost: RegexMacroHost? = null
+        fun previewHost(): RegexMacroHost {
+            lazyPreviewHost?.let { return it }
+            return buildReadOnlyPreviewHost(ctx).also { lazyPreviewHost = it }
+        }
+
+        var anyMessageChanged = false
+        val transformedMessages = messages.map { message ->
             if (message.role != MessageRole.ASSISTANT) return@map message
-            message.copy(parts = message.parts.map { part ->
+            var anyPartChanged = false
+            val updatedParts = message.parts.mapIndexed { partIndex, part ->
                 when (part) {
-                    is UIMessagePart.Text -> part.copy(text = apply(scripts, part.text, RegexPlacement.AI_OUTPUT, host))
-                    is UIMessagePart.Reasoning -> part.copy(reasoning = apply(scripts, part.reasoning, RegexPlacement.REASONING, host))
+                    is UIMessagePart.Text -> {
+                        if (aiOutputScripts.isEmpty() || part.text.isEmpty()) {
+                            part
+                        } else {
+                            val next = applyStreamingPreview(
+                                messageId = message.id,
+                                partIndex = partIndex,
+                                scripts = aiOutputScripts,
+                                hostSignature = hostSignature,
+                                placement = RegexPlacement.AI_OUTPUT,
+                                text = part.text,
+                                hostProvider = ::previewHost,
+                            )
+                            if (next == part.text) part else {
+                                anyPartChanged = true
+                                part.copy(text = next)
+                            }
+                        }
+                    }
+
+                    is UIMessagePart.Reasoning -> {
+                        if (reasoningScripts.isEmpty() || part.reasoning.isEmpty()) {
+                            part
+                        } else {
+                            val next = applyStreamingPreview(
+                                messageId = message.id,
+                                partIndex = partIndex,
+                                scripts = reasoningScripts,
+                                hostSignature = hostSignature,
+                                placement = RegexPlacement.REASONING,
+                                text = part.reasoning,
+                                hostProvider = ::previewHost,
+                            )
+                            if (next == part.reasoning) part else {
+                                anyPartChanged = true
+                                part.copy(reasoning = next)
+                            }
+                        }
+                    }
+
                     else -> part
                 }
-            })
+            }
+            if (anyPartChanged) {
+                anyMessageChanged = true
+                message.copy(parts = updatedParts)
+            } else {
+                message
+            }
+        }
+        return if (anyMessageChanged) transformedMessages else messages
+    }
+
+    private suspend fun applyStreamingPreview(
+        messageId: Uuid,
+        partIndex: Int,
+        scripts: List<RegexScript>,
+        hostSignature: Int,
+        placement: Int,
+        text: String,
+        hostProvider: () -> RegexMacroHost,
+    ): String {
+        val cacheKey = PreviewCacheKey(scripts, hostSignature, placement, text)
+        val throttleKey = ThrottleKey(messageId, partIndex, placement)
+        synchronized(stateLock) {
+            previewPartCache[cacheKey]?.let { return it }
+            val entry = throttleMap[throttleKey]
+            if (entry != null &&
+                entry.scripts == scripts &&
+                entry.hostSignature == hostSignature &&
+                entry.lastEvalMark.elapsedNow().inWholeMilliseconds < entry.windowMs
+            ) {
+                return if (entry.lastOutput == entry.lastInput) text else entry.lastOutput
+            }
+        }
+
+        val evalStart = timeSource.markNow()
+        val output = apply(scripts, text, placement, hostProvider())
+        val durationMs = evalStart.elapsedNow().inWholeMilliseconds
+        val windowMs = (durationMs * 3L).coerceIn(MIN_THROTTLE_WINDOW_MS, MAX_THROTTLE_WINDOW_MS)
+        synchronized(stateLock) {
+            previewPartCache[cacheKey] = output
+            throttleMap[throttleKey] = ThrottleEntry(
+                scripts = scripts,
+                hostSignature = hostSignature,
+                lastEvalMark = evalStart,
+                windowMs = windowMs,
+                lastInput = text,
+                lastOutput = output,
+            )
+        }
+        return output
+    }
+
+    private fun computeHostSignature(ctx: TransformerContext): Int {
+        val macros = ctx.turn?.macros
+        return if (macros != null) {
+            var hash = macros.names.hashCode()
+            hash = 31 * hash + macros.variables.local.toJson().hashCode()
+            hash = 31 * hash + macros.variables.global.toJson().hashCode()
+            hash
+        } else {
+            var hash = RikkihubMacros.userName(ctx.settings).hashCode()
+            hash = 31 * hash + RikkihubMacros.charName(ctx.assistant).hashCode()
+            hash = 31 * hash + ctx.settings.tavern.globalVariables.hashCode()
+            hash
         }
     }
 
-    private suspend fun apply(scripts: List<RegexScript>, text: String, placement: Int, host: me.rerere.tavern.regex.RegexMacroHost) =
-        runtime.regexEngine.getRegexedString(scripts, text, placement, host)
+    private fun buildReadOnlyPreviewHost(ctx: TransformerContext): RegexMacroHost {
+        val macros = ctx.turn?.macros ?: return regexes.hostFor(ctx.settings, ctx.assistant)
+        val snapshotVars = Variables(
+            local = VariableScope(macros.variables.local.toJson()),
+            global = VariableScope(macros.variables.global.toJson()),
+        )
+        return object : RegexMacroHost {
+            override fun substitute(
+                text: String,
+                nameOverride: String?,
+                postProcess: ((String) -> String)?,
+            ): String {
+                if (text.isEmpty()) return text
+                val overridden = nameOverride?.let { macros.names.copy(char = it) } ?: macros.names
+                val baseEnv = macros.env(text, overridden, postProcess ?: { it })
+                return runtime.macroEngine.evaluate(text, baseEnv.copy(variables = snapshotVars))
+            }
+        }
+    }
+
+    private suspend fun apply(
+        scripts: List<RegexScript>,
+        text: String,
+        placement: Int,
+        host: RegexMacroHost,
+    ): String = runtime.regexEngine.getRegexedString(scripts, text, placement, host)
+
+    private companion object {
+        const val PREVIEW_CACHE_SLOTS = 8
+        const val THROTTLE_SLOTS = 8
+        const val MIN_THROTTLE_WINDOW_MS = 48L
+        const val MAX_THROTTLE_WINDOW_MS = 160L
+    }
 }

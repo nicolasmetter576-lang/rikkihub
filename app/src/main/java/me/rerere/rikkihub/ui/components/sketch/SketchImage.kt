@@ -80,7 +80,9 @@ private fun Bitmap.upright(context: Context, uri: Uri): Bitmap {
         if (exif.isFlipped) postScale(-1f, 1f)
         postRotate(exif.rotationDegrees.toFloat())
     }
-    return Bitmap.createBitmap(this, 0, 0, width, height, matrix, true)
+    return Bitmap.createBitmap(this, 0, 0, width, height, matrix, true).also { rotated ->
+        if (rotated !== this) recycle()
+    }
 }
 
 /** 把画纸导出成图片。 */

@@ -1,10 +1,13 @@
 package me.rerere.rikkihub.data.db.fts
 
 import android.content.Context
+import me.rerere.rikkihub.data.db.AppDatabase
 import java.io.File
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Collections
+import java.util.WeakHashMap
 
 object SimpleDictManager {
 
@@ -12,23 +15,96 @@ object SimpleDictManager {
     private const val VERSION_FILE = "version.txt"
 
     // 与 assets 中的词典版本对齐，更新词典时递增此值
-    private const val CURRENT_VERSION = 1
+    internal const val CURRENT_VERSION = 2
 
     private val LOCK = Any()
 
-    /**
-     * 将 assets/simple_dict 解压到 files/simple_dict，返回词典目录。
-     * 已是最新版本时直接返回，无需重复拷贝。
-     * 可在任意线程调用；DB onOpen 可能并发触发，解压全程串行且先落临时目录再原子替换。
-     */
-    fun extractDict(context: Context): File {
-        val assets = object : DictAssetSource {
-            override fun children(path: String): List<String> =
-                context.assets.list(path).orEmpty().toList()
+    @Volatile
+    private var confirmedDictPath: String? = null
 
-            override fun open(path: String): InputStream = context.assets.open(path)
+    private val databaseContexts = Collections.synchronizedMap(WeakHashMap<AppDatabase, Context>())
+
+    @Volatile
+    private var fallbackContext: Context? = null
+
+    /** 纯路径计算，不触发任何磁盘 I/O 或解压。 */
+    fun dictPath(context: Context): String = File(context.filesDir, DICT_ASSET_DIR).absolutePath
+
+    internal fun bindDatabase(database: AppDatabase, context: Context) {
+        val appContext = context.applicationContext ?: context
+        databaseContexts[database] = appContext
+        fallbackContext = appContext
+    }
+
+    internal fun ensureExtractedForDatabase(database: AppDatabase) {
+        val context = databaseContexts[database] ?: fallbackContext ?: return
+        ensureExtracted(context)
+    }
+
+    /**
+     * 检查目标词典目录是否已就绪为 [CURRENT_VERSION]。
+     * 一旦某路径在进程内确认就绪，后续调用走 `@Volatile` 零 I/O 快路径。
+     */
+    internal fun isReady(context: Context): Boolean {
+        val targetPath = dictPath(context)
+        if (confirmedDictPath == targetPath) return true
+        return synchronized(LOCK) {
+            if (confirmedDictPath == targetPath) return@synchronized true
+            val versionFile = File(targetPath, VERSION_FILE)
+            val ready = versionFile.isFile &&
+                versionFile.readText().trim().toIntOrNull() == CURRENT_VERSION
+            if (ready) confirmedDictPath = targetPath
+            ready
         }
-        return extractTo(context.filesDir, DICT_ASSET_DIR, CURRENT_VERSION, assets)
+    }
+
+    /**
+     * 确保 `assets/simple_dict` 已按 [CURRENT_VERSION] 解压至 `files/simple_dict`，返回词典目录。
+     * 已确认就绪时零 I/O 直接返回；首次安装或版本升级时在 [LOCK] 内串行原子替换，
+     * 保证 `jieba_query` 绝不读到缺失或半替换中的目录。
+     */
+    fun ensureExtracted(context: Context): File {
+        val targetPath = dictPath(context)
+        if (confirmedDictPath == targetPath) return File(targetPath)
+        return ensureExtractedTo(
+            filesDir = context.filesDir,
+            assetDir = DICT_ASSET_DIR,
+            currentVersion = CURRENT_VERSION,
+            assets = ContextDictAssetSource(context),
+        )
+    }
+
+    fun extractDict(context: Context): File = ensureExtracted(context)
+
+    internal fun ensureExtractedTo(
+        filesDir: File,
+        assetDir: String = DICT_ASSET_DIR,
+        currentVersion: Int = CURRENT_VERSION,
+        assets: DictAssetSource,
+    ): File {
+        val destDir = File(filesDir, assetDir)
+        val targetPath = destDir.absolutePath
+        if (currentVersion == CURRENT_VERSION && confirmedDictPath == targetPath) {
+            return destDir
+        }
+        return synchronized(LOCK) {
+            if (currentVersion == CURRENT_VERSION && confirmedDictPath == targetPath) {
+                return@synchronized destDir
+            }
+            extractTo(filesDir, assetDir, currentVersion, assets).also { extracted ->
+                if (currentVersion == CURRENT_VERSION) {
+                    confirmedDictPath = extracted.absolutePath
+                } else if (confirmedDictPath == extracted.absolutePath) {
+                    confirmedDictPath = null
+                }
+            }
+        }
+    }
+
+    internal fun resetCacheForTesting() {
+        synchronized(LOCK) {
+            confirmedDictPath = null
+        }
     }
 
     /**
@@ -108,4 +184,11 @@ object SimpleDictManager {
 internal interface DictAssetSource {
     fun children(path: String): List<String>
     fun open(path: String): InputStream
+}
+
+private class ContextDictAssetSource(private val context: Context) : DictAssetSource {
+    override fun children(path: String): List<String> =
+        context.assets.list(path).orEmpty().toList()
+
+    override fun open(path: String): InputStream = context.assets.open(path)
 }

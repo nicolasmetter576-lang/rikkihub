@@ -1,14 +1,21 @@
 package me.rerere.rikkihub.data.ai
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.UsageUpdate
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.Provider
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.datastore.NetworkSetting
 import me.rerere.rikkihub.data.datastore.Settings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -271,5 +278,79 @@ class GenerationLoopEventsTest {
             // expected
         }
         assertTrue(chunks.end().isEmpty())
+    }
+
+    @Test
+    fun `rapid text deltas coalesce previews without emitting stale messages after step finish`() = runBlocking {
+        val deltaPieces = (1..60).map { "w$it " }
+        val expectedText = deltaPieces.joinToString("")
+        val harness = Harness(
+            listOf(
+                ScriptedAttempt(
+                    buildList {
+                        add(StreamChunk.TextStart("t"))
+                        deltaPieces.forEach { add(StreamChunk.TextDelta("t", it)) }
+                        add(StreamChunk.TextEnd("t"))
+                        add(StreamChunk.Finish("stop"))
+                    }
+                )
+            )
+        )
+
+        val chunks = harness.generate()
+        val messageEmissions = chunks.filterIsInstance<GenerationChunk.Messages>()
+        assertTrue(
+            "expected coalesced preview frames (< 15 for 60 synchronous deltas), got ${messageEmissions.size}",
+            messageEmissions.size < 15,
+        )
+        assertEquals(expectedText, chunks.transcript().last().toText())
+
+        // Strict ordering: StepFinished comes AFTER the final Messages of that step, never followed by a trailing preview.
+        val lastMessagesIdx = chunks.indexOfLast { it is GenerationChunk.Messages }
+        val stepFinishedIdx = chunks.indexOfFirst { it is GenerationChunk.StepFinished }
+        val endIdx = chunks.indexOfFirst { it is GenerationChunk.GenerationEnd }
+        assertTrue(lastMessagesIdx in 0 until stepFinishedIdx)
+        assertTrue(stepFinishedIdx < endIdx)
+    }
+
+    @Test
+    fun `trailing preview flushes buffered delta during pause and non retryable stream cut preserves tail`() = runBlocking {
+        val delegate = ScriptedProvider(ArrayDeque())
+        val slowThenCutProvider = object : Provider<ProviderSetting> by delegate {
+            override suspend fun streamText(
+                providerSetting: ProviderSetting,
+                messages: List<UIMessage>,
+                params: TextGenerationParams,
+            ): Flow<StreamChunk> = flow {
+                emit(StreamChunk.TextStart("t"))
+                emit(StreamChunk.TextDelta("t", "first-"))
+                emit(StreamChunk.TextDelta("t", "buffered-"))
+                delay(STREAM_PREVIEW_COALESCE_MS + 25L)
+                emit(StreamChunk.TextDelta("t", "tail-before-cut"))
+                throw IOException("socket dropped")
+            }
+        }
+        val model = testChatModel()
+        val loop = testGenerationLoop(slowThenCutProvider, FakeContext(tempFolder.newFolder()))
+        val settingsNoRetry = testSettings(model).copy(
+            networkSetting = NetworkSetting(enableAutoRetry = false)
+        )
+        val emittedTexts = mutableListOf<String>()
+        val failure = runCatching {
+            loop.generateText(
+                settings = settingsNoRetry,
+                model = model,
+                messages = listOf(UIMessage.user("hi")),
+                assistant = testAssistant(),
+            ).collect { chunk ->
+                if (chunk is GenerationChunk.Messages) {
+                    emittedTexts += chunk.messages.last().toText()
+                }
+            }
+        }.exceptionOrNull()
+
+        assertTrue(failure is IOException)
+        assertTrue(emittedTexts.any { it == "first-buffered-" })
+        assertEquals("first-buffered-tail-before-cut", emittedTexts.last())
     }
 }

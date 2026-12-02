@@ -38,6 +38,8 @@ data class BookHistoryDto(
     val paused: Boolean,
     /** 会话 id → 标题（找得到的）。 */
     val conversations: Map<String, String>,
+    val pinned: Set<String> = emptySet(),
+    val branchPinned: Set<String> = emptySet(),
 )
 
 @Serializable
@@ -76,7 +78,14 @@ internal fun Route.bookHistoryRoutes(repository: WorkspaceRepository, services: 
             val entries = history.entries(id, path).asReversed()
             val titles = entries.mapNotNull { (it.source as? HistorySource.Ai)?.conversationId }.distinct()
                 .mapNotNull { conversation -> services.conversationTitle(conversation)?.let { conversation to it } }.toMap()
-            call.respond(BookHistoryDto(entries, history.currentWriter(id, path), history.paused(id), titles))
+            call.respond(BookHistoryDto(
+                entries = entries,
+                currentWriter = history.currentWriter(id, path),
+                paused = history.paused(id),
+                conversations = titles,
+                pinned = history.pinned(id),
+                branchPinned = history.branchShas(id),
+            ))
         }
         get("/compare") {
             val id = bookWorkspaceId(call, repository)

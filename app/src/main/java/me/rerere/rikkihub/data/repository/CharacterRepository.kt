@@ -19,6 +19,7 @@ import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.tavern.card.CardCodec
 import me.rerere.tavern.card.CharacterCard
 import java.io.File
+import java.io.InputStream
 import java.time.Instant
 import kotlin.uuid.Uuid
 
@@ -53,6 +54,13 @@ class CharacterRepository(
     suspend fun getMany(ids: Collection<Uuid>): List<CharacterRecord> =
         if (ids.isEmpty()) emptyList() else dao.getMany(ids.map { it.toString() }).mapNotNull { runCatching { toRecord(it) }.getOrNull() }
 
+    /** 其他角色是否在 `local_settings` 中引用了 [bookId]（单列轻量投影，容错跳过坏 JSON）。 */
+    suspend fun isBookUsedByOtherCharacters(excludedId: Uuid, bookId: Uuid): Boolean = withContext(Dispatchers.IO) {
+        dao.getOtherLocalSettings(excludedId.toString()).any { raw ->
+            bookId in decodeLocalSettings(raw).bookIds
+        }
+    }
+
     /**
      * 新建一个角色：先写文件再插入行，插入失败就把文件清掉。[assets] 是 CHARX 里带的包内文件（路径 → 内容）。
      */
@@ -69,6 +77,27 @@ class CharacterRepository(
         try {
             val avatarPath = if (avatar != null) writeAvatar(dir, avatar, avatarExt) else ""
             writeAssets(dir, assets)
+            val time = now()
+            val record = CharacterRecord(id, card, avatarPath, sourceName, time, time, local, revision = 0)
+            dao.insert(toEntity(record))
+            record
+        } catch (e: Throwable) {
+            dir.deleteRecursively()
+            throw e
+        }
+    }
+
+    internal suspend fun createWithPreparedAssets(
+        id: Uuid,
+        card: CharacterCard,
+        avatar: ByteArray? = null,
+        avatarExt: String? = null,
+        sourceName: String = "",
+        local: CharacterLocalSettings = CharacterLocalSettings(),
+    ): CharacterRecord = withContext(Dispatchers.IO) {
+        val dir = directory(id)
+        try {
+            val avatarPath = if (avatar != null) writeAvatar(dir, avatar, avatarExt) else ""
             val time = now()
             val record = CharacterRecord(id, card, avatarPath, sourceName, time, time, local, revision = 0)
             dao.insert(toEntity(record))
@@ -128,9 +157,14 @@ class CharacterRepository(
 
     /** 角色目录下保存的 CHARX 资源（包内路径 → 内容），导出 CHARX 时带上。 */
     suspend fun assets(id: Uuid): Map<String, ByteArray> = withContext(Dispatchers.IO) {
+        assetFiles(id).mapValues { (_, file) -> file.readBytes() }
+    }
+
+    /** 角色目录下保存的 CHARX 资源文件映射（包内路径 → 磁盘文件），流式导出时零字节预加载。 */
+    suspend fun assetFiles(id: Uuid): Map<String, File> = withContext(Dispatchers.IO) {
         val base = File(directory(id), ASSETS_DIR)
         if (!base.isDirectory) return@withContext emptyMap()
-        base.walkTopDown().filter { it.isFile }.associate { it.relativeTo(base).invariantSeparatorsPath to it.readBytes() }
+        base.walkTopDown().filter { it.isFile }.associate { it.relativeTo(base).invariantSeparatorsPath to it }
     }
 
     fun directory(id: Uuid): File = File(root, id.toString())
@@ -150,10 +184,13 @@ class CharacterRepository(
         sourceName = e.sourceName,
         createdAt = Instant.ofEpochMilli(e.createdAt),
         updatedAt = Instant.ofEpochMilli(e.updatedAt),
-        local = (runCatching { JsonInstant.parseToJsonElement(e.localSettings) as? JsonObject }.getOrNull())
-            ?.let(CharacterLocalSettings::fromJson) ?: CharacterLocalSettings(),
+        local = decodeLocalSettings(e.localSettings),
         revision = e.revision,
     )
+
+    private fun decodeLocalSettings(raw: String): CharacterLocalSettings =
+        (runCatching { JsonInstant.parseToJsonElement(raw) as? JsonObject }.getOrNull())
+            ?.let(CharacterLocalSettings::fromJson) ?: CharacterLocalSettings()
 
     private fun toEntity(r: CharacterRecord): CharacterEntity {
         val card = r.card
@@ -191,13 +228,24 @@ class CharacterRepository(
 
     private fun writeAssets(dir: File, assets: Map<String, ByteArray>) {
         if (assets.isEmpty()) return
-        val base = File(dir, ASSETS_DIR)
         for ((path, data) in assets) {
-            val target = File(base, path)
-            // CHARX 里的路径在读取时已经规整过；这里再确认一次它没跑出资源目录
-            require(target.canonicalFile.startsWith(base.canonicalFile)) { "Invalid asset path: $path" }
-            target.parentFile!!.mkdirs()
-            target.writeBytes(data)
+            writeAssetStream(dir, path, data.inputStream())
+        }
+    }
+
+    internal fun writeAssetStream(dir: File, path: String, input: InputStream) {
+        val base = File(dir, ASSETS_DIR)
+        val target = File(base, path)
+        // CHARX 里的路径在读取时已经规整过；这里再确认一次它没跑出资源目录
+        require(target.canonicalFile.startsWith(base.canonicalFile)) { "Invalid asset path: $path" }
+        target.parentFile!!.mkdirs()
+        target.outputStream().buffered(64 * 1024).use { out ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                out.write(buf, 0, n)
+            }
         }
     }
 

@@ -76,7 +76,7 @@ import org.koin.compose.koinInject
  * 经 [WorkspaceDeviceDirectoryVM.refreshAvailability] 重检。
  */
 @Composable
-fun WorkspaceDeviceDirectoryPage(workspaceId: String) {
+fun WorkspaceDeviceDirectoryPage(workspaceId: String, onEditingChanged: (Boolean) -> Unit = {}) {
     val service: WorkspaceDeviceDirectoryService = koinInject()
     val storage: WorkspaceDeviceStorage = koinInject()
     val runtimeGate: me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate = koinInject()
@@ -107,6 +107,7 @@ fun WorkspaceDeviceDirectoryPage(workspaceId: String) {
         WorkspaceDeviceFilesPanel(
             workspaceId = workspaceId, mountId = mountId, openedViewToken = fileViewToken,
             onBack = { fileMountId = null },
+            onEditingChanged = onEditingChanged,
         )
         return
     }

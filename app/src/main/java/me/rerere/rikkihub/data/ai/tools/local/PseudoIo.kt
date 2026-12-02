@@ -16,6 +16,7 @@ import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.ai.tools.resolvedName
+import java.lang.ref.WeakReference
 
 /** 本次请求里读、写两个工具的线上名（已按「设置-工具」改名）。 */
 data class PseudoIoNames(val read: String, val write: String) {
@@ -96,6 +97,24 @@ object PseudoIo {
     /** 一步回复整理后的结果；[retry] = 模型收到了提示或报错，需要再请求一次。 */
     data class Settled(val message: UIMessage, val retry: Boolean)
 
+    private class CachedWritePreview(
+        val lastWriteToolPart: WeakReference<UIMessagePart.Tool>,
+        val previewPart: UIMessagePart.Text,
+    )
+
+    @Volatile
+    private var cachedWritePreview: CachedWritePreview? = null
+
+    private fun previewWritePart(part: UIMessagePart.Tool): UIMessagePart.Text {
+        val cached = cachedWritePreview
+        if (cached != null && cached.lastWriteToolPart.get() === part) {
+            return cached.previewPart
+        }
+        val rendered = part.asWrittenText(part.partialContent().orEmpty(), partial = true)
+        cachedWritePreview = CachedWritePreview(WeakReference(part), rendered)
+        return rendered
+    }
+
     /**
      * 流式途中的显示版本：write 的参数还没收完，已有的内容先显示成文字。
      * 用户此时停止，留下的就是这段带 `partial` 标记的文字。
@@ -104,7 +123,7 @@ object PseudoIo {
         message.mapNewParts(newPartsFrom) { part ->
             when {
                 part !is UIMessagePart.Tool || part.isExecuted -> part
-                part.toolName == names.write -> part.asWrittenText(part.partialContent().orEmpty(), partial = true)
+                part.toolName == names.write -> previewWritePart(part)
                 part.toolName == names.read -> part.markedRead(open = false)
                 else -> part
             }

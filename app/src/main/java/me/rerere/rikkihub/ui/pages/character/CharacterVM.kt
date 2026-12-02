@@ -35,6 +35,7 @@ import me.rerere.rikkihub.data.model.CharacterSummary
 import me.rerere.rikkihub.data.repository.CharacterRepository
 import me.rerere.tavern.card.CardFormatException
 import me.rerere.tavern.core.PromptRole
+import java.io.File
 import kotlin.uuid.Uuid
 
 /** 角色库与角色详情共用的状态与操作。卡的改动都走 [CharacterRepository.update]（读最新、写前比版本，被抢先时重试）。 */
@@ -70,14 +71,46 @@ class CharacterVM(
 
     fun import(uri: Uri) {
         viewModelScope.launch {
+            var temp: File? = null
             try {
-                val (bytes, name) = withContext(Dispatchers.IO) { read(uri) }
-                lastImport = service.import(bytes, name)
+                val (staged, name) = withContext(Dispatchers.IO) { copyToTemp(uri) }
+                temp = staged
+                lastImport = service.importFile(staged, name)
             } catch (e: CardFormatException) {
                 _messages.tryEmit(context.getString(R.string.character_import_failed, e.message.orEmpty()))
             } catch (e: Exception) {
                 _messages.tryEmit(context.getString(R.string.character_import_failed, e.message ?: e.javaClass.simpleName))
+            } finally {
+                temp?.let { withContext(Dispatchers.IO) { it.delete() } }
             }
+        }
+    }
+
+    private fun copyToTemp(uri: Uri): Pair<File, String> {
+        var name = ""
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) name = c.getString(0).orEmpty()
+        }
+        val stream = context.contentResolver.openInputStream(uri) ?: error("Cannot open the file")
+        val temp = File(context.cacheDir, "character_import/${Uuid.random()}").apply { parentFile?.mkdirs() }
+        try {
+            stream.use { input ->
+                temp.outputStream().buffered(64 * 1024).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_IMPORT_BYTES) throw CardFormatException("The file is too large")
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            return temp to name
+        } catch (e: Throwable) {
+            temp.delete()
+            throw e
         }
     }
 
@@ -153,9 +186,10 @@ class CharacterVM(
     fun export(id: Uuid, format: CharacterExportFormat, uri: Uri) {
         viewModelScope.launch {
             try {
-                val file = service.export(id, format)
                 withContext(Dispatchers.IO) {
-                    context.contentResolver.openOutputStream(uri)?.use { it.write(file.bytes) } ?: error("Cannot write the file")
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        service.exportTo(id, format, out)
+                    } ?: error("Cannot write the file")
                 }
                 _messages.tryEmit(context.getString(R.string.character_export_done))
             } catch (e: Exception) {

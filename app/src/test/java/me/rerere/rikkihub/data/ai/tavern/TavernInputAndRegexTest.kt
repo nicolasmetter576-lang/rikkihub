@@ -13,6 +13,8 @@ import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.AssistantPresets
 import me.rerere.rikkihub.data.model.TavernSettings
 import me.rerere.rikkihub.data.model.withRegexScripts
+import me.rerere.rikkihub.service.QueuedMessage
+import me.rerere.rikkihub.service.processInput
 import me.rerere.tavern.regex.RegexPlacement
 import me.rerere.tavern.regex.RegexScript
 import org.junit.After
@@ -87,6 +89,29 @@ class TavernInputAndRegexTest {
         )
         assertEquals(listOf("Alice"), out.parts.filterIsInstance<UIMessagePart.Text>().map { it.text })
         assertTrue(out.parts.contains(image))
+    }
+
+    @Test fun literalQueuedInputSkipsRegexAndLocalAndGlobalMacroWrites() = runBlocking {
+        val raw = "@name {{setvar::n::3}}{{setglobalvar::g::9}}"
+        val a = assistantWith(script("r", "/@name/g", "{{user}}", RegexPlacement.USER_INPUT))
+        val message = QueuedMessage(parts = listOf(UIMessagePart.Text(raw)), literalInput = true)
+
+        suspend fun process(message: QueuedMessage) = message.processInput {
+            input.processSend(
+                parts = message.parts, assistant = a, settings = settings, model = model,
+                conversationId = null, metadata = JsonObject(emptyMap()), history = emptyList(), ownMacros = emptyMap(),
+            )
+        }
+
+        val literal = process(message)
+        assertTrue(literal.parts === message.parts)
+        assertEquals(raw, literal.text())
+        assertNull(literal.metadata)
+        assertNull(literal.globalVariables)
+        val normal = process(message.copy(literalInput = false))
+        assertEquals("Alice", normal.text().trim())
+        assertEquals(JsonPrimitive("3"), TavernConversationState.from(requireNotNull(normal.metadata)).variables["n"])
+        assertEquals(JsonPrimitive("9"), normal.globalVariables?.get("g"))
     }
 
     @Test fun variableWritesAreReturnedForSaving() {

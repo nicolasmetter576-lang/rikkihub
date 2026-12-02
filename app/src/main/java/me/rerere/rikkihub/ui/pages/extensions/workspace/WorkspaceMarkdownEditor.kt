@@ -1,12 +1,30 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.runtime.withFrameNanos
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.ScrollableDefaults
+import androidx.compose.foundation.gestures.scrollable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -16,11 +34,14 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.unit.IntOffset
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
@@ -38,6 +59,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -68,20 +90,33 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.theme.JetbrainsMono
+
+/** Key of the 推敲 entry in a text selection menu. */
+internal object TuiqiaoMenuKey
+
+/** Key of the 再造 entry in a text selection menu. */
+internal object ZaizaoMenuKey
+
+internal fun isWorkspaceMarkdownFile(fileName: String): Boolean =
+    fileName.substringAfterLast('.', "").lowercase() in setOf("md", "markdown")
 
 /** [quoted]: color of text in quotes (“…” 「…」); unspecified while that highlight is off. */
 internal data class WorkspaceMarkdownPalette(
@@ -110,6 +145,100 @@ internal fun workspaceMarkdownSpanStyle(span: WorkspaceMarkdownSpan, palette: Wo
     WorkspaceMarkdownStyle.QUOTED -> SpanStyle(color = palette.quoted)
 }
 
+internal class ResolvedMarkdownStyles(
+    val palette: WorkspaceMarkdownPalette,
+    val headingSizes: Boolean,
+    val baseSize: TextUnit,
+) {
+    private val heading1 = SpanStyle(fontWeight = FontWeight.Bold, fontSize = if (headingSizes) baseSize * 1.6f else TextUnit.Unspecified)
+    private val heading2 = SpanStyle(fontWeight = FontWeight.Bold, fontSize = if (headingSizes) baseSize * 1.4f else TextUnit.Unspecified)
+    private val heading3 = SpanStyle(fontWeight = FontWeight.Bold, fontSize = if (headingSizes) baseSize * 1.2f else TextUnit.Unspecified)
+    private val headingOther = SpanStyle(fontWeight = FontWeight.Bold, fontSize = if (headingSizes) baseSize * 1.1f else TextUnit.Unspecified)
+    private val bold = SpanStyle(fontWeight = FontWeight.Bold)
+    private val italic = SpanStyle(fontStyle = FontStyle.Italic)
+    private val strike = SpanStyle(textDecoration = TextDecoration.LineThrough)
+    private val code = SpanStyle(fontFamily = JetbrainsMono, background = palette.code)
+    private val link = SpanStyle(color = palette.link, textDecoration = TextDecoration.Underline)
+    private val quote = SpanStyle(color = palette.quote, fontStyle = FontStyle.Italic)
+    private val list = SpanStyle(fontWeight = FontWeight.Medium)
+    private val task = SpanStyle(fontWeight = FontWeight.Bold)
+    private val table = SpanStyle(fontFamily = JetbrainsMono)
+    private val tableHeader = SpanStyle(background = palette.tableHeader)
+    private val tableDelimiter = SpanStyle(color = palette.marker.copy(alpha = 0.6f))
+    private val marker = SpanStyle(color = palette.marker)
+    val quoted = SpanStyle(color = palette.quoted)
+
+    fun forSpan(span: WorkspaceMarkdownSpan): SpanStyle = when (span.style) {
+        WorkspaceMarkdownStyle.HEADING -> when (span.level) {
+            1 -> heading1
+            2 -> heading2
+            3 -> heading3
+            else -> headingOther
+        }
+        WorkspaceMarkdownStyle.BOLD -> bold
+        WorkspaceMarkdownStyle.ITALIC -> italic
+        WorkspaceMarkdownStyle.STRIKE -> strike
+        WorkspaceMarkdownStyle.CODE -> code
+        WorkspaceMarkdownStyle.LINK -> link
+        WorkspaceMarkdownStyle.QUOTE -> quote
+        WorkspaceMarkdownStyle.LIST -> list
+        WorkspaceMarkdownStyle.TASK -> task
+        WorkspaceMarkdownStyle.TABLE -> table
+        WorkspaceMarkdownStyle.TABLE_HEADER -> tableHeader
+        WorkspaceMarkdownStyle.TABLE_DELIMITER -> tableDelimiter
+        WorkspaceMarkdownStyle.MARKER -> marker
+        WorkspaceMarkdownStyle.QUOTED -> quoted
+    }
+
+    companion object {
+        val HiddenRuleStyle = SpanStyle(color = Color.Transparent)
+        val HiddenTableStyle = SpanStyle(
+            color = Color.Transparent,
+            background = Color.Transparent,
+            fontSize = 0.1.sp,
+            letterSpacing = 0.sp,
+            textDecoration = TextDecoration.None,
+        )
+    }
+}
+
+internal class RebaseMemo<T> {
+    private var baseSource: String = ""
+    private var baseItems: List<T> = emptyList()
+    private var targetSnapshot: String = ""
+    private var rebasedItems: List<T> = emptyList()
+
+    fun get(
+        source: String,
+        items: List<T>,
+        current: CharSequence,
+        rebase: (old: String, new: CharSequence, items: List<T>) -> List<T>,
+    ): List<T> {
+        if (items.isEmpty()) return emptyList()
+        if (current.length == source.length && current.contentEquals(source)) {
+            return items
+        }
+        if (baseItems === items && baseSource == source &&
+            current.length == targetSnapshot.length && current.contentEquals(targetSnapshot)
+        ) {
+            return rebasedItems
+        }
+        val computed = rebase(source, current, items)
+        baseSource = source
+        baseItems = items
+        targetSnapshot = current.toString()
+        rebasedItems = computed
+        return computed
+    }
+}
+
+internal class WorkspaceEditorFlushController {
+    var flushNow: () -> Unit = {}
+    var hasPendingEdits by mutableStateOf(false)
+}
+
+internal const val WORKSPACE_TABLE_EDIT_DEBOUNCE_MS = 120L
+
 /** Highlight inputs held in snapshot state. The [OutputTransformation] is a SINGLE remembered
  * instance: BasicTextField keys `remember(state, codepointTransformation, outputTransformation)`
  * for its TransformedTextFieldState and restarts the whole IME session (keyboard retract + popup)
@@ -122,6 +251,9 @@ private class WorkspaceMarkdownHighlightState {
     /** Quoted-text spans and the source they were found in (re-anchored like [analysis]). */
     var quotes by mutableStateOf<Pair<String, List<WorkspaceMarkdownSpan>>?>(null)
     var markdown by mutableStateOf(false)
+    var qubaguActive by mutableStateOf(false)
+    var outerFocused by mutableStateOf(false)
+    var density by mutableStateOf(Density(1f))
     var match by mutableStateOf(SpanStyle())
     var currentMatch by mutableStateOf(SpanStyle())
     var palette by mutableStateOf(WorkspaceMarkdownPalette(Color.Unspecified, Color.Unspecified, Color.Unspecified, Color.Unspecified))
@@ -131,6 +263,301 @@ private class WorkspaceMarkdownHighlightState {
     var qubaguPending by mutableStateOf(SpanStyle())
     var qubaguPendingAlt by mutableStateOf(SpanStyle())
     var qubaguApplied by mutableStateOf(SpanStyle())
+
+    private var cachedStyles: ResolvedMarkdownStyles? = null
+    private val spanMemo = RebaseMemo<WorkspaceMarkdownSpan>()
+    private val quoteMemo = RebaseMemo<WorkspaceMarkdownSpan>()
+    private val ruleMemo = RebaseMemo<IntRange>()
+
+    fun styles(): ResolvedMarkdownStyles {
+        val p = palette
+        val hs = headingSizes
+        val bs = baseSize
+        val existing = cachedStyles
+        if (existing != null && existing.palette == p && existing.headingSizes == hs && existing.baseSize == bs) {
+            return existing
+        }
+        return ResolvedMarkdownStyles(p, hs, bs).also { cachedStyles = it }
+    }
+
+    fun rebasedSpans(result: WorkspaceMarkdownAnalysis, current: CharSequence): List<WorkspaceMarkdownSpan> =
+        spanMemo.get(result.source, result.spans, current) { old, new, items ->
+            items.rebased(old, new, result.maxSpanEnd)
+        }
+
+    fun rebasedQuotes(source: String, spans: List<WorkspaceMarkdownSpan>, current: CharSequence): List<WorkspaceMarkdownSpan> =
+        quoteMemo.get(source, spans, current) { old, new, items ->
+            items.rebased(old, new, items.lastOrNull()?.end ?: 0)
+        }
+
+    fun rebasedRules(result: WorkspaceMarkdownAnalysis, current: CharSequence): List<IntRange> =
+        ruleMemo.get(result.source, result.rules, current) { old, new, items ->
+            items.rebasedRanges(old, new, items.lastOrNull()?.let { it.last + 1 } ?: 0)
+        }
+}
+
+internal class LiveTableSlot(
+    val id: Int,
+    start: Int,
+    endExclusive: Int,
+    lineIndent: String,
+    table: WorkspaceMarkdownTable,
+) {
+    var start by mutableIntStateOf(start)
+    var endExclusive by mutableIntStateOf(endExclusive)
+    var lineIndent by mutableStateOf(lineIndent)
+    var table by mutableStateOf(table)
+    var measuredHeightPx by mutableIntStateOf(0)
+    var rawMode by mutableStateOf(false)
+    var focusedCell by mutableStateOf<Pair<Int, Int>?>(null)
+    var requestingCellFocus by mutableStateOf(false)
+    var dirty: Boolean = false
+    var debounceJob: Job? = null
+
+    fun updateMeasuredHeight(heightPx: Int) {
+        if (heightPx <= 0) return
+        if (measuredHeightPx == 0 || abs(heightPx - measuredHeightPx) > 1) {
+            measuredHeightPx = heightPx
+        }
+    }
+}
+
+internal class WorkspaceLiveTableCoordinator(
+    private val state: TextFieldState,
+    initialScope: CoroutineScope,
+    initialFlushController: WorkspaceEditorFlushController = WorkspaceEditorFlushController(),
+    private val isLocked: () -> Boolean = { false },
+    private val isOuterFocused: () -> Boolean = { false },
+    private val onSourceApplied: (String) -> Unit = {},
+    private val onAfterEdit: () -> Unit = {},
+) {
+    private var scope: CoroutineScope = initialScope
+    var flushController: WorkspaceEditorFlushController = initialFlushController
+        private set
+    val slots = mutableStateListOf<LiveTableSlot>()
+    private var nextSlotId = 1
+    var baseText: String = state.text.toString()
+        private set
+    var lastSelfEditedSource: String? = null
+        private set
+    val flushAction: () -> Unit = ::flushPendingEdits
+
+    init {
+        flushController.flushNow = flushAction
+    }
+
+    fun rebind(newScope: CoroutineScope, newController: WorkspaceEditorFlushController) {
+        scope = newScope
+        if (flushController !== newController) {
+            flushController = newController
+            refreshPendingFlag()
+        }
+        newController.flushNow = flushAction
+    }
+
+    private fun refreshPendingFlag() {
+        val anyDirty = slots.any { it.dirty }
+        if (flushController.hasPendingEdits != anyDirty) {
+            flushController.hasPendingEdits = anyDirty
+        }
+    }
+
+    fun clearAll() {
+        for (slot in slots) {
+            slot.debounceJob?.cancel()
+            slot.debounceJob = null
+            slot.dirty = false
+        }
+        if (slots.isNotEmpty()) slots.clear()
+        if (flushController.hasPendingEdits) flushController.hasPendingEdits = false
+    }
+
+    fun cancelPendingEdits() {
+        for (slot in slots) {
+            slot.debounceJob?.cancel()
+            slot.debounceJob = null
+            slot.dirty = false
+        }
+        if (flushController.hasPendingEdits) flushController.hasPendingEdits = false
+    }
+
+    fun flushPendingEdits() {
+        for (slot in slots.toList()) {
+            slot.debounceJob?.cancel()
+            slot.debounceJob = null
+            if (slot.dirty) {
+                slot.dirty = false
+                applyTableEdit(slot, slot.table)
+            }
+        }
+        if (flushController.hasPendingEdits) flushController.hasPendingEdits = false
+    }
+
+    fun onCellEdited(slot: LiveTableSlot, row: Int, col: Int, editedText: String) {
+        if (isLocked()) return
+        val updated = WorkspaceMarkdownTables.updateCell(slot.table, row, col, editedText)
+        if (updated == slot.table && !slot.dirty) return
+        slot.table = updated
+        slot.dirty = true
+        flushController.hasPendingEdits = true
+        slot.debounceJob?.cancel()
+        slot.debounceJob = scope.launch {
+            delay(WORKSPACE_TABLE_EDIT_DEBOUNCE_MS)
+            slot.debounceJob = null
+            if (slot.dirty) {
+                slot.dirty = false
+                refreshPendingFlag()
+                applyTableEdit(slot, slot.table)
+            }
+        }
+    }
+
+    fun applyTableEdit(slot: LiveTableSlot, updated: WorkspaceMarkdownTable) {
+        slot.debounceJob?.cancel()
+        slot.debounceJob = null
+        slot.dirty = false
+        refreshPendingFlag()
+        if (isLocked()) return
+        val currentSource = state.text.toString()
+        val resolvedRange = if (currentSource == baseText) {
+            slot.start until slot.endExclusive
+        } else {
+            rebaseHalfOpenRange(slot.start, slot.endExclusive, baseText, currentSource)
+        } ?: return
+        val oldStart = resolvedRange.first
+        val oldEnd = resolvedRange.last + 1
+        if (oldStart < 0 || oldEnd > currentSource.length || oldStart >= oldEnd) return
+        val newline = if ("\r\n" in currentSource) "\r\n" else "\n"
+        val formatted = WorkspaceMarkdownTables.format(updated, newline, slot.lineIndent)
+        val oldSlice = currentSource.substring(oldStart, oldEnd)
+        slot.table = updated
+        if (formatted == oldSlice) {
+            slot.start = oldStart
+            slot.endExclusive = oldEnd
+            baseText = currentSource
+            return
+        }
+        val delta = formatted.length - (oldEnd - oldStart)
+        slot.start = oldStart
+        slot.endExclusive = oldEnd + delta
+        for (other in slots) {
+            if (other !== slot && other.start >= oldEnd) {
+                other.start += delta
+                other.endExclusive += delta
+            }
+        }
+        val nextSource = currentSource.substring(0, oldStart) + formatted + currentSource.substring(oldEnd)
+        lastSelfEditedSource = nextSource
+        baseText = nextSource
+        val prevSel = state.selection
+        val outerFocusedNow = isOuterFocused()
+        state.edit {
+            replace(oldStart, oldEnd, formatted)
+            selection = when {
+                prevSel.max <= oldStart -> prevSel
+                prevSel.min >= oldEnd -> TextRange(
+                    (prevSel.start + delta).coerceIn(0, length),
+                    (prevSel.end + delta).coerceIn(0, length),
+                )
+                !outerFocusedNow -> TextRange(oldStart.coerceIn(0, length))
+                else -> TextRange(selection.start.coerceIn(0, length), selection.end.coerceIn(0, length))
+            }
+        }
+        onAfterEdit()
+        onSourceApplied(nextSource)
+    }
+
+    fun effectiveRange(slot: LiveTableSlot, liveText: CharSequence): IntRange? {
+        val base = baseText
+        if (liveText.length == base.length && liveText.contentEquals(base)) {
+            return if (slot.start in 0 until slot.endExclusive && slot.endExclusive <= liveText.length) {
+                slot.start until slot.endExclusive
+            } else null
+        }
+        return rebaseHalfOpenRange(slot.start, slot.endExclusive, base, liveText)
+    }
+
+    fun onObservedTextChange(textStr: String, markdown: Boolean) {
+        if (!markdown) {
+            baseText = textStr
+            clearAll()
+            return
+        }
+        if (textStr == lastSelfEditedSource) {
+            baseText = textStr
+            return
+        }
+        val prev = baseText
+        baseText = textStr
+        cancelPendingEdits()
+        if (slots.isEmpty() || prev == textStr) return
+        val shortest = minOf(prev.length, textStr.length)
+        var prefix = 0
+        while (prefix < shortest && prev[prefix] == textStr[prefix]) prefix++
+        var suffix = 0
+        while (suffix < shortest - prefix && prev[prev.length - 1 - suffix] == textStr[textStr.length - 1 - suffix]) suffix++
+        val oldEditEnd = prev.length - suffix
+        val delta = textStr.length - prev.length
+        val firstTableStart = slots.minOf { it.start }
+        val lastTableEnd = slots.maxOf { it.endExclusive }
+        if (prefix > lastTableEnd) return
+        if (oldEditEnd < firstTableStart) {
+            for (slot in slots) {
+                slot.start += delta
+                slot.endExclusive += delta
+            }
+            return
+        }
+        val rebased = slots.map { it.start until it.endExclusive }.rebasedRanges(prev, textStr)
+        syncFromRanges(rebased, textStr)
+    }
+
+    fun syncFromRanges(ranges: List<IntRange>, currentText: CharSequence, markdown: Boolean = true) {
+        val textStr = currentText.toString()
+        baseText = textStr
+        if (!markdown || textStr.length > WorkspaceMarkdownAnalyzer.MAX_SOURCE_CHARS) {
+            clearAll()
+            return
+        }
+        val matchedExisting = HashSet<LiveTableSlot>()
+        val nextSlots = ArrayList<LiveTableSlot>(ranges.size)
+        var totalCells = 0
+        for (range in ranges) {
+            val rawStart = range.first
+            val e = WorkspaceMarkdownTables.trimTableEnd(textStr, range.last + 1)
+            val (s, indent) = WorkspaceMarkdownTables.extractLeadingLineIndent(textStr, rawStart, e) ?: continue
+            val parsed = WorkspaceMarkdownTables.parse(textStr.substring(s, e)) ?: continue
+            totalCells += (parsed.rows.size + 1) * parsed.columnCount
+            if (totalCells > WorkspaceMarkdownTables.MAX_CELLS) break
+            val reuse = slots.firstOrNull { existing ->
+                existing !in matchedExisting && (existing.start == s || (existing.start < e && existing.endExclusive > s))
+            }
+            if (reuse != null) {
+                matchedExisting += reuse
+                reuse.start = s
+                reuse.endExclusive = e
+                reuse.lineIndent = indent
+                if (!reuse.dirty) {
+                    reuse.table = parsed
+                }
+                nextSlots += reuse
+            } else {
+                nextSlots += LiveTableSlot(nextSlotId++, s, e, indent, parsed)
+            }
+        }
+        for (old in slots) {
+            if (old !in matchedExisting) {
+                old.debounceJob?.cancel()
+                old.debounceJob = null
+                old.dirty = false
+            }
+        }
+        if (slots.size != nextSlots.size || slots.indices.any { slots[it] !== nextSlots[it] }) {
+            slots.clear()
+            slots.addAll(nextSlots)
+        }
+        refreshPendingFlag()
+    }
 }
 
 /** One state per loaded document, supplied by VM (never rememberTextFieldState / full Bundle).
@@ -175,11 +602,17 @@ internal fun WorkspaceMarkdownEditor(
     findLock: (@Composable () -> Unit)? = null,
     /** A tap on the read-only text (not consumed: the caret and selection still work). */
     onReadOnlyTap: (() -> Unit)? = null,
+    /** False hides the workspace formatting toolbar (e.g. compact Notes view). */
+    showToolbar: Boolean = true,
+    placeholder: (@Composable () -> Unit)? = null,
+    flushController: WorkspaceEditorFlushController? = null,
 ) {
     val qubaguActive = qubagu?.active == true
     val locked = readOnly || qubaguActive
     // Taps on marks focus the read-only field; drop that focus when the marks close, or the keyboard would pop up.
     val focusManager = LocalFocusManager.current
+    val outerFocusRequester = remember { FocusRequester() }
+    var outerFocused by remember { mutableStateOf(false) }
     var wasQubaguActive by remember { mutableStateOf(false) }
     LaunchedEffect(qubaguActive) {
         if (wasQubaguActive && !qubaguActive) focusManager.clearFocus()
@@ -198,28 +631,76 @@ internal fun WorkspaceMarkdownEditor(
     val layout = remember(state) { WorkspaceEditorLayout() }
     val scroll = remember(state) { ScrollState(0) }
     val scope = rememberCoroutineScope()
-    val toaster = LocalToaster.current
+    val context = LocalContext.current
+    val toaster = if (showToolbar) LocalToaster.current else null
     val resources = LocalResources.current
+    val density = LocalDensity.current
+    val effectiveFlushController = flushController ?: remember(state) { WorkspaceEditorFlushController() }
+    val latestLocked by rememberUpdatedState(locked)
+    val latestOuterFocused by rememberUpdatedState(outerFocused)
+    var lastNotifiedSource by remember(state) { mutableStateOf<String?>(null) }
+    val tableCoord = remember(state) {
+        WorkspaceLiveTableCoordinator(
+            state = state,
+            initialScope = scope,
+            initialFlushController = effectiveFlushController,
+            isLocked = { latestLocked },
+            isOuterFocused = { latestOuterFocused },
+            onSourceApplied = { nextSource ->
+                lastNotifiedSource = nextSource
+                sourceChanged(nextSource)
+            },
+            onAfterEdit = pairs::clear,
+        )
+    }
+    tableCoord.rebind(scope, effectiveFlushController)
+    val liveTables = tableCoord.slots
+    fun flushPendingTableEdits() = tableCoord.flushPendingEdits()
+    val latestFlush by rememberUpdatedState(::flushPendingTableEdits)
+
+    DisposableEffect(tableCoord, effectiveFlushController) {
+        effectiveFlushController.flushNow = tableCoord.flushAction
+        onDispose {
+            tableCoord.flushPendingEdits()
+            if (effectiveFlushController.flushNow === tableCoord.flushAction) {
+                effectiveFlushController.flushNow = {}
+            }
+        }
+    }
+
     // contentEquals dedups selection-only changes: every TextFieldState edit, even a pure cursor
     // move, replaces the text object (buffer.toString()), so identity checks would fire needlessly.
-    LaunchedEffect(state) {
+    LaunchedEffect(state, markdown) {
+        if (!markdown) tableCoord.clearAll()
         snapshotFlow { state.text }
             .distinctUntilChanged { a, b -> a === b || (a.length == b.length && a.contentEquals(b)) }
-            .collect { sourceChanged(it.toString()) }
+            .collect { currentSeq ->
+                val textStr = currentSeq.toString()
+                if (textStr != lastNotifiedSource) {
+                    lastNotifiedSource = textStr
+                    sourceChanged(textStr)
+                }
+                tableCoord.onObservedTextChange(textStr, markdown)
+            }
     }
     // The last analysis stays on screen while typing (re-anchored by the transformation below);
     // a fresh one replaces it once input pauses. The first analysis of a document is not delayed.
     LaunchedEffect(state, markdown) {
-        if (!markdown) return@LaunchedEffect
+        if (!markdown) {
+            highlight.analysis = null
+            tableCoord.clearAll()
+            return@LaunchedEffect
+        }
         snapshotFlow { state.text }
             .distinctUntilChanged { a, b -> a === b || (a.length == b.length && a.contentEquals(b)) }
             .collectLatest { source ->
                 if (source.length > WorkspaceMarkdownAnalyzer.MAX_SOURCE_CHARS) {
                     highlight.analysis = null
+                    tableCoord.clearAll()
                     return@collectLatest
                 }
                 if (highlight.analysis != null) delay(120)
-                highlight.analysis = withContext(Dispatchers.Default) {
+                val analyzedResult = withContext(Dispatchers.Default) {
                     val analyzed = source.toString()
                     val job = currentCoroutineContext()
                     val deadline = System.nanoTime() + 300_000_000L
@@ -233,6 +714,18 @@ internal fun WorkspaceMarkdownEditor(
                     } catch (_: Exception) {
                         WorkspaceMarkdownAnalysis(analyzed, emptyList(), emptyList(), true)
                     }
+                }
+                highlight.analysis = analyzedResult
+                val liveNow = state.text
+                if (!analyzedResult.plainFallback) {
+                    val maxTableEnd = analyzedResult.tables.lastOrNull()?.let { it.last + 1 } ?: 0
+                    tableCoord.syncFromRanges(
+                        analyzedResult.tables.rebasedRanges(analyzedResult.source, liveNow, maxTableEnd),
+                        liveNow,
+                        markdown = true,
+                    )
+                } else {
+                    tableCoord.clearAll()
                 }
             }
     }
@@ -252,7 +745,7 @@ internal fun WorkspaceMarkdownEditor(
                 }
                 if (highlight.quotes != null) delay(120)
                 val text = source.toString()
-                val code = highlight.analysis?.let { it.spans.rebased(it.source, text) }.orEmpty()
+                val code = highlight.analysis?.let { it.spans.rebased(it.source, text, it.maxSpanEnd) }.orEmpty()
                 highlight.quotes = text to withContext(Dispatchers.Default) { workspaceQuotedSpans(text, code) }
             }
     }
@@ -311,12 +804,14 @@ internal fun WorkspaceMarkdownEditor(
             }
     }
     fun step(delta: Int) {
+        flushPendingTableEdits()
         val count = find.matches.size
         if (count == 0) return
         find.current = (find.current + delta).mod(count)
         revealMatch()
     }
     fun replaceCurrent() {
+        flushPendingTableEdits()
         val start = find.currentStart ?: return
         val length = find.matchLength
         val query = find.query.text
@@ -331,6 +826,7 @@ internal fun WorkspaceMarkdownEditor(
         pairs.clear()
     }
     fun replaceAll() {
+        flushPendingTableEdits()
         val query = find.query.text.toString()
         if (query.isEmpty()) return
         val matches = workspaceFindMatches(state.text, query, find.caseSensitive, limit = Int.MAX_VALUE)
@@ -339,9 +835,12 @@ internal fun WorkspaceMarkdownEditor(
         // One edit: one undo step for the whole replacement.
         state.edit { for (start in matches.reversed()) replace(start, start + query.length, replacement) }
         pairs.clear()
-        toaster.show(resources.getString(R.string.workspace_find_replaced, matches.size), type = ToastType.Success)
+        val message = resources.getString(R.string.workspace_find_replaced, matches.size)
+        if (toaster != null) toaster.show(message, type = ToastType.Success)
+        else Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
     }
     fun openFind() {
+        flushPendingTableEdits()
         val selection = state.selection
         val prefill = if (selection.collapsed || selection.length > 200) null
         else state.text.substring(selection.min, selection.max).takeIf { '\n' !in it }
@@ -352,7 +851,9 @@ internal fun WorkspaceMarkdownEditor(
         } else if (prefill != null) find.pendingAnchor = selection.min
         find.show(prefill)
     }
-    BackHandler(enabled = find.open && active, onBack = find::close)
+    if (LocalOnBackPressedDispatcherOwner.current != null) {
+        BackHandler(enabled = find.open && active, onBack = find::close)
+    }
 
     // Pairs: the box stack follows user input here; a caret leaving a box (tap, arrow keys, an edit
     // elsewhere) is caught by the validation below.
@@ -389,38 +890,131 @@ internal fun WorkspaceMarkdownEditor(
     }
     LaunchedEffect(autoPair) { if (!autoPair) pairs.clear() }
 
+    val textStyle = rememberWorkspaceEditorTextStyle(MaterialTheme.typography.bodySmall)
+    highlight.markdown = markdown
+    highlight.qubaguActive = qubaguActive
+    highlight.outerFocused = outerFocused
+    highlight.density = density
+    highlight.palette = palette
+    highlight.headingSizes = headingSizes
+    highlight.match = SpanStyle(background = colors.tertiaryContainer)
+    highlight.currentMatch = SpanStyle(background = colors.tertiary, color = colors.onTertiary)
+    highlight.qubagu = qubagu?.marks.orEmpty()
+    highlight.qubaguPending = SpanStyle(background = colors.errorContainer)
+    highlight.qubaguPendingAlt = SpanStyle(background = colors.errorContainer.copy(alpha = 0.45f))
+    highlight.qubaguApplied = SpanStyle(textDecoration = TextDecoration.Underline, color = colors.primary)
+    highlight.baseSize = textStyle.fontSize
+
+    val oversized by remember(state) { derivedStateOf { state.text.length > WorkspaceMarkdownAnalyzer.MAX_SOURCE_CHARS } }
+    LaunchedEffect(state) {
+        snapshotFlow { state.selection to liveTables.toList() }.collect { (sel, slots) ->
+            for (slot in slots) {
+                if (slot.rawMode && !(sel.min <= slot.endExclusive && sel.max >= slot.start)) {
+                    slot.rawMode = false
+                }
+            }
+        }
+    }
+    val overlaidSlots by remember(state) {
+        derivedStateOf {
+            if (!highlight.markdown || oversized || highlight.analysis?.plainFallback == true || find.open || highlight.qubaguActive) {
+                emptyList()
+            } else if (liveTables.isEmpty()) {
+                emptyList()
+            } else {
+                val sel = state.selection
+                val isOuterFocused = highlight.outerFocused
+                val liveText = state.text
+                liveTables.filter { slot ->
+                    val r = tableCoord.effectiveRange(slot, liveText)
+                    val s = r?.first ?: slot.start
+                    val e = r?.let { it.last + 1 } ?: slot.endExclusive
+                    !slot.rawMode && (
+                        slot.focusedCell != null ||
+                            slot.requestingCellFocus ||
+                            !(isOuterFocused && sel.min < e && sel.max > s)
+                        )
+                }
+            }
+        }
+    }
+
     // Single remembered instance: see WorkspaceMarkdownHighlightState doc. Recreating this on
     // recomposition restarts the IME session and makes the keyboard retract and pop back up.
     val transformation = remember(state) {
         OutputTransformation {
+            val seq = asCharSequence()
+            val length = seq.length
+            val styles = highlight.styles()
+            val slots = overlaidSlots
+            var hiddenRanges: IntArray? = null
+            var hiddenCount = 0
+            if (slots.isNotEmpty()) {
+                val arr = IntArray(slots.size * 2)
+                for (i in slots.indices) {
+                    val slot = slots[i]
+                    val r = tableCoord.effectiveRange(slot, seq) ?: continue
+                    val s = r.first
+                    val e = r.last + 1
+                    if (s < 0 || e > length || s >= e) continue
+                    if (s > 0 && seq[s - 1] != '\n') continue
+                    arr[hiddenCount * 2] = s
+                    arr[hiddenCount * 2 + 1] = e
+                    hiddenCount++
+                }
+                if (hiddenCount > 0) hiddenRanges = arr
+            }
+            fun addStyleSkippingHidden(style: SpanStyle, start: Int, end: Int) {
+                val hr = hiddenRanges
+                if (hr == null || hiddenCount == 0) {
+                    addStyle(style, start, end)
+                    return
+                }
+                var cur = start
+                for (i in 0 until hiddenCount) {
+                    val hs = hr[i * 2]
+                    val he = hr[i * 2 + 1]
+                    if (he <= cur) continue
+                    if (hs >= end) break
+                    if (cur < hs) addStyle(style, cur, hs)
+                    cur = maxOf(cur, he)
+                    if (cur >= end) return
+                }
+                if (cur < end) addStyle(style, cur, end)
+            }
+
             val result = highlight.analysis
-            if (highlight.markdown && result != null) {
-                val currentPalette = highlight.palette
-                for (span in result.spans.rebased(result.source, asCharSequence())) addStyle(
-                    workspaceMarkdownSpanStyle(span, currentPalette, highlight.headingSizes, highlight.baseSize), span.start, span.end)
-            }
-            highlight.quotes?.let { (source, spans) ->
-                val quoted = SpanStyle(color = highlight.palette.quoted)
-                for (span in spans.rebased(source, asCharSequence())) addStyle(quoted, span.start, span.end)
-            }
-            if (find.open) {
-                val length = find.matchLength
-                val query = find.query.text
-                val matches = find.matches
-                val current = find.current
-                if (length > 0 && query.length == length) {
-                    // Far-away matches of a huge result set are left plain: thousands of spans would slow every frame.
-                    val shown = if (matches.size <= MAX_HIGHLIGHTED_MATCHES) matches.indices
-                    else (current - MAX_HIGHLIGHTED_MATCHES / 2).coerceAtLeast(0).let { it until minOf(matches.size, it + MAX_HIGHLIGHTED_MATCHES) }
-                    val text = asCharSequence()
-                    for (i in shown) {
-                        val start = matches[i]
-                        if (start + length > text.length || !text.regionMatches(start, query, 0, length, ignoreCase = !find.caseSensitive)) continue
-                        addStyle(if (i == current) highlight.currentMatch else highlight.match, start, start + length)
+            if (highlight.markdown && result != null && !result.plainFallback) {
+                for (span in highlight.rebasedSpans(result, seq)) {
+                    if (span.start < span.end && span.end <= length) {
+                        addStyleSkippingHidden(styles.forSpan(span), span.start, span.end)
                     }
                 }
             }
-            val length = asCharSequence().length
+            highlight.quotes?.let { (source, quoteSpans) ->
+                val quotedStyle = styles.quoted
+                for (span in highlight.rebasedQuotes(source, quoteSpans, seq)) {
+                    if (span.start < span.end && span.end <= length) {
+                        addStyleSkippingHidden(quotedStyle, span.start, span.end)
+                    }
+                }
+            }
+            if (find.open) {
+                val matchLen = find.matchLength
+                val query = find.query.text
+                val matches = find.matches
+                val current = find.current
+                if (matchLen > 0 && query.length == matchLen) {
+                    // Far-away matches of a huge result set are left plain: thousands of spans would slow every frame.
+                    val shown = if (matches.size <= MAX_HIGHLIGHTED_MATCHES) matches.indices
+                    else (current - MAX_HIGHLIGHTED_MATCHES / 2).coerceAtLeast(0).let { it until minOf(matches.size, it + MAX_HIGHLIGHTED_MATCHES) }
+                    for (i in shown) {
+                        val start = matches[i]
+                        if (start + matchLen > length || !seq.regionMatches(start, query, 0, matchLen, ignoreCase = !find.caseSensitive)) continue
+                        addStyle(if (i == current) highlight.currentMatch else highlight.match, start, start + matchLen)
+                    }
+                }
+            }
             // Two pending marks back to back would read as one: the second of such a pair gets the lighter tint.
             var previousEnd = -1
             var lighter = false
@@ -435,19 +1029,45 @@ internal fun WorkspaceMarkdownEditor(
                 }
                 addStyle(style, mark.start, mark.end)
             }
+            if (highlight.markdown && length <= WorkspaceMarkdownAnalyzer.MAX_SOURCE_CHARS &&
+                result != null && !result.plainFallback && result.rules.isNotEmpty()
+            ) {
+                val sel = state.selection
+                val isOuterFocused = highlight.outerFocused
+                for (rule in highlight.rebasedRules(result, seq)) {
+                    if (isOuterFocused && sel.min <= rule.last + 1 && sel.max >= rule.first) continue
+                    val s = rule.first
+                    val e = (rule.last + 1).coerceAtMost(length)
+                    if (s in 0 until e) addStyleSkippingHidden(ResolvedMarkdownStyles.HiddenRuleStyle, s, e)
+                }
+            }
+            if (hiddenRanges != null) {
+                val currentDensity = highlight.density
+                for (i in slots.indices) {
+                    val slot = slots[i]
+                    val r = tableCoord.effectiveRange(slot, seq) ?: continue
+                    val s = r.first
+                    val e = r.last + 1
+                    if (s < 0 || e > length || s >= e) continue
+                    if (s > 0 && seq[s - 1] != '\n') continue
+                    addStyle(ResolvedMarkdownStyles.HiddenTableStyle, s, e)
+                    var lineCount = 1
+                    for (idx in s until e) if (seq[idx] == '\n') lineCount++
+                    var paraEnd = e
+                    if (paraEnd < length && seq[paraEnd] == '\r') paraEnd++
+                    if (paraEnd < length && seq[paraEnd] == '\n') paraEnd++
+                    val effectiveHeightPx = if (slot.measuredHeightPx > 0) {
+                        slot.measuredHeightPx
+                    } else {
+                        with(currentDensity) { (34.dp * (slot.table.rows.size + 1) + 8.dp).roundToPx() }
+                    }
+                    val lineHeightSp = with(currentDensity) { (effectiveHeightPx.toFloat() / lineCount).toSp() }
+                    addStyle(ParagraphStyle(lineHeight = lineHeightSp), s, paraEnd)
+                }
+            }
         }
     }
-    highlight.markdown = markdown
-    highlight.palette = palette
-    highlight.headingSizes = headingSizes
-    highlight.match = SpanStyle(background = colors.tertiaryContainer)
-    highlight.currentMatch = SpanStyle(background = colors.tertiary, color = colors.onTertiary)
-    highlight.qubagu = qubagu?.marks.orEmpty()
-    highlight.qubaguPending = SpanStyle(background = colors.errorContainer)
-    highlight.qubaguPendingAlt = SpanStyle(background = colors.errorContainer.copy(alpha = 0.45f))
-    highlight.qubaguApplied = SpanStyle(textDecoration = TextDecoration.Underline, color = colors.primary)
-    val textStyle = rememberWorkspaceEditorTextStyle(MaterialTheme.typography.bodySmall)
-    highlight.baseSize = textStyle.fontSize
+
     val tuiqiaoLabel = stringResource(R.string.tuiqiao_title)
     val zaizaoLabel = stringResource(R.string.zaizao_title)
     val currentOnTuiqiao by rememberUpdatedState(onTuiqiao)
@@ -457,25 +1077,50 @@ internal fun WorkspaceMarkdownEditor(
     val currentReadOnlyTap by rememberUpdatedState(onReadOnlyTap)
     val lockedBars by rememberUpdatedState(lockedRanges)
     val lockBarColor = colors.primary.copy(alpha = 0.55f)
+    val ruleLineColor = colors.outlineVariant
     val lockLabel = stringResource(R.string.book_lock_passage)
     val unlockLabel = stringResource(R.string.book_unlock_passage)
-    val oversized by remember(state) { derivedStateOf { state.text.length > WorkspaceMarkdownAnalyzer.MAX_SOURCE_CHARS } }
     // Half the default top/bottom padding: the toolbar and the status bar already frame the text.
     val contentPadding = TextFieldDefaults.contentPaddingWithoutLabel(top = 8.dp, bottom = 8.dp)
     val layoutDirection = LocalLayoutDirection.current
-    val verticalPaddingPx = with(LocalDensity.current) { (contentPadding.calculateTopPadding() + contentPadding.calculateBottomPadding()).toPx() }
+    val verticalPaddingPx = with(density) { (contentPadding.calculateTopPadding() + contentPadding.calculateBottomPadding()).toPx() }
     val boxColors = workspacePairBoxColors()
+    val openLink: (String) -> Unit = { url ->
+        safeWorkspaceMarkdownUrl(url)?.let { safe ->
+            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safe))) }
+        }
+    }
     // The toolbar and find bar go above the text, or below it next to the keyboard (closest to the thumb).
     val controlsAtBottom = LocalSettings.current.displaySetting.workspaceEditorToolbarAtBottom
     val toolbar: @Composable () -> Unit = {
-        if (!readOnly) WorkspaceEditorToolbar(
-            state,
-            WorkspaceEditorToolbarActions(markdown, formatKind, onTuiqiao, onZaizao, onFind = ::openFind, qubagu = qubagu, onBeats = onBeats, onHistory = onHistory),
-            onEdited = pairs::clear,
-        ) else if (chapterLocked) WorkspaceEditorToolbar(
-            state,
-            WorkspaceEditorToolbarActions(markdown, null, onFind = ::openFind, onHistory = onHistory, readOnly = true),
-        )
+        if (showToolbar) {
+            if (!readOnly) WorkspaceEditorToolbar(
+                state,
+                WorkspaceEditorToolbarActions(
+                    markdown = markdown,
+                    formatKind = formatKind,
+                    onTuiqiao = onTuiqiao,
+                    onZaizao = onZaizao,
+                    onFind = ::openFind,
+                    qubagu = qubagu,
+                    onBeats = onBeats,
+                    onHistory = onHistory,
+                    onBeforeAction = ::flushPendingTableEdits,
+                    hasPendingEdits = effectiveFlushController.hasPendingEdits,
+                ),
+                onEdited = pairs::clear,
+            ) else if (chapterLocked) WorkspaceEditorToolbar(
+                state,
+                WorkspaceEditorToolbarActions(
+                    markdown = markdown,
+                    formatKind = null,
+                    onFind = ::openFind,
+                    onHistory = onHistory,
+                    readOnly = true,
+                    onBeforeAction = ::flushPendingTableEdits,
+                ),
+            )
+        }
     }
     val findBar: @Composable () -> Unit = {
         if (find.open) WorkspaceEditorFindBar(
@@ -496,126 +1141,300 @@ internal fun WorkspaceMarkdownEditor(
         if (markdown && (oversized || highlight.analysis?.plainFallback == true)) {
             Text(stringResource(R.string.workspace_editor_plain_fallback), style = MaterialTheme.typography.labelSmall)
         }
-        TextField(
-            state = state,
-            modifier = Modifier.fillMaxWidth().weight(1f).onSizeChanged { size ->
-                layout.viewportHeight = size.height - verticalPaddingPx
-            }.pointerInput(qubaguActive) {
-                // 八股 marks: a tap (not a drag or long press) on a marked sentence opens it. Watched on the Initial
-                // pass without consuming, so the read-only field still places the caret and selects as usual.
-                if (!qubaguActive) return@pointerInput
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
-                        waitForUpOrCancellation(PointerEventPass.Initial)
-                    } ?: return@awaitEachGesture
-                    if ((up.position - down.position).getDistance() > viewConfiguration.touchSlop) return@awaitEachGesture
-                    val result = layout.get() ?: return@awaitEachGesture
-                    val marks = currentQubagu ?: return@awaitEachGesture
-                    val position = Offset(
-                        up.position.x - contentPadding.calculateLeftPadding(layoutDirection).toPx(),
-                        up.position.y - contentPadding.calculateTopPadding().toPx() + scroll.value,
-                    )
-                    WorkspaceQubaguMarks(marks.marks).indexAt(result.getOffsetForPosition(position))?.let(marks.onOpen)
-                }
-            }.pointerInput(onReadOnlyTap != null) {
-                if (onReadOnlyTap == null) return@pointerInput
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
-                        waitForUpOrCancellation(PointerEventPass.Initial)
-                    } ?: return@awaitEachGesture
-                    if ((up.position - down.position).getDistance() <= viewConfiguration.touchSlop) currentReadOnlyTap?.invoke()
-                }
-            }.drawWithContent {
-                drawContent()
-                // 先读锁定范围（快照状态），再取排版：第一帧排版还没出来时也要订阅范围的变化，不然竖条一直画不出来
-                val bars = lockedBars
-                val barsLayout = layout.get()
-                if (barsLayout != null && bars.isNotEmpty()) {
-                    // 段落锁：左边距里一条 3dp 竖条（不用底色，免得和选区、查找、八股的底色混淆）
-                    val top = contentPadding.calculateTopPadding().toPx()
-                    val left = contentPadding.calculateLeftPadding(layoutDirection).toPx()
-                    val width = 3.dp.toPx()
-                    val length = barsLayout.layoutInput.text.length
-                    clipRect(0f, top, size.width, size.height - contentPadding.calculateBottomPadding().toPx()) {
-                        for (range in bars) {
-                            if (range.isEmpty() || range.first >= length) continue
-                            val first = barsLayout.getLineForOffset(range.first)
-                            val last = barsLayout.getLineForOffset(range.last.coerceAtMost(length - 1).coerceAtLeast(range.first))
-                            val y0 = barsLayout.getLineTop(first) + top - scroll.value
-                            val y1 = barsLayout.getLineBottom(last) + top - scroll.value
-                            drawRect(lockBarColor, Offset(left / 2 - width / 2, y0), Size(width, y1 - y0))
+        Box(Modifier.fillMaxWidth().weight(1f)) {
+            TextField(
+                state = state,
+                placeholder = placeholder,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .focusRequester(outerFocusRequester)
+                    .onFocusChanged { focusState ->
+                        outerFocused = focusState.isFocused
+                        if (focusState.isFocused && liveTables.none { it.requestingCellFocus }) {
+                            flushPendingTableEdits()
+                            for (slot in liveTables) slot.focusedCell = null
+                        }
+                    }
+                    .onSizeChanged { size ->
+                        layout.viewportHeight = size.height - verticalPaddingPx
+                    }
+                    .pointerInput(qubaguActive) {
+                        // 八股 marks: a tap (not a drag or long press) on a marked sentence opens it. Watched on the Initial
+                        // pass without consuming, so the read-only field still places the caret and selects as usual.
+                        if (!qubaguActive) return@pointerInput
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                waitForUpOrCancellation(PointerEventPass.Initial)
+                            } ?: return@awaitEachGesture
+                            if ((up.position - down.position).getDistance() > viewConfiguration.touchSlop) return@awaitEachGesture
+                            val result = layout.get() ?: return@awaitEachGesture
+                            val marks = currentQubagu ?: return@awaitEachGesture
+                            val position = Offset(
+                                up.position.x - contentPadding.calculateLeftPadding(layoutDirection).toPx(),
+                                up.position.y - contentPadding.calculateTopPadding().toPx() + scroll.value,
+                            )
+                            WorkspaceQubaguMarks(marks.marks).indexAt(result.getOffsetForPosition(position))?.let(marks.onOpen)
+                        }
+                    }
+                    .pointerInput(onReadOnlyTap != null) {
+                        if (onReadOnlyTap == null) return@pointerInput
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                waitForUpOrCancellation(PointerEventPass.Initial)
+                            } ?: return@awaitEachGesture
+                            if ((up.position - down.position).getDistance() <= viewConfiguration.touchSlop) currentReadOnlyTap?.invoke()
+                        }
+                    }
+                    .drawWithContent {
+                        drawContent()
+                        val currentAnalysis = highlight.analysis
+                        val textLayout = layout.get()
+                        val top = contentPadding.calculateTopPadding().toPx()
+                        val bottom = size.height - contentPadding.calculateBottomPadding().toPx()
+                        val left = contentPadding.calculateLeftPadding(layoutDirection).toPx()
+                        val right = size.width - contentPadding.calculateRightPadding(layoutDirection).toPx()
+                        if (markdown && currentAnalysis != null && !currentAnalysis.plainFallback && textLayout != null) {
+                            val currentText = textLayout.layoutInput.text
+                            val rules = highlight.rebasedRules(currentAnalysis, currentText)
+                            if (rules.isNotEmpty()) {
+                                val sel = state.selection
+                                clipRect(0f, top, size.width, bottom) {
+                                    for (rule in rules) {
+                                        if (rule.first >= currentText.length) continue
+                                        if (outerFocused && sel.min <= rule.last + 1 && sel.max >= rule.first) continue
+                                        val line = textLayout.getLineForOffset(rule.first)
+                                        val y = (textLayout.getLineTop(line) + textLayout.getLineBottom(line)) / 2f + top - scroll.value
+                                        drawLine(ruleLineColor, Offset(left, y), Offset(right, y), strokeWidth = 1.dp.toPx())
+                                    }
+                                }
+                            }
+                        }
+                        // 先读锁定范围（快照状态），再取排版：第一帧排版还没出来时也要订阅范围的变化，不然竖条一直画不出来
+                        val bars = lockedBars
+                        if (textLayout != null && bars.isNotEmpty()) {
+                            // 段落锁：左边距里一条 3dp 竖条（不用底色，免得和选区、查找、八股的底色混淆）
+                            val width = 3.dp.toPx()
+                            val length = textLayout.layoutInput.text.length
+                            clipRect(0f, top, size.width, bottom) {
+                                for (range in bars) {
+                                    if (range.isEmpty() || range.first >= length) continue
+                                    val first = textLayout.getLineForOffset(range.first)
+                                    val last = textLayout.getLineForOffset(range.last.coerceAtMost(length - 1).coerceAtLeast(range.first))
+                                    val y0 = textLayout.getLineTop(first) + top - scroll.value
+                                    val y1 = textLayout.getLineBottom(last) + top - scroll.value
+                                    drawRect(lockBarColor, Offset(left / 2 - width / 2, y0), Size(width, y1 - y0))
+                                }
+                            }
+                        }
+                        val box = pairs.boxes.lastOrNull()
+                        if (box != null && textLayout != null) {
+                            clipRect(left, top, right, bottom) {
+                                translate(left, top - scroll.value) {
+                                    drawPairBox(textLayout, box, boxColors, textStyle.fontSize.toPx())
+                                }
+                            }
+                        }
+                    }
+                    .appendTextContextMenuComponents {
+                        val tuiqiao = currentOnTuiqiao
+                        val zaizao = currentOnZaizao
+                        val sel = state.selection
+                        // 定稿锁：选区碰到锁定段落只给“解锁段落”，否则给“锁定段落”（八股开着时也可以用）
+                        currentLockMenu?.takeIf { !sel.collapsed }?.let { menu ->
+                            separator()
+                            if (menu.touches(sel.min, sel.max)) item(key = UnlockMenuKey, label = unlockLabel) {
+                                latestFlush()
+                                val nowSel = state.selection
+                                menu.onUnlock(nowSel.min, nowSel.max)
+                                close()
+                            } else item(key = LockMenuKey, label = lockLabel) {
+                                latestFlush()
+                                val nowSel = state.selection
+                                menu.onLock(nowSel.min, nowSel.max)
+                                close()
+                            }
+                        }
+                        if ((tuiqiao == null && zaizao == null) || sel.collapsed || currentQubagu?.active == true) return@appendTextContextMenuComponents
+                        separator()
+                        if (tuiqiao != null) item(key = TuiqiaoMenuKey, label = tuiqiaoLabel) {
+                            latestFlush()
+                            val nowSel = state.selection
+                            tuiqiao(nowSel.min, nowSel.max)
+                            close()
+                        }
+                        if (zaizao != null) item(key = ZaizaoMenuKey, label = zaizaoLabel) {
+                            latestFlush()
+                            val nowSel = state.selection
+                            zaizao(nowSel.min, nowSel.max)
+                            close()
+                        }
+                    }
+                    .onPreviewKeyEvent { event ->
+                        if (readOnly || event.type != KeyEventType.KeyDown || !event.isCtrlPressed) return@onPreviewKeyEvent false
+                        if (qubaguActive && event.key != Key.F) return@onPreviewKeyEvent false
+                        when (event.key) {
+                            Key.Z, Key.Y -> {
+                                flushPendingTableEdits()
+                                if (event.key == Key.Y || event.isShiftPressed) {
+                                    if (state.undoState.canRedo) state.undoState.redo()
+                                } else {
+                                    if (state.undoState.canUndo) state.undoState.undo()
+                                }
+                                pairs.clear()
+                                true
+                            }
+                            Key.F -> {
+                                openFind()
+                                true
+                            }
+                            else -> false
+                        }
+                    },
+                readOnly = locked,
+                lineLimits = TextFieldLineLimits.MultiLine(),
+                inputTransformation = pairTransformation,
+                outputTransformation = transformation,
+                textStyle = textStyle,
+                onTextLayout = { getResult ->
+                    layout.get = getResult
+                    layout.layoutTick++
+                },
+                scrollState = scroll,
+                contentPadding = contentPadding,
+                // No focus/underline indicator: it drew a glowing line between the text and the status row.
+                colors = TextFieldDefaults.colors(
+                    focusedIndicatorColor = Color.Transparent,
+                    unfocusedIndicatorColor = Color.Transparent,
+                    disabledIndicatorColor = Color.Transparent,
+                    errorIndicatorColor = Color.Transparent,
+                ),
+            )
+
+            if (overlaidSlots.isNotEmpty()) {
+                val topPad = contentPadding.calculateTopPadding()
+                val bottomPad = contentPadding.calculateBottomPadding()
+                val leftPad = contentPadding.calculateLeftPadding(layoutDirection)
+                val rightPad = contentPadding.calculateRightPadding(layoutDirection)
+                val reverseScroll = ScrollableDefaults.reverseDirection(layoutDirection, Orientation.Vertical, false)
+                val fling = ScrollableDefaults.flingBehavior()
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(start = leftPad, end = rightPad, top = topPad, bottom = bottomPad)
+                        .clipToBounds()
+                        .onPreviewKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown && event.isCtrlPressed && event.key == Key.F) {
+                                openFind()
+                                true
+                            } else false
+                        },
+                ) {
+                    for (slot in overlaidSlots) {
+                        key(slot.id) {
+                            val slotLocked = locked || lockedRanges.any { slot.start <= it.last && it.first < slot.endExclusive }
+                            val indentCols = slot.lineIndent.sumOf { if (it == '\t') 4 else 1 }
+                            val indentPad = if (indentCols > 0) {
+                                with(density) { (textStyle.fontSize.toPx() * 0.5f * indentCols).toDp().coerceAtMost(72.dp) }
+                            } else 0.dp
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .offset {
+                                        layout.layoutTick
+                                        val currentLayout = layout.get()
+                                        val layoutText = currentLayout?.layoutInput?.text
+                                        val resolved = if (layoutText != null) tableCoord.effectiveRange(slot, layoutText) else null
+                                        if (currentLayout == null || layoutText == null || resolved == null || resolved.first !in 0 until layoutText.length) {
+                                            IntOffset(0, -100_000)
+                                        } else {
+                                            val firstLine = currentLayout.getLineForOffset(resolved.first)
+                                            IntOffset(0, (currentLayout.getLineTop(firstLine) - scroll.value).roundToInt())
+                                        }
+                                    }
+                                    .scrollable(
+                                        state = scroll,
+                                        orientation = Orientation.Vertical,
+                                        reverseDirection = reverseScroll,
+                                        flingBehavior = fling,
+                                    )
+                                    .onSizeChanged { slot.updateMeasuredHeight(it.height) }
+                                    .padding(start = indentPad, top = 4.dp, bottom = 4.dp),
+                            ) {
+                                WorkspaceEditableTable(
+                                    table = slot.table,
+                                    palette = palette,
+                                    textStyle = textStyle,
+                                    readOnly = slotLocked,
+                                    focusedCell = slot.focusedCell,
+                                    onFocusCell = { target ->
+                                        flushPendingTableEdits()
+                                        if (target != null) {
+                                            for (other in liveTables) if (other !== slot) {
+                                                other.focusedCell = null
+                                                other.requestingCellFocus = false
+                                            }
+                                            slot.requestingCellFocus = true
+                                        } else {
+                                            slot.requestingCellFocus = false
+                                        }
+                                        slot.focusedCell = target
+                                    },
+                                    onCellFocusAcquired = { slot.requestingCellFocus = false },
+                                    onEditCell = { r, c, text ->
+                                        tableCoord.onCellEdited(slot, r, c, text)
+                                    },
+                                    onAddRow = { afterRow ->
+                                        flushPendingTableEdits()
+                                        val updated = WorkspaceMarkdownTables.insertRow(slot.table, afterRow)
+                                        val targetCol = slot.focusedCell?.second ?: 0
+                                        tableCoord.applyTableEdit(slot, updated)
+                                        slot.requestingCellFocus = true
+                                        slot.focusedCell = (afterRow + 1).coerceIn(0, updated.rows.lastIndex) to targetCol
+                                    },
+                                    onRemoveRow = { row ->
+                                        flushPendingTableEdits()
+                                        val updated = WorkspaceMarkdownTables.deleteRow(slot.table, row)
+                                        val targetCol = slot.focusedCell?.second ?: 0
+                                        tableCoord.applyTableEdit(slot, updated)
+                                        slot.requestingCellFocus = true
+                                        slot.focusedCell = row.coerceAtMost(updated.rows.lastIndex) to targetCol
+                                    },
+                                    onAddCol = { afterCol ->
+                                        flushPendingTableEdits()
+                                        val updated = WorkspaceMarkdownTables.insertColumn(slot.table, afterCol)
+                                        val targetRow = slot.focusedCell?.first ?: -1
+                                        tableCoord.applyTableEdit(slot, updated)
+                                        slot.requestingCellFocus = true
+                                        slot.focusedCell = targetRow to (afterCol + 1).coerceIn(0, updated.columnCount - 1)
+                                    },
+                                    onRemoveCol = { col ->
+                                        flushPendingTableEdits()
+                                        val updated = WorkspaceMarkdownTables.deleteColumn(slot.table, col)
+                                        val targetRow = slot.focusedCell?.first ?: -1
+                                        tableCoord.applyTableEdit(slot, updated)
+                                        slot.requestingCellFocus = true
+                                        slot.focusedCell = targetRow to col.coerceAtMost(updated.columnCount - 1)
+                                    },
+                                    onSwitchToRaw = {
+                                        flushPendingTableEdits()
+                                        slot.requestingCellFocus = false
+                                        slot.focusedCell = null
+                                        val caret = (slot.start + slot.lineIndent.length + 2).coerceAtMost(slot.endExclusive)
+                                        state.edit { this.selection = TextRange(caret) }
+                                        slot.rawMode = true
+                                        outerFocusRequester.requestFocus()
+                                    },
+                                    onLink = openLink,
+                                    onFlush = ::flushPendingTableEdits,
+                                )
+                            }
                         }
                     }
                 }
-                val box = pairs.boxes.lastOrNull() ?: return@drawWithContent
-                val result = layout.get() ?: return@drawWithContent
-                val left = contentPadding.calculateLeftPadding(layoutDirection).toPx()
-                val top = contentPadding.calculateTopPadding().toPx()
-                clipRect(left, top, size.width - contentPadding.calculateRightPadding(layoutDirection).toPx(),
-                    size.height - contentPadding.calculateBottomPadding().toPx()) {
-                    translate(left, top - scroll.value) {
-                        drawPairBox(result, box, boxColors, textStyle.fontSize.toPx())
-                    }
-                }
-            }.appendTextContextMenuComponents {
-                val tuiqiao = currentOnTuiqiao
-                val zaizao = currentOnZaizao
-                val selection = state.selection
-                // 定稿锁：选区碰到锁定段落只给“解锁段落”，否则给“锁定段落”（八股开着时也可以用）
-                currentLockMenu?.takeIf { !selection.collapsed }?.let { menu ->
-                    separator()
-                    if (menu.touches(selection.min, selection.max)) item(key = UnlockMenuKey, label = unlockLabel) {
-                        menu.onUnlock(selection.min, selection.max)
-                        close()
-                    } else item(key = LockMenuKey, label = lockLabel) {
-                        menu.onLock(selection.min, selection.max)
-                        close()
-                    }
-                }
-                if ((tuiqiao == null && zaizao == null) || selection.collapsed || currentQubagu?.active == true) return@appendTextContextMenuComponents
-                separator()
-                if (tuiqiao != null) item(key = TuiqiaoMenuKey, label = tuiqiaoLabel) {
-                    tuiqiao(selection.min, selection.max)
-                    close()
-                }
-                if (zaizao != null) item(key = ZaizaoMenuKey, label = zaizaoLabel) {
-                    zaizao(selection.min, selection.max)
-                    close()
-                }
-            }.onPreviewKeyEvent { event ->
-                if (readOnly || event.type != KeyEventType.KeyDown || !event.isCtrlPressed) return@onPreviewKeyEvent false
-                if (qubaguActive && event.key != Key.F) return@onPreviewKeyEvent false
-                when (event.key) {
-                    Key.Z, Key.Y -> {
-                        if (event.key == Key.Y || event.isShiftPressed) state.undoState.redo() else state.undoState.undo()
-                        pairs.clear()
-                        true
-                    }
-                    Key.F -> {
-                        openFind()
-                        true
-                    }
-                    else -> false
-                }
-            },
-            readOnly = locked,
-            lineLimits = TextFieldLineLimits.MultiLine(),
-            inputTransformation = pairTransformation,
-            outputTransformation = transformation,
-            textStyle = textStyle,
-            onTextLayout = { getResult -> layout.get = getResult },
-            scrollState = scroll,
-            contentPadding = contentPadding,
-            // No focus/underline indicator: it drew a glowing line between the text and the status row.
-            colors = TextFieldDefaults.colors(
-                focusedIndicatorColor = Color.Transparent,
-                unfocusedIndicatorColor = Color.Transparent,
-                disabledIndicatorColor = Color.Transparent,
-                errorIndicatorColor = Color.Transparent,
-            ),
-        )
+            }
+        }
         if (controlsAtBottom) {
             findBar()
             toolbar()
@@ -637,6 +1456,7 @@ internal class WorkspacePairBoxState {
 /** The text field's latest layout and visible height, for scrolling to a match and drawing the fill box. */
 private class WorkspaceEditorLayout {
     var get: () -> TextLayoutResult? = { null }
+    var layoutTick by mutableIntStateOf(0)
     var viewportHeight = 0f
 
     suspend fun scrollIntoView(scroll: ScrollState, offset: Int) {

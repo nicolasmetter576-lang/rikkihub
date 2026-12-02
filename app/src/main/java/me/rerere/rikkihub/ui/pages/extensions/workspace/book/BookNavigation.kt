@@ -29,7 +29,7 @@ import org.koin.compose.koinInject
 
 /** 作品工作区的作品；不是作品工作区、读不了或不在 FILES 区时为 null。结构变了会更新。 */
 @Composable
-internal fun rememberWorkspaceBook(workspaceId: String, area: WorkspaceStorageArea): Book? {
+internal fun rememberWorkspaceBook(workspaceId: String, area: WorkspaceStorageArea, onLoaded: (() -> Unit)? = null): Book? {
     val store = koinInject<BookStore>()
     val repository = koinInject<WorkspaceRepository>()
     val book by produceState<Book?>(null, workspaceId, area) {
@@ -42,13 +42,14 @@ internal fun rememberWorkspaceBook(workspaceId: String, area: WorkspaceStorageAr
             } catch (_: Exception) {
                 null
             }
+            onLoaded?.invoke()
         }
     }
     return book
 }
 
 /** 正在编辑的文件是哪个作品的哪一章。 */
-internal data class BookChapterRef(val workspaceId: String, val chapterId: String)
+internal data class BookChapterRef(val workspaceId: String, val chapterId: String, val branchMode: Boolean = false)
 
 /** 编辑器里的前后章。 */
 internal class BookChapterNav(

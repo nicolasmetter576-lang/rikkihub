@@ -9,16 +9,21 @@ import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
+import io.ktor.server.response.respondOutputStream
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
+import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.readRemaining
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.io.readByteArray
+import java.io.File
+import java.nio.file.Files
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -85,12 +90,14 @@ fun Route.characterRoutes(
         }
 
         post("/import") {
-            val bytes = readBody(call, MAX_CARD_FILE_BYTES, "Character file")
             val name = call.request.queryParameters["name"].orEmpty()
+            val temp = readBodyToTempFile(call, MAX_CARD_FILE_BYTES, "Character file")
             val imported = try {
-                service.import(bytes, name)
+                service.importFile(temp, name)
             } catch (e: CardFormatException) {
                 throw BadRequestException(e.message ?: "This file is not a character card")
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) { temp.delete() }
             }
             // 详情让界面再取一次：刚建的世界书要等设置快照跟上
             call.respond(
@@ -153,13 +160,34 @@ fun Route.characterRoutes(
                 "charx" -> CharacterExportFormat.CHARX
                 else -> throw BadRequestException("format must be png, json or charx")
             }
-            val exported = try {
-                service.export(id, format)
-            } catch (e: NoSuchElementException) {
-                throw NotFoundException("Character not found")
+            val temp = withContext(Dispatchers.IO) { Files.createTempFile("character-export-", ".${format.extension}").toFile() }
+            var deleteOnExit = true
+            try {
+                val fileName = try {
+                    withContext(Dispatchers.IO) { temp.outputStream().use { service.exportTo(id, format, it) } }
+                } catch (e: NoSuchElementException) {
+                    throw NotFoundException("Character not found")
+                }
+                val length = temp.length()
+                call.response.header(HttpHeaders.ContentDisposition, attachmentHeader(fileName))
+                deleteOnExit = false
+                try {
+                    call.respondOutputStream(ContentType.parse(format.mimeType), contentLength = length) {
+                        try {
+                            temp.inputStream().buffered(64 * 1024).use { it.copyTo(this) }
+                        } finally {
+                            temp.delete()
+                        }
+                    }
+                } catch (t: Throwable) {
+                    deleteOnExit = true
+                    throw t
+                }
+            } finally {
+                if (deleteOnExit) {
+                    withContext(NonCancellable + Dispatchers.IO) { temp.delete() }
+                }
             }
-            call.response.header(HttpHeaders.ContentDisposition, attachmentHeader(exported.fileName))
-            call.respondBytes(exported.bytes, ContentType.parse(exported.mimeType))
         }
 
         put("/{id}/books") {
@@ -233,4 +261,28 @@ private suspend fun readBody(call: ApplicationCall, limit: Long, what: String): 
     if (bytes.size > limit) throw PayloadTooLargeException("$what is too large (max ${limit / (1024 * 1024)} MiB)")
     if (bytes.isEmpty()) throw BadRequestException("$what is empty")
     return bytes
+}
+
+private suspend fun readBodyToTempFile(call: ApplicationCall, limit: Long, what: String): File {
+    val channel = call.receiveChannel()
+    val temp = withContext(Dispatchers.IO) { Files.createTempFile("character-import-", ".tmp").toFile() }
+    try {
+        var total = 0L
+        val buffer = ByteArray(64 * 1024)
+        withContext(Dispatchers.IO) { temp.outputStream().buffered(64 * 1024) }.use { out ->
+            while (true) {
+                val n = channel.readAvailable(buffer, 0, buffer.size)
+                if (n < 0) break
+                if (n == 0) continue
+                total += n
+                if (total > limit) throw PayloadTooLargeException("$what is too large (max ${limit / (1024 * 1024)} MiB)")
+                withContext(Dispatchers.IO) { out.write(buffer, 0, n) }
+            }
+        }
+        if (total == 0L) throw BadRequestException("$what is empty")
+        return temp
+    } catch (e: Throwable) {
+        withContext(NonCancellable + Dispatchers.IO) { temp.delete() }
+        throw e
+    }
 }

@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.components.richtext
 
+import android.graphics.Color as AndroidColor
 import android.graphics.Rect
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
@@ -17,14 +18,52 @@ import androidx.compose.ui.unit.TextUnit
 import ru.noties.jlatexmath.JLatexMathDrawable
 import ru.noties.jlatexmath.JLatexMathSplitter
 
+private val jlatexLock = Any()
+
+private data class LatexCacheKey(
+    val normalizedLatex: String,
+    val fontSizeBits: Int,
+    val color: Int,
+    val background: Int,
+)
+
+private data class SplitLatexCacheKey(
+    val normalizedLatex: String,
+    val maxWidthBits: Int,
+    val fontSizeBits: Int,
+    val color: Int,
+)
+
+private const val MAX_DRAWABLE_CACHE_ENTRIES = 128
+private const val MAX_SPLIT_CACHE_ENTRIES = 64
+
+private val drawableCacheLock = Any()
+private val drawableCache = object : LinkedHashMap<LatexCacheKey, JLatexMathDrawable>(MAX_DRAWABLE_CACHE_ENTRIES, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<LatexCacheKey, JLatexMathDrawable>?): Boolean =
+        size > MAX_DRAWABLE_CACHE_ENTRIES
+}
+
+private val splitCacheLock = Any()
+private val splitDrawableCache = object : LinkedHashMap<SplitLatexCacheKey, List<JLatexMathDrawable>>(MAX_SPLIT_CACHE_ENTRIES, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SplitLatexCacheKey, List<JLatexMathDrawable>>?): Boolean =
+        size > MAX_SPLIT_CACHE_ENTRIES
+}
+
 fun assumeLatexSize(latex: String, fontSize: Float): Rect {
-    return runCatching {
-        JLatexMathDrawable.builder(latex)
-            .textSize(fontSize)
-            .padding(0)
-            .build()
-            .bounds
-    }.getOrElse { Rect(0, 0, 0, 0) }
+    val normalized = processLatex(latex)
+    if (normalized.isEmpty()) return Rect(0, 0, 0, 0)
+    val fontSizeBits = fontSize.toRawBits()
+    synchronized(drawableCacheLock) {
+        drawableCache.entries.firstOrNull { (k, _) ->
+            k.normalizedLatex == normalized && k.fontSizeBits == fontSizeBits
+        }?.value?.let { return it.bounds }
+    }
+    return getLatexDrawable(
+        latex = normalized,
+        fontSize = fontSize,
+        color = AndroidColor.BLACK,
+        background = AndroidColor.TRANSPARENT,
+    )?.bounds ?: Rect(0, 0, 0, 0)
 }
 
 @Composable
@@ -35,20 +74,21 @@ fun LatexText(
     color: Color = Color.Unspecified,
     style: TextStyle = LocalTextStyle.current
 ) {
-    val style = style.merge(
+    val mergedStyle = style.merge(
         fontSize = fontSize,
         color = color
     )
     val density = LocalDensity.current
 
-    val drawable = remember(latex, fontSize, style) {
+    val drawable = remember(latex, fontSize, mergedStyle, density) {
         runCatching {
             with(density) {
+                val targetFontSize = if (fontSize != TextUnit.Unspecified) fontSize else mergedStyle.fontSize
                 getLatexDrawable(
-                    latex = processLatex(latex),
-                    fontSize = fontSize.toPx(),
-                    color = style.color.toArgb(),
-                    background = style.background.toArgb()
+                    latex = latex,
+                    fontSize = targetFontSize.toPx(),
+                    color = mergedStyle.color.toArgb(),
+                    background = mergedStyle.background.toArgb(),
                 )
             }
         }.onFailure {
@@ -71,7 +111,7 @@ fun LatexText(
     } else {
         Text(
             text = latex,
-            style = style,
+            style = mergedStyle,
             modifier = modifier
         )
     }
@@ -83,14 +123,35 @@ fun getLatexDrawable(
     color: Int,
     background: Int
 ): JLatexMathDrawable? {
+    val normalized = processLatex(latex)
+    if (normalized.isEmpty()) return null
+    val key = LatexCacheKey(
+        normalizedLatex = normalized,
+        fontSizeBits = fontSize.toRawBits(),
+        color = color,
+        background = background,
+    )
+    synchronized(drawableCacheLock) {
+        drawableCache[key]?.let { return it }
+    }
     return runCatching {
-        JLatexMathDrawable.builder(processLatex(latex))
-            .textSize(fontSize)
-            .color(color)
-            .background(background)
-            .padding(0)
-            .align(JLatexMathDrawable.ALIGN_LEFT)
-            .build()
+        synchronized(jlatexLock) {
+            synchronized(drawableCacheLock) {
+                drawableCache[key]?.let { return@runCatching it }
+            }
+            JLatexMathDrawable.builder(normalized)
+                .textSize(fontSize)
+                .color(color)
+                .background(background)
+                .padding(0)
+                .align(JLatexMathDrawable.ALIGN_LEFT)
+                .build()
+                .also { built ->
+                    synchronized(drawableCacheLock) {
+                        drawableCache[key] = built
+                    }
+                }
+        }
     }.onFailure {
         it.printStackTrace()
     }.getOrNull()
@@ -107,8 +168,28 @@ fun splitLatex(
     fontSize: Float,
     color: Int
 ): List<JLatexMathDrawable> {
+    val normalized = processLatex(latex)
+    if (normalized.isEmpty()) return emptyList()
+    val key = SplitLatexCacheKey(
+        normalizedLatex = normalized,
+        maxWidthBits = maxWidthPx.toRawBits(),
+        fontSizeBits = fontSize.toRawBits(),
+        color = color,
+    )
+    synchronized(splitCacheLock) {
+        splitDrawableCache[key]?.let { return it }
+    }
     return runCatching {
-        JLatexMathSplitter.split(processLatex(latex), maxWidthPx, fontSize, color)
+        synchronized(jlatexLock) {
+            synchronized(splitCacheLock) {
+                splitDrawableCache[key]?.let { return@runCatching it }
+            }
+            JLatexMathSplitter.split(normalized, maxWidthPx, fontSize, color).also { parts ->
+                synchronized(splitCacheLock) {
+                    splitDrawableCache[key] = parts
+                }
+            }
+        }
     }.onFailure {
         it.printStackTrace()
     }.getOrElse { emptyList() }

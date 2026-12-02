@@ -1,13 +1,3 @@
-# Keep Kotlin metadata so kotlin-reflect (kotlin.reflect.full.primaryConstructor,
-# callBy, @SerialName-based lookup) keeps working on kept classes.
--keep class kotlin.Metadata { *; }
-
-# SettingSearchPage creates search service options via
-# selectedType.primaryConstructor!!.callBy(mapOf()) — keep the sealed base
-# class, all subclasses, and their constructors.
--keep class me.rerere.search.SearchServiceOptions { *; }
--keep class me.rerere.search.SearchServiceOptions$* { *; }
-
 # libtermux.so attach bridge and the workspace PTY bind JNI by class/method name.
 -keepclasseswithmembernames,includedescriptorclasses class * { native <methods>; }
 -keep class me.rerere.rikkihub.terminal.RemotePtyNative { *; }

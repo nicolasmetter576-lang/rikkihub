@@ -54,6 +54,52 @@ class LocalSnapshotService(
         return db + wal
     }
 
+    internal fun readLiveFingerprint(): SnapshotChangeFingerprint =
+        SnapshotChangeFingerprint.read(liveDatabaseFile(), liveSettingsFile())
+
+    /**
+     * 空闲 `wal_checkpoint(TRUNCATE)` 将 WAL 物理页折叠回主库后调用：
+     * 仅当执行前快照指纹已处于 `UNCHANGED`（与 [expectedLastFingerprint] 一致）且未发生设置变动时，
+     * 将锚点指纹更新为折叠后的新 `stat` 指纹，避免纯 WAL 归并误触发冗余自动快照。
+     */
+    suspend fun reanchorUnchangedFingerprint(
+        expectedLastFingerprint: String? = stateStore.state.value.snapshotRunState.lastFingerprint,
+    ): Boolean {
+        if (expectedLastFingerprint.isNullOrBlank()) return false
+        if (!mutex.tryLock()) return false
+        try {
+            val previousDecoded = SnapshotChangeFingerprint.decode(expectedLastFingerprint) ?: return false
+            if (stateStore.state.value.snapshotRunState.lastFingerprint != expectedLastFingerprint) {
+                return false
+            }
+            val refreshed = withContext(Dispatchers.IO) { readLiveFingerprint() }
+            if (refreshed.dbBytes < 0 || refreshed.walBytes < 0 || refreshed.settingsBytes < 0) {
+                return false
+            }
+            if (refreshed.settingsBytes != previousDecoded.settingsBytes ||
+                refreshed.settingsModified != previousDecoded.settingsModified
+            ) {
+                return false
+            }
+            var anchored = false
+            stateStore.update { current ->
+                if (current.snapshotRunState.lastFingerprint != expectedLastFingerprint) {
+                    current
+                } else {
+                    anchored = true
+                    current.copy(
+                        snapshotRunState = current.snapshotRunState.copy(
+                            lastFingerprint = refreshed.encode(),
+                        )
+                    )
+                }
+            }
+            return anchored
+        } finally {
+            mutex.unlock()
+        }
+    }
+
     suspend fun list(): List<LocalSnapshotEntry> = withContext(Dispatchers.IO) {
         store.list()
     }

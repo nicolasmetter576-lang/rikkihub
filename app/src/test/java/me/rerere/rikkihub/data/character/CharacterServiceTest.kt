@@ -23,7 +23,8 @@ import kotlin.uuid.Uuid
 
 class CharacterServiceTest {
     private val root = Files.createTempDirectory("character-service").toFile()
-    private val repository = CharacterRepository(FakeCharacterDAO(), root)
+    private val dao = FakeCharacterDAO()
+    private val repository = CharacterRepository(dao, root)
     private var settings = Settings()
     private val service = CharacterService(repository, { settings }, { fn -> settings = fn(settings) })
 
@@ -52,6 +53,14 @@ class CharacterServiceTest {
         assertEquals(created.bookId, book.id)
         assertEquals(listOf(0, 2, 3), book.entries.map { it.uid })
         assertEquals(created.bookId, record.local.embeddedBookId)
+        // Stored CharacterRecord strips redundant character_book once imported into Settings.lorebooks
+        assertNull(record.card.characterBook)
+        assertNull(repository.get(record.id)!!.card.characterBook)
+        // Lorebook originalData strips redundant entries array while keeping book-level fields
+        val originalData = book.extra["originalData"] as JsonObject
+        assertFalse("entries" in originalData)
+        assertEquals(JsonPrimitive(6), originalData["scan_depth"])
+        assertEquals(JsonPrimitive(300), originalData["token_budget"])
         // the favourite mark of someone else's file is dropped
         assertFalse(record.card.fav)
     }
@@ -202,5 +211,134 @@ class CharacterServiceTest {
         assertEquals("Nova", r.name)
         assertEquals("New character", service.createBlank("   ").name)
         assertTrue(JsonObject(emptyMap()).isEmpty())
+    }
+
+    @Test
+    fun v3CardWithEmbeddedBookStripsStoredDuplicatePreservesUnknownFieldsAndCleanlyDetaches() = runBlocking {
+        val v2Book = CardCodec.parse(String(fixture("v2-harbor-cartographer.json"))).card.characterBook!!
+        val v3Base = CardCodec.parse(String(fixture("v3-clockwork-orchard.json"))).card
+            .withData("character_book", v2Book)
+            .withData("custom_vendor_data", JsonPrimitive("preserved-data"))
+            .withExtra(JsonObject(mapOf("custom_top_vendor" to JsonPrimitive("preserved-top"))))
+
+        val imported = service.import(CardFiles.toJson(v3Base), "toby-with-book.json")
+        val stored = repository.get(imported.record.id)!!
+        assertNull("stored card_json must not duplicate character_book", stored.card.characterBook)
+        assertEquals(JsonPrimitive("preserved-data"), stored.card.data["custom_vendor_data"])
+        assertEquals(JsonPrimitive("preserved-top"), stored.card.extra["custom_top_vendor"])
+
+        val exportedJson = service.export(stored.id, CharacterExportFormat.JSON)
+        val roundTrip = CardCodec.parse(String(exportedJson.bytes)).card
+        assertEquals("Toby", roundTrip.nickname)
+        assertEquals(listOf("Everyone, gather round the tree."), roundTrip.data["group_only_greetings"]?.let { arr ->
+            (arr as JsonArray).map { (it as JsonPrimitive).content }
+        })
+        assertEquals(JsonPrimitive("preserved-data"), roundTrip.data["custom_vendor_data"])
+        assertEquals(JsonPrimitive("preserved-top"), roundTrip.extra["custom_top_vendor"])
+        val exportedBook = roundTrip.characterBook!!
+        assertEquals(3, (exportedBook["entries"] as JsonArray).size)
+        assertEquals(JsonPrimitive(6), exportedBook["scan_depth"])
+
+        // Detaching embeddedBookId ensures stale character_book does not reappear on export
+        val detached = repository.update(stored.id) {
+            it.copy(local = it.local.copy(embeddedBookId = null))
+        }
+        assertNull(service.cardForExport(detached).characterBook)
+    }
+
+    @Test
+    fun importFileSniffsPngBeforeSfxZipAndStreamsCharxExportWithoutClosingStream() = runBlocking {
+        // 构造含 PK\x03\x04 字节内容的 PNG 角色卡：必须优先按 PNG 头部识别而非误判为 ZIP
+        val cardWithZipBytes = CardCodec.parse(String(fixture("v3-clockwork-orchard.json"))).card
+            .withData("creator_notes", JsonPrimitive("PK\u0003\u0004 embedded zip magic text"))
+        val pngFile = java.io.File(root, "toby-pk.png").apply {
+            writeBytes(CardFiles.toPng(cardWithZipBytes, PngCards.placeholder("pk", 8, 8)))
+        }
+        val fromPng = service.importFile(pngFile, "toby-pk.png")
+        assertEquals("png", fromPng.report.container)
+        pngFile.delete()
+
+        // 流式导出 CHARX（不关闭调用方流），再拼上 MZ 自解压前缀走 importFile 流式导入
+        var streamClosed = false
+        val charxBytes = java.io.ByteArrayOutputStream().let { raw ->
+            val guarded = object : java.io.FilterOutputStream(raw) {
+                override fun close() {
+                    streamClosed = true
+                    super.close()
+                }
+            }
+            val exportedName = service.exportTo(fromPng.record.id, CharacterExportFormat.CHARX, guarded)
+            assertEquals("Tobias Rennick.charx", exportedName)
+            assertFalse(streamClosed)
+            raw.toByteArray()
+        }
+        val sfxFile = java.io.File(root, "toby-sfx.charx").apply {
+            writeBytes("MZ-sfx-header".toByteArray() + charxBytes)
+        }
+        val fromSfx = service.importFile(sfxFile, "toby-sfx.charx")
+        sfxFile.delete()
+        assertEquals("charx", fromSfx.report.container)
+        assertEquals("Tobias Rennick", fromSfx.record.name)
+        assertTrue(repository.assetFiles(fromSfx.record.id).isNotEmpty())
+    }
+
+    @Test
+    fun importFileRollsBackFilesAndBookWhenUnpackedCharxExceedsLimitAndToleratesCorruptOtherSettings() = runBlocking {
+        val baseCard = CardCodec.parse(String(fixture("v2-harbor-cartographer.json"))).card.withData(
+            "assets",
+            JsonArray(
+                listOf(
+                    JsonObject(
+                        mapOf(
+                            "type" to JsonPrimitive("background"),
+                            "uri" to JsonPrimitive("embeded://assets/huge.bin"),
+                            "name" to JsonPrimitive("huge"),
+                            "ext" to JsonPrimitive("bin"),
+                        )
+                    )
+                )
+            ),
+        )
+        val bomb = Files.createTempFile("charx-bomb-", ".charx").toFile()
+        try {
+            java.util.zip.ZipOutputStream(bomb.outputStream().buffered()).use { zip ->
+                zip.setLevel(java.util.zip.Deflater.BEST_SPEED)
+                zip.putNextEntry(java.util.zip.ZipEntry("card.json"))
+                zip.write(CardCodec.encodeV3(baseCard).toString().toByteArray())
+                zip.closeEntry()
+                zip.putNextEntry(java.util.zip.ZipEntry("assets/huge.bin"))
+                val zeros = ByteArray(64 * 1024)
+                repeat(4120) { zip.write(zeros) } // > 256 MiB unpacked
+                zip.closeEntry()
+            }
+            val failed = runCatching { service.importFile(bomb, "bomb.charx") }.exceptionOrNull()
+            assertTrue(failed is me.rerere.tavern.card.CardFormatException)
+            assertEquals(0, repository.count())
+            assertTrue(settings.lorebooks.isEmpty())
+            assertTrue(root.listFiles().orEmpty().isEmpty())
+        } finally {
+            bomb.delete()
+        }
+
+        // 其他角色行若存在脏 local_settings JSON，删除当前角色与世界书时仍容错完成
+        val valid = service.import(fixture("v2-harbor-cartographer.json"), "valid.json")
+        dao.insert(
+            me.rerere.rikkihub.data.db.entity.CharacterEntity(
+                id = Uuid.random().toString(),
+                name = "Dirty",
+                avatarPath = "",
+                cardJson = CardCodec.encodeV3(me.rerere.tavern.card.CharacterCard.blank("Dirty")).toString(),
+                sourceName = "",
+                fav = false,
+                tags = "[]",
+                searchText = "dirty",
+                createdAt = 1L,
+                updatedAt = 1L,
+                localSettings = "{corrupt-json",
+                revision = 0L,
+            )
+        )
+        assertTrue(service.delete(valid.record.id, deleteEmbeddedBook = true))
+        assertTrue(settings.lorebooks.none { it.id == valid.record.local.embeddedBookId })
     }
 }

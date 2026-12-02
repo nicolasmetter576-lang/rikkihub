@@ -2,31 +2,35 @@ package me.rerere.rikkihub.web
 
 import android.content.Context
 import android.util.Log
-import io.ktor.server.netty.NettyApplicationEngine
-import me.rerere.rikkihub.web.tls.AndroidTlsMaterial
 import io.ktor.server.engine.EmbeddedServer
+import io.ktor.server.netty.NettyApplicationEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import me.rerere.rikkihub.AppScope
 import me.rerere.ai.provider.ProviderManager
+import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.ai.TranslationHandler
+import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.FavoriteRepository
 import me.rerere.rikkihub.data.repository.FolderRepository
 import me.rerere.rikkihub.data.repository.MemoryRepository
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.web.routes.WebWorkspaceTerminalManager
-import me.rerere.rikkihub.web.startWebServer
+import me.rerere.rikkihub.web.tls.AndroidTlsMaterial
 import java.net.ServerSocket
 
 private const val TAG = "WebServerManager"
@@ -46,6 +50,233 @@ data class WebServerState(
     val certificateFilePath: String? = null,
     val secure: Boolean = false,
 )
+
+internal data class StartedWebEngine(
+    val secure: Boolean,
+    val certificateFingerprint: String? = null,
+    val certificateFilePath: String? = null,
+    val stop: suspend () -> Unit,
+)
+
+internal class WebServerRuntimeController(
+    private val scope: CoroutineScope,
+    mdnsEnabledFlow: Flow<Boolean>,
+    private val currentMdnsEnabled: () -> Boolean,
+    private val resolveLanAddress: suspend () -> String?,
+    private val registerMdns: suspend (
+        port: Int,
+        serviceName: String,
+        onRegistered: (RegisteredServiceInfo) -> Unit,
+    ) -> Unit,
+    private val unregisterMdns: suspend () -> Unit,
+    private val startEngine: suspend (
+        host: String,
+        port: Int,
+        serviceName: String,
+        localhostOnly: Boolean,
+    ) -> StartedWebEngine?,
+    private val rotateTls: suspend () -> Unit = {},
+) {
+    private var runningEngine: StartedWebEngine? = null
+    private var mdnsRegistered: Boolean = false
+
+    // Serializes start/stop/restart/mDNS toggle so concurrent calls can never leave
+    // two engines running or leak a late JmDNS / MulticastLock after stop.
+    private val serverMutex = Mutex()
+
+    private val _state = MutableStateFlow(WebServerState())
+    val state: StateFlow<WebServerState> = _state.asStateFlow()
+
+    init {
+        scope.launch {
+            mdnsEnabledFlow
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    serverMutex.withLock {
+                        val current = _state.value
+                        if (runningEngine == null || !current.isRunning || current.localhostOnly) {
+                            return@withLock
+                        }
+                        if (enabled) {
+                            if (!mdnsRegistered) {
+                                registerMdnsLocked(port = current.port, serviceName = current.serviceName)
+                            }
+                        } else {
+                            unregisterMdnsLocked(clearHostname = true)
+                        }
+                    }
+                }
+        }
+    }
+
+    fun start(
+        port: Int = 8080,
+        serviceName: String = DEFAULT_SERVICE_NAME,
+        localhostOnly: Boolean = false,
+    ) {
+        scope.launch {
+            serverMutex.withLock {
+                startLocked(port, serviceName, localhostOnly)
+            }
+        }
+    }
+
+    private suspend fun startLocked(
+        port: Int,
+        serviceName: String,
+        localhostOnly: Boolean,
+    ) {
+        if (runningEngine != null) {
+            Log.w(TAG, "Server already running")
+            return
+        }
+
+        // 仅本机模式绑定回环地址
+        val host = if (localhostOnly) HOST_LOOPBACK else HOST_ALL_INTERFACES
+        val baseState = WebServerState(
+            port = port,
+            serviceName = serviceName,
+            localhostOnly = localhostOnly,
+        )
+        try {
+            _state.value = _state.value.copy(isLoading = true)
+            Log.i(TAG, "Starting web server on $host:$port")
+            val started = startEngine(host, port, serviceName, localhostOnly)
+            if (started == null) {
+                Log.w(TAG, "Port $port is already in use")
+                _state.value = baseState.copy(error = "Port $port is already in use")
+                return
+            }
+            runningEngine = started
+
+            val lanAddress = if (!localhostOnly) {
+                runCatching { resolveLanAddress() }.getOrNull()
+            } else {
+                null
+            }
+            _state.value = baseState.copy(
+                isRunning = true,
+                address = lanAddress,
+                secure = started.secure,
+                certificateFingerprint = started.certificateFingerprint,
+                certificateFilePath = started.certificateFilePath,
+            )
+
+            if (!localhostOnly && currentMdnsEnabled()) {
+                registerMdnsLocked(port = port, serviceName = serviceName)
+            }
+            Log.i(TAG, "Web server started successfully on $host:$port")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start web server", e)
+            _state.value = baseState.copy(error = e.message)
+        }
+    }
+
+    private suspend fun registerMdnsLocked(port: Int, serviceName: String) {
+        runCatching {
+            registerMdns(port, serviceName) { info ->
+                mdnsRegistered = true
+                if (runningEngine != null && _state.value.isRunning && _state.value.port == port) {
+                    _state.value = _state.value.copy(
+                        serviceName = info.serviceName,
+                        hostname = info.hostname,
+                        address = info.address.hostAddress ?: _state.value.address,
+                    )
+                }
+            }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            Log.w(TAG, "NSD register failed", it)
+        }
+    }
+
+    private suspend fun unregisterMdnsLocked(clearHostname: Boolean) {
+        val shouldUnregister = mdnsRegistered || _state.value.hostname != null
+        mdnsRegistered = false
+        if (clearHostname && _state.value.hostname != null) {
+            _state.value = _state.value.copy(hostname = null)
+        }
+        if (shouldUnregister) {
+            runCatching {
+                unregisterMdns()
+            }.onFailure {
+                if (it is CancellationException) throw it
+                Log.w(TAG, "NSD unregister failed", it)
+            }
+        }
+    }
+
+    fun reportError(message: String) {
+        _state.value = _state.value.copy(isRunning = false, isLoading = false, error = message)
+    }
+
+    fun stop() {
+        _state.value =
+            _state.value.copy(isRunning = false, isLoading = true, hostname = null, address = null, error = null)
+        scope.launch {
+            serverMutex.withLock {
+                stopLocked()
+            }
+        }
+    }
+
+    private suspend fun stopLocked() {
+        try {
+            Log.i(TAG, "Stopping web server")
+            val engine = runningEngine
+            runningEngine = null
+            engine?.stop?.invoke()
+            mdnsRegistered = false
+            runCatching {
+                unregisterMdns()
+            }.onFailure {
+                if (it is CancellationException) throw it
+                Log.w(TAG, "NSD unregister failed", it)
+            }
+            _state.value = _state.value.copy(isLoading = false)
+            Log.i(TAG, "Web server stopped")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to stop web server", e)
+            _state.value = _state.value.copy(isLoading = false, error = e.message)
+        }
+    }
+
+    /**
+     * Serial restart: the stop must finish before the start binds the port,
+     * otherwise the new engine fails with "port already in use".
+     */
+    fun restart(
+        port: Int = _state.value.port,
+        serviceName: String = _state.value.serviceName,
+        localhostOnly: Boolean = _state.value.localhostOnly,
+    ) {
+        _state.value =
+            _state.value.copy(isRunning = false, isLoading = true, hostname = null, address = null, error = null)
+        scope.launch {
+            serverMutex.withLock {
+                stopLocked()
+                startLocked(port, serviceName, localhostOnly)
+            }
+        }
+    }
+
+    /** Rotation stops old TLS keys/sessions before generating the replacement trust root. */
+    fun rotateCertificate(expectedFingerprint: String) {
+        scope.launch {
+            serverMutex.withLock {
+                val old = _state.value
+                if (old.certificateFingerprint != expectedFingerprint) return@withLock
+                stopLocked()
+                rotateTls()
+                if (old.isRunning) startLocked(old.port, old.serviceName, old.localhostOnly)
+            }
+        }
+    }
+}
 
 class WebServerManager(
     private val context: Context,
@@ -79,197 +310,129 @@ class WebServerManager(
     private val book: me.rerere.rikkihub.web.routes.WebBookServices? = null,
     private val acpSessionManager: me.rerere.rikkihub.data.cli.AcpSessionManager? = null,
 ) {
-    private var server: EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration>? = null
+    companion object {
+        @Volatile
+        internal var hasCreatedInstance: Boolean = false
+            private set
+    }
+
     private val tlsMaterial = AndroidTlsMaterial(context)
     private val nsdRegistrar = NsdServiceRegistrar(context)
 
-    // Serializes start/stop/restart: appScope runs on the main dispatcher, so
-    // concurrent calls could race on `server` and leave two engines running.
-    private val serverMutex = Mutex()
+    private val controller = WebServerRuntimeController(
+        scope = appScope,
+        mdnsEnabledFlow = settingsStore.settingsFlow.map { it.webServerMdnsEnabled },
+        currentMdnsEnabled = { settingsStore.settingsFlow.value.webServerMdnsEnabled },
+        resolveLanAddress = {
+            withContext(Dispatchers.IO) {
+                nsdRegistrar.resolveLanIpv4Address()?.hostAddress
+            }
+        },
+        registerMdns = { port, serviceName, onRegistered ->
+            nsdRegistrar.register(
+                port = port,
+                serviceName = serviceName,
+                onRegistered = onRegistered,
+            )
+        },
+        unregisterMdns = {
+            nsdRegistrar.unregister()
+        },
+        startEngine = { host, port, serviceName, localhostOnly ->
+            // embeddedServer + engine start block; keep them off the main thread.
+            val https = settingsStore.settingsFlow.value.webServerHttpsEnabled
+            var material: AndroidTlsMaterial.Material? = null
+            val started: EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration>? =
+                withContext(Dispatchers.IO) {
+                    if (!isPortAvailable(port)) {
+                        null
+                    } else {
+                        if (https) material = tlsMaterial.load(serviceName)
+                        startWebServer(port = port, host = host, tls = material?.config) {
+                            configureWebApi(
+                                context,
+                                chatService,
+                                conversationRepo,
+                                folderRepo,
+                                settingsStore,
+                                filesManager,
+                                memoryRepo,
+                                providerManager,
+                                workspaceRepository,
+                                terminalManager,
+                                persistentBashSessionManager,
+                                favoriteRepo,
+                                translationHandler,
+                                deviceService = deviceService,
+                                deviceStorage = deviceStorage,
+                                subagentPresetRepository = subagentPresetRepository,
+                                skillManager = skillManager,
+                                rootfsInstallService = rootfsInstallService,
+                                fontDownloadService = fontDownloadService,
+                                translationHistoryRepo = translationHistoryRepo,
+                                memoryScheduler = memoryScheduler,
+                                tavernRuntime = tavernRuntime,
+                                managementRuntime = managementRuntime,
+                                characterRepository = characterRepository,
+                                characterService = characterService,
+                                usageStats = usageStats,
+                                fileManager = fileManager,
+                                book = book,
+                                acpSessionManager = acpSessionManager,
+                                localhostOnly = localhostOnly,
+                            )
+                        }.start(wait = false)
+                    }
+                }
+            if (started == null) {
+                null
+            } else {
+                StartedWebEngine(
+                    secure = https,
+                    certificateFingerprint = material?.fingerprint,
+                    certificateFilePath = material?.certificateFile?.absolutePath,
+                    stop = {
+                        // 先关终端会话, 让 PTY 在 server 停止前完成清理。
+                        // pty.close() 内有 SIGKILL 宽限 sleep, server.stop 也会阻塞至优雅期结束,
+                        // 都放到 IO 线程, 不占主线程。
+                        withContext(Dispatchers.IO) {
+                            runCatching { terminalManager.closeAll() }
+                            started.stop(1000, 2000)
+                        }
+                    },
+                )
+            }
+        },
+        rotateTls = {
+            withContext(Dispatchers.IO) { tlsMaterial.rotate() }
+        },
+    )
 
-    private val _state = MutableStateFlow(WebServerState())
-    val state: StateFlow<WebServerState> = _state.asStateFlow()
+    init {
+        hasCreatedInstance = true
+    }
+
+    val state: StateFlow<WebServerState>
+        get() = controller.state
 
     fun start(
         port: Int = 8080,
         serviceName: String = DEFAULT_SERVICE_NAME,
-        localhostOnly: Boolean = false
-    ) {
-        appScope.launch {
-            serverMutex.withLock {
-                startLocked(port, serviceName, localhostOnly)
-            }
-        }
-    }
+        localhostOnly: Boolean = false,
+    ) = controller.start(port, serviceName, localhostOnly)
 
-    private suspend fun startLocked(
-        port: Int,
-        serviceName: String,
-        localhostOnly: Boolean
-    ) {
-        if (server != null) {
-            Log.w(TAG, "Server already running")
-            return
-        }
+    fun reportError(message: String) = controller.reportError(message)
 
-        // 仅本机模式绑定回环地址
-        val host = if (localhostOnly) HOST_LOOPBACK else HOST_ALL_INTERFACES
-        val baseState = WebServerState(
-            port = port,
-            serviceName = serviceName,
-            localhostOnly = localhostOnly
-        )
-        try {
-            _state.value = _state.value.copy(isLoading = true)
-            Log.i(TAG, "Starting web server on $host:$port")
-            // embeddedServer + engine start block; keep them off the main thread.
-            val https = settingsStore.settingsFlow.value.webServerHttpsEnabled
-            var material: AndroidTlsMaterial.Material? = null
-            val started = withContext(Dispatchers.IO) {
-                if (!isPortAvailable(port)) {
-                    null
-                } else {
-                    if (https) material = tlsMaterial.load(serviceName)
-                    startWebServer(port = port, host = host, tls = material?.config) {
-                        configureWebApi(
-                            context,
-                            chatService,
-                            conversationRepo,
-                            folderRepo,
-                            settingsStore,
-                            filesManager,
-                            memoryRepo,
-                            providerManager,
-                            workspaceRepository,
-                            terminalManager,
-                            persistentBashSessionManager,
-                            favoriteRepo,
-                            translationHandler,
-                            deviceService = deviceService,
-                            deviceStorage = deviceStorage,
-                            subagentPresetRepository = subagentPresetRepository,
-                            skillManager = skillManager,
-                            rootfsInstallService = rootfsInstallService,
-                            fontDownloadService = fontDownloadService,
-                            translationHistoryRepo = translationHistoryRepo,
-                            memoryScheduler = memoryScheduler,
-                            tavernRuntime = tavernRuntime,
-                            managementRuntime = managementRuntime,
-                            characterRepository = characterRepository,
-                            characterService = characterService,
-                            usageStats = usageStats,
-                            fileManager = fileManager,
-                            book = book,
-                            acpSessionManager = acpSessionManager,
-                            localhostOnly = localhostOnly,
-                        )
-                    }.start(wait = false)
-                }
-            }
-            if (started == null) {
-                Log.w(TAG, "Port $port is already in use")
-                _state.value = baseState.copy(error = "Port $port is already in use")
-                return
-            }
-            server = started
+    fun stop() = controller.stop()
 
-            _state.value = baseState.copy(isRunning = true, secure = https,
-                certificateFingerprint = material?.fingerprint,
-                certificateFilePath = material?.certificateFile?.absolutePath)
-            // 仅局域网模式注册 mDNS
-            if (!localhostOnly) {
-                runCatching {
-                    nsdRegistrar.register(
-                        port = port,
-                        serviceName = serviceName,
-                        onRegistered = { info ->
-                            _state.value = _state.value.copy(
-                                serviceName = info.serviceName,
-                                hostname = info.hostname,
-                                address = info.address.hostAddress
-                            )
-                        }
-                    )
-                }.onFailure {
-                    Log.w(TAG, "NSD register failed", it)
-                }
-            }
-            Log.i(TAG, "Web server started successfully on $host:$port")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to start web server", e)
-            _state.value = baseState.copy(error = e.message)
-        }
-    }
-
-    fun reportError(message: String) {
-        _state.value = _state.value.copy(isRunning = false, isLoading = false, error = message)
-    }
-
-    fun stop() {
-        _state.value =
-            _state.value.copy(isRunning = false, isLoading = true, hostname = null, address = null, error = null)
-        appScope.launch {
-            serverMutex.withLock {
-                stopLocked()
-            }
-        }
-    }
-
-    private suspend fun stopLocked() {
-        try {
-            Log.i(TAG, "Stopping web server")
-            // 先关终端会话, 让 PTY 在 server 停止前完成清理。
-            // pty.close() 内有 SIGKILL 宽限 sleep, server.stop 也会阻塞至优雅期结束,
-            // 都放到 IO 线程, 不占主线程。
-            withContext(Dispatchers.IO) {
-                runCatching { terminalManager.closeAll() }
-                server?.stop(1000, 2000)
-            }
-            server = null
-            runCatching {
-                nsdRegistrar.unregister()
-            }.onFailure {
-                Log.w(TAG, "NSD unregister failed", it)
-            }
-            _state.value = _state.value.copy(isLoading = false)
-            Log.i(TAG, "Web server stopped")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to stop web server", e)
-            _state.value = _state.value.copy(isLoading = false, error = e.message)
-        }
-    }
-
-    /**
-     * Serial restart: the stop must finish before the start binds the port,
-     * otherwise the new engine fails with "port already in use".
-     */
     fun restart(
-        port: Int = _state.value.port,
-        serviceName: String = _state.value.serviceName,
-        localhostOnly: Boolean = _state.value.localhostOnly
-    ) {
-        _state.value =
-            _state.value.copy(isRunning = false, isLoading = true, hostname = null, address = null, error = null)
-        appScope.launch {
-            serverMutex.withLock {
-                stopLocked()
-                startLocked(port, serviceName, localhostOnly)
-            }
-        }
-    }
+        port: Int = state.value.port,
+        serviceName: String = state.value.serviceName,
+        localhostOnly: Boolean = state.value.localhostOnly,
+    ) = controller.restart(port, serviceName, localhostOnly)
 
-    /** Rotation stops old TLS keys/sessions before generating the replacement trust root. */
-    fun rotateCertificate(expectedFingerprint: String) {
-        appScope.launch {
-            serverMutex.withLock {
-                val old = _state.value
-                if (old.certificateFingerprint != expectedFingerprint) return@withLock
-                stopLocked()
-                withContext(Dispatchers.IO) { tlsMaterial.rotate() }
-                if (old.isRunning) startLocked(old.port, old.serviceName, old.localhostOnly)
-            }
-        }
-    }
+    fun rotateCertificate(expectedFingerprint: String) =
+        controller.rotateCertificate(expectedFingerprint)
 
     private fun isPortAvailable(port: Int): Boolean {
         return try {

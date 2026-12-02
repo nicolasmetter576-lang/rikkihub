@@ -29,6 +29,16 @@ internal class MultiMatch(
     val groupCount: Int get() = groups.size - 1
 }
 
+/** Per-frame mutable scanning state externalized from [ResumableMultiRegex]. */
+internal class ScanCursor(
+    var lastIndex: Int = 0,
+    var regexIndex: Int = 0,
+) {
+    fun considerAll() {
+        regexIndex = 0
+    }
+}
+
 /**
  * Stores multiple regular expressions and searches for all of them simultaneously, returning the
  * first match. Mirrors `MultiRegex` in `highlight.js`.
@@ -46,8 +56,6 @@ private class MultiRegex(
     private var position = 0
     private var matcherRe: Pattern? = null
 
-    var lastIndex: Int = 0
-
     fun addRule(re: String, info: RuleInfo) {
         info.position = position++
         matchIndexes[matchAt] = info
@@ -62,15 +70,14 @@ private class MultiRegex(
             caseInsensitive = caseInsensitive,
             unicode = unicodeRegex,
         )
-        lastIndex = 0
     }
 
-    fun exec(input: String): MultiMatch? {
+    fun exec(input: String, startIndex: Int): MultiMatch? {
         val pattern = matcherRe ?: return null
-        if (lastIndex > input.length) return null
+        if (startIndex > input.length) return null
 
         val matcher = pattern.matcher(input)
-        if (!matcher.find(lastIndex)) return null
+        if (!matcher.find(startIndex)) return null
 
         // Find the first group that took part in the match: it identifies the originating rule.
         var group = 1
@@ -108,44 +115,35 @@ internal class ResumableMultiRegex(
     private val multiRegexes = HashMap<Int, MultiRegex>()
     private var count = 0
 
-    var lastIndex: Int = 0
-    var regexIndex: Int = 0
-
     fun addRule(re: String, info: RuleInfo) {
         rules += re to info
         if (info.type == MatchType.BEGIN) count++
     }
 
-    fun considerAll() {
-        regexIndex = 0
-    }
-
-    private fun resumingScanAtSamePosition(): Boolean = regexIndex != 0
-
-    private fun getMatcher(index: Int): MultiRegex = multiRegexes.getOrPut(index) {
-        MultiRegex(caseInsensitive, unicodeRegex).apply {
-            rules.drop(index).forEach { (re, info) -> addRule(re, info.copy()) }
-            compile()
+    private fun getMatcher(index: Int): MultiRegex = synchronized(multiRegexes) {
+        multiRegexes.getOrPut(index) {
+            MultiRegex(caseInsensitive, unicodeRegex).apply {
+                rules.drop(index).forEach { (re, info) -> addRule(re, info.copy()) }
+                compile()
+            }
         }
     }
 
-    fun exec(input: String): MultiMatch? {
-        val matcher = getMatcher(regexIndex)
-        matcher.lastIndex = lastIndex
-        var result = matcher.exec(input)
+    fun exec(input: String, cursor: ScanCursor): MultiMatch? {
+        val matcher = getMatcher(cursor.regexIndex)
+        var result = matcher.exec(input, cursor.lastIndex)
 
         // There is no way to say "resume at this position but skip only the rule we just ignored";
         // resuming skips every earlier rule too. So when resuming we also run the full matcher one
         // character further along and keep whichever match comes first.
-        if (resumingScanAtSamePosition() && !(result != null && result.index == lastIndex)) {
+        if (cursor.regexIndex != 0 && !(result != null && result.index == cursor.lastIndex)) {
             val fullMatcher = getMatcher(0)
-            fullMatcher.lastIndex = lastIndex + 1
-            result = fullMatcher.exec(input)
+            result = fullMatcher.exec(input, cursor.lastIndex + 1)
         }
 
         if (result != null) {
-            regexIndex += result.position + 1
-            if (regexIndex == count) considerAll()
+            cursor.regexIndex += result.position + 1
+            if (cursor.regexIndex == count) cursor.considerAll()
         }
         return result
     }

@@ -245,4 +245,47 @@ class UsageStatsServiceTest {
             snapshot("codex:a", 2, .9), snapshot("codex:a", 3, .7, reset = now + 3_600_000))
         assertEquals(listOf(2, 1, 1), UsageStatsService.splitPeriods(points).map { it.size })
     }
+
+    @Test fun `thirty day snapshot window bounds slope queries while offline idle accounts keep latest card and pruning spares usage history`() = runBlocking {
+        val dayMs = 86_400_000L
+        val dao = UsageTestDAO().apply {
+            rows = listOf(row(prompt = 500_000, output = 250_000, total = 750_000))
+            // Account idle for 45 days (outside 30d window, inside 90d retention) + ancient 120d snapshot
+            snapshots += QuotaSnapshotEntity(
+                id = 1,
+                createdAt = now - 120L * dayMs,
+                accountKey = "codex:idle",
+                window = "primary",
+                remaining = 0.9,
+                resetAt = now - 119L * dayMs,
+            )
+            snapshots += QuotaSnapshotEntity(
+                id = 2,
+                createdAt = now - 45L * dayMs,
+                accountKey = "codex:idle",
+                window = "primary",
+                remaining = 0.42,
+                resetAt = now - 44L * dayMs,
+            )
+        }
+        val service = UsageStatsService(dao, clock = { now }, currentSnapshots = { null })
+        val providers = listOf(provider, ProviderSetting.Codex())
+
+        // Offline cold start (currentSnapshots == null): 45d-idle account still appears with its latest stale reading
+        val beforePrune = service.report(UsageRange.ALL, providers)
+        assertEquals(now - UsageStatsService.QUOTA_HISTORY_WINDOW_MS, dao.lastSnapshotSince)
+        val codexBefore = beforePrune.providers.first { it.kind == UsageProviderKind.CODEX }
+        assertEquals(0.42, codexBefore.quotas.single().remaining, 1e-9)
+        assertTrue(codexBefore.quotas.single().stale)
+
+        // Pruning >90d snapshots removes only the 120d snapshot; 45d snapshot and ALL usage_record totals stay intact
+        val prunedCount = dao.pruneSnapshotsBefore(now - 90L * dayMs)
+        assertEquals(1, prunedCount)
+        assertEquals(1, dao.snapshots.size)
+
+        val afterPrune = service.report(UsageRange.ALL, providers)
+        assertEquals(750_000L, afterPrune.total.totalTokens)
+        assertEquals(2.0, afterPrune.total.cost, 1e-9)
+        assertEquals(0.42, afterPrune.providers.first { it.kind == UsageProviderKind.CODEX }.quotas.single().remaining, 1e-9)
+    }
 }

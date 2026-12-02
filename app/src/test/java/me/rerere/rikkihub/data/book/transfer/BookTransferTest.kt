@@ -184,6 +184,29 @@ class BookTransferTest {
     }
 
     @Test
+    fun `book exports omit parallel branch paths and prose`() = runBlocking {
+        val branchPath = ".book/branches/0123456789abcdef0123456789abcdef/另一稿.md"
+        val branchText = "平行稿独有正文。"
+        val book = book().let { it.copy(unlisted = it.unlisted + branchPath) }
+        val files = texts + (branchPath to branchText)
+        val exporter = BookExporter({ files.getValue(it) }, { null })
+
+        for (format in ExportFormat.entries) {
+            val output = ByteArrayOutputStream().also { exporter.export(book, ExportOptions(format), it) }.toByteArray()
+            val exportedText = if (format == ExportFormat.EPUB) {
+                withZip(output) { zip, _ ->
+                    zip.entries().toList().joinToString("\n") { entry ->
+                        entry.name + "\n" + zip.getInputStream(entry).use { it.readBytes().decodeToString() }
+                    }
+                }
+            } else output.decodeToString()
+            assertTrue(format.name, exportedText.contains("归途"))
+            assertFalse(format.name, exportedText.contains(".book/branches/"))
+            assertFalse(format.name, exportedText.contains(branchText))
+        }
+    }
+
+    @Test
     fun `epub is well formed and complete`() = withZip(export(ExportOptions(ExportFormat.EPUB))) { zip, _ ->
         val first = zip.entries().nextElement()
         assertEquals("mimetype", first.name)
@@ -326,5 +349,51 @@ class BookTransferTest {
         assertEquals("etc/passwd", resolveEpubPath("OEBPS/text", "../../../../etc/passwd"))
         assertEquals("a/c", resolveEpubPath("a/b", "../c"))
         assertEquals("a+b", resolveEpubPath("", "a+b"))
+    }
+
+    @Test
+    fun `streaming exporter keeps caller stream open, preserves fullwidth indented images and skips vanished images`() = runBlocking {
+        val mdTexts = mapOf(
+            "a.md" to "# 起风\n\n　　![全角图](images/p.png)\n\n![消失图](images/vanished.png)\n",
+        )
+        val singleBook = assembleBook(
+            "w",
+            BookManifest("11111111-2222-3333-4444-555555555555", "长夜", "某某", "zh", "", listOf(BookChapter("a", "a.md"))),
+            mapOf("a.md" to BookFileInfo(1, 1, "a", 1, heading = "起风")),
+        )
+        val streamingExporter = BookExporter(
+            readText = { mdTexts.getValue(it) },
+            hasImage = { it == "images/p.png" || it == "images/vanished.png" },
+            streamImage = { path, consumer ->
+                if (path == "images/p.png") {
+                    consumer(png.inputStream())
+                    true
+                } else false
+            },
+        )
+        for (format in ExportFormat.entries) {
+            var closed = false
+            val raw = ByteArrayOutputStream()
+            val unclosed = object : java.io.FilterOutputStream(raw) {
+                override fun close() {
+                    closed = true
+                    super.close()
+                }
+            }
+            streamingExporter.export(singleBook, ExportOptions(format), unclosed)
+            assertFalse("exporter must not close caller output for $format", closed)
+            if (format == ExportFormat.EPUB) {
+                withZip(raw.toByteArray()) { zip, file ->
+                    assertArrayEquals(png, zip.getInputStream(zip.getEntry("OEBPS/images/image1.png")).readBytes())
+                    assertNull("vanished image must not leave an empty zip entry", zip.getEntry("OEBPS/images/image2.png"))
+                    EpubReader(file).use { reader ->
+                        val copied = ByteArrayOutputStream()
+                        assertTrue(reader.copyImage("OEBPS/images/image1.png", copied))
+                        assertArrayEquals(png, copied.toByteArray())
+                        assertFalse(reader.copyImage("OEBPS/images/missing.png", ByteArrayOutputStream()))
+                    }
+                }
+            }
+        }
     }
 }

@@ -12,6 +12,10 @@ import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import io.ktor.server.sse.heartbeat
 import io.ktor.server.sse.sse
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -19,6 +23,9 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -70,6 +77,8 @@ import me.rerere.rikkihub.web.dto.toListDto
 import me.rerere.rikkihub.utils.JsonInstant
 import java.util.Locale
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
 fun Route.conversationRoutes(
@@ -364,14 +373,15 @@ fun Route.conversationRoutes(
             val uuid = call.parameters["id"].toUuid("conversation id")
             val request = call.receive<MoveConversationToFolderRequest>()
 
-            val conversation = conversationRepo.getConversationById(uuid)
+            val idStr = uuid.toString()
+            val summary = conversationRepo.getActiveConversationSummaries(listOf(idStr))[idStr]
                 ?: throw NotFoundException("Conversation not found")
 
             val targetFolderId = request.folderId?.takeIf { it.isNotBlank() }?.toUuid("folder id")
             if (targetFolderId != null) {
                 val folder = folderRepo.getFolderById(targetFolderId)
                     ?: throw NotFoundException("Folder not found")
-                if (folder.assistantId != conversation.assistantId) {
+                if (folder.assistantId.toString() != summary.assistantId) {
                     throw BadRequestException("Folder belongs to another assistant")
                 }
             }
@@ -747,10 +757,6 @@ fun Route.conversationRoutes(
                 }
 
                 try {
-                    var sequence = 0L
-                    var previousConversation: Conversation? = null
-                    var previousIsGenerating = false
-
                     val knownErrorIds = chatService.errors.value.map { it.id }.toMutableSet()
 
                     val conversationEvents = combine(
@@ -804,142 +810,22 @@ fun Route.conversationRoutes(
                         ConversationStreamPayload.Suggestion(suggestion)
                     }
 
-                    merge(
-                        conversationEvents,
-                        errorEvents,
-                        errorsStateEvents,
-                        queueEvents,
-                        cacheWarmEvents,
-                        compressEvents,
-                        suggestionEvents,
-                    ).collect { payload ->
-                        when (payload) {
-                            is ConversationStreamPayload.Conversation -> {
-                                val conversation = payload.conversation
-                                val isGenerating = payload.isGenerating
-                                val previous = previousConversation
-                                previousConversation = conversation
-
-                                // First emission always sends a full snapshot so the client
-                                // has a baseline for subsequent node updates.
-                                if (previous == null) {
-                                    sequence += 1
-                                    sendConversationSnapshot(
-                                        displayProjector,
-                                        sequence,
-                                        conversation,
-                                        isGenerating,
-                                        chatService.getMessageQueueStateIfLoaded(uuid),
-                                    )
-                                } else {
-                                    val contentIdentical = previous === conversation
-                                    val metadataChanged =
-                                        !contentIdentical && !previous.sameMetadataAs(conversation)
-                                    val changedIndices =
-                                        if (contentIdentical) emptyList()
-                                        else previous.changedNodeIndices(conversation)
-                                    val depthShifted = previous.messageNodes.size != conversation.messageNodes.size &&
-                                            displayProjector?.dependsOnDepth(conversation) == true
-                                    val sendSnapshot = metadataChanged ||
-                                            depthShifted ||
-                                            changedIndices == null ||
-                                            changedIndices.size > MAX_NODE_UPDATES_PER_EVENT ||
-                                            // Reordering/index churn is ambiguous for index-based
-                                            // client updates; a snapshot is the safe fallback.
-                                            (changedIndices.size > 1 &&
-                                                    changedIndices.first() < previous.messageNodes.size)
-
-                                    when {
-                                        sendSnapshot -> {
-                                            sequence += 1
-                                            sendConversationSnapshot(
-                                                displayProjector,
-                                                sequence,
-                                                conversation,
-                                                isGenerating,
-                                                chatService.getMessageQueueStateIfLoaded(uuid),
-                                            )
-                                        }
-
-                                        changedIndices.isNotEmpty() -> {
-                                            // Only serialize nodes that actually changed.
-                                            for (index in changedIndices) {
-                                                sequence += 1
-                                                sendConversationNodeUpdate(
-                                                    displayProjector,
-                                                    sequence,
-                                                    conversation,
-                                                    conversation.messageNodes[index],
-                                                    index,
-                                                    isGenerating
-                                                )
-                                            }
-                                        }
-
-                                        isGenerating != previousIsGenerating -> {
-                                            // Generation flag flipped without any content change
-                                            // (e.g. the job ends right after the final state was
-                                            // already pushed). Re-send the last node so clients
-                                            // see the flag flip without paying for a full snapshot.
-                                            val lastIndex = conversation.messageNodes.lastIndex
-                                            if (lastIndex >= 0) {
-                                                sequence += 1
-                                                sendConversationNodeUpdate(
-                                                    displayProjector,
-                                                    sequence,
-                                                    conversation,
-                                                    conversation.messageNodes[lastIndex],
-                                                    lastIndex,
-                                                    isGenerating
-                                                )
-                                            }
-                                        }
-                                    }
-                                    // No node or metadata change: emit nothing.
-                                }
-
-                                previousIsGenerating = isGenerating
-                            }
-
-                            is ConversationStreamPayload.BatchErrors -> {
-                                payload.events.forEach { event ->
-                                    send(data = JsonInstant.encodeToString(event), event = "error")
-                                }
-                            }
-
-                            is ConversationStreamPayload.ErrorsState -> {
-                                send(data = JsonInstant.encodeToString(payload.event), event = "errors")
-                            }
-
-                            is ConversationStreamPayload.CacheWarm -> {
-                                val json = JsonInstant.encodeToString(
-                                    payload.status.toEvent(
-                                        conversationId = uuid.toString(),
-                                        monotonicNowMs = chatService.cacheWarmNowMs(),
-                                    )
-                                )
-                                send(data = json, event = "cache_warm")
-                            }
-
-                            is ConversationStreamPayload.Compress -> {
-                                send(data = JsonInstant.encodeToString(payload.state.toDto(uuid)), event = "compress_state")
-                            }
-
-                            is ConversationStreamPayload.Suggestion -> {
-                                send(data = JsonInstant.encodeToString(payload.suggestion.toEvent(uuid)), event = "compress_suggestion")
-                            }
-
-                            is ConversationStreamPayload.Queue -> {
-                                val json = JsonInstant.encodeToString(
-                                    ConversationQueueEvent(
-                                        conversationId = uuid.toString(),
-                                        queue = payload.queueState.toDto(),
-                                    )
-                                )
-                                send(data = json, event = "queue_update")
-                            }
-                        }
-                    }
+                    emitConversationStream(
+                        uuid = uuid,
+                        displayProjector = displayProjector,
+                        queueStateProvider = { chatService.getMessageQueueStateIfLoaded(uuid) },
+                        cacheWarmNowMs = { chatService.cacheWarmNowMs() },
+                        upstreamEvents = merge(
+                            conversationEvents,
+                            errorEvents,
+                            errorsStateEvents,
+                            queueEvents,
+                            cacheWarmEvents,
+                            compressEvents,
+                            suggestionEvents,
+                        ),
+                        emitEvent = { event, data -> send(data = data, event = event) },
+                    )
                 } finally {
                     chatService.removeConversationReference(uuid)
                 }
@@ -949,6 +835,7 @@ fun Route.conversationRoutes(
 }
 
 private const val MAX_NODE_UPDATES_PER_EVENT = 8
+internal const val SSE_NODE_COALESCE_MS = 30L
 
 internal fun ChatError.toConversationErrorDto(): ConversationErrorDto = ConversationErrorDto(
     id = id.toString(),
@@ -983,11 +870,13 @@ internal fun Route.conversationErrorDismissRoute(
     }
 }
 
-private sealed interface ConversationStreamPayload {
+internal sealed interface ConversationStreamPayload {
     data class Conversation(
         val conversation: me.rerere.rikkihub.data.model.Conversation,
         val isGenerating: Boolean,
     ) : ConversationStreamPayload
+
+    data object FlushPendingConversation : ConversationStreamPayload
 
     data class BatchErrors(val events: List<ErrorEvent>) : ConversationStreamPayload
 
@@ -1002,50 +891,244 @@ private sealed interface ConversationStreamPayload {
     data class Suggestion(val suggestion: me.rerere.rikkihub.service.CompressSuggestion?) : ConversationStreamPayload
 }
 
-private suspend fun io.ktor.server.sse.ServerSSESession.sendConversationSnapshot(
+internal suspend fun emitConversationStream(
+    uuid: Uuid,
     displayProjector: me.rerere.rikkihub.web.dto.WebDisplayProjector?,
-    sequence: Long,
-    conversation: me.rerere.rikkihub.data.model.Conversation,
-    isGenerating: Boolean,
-    queueState: MessageQueueState?,
-) {
-    val dto = conversation.toDto(
-        isGenerating = isGenerating,
-        queueSize = queueState?.messages?.size ?: 0,
-        queuePaused = queueState?.paused ?: false,
-    )
-    val json = JsonInstant.encodeToString(
-        ConversationSnapshotEvent(
-            seq = sequence,
-            conversation = displayProjector?.project(dto, conversation) ?: dto,
-        )
-    )
-    send(data = json, event = "snapshot")
-}
+    queueStateProvider: () -> MessageQueueState?,
+    cacheWarmNowMs: () -> Long,
+    upstreamEvents: Flow<ConversationStreamPayload>,
+    timeSource: TimeSource = TimeSource.Monotonic,
+    coalesceMs: Long = SSE_NODE_COALESCE_MS,
+    emitEvent: suspend (event: String, data: String) -> Unit,
+) = coroutineScope {
+    var sequence = 0L
+    var emittedConversation: me.rerere.rikkihub.data.model.Conversation? = null
+    var emittedIsGenerating = false
+    var pendingConversationPayload: ConversationStreamPayload.Conversation? = null
+    var lastEmitMark: TimeMark? = null
+    var flushTimerJob: Job? = null
+    val flushTicks = Channel<ConversationStreamPayload>(Channel.CONFLATED)
 
-private suspend fun io.ktor.server.sse.ServerSSESession.sendConversationNodeUpdate(
-    displayProjector: me.rerere.rikkihub.web.dto.WebDisplayProjector?,
-    sequence: Long,
-    conversation: me.rerere.rikkihub.data.model.Conversation,
-    node: me.rerere.rikkihub.data.model.MessageNode,
-    nodeIndex: Int,
-    isGenerating: Boolean,
-) {
-    val nodeDto = node.toDto().let {
-        displayProjector?.projectNode(it, conversation, nodeIndex) ?: it
-    }
-    val json = JsonInstant.encodeToString(
-        ConversationNodeUpdateEvent(
-            seq = sequence,
-            conversationId = conversation.id.toString(),
-            nodeId = nodeDto.id,
-            nodeIndex = nodeIndex,
-            node = nodeDto,
-            updateAt = conversation.updateAt.toEpochMilli(),
-            isGenerating = isGenerating
+    suspend fun emitSnapshot(
+        seq: Long,
+        conversation: me.rerere.rikkihub.data.model.Conversation,
+        isGenerating: Boolean,
+    ) {
+        val queueState = queueStateProvider()
+        val dto = conversation.toDto(
+            isGenerating = isGenerating,
+            queueSize = queueState?.messages?.size ?: 0,
+            queuePaused = queueState?.paused ?: false,
         )
-    )
-    send(data = json, event = "node_update")
+        val json = JsonInstant.encodeToString(
+            ConversationSnapshotEvent(
+                seq = seq,
+                conversation = displayProjector?.project(dto, conversation, isGenerating = isGenerating) ?: dto,
+            )
+        )
+        emitEvent("snapshot", json)
+    }
+
+    suspend fun emitNodeUpdate(
+        seq: Long,
+        conversation: me.rerere.rikkihub.data.model.Conversation,
+        node: me.rerere.rikkihub.data.model.MessageNode,
+        nodeIndex: Int,
+        isGenerating: Boolean,
+    ) {
+        val nodeDto = node.toDto().let {
+            displayProjector?.projectNode(it, conversation, nodeIndex, isGenerating = isGenerating) ?: it
+        }
+        val json = JsonInstant.encodeToString(
+            ConversationNodeUpdateEvent(
+                seq = seq,
+                conversationId = conversation.id.toString(),
+                nodeId = nodeDto.id,
+                nodeIndex = nodeIndex,
+                node = nodeDto,
+                updateAt = conversation.updateAt.toEpochMilli(),
+                isGenerating = isGenerating,
+            )
+        )
+        emitEvent("node_update", json)
+    }
+
+    suspend fun flushConversationPayload(payload: ConversationStreamPayload.Conversation) {
+        flushTimerJob?.cancel()
+        flushTimerJob = null
+        pendingConversationPayload = null
+
+        val conversation = payload.conversation
+        val isGenerating = payload.isGenerating
+        val emitted = emittedConversation
+
+        if (emitted == null) {
+            sequence += 1
+            emitSnapshot(sequence, conversation, isGenerating)
+            lastEmitMark = timeSource.markNow()
+        } else {
+            val contentIdentical = emitted === conversation
+            val metadataChanged = !contentIdentical && !emitted.sameMetadataAs(conversation)
+            val changedIndices = if (contentIdentical) {
+                emptyList()
+            } else {
+                emitted.changedNodeIndices(conversation)
+            }
+            val depthShifted = emitted.messageNodes.size != conversation.messageNodes.size &&
+                displayProjector?.dependsOnDepth(conversation) == true
+            val sendSnapshot = metadataChanged ||
+                depthShifted ||
+                changedIndices == null ||
+                changedIndices.size > MAX_NODE_UPDATES_PER_EVENT ||
+                // Reordering/index churn is ambiguous for index-based
+                // client updates; a snapshot is the safe fallback.
+                (changedIndices.size > 1 && changedIndices.first() < emitted.messageNodes.size)
+
+            when {
+                sendSnapshot -> {
+                    sequence += 1
+                    emitSnapshot(sequence, conversation, isGenerating)
+                    lastEmitMark = timeSource.markNow()
+                }
+
+                changedIndices.isNotEmpty() -> {
+                    for (index in changedIndices) {
+                        sequence += 1
+                        emitNodeUpdate(
+                            sequence,
+                            conversation,
+                            conversation.messageNodes[index],
+                            index,
+                            isGenerating,
+                        )
+                    }
+                    lastEmitMark = timeSource.markNow()
+                }
+
+                conversation.messageNodes.isEmpty() &&
+                    (isGenerating != emittedIsGenerating || emitted.updateAt != conversation.updateAt) -> {
+                    sequence += 1
+                    emitSnapshot(sequence, conversation, isGenerating)
+                    lastEmitMark = timeSource.markNow()
+                }
+
+                conversation.messageNodes.isNotEmpty() &&
+                    (isGenerating != emittedIsGenerating || emitted.updateAt != conversation.updateAt) -> {
+                    val lastIndex = conversation.messageNodes.lastIndex
+                    sequence += 1
+                    emitNodeUpdate(
+                        sequence,
+                        conversation,
+                        conversation.messageNodes[lastIndex],
+                        lastIndex,
+                        isGenerating,
+                    )
+                    lastEmitMark = timeSource.markNow()
+                }
+            }
+        }
+
+        emittedConversation = conversation
+        emittedIsGenerating = isGenerating
+    }
+
+    suspend fun flushPendingIfPresent() {
+        val pending = pendingConversationPayload ?: return
+        flushConversationPayload(pending)
+    }
+
+    try {
+        val guardedUpstream = upstreamEvents.onCompletion { cause ->
+            if (cause != null) {
+                flushTimerJob?.cancel()
+            } else {
+                flushTimerJob?.join()
+            }
+            flushTicks.close()
+        }
+        merge(guardedUpstream, flushTicks.receiveAsFlow()).collect { payload ->
+            when (payload) {
+                is ConversationStreamPayload.Conversation -> {
+                    val baseline = emittedConversation
+                    val emitMark = lastEmitMark
+                    val immediateBarrier = baseline == null ||
+                        payload.isGenerating != emittedIsGenerating ||
+                        !payload.isGenerating ||
+                        payload.conversation.messageNodes.size != baseline.messageNodes.size ||
+                        !baseline.sameMetadataAs(payload.conversation) ||
+                        emitMark == null ||
+                        emitMark.elapsedNow().inWholeMilliseconds >= coalesceMs
+
+                    if (immediateBarrier) {
+                        flushConversationPayload(payload)
+                    } else {
+                        pendingConversationPayload = payload
+                        if (flushTimerJob?.isActive != true) {
+                            val elapsedMs = emitMark.elapsedNow().inWholeMilliseconds
+                            val remainingMs = (coalesceMs - elapsedMs).coerceAtLeast(1L)
+                            flushTimerJob = launch {
+                                delay(remainingMs)
+                                flushTicks.trySend(ConversationStreamPayload.FlushPendingConversation)
+                            }
+                        }
+                    }
+                }
+
+                is ConversationStreamPayload.FlushPendingConversation -> {
+                    val pending = pendingConversationPayload ?: return@collect
+                    flushConversationPayload(pending)
+                }
+
+                is ConversationStreamPayload.BatchErrors -> {
+                    if (payload.events.isNotEmpty()) {
+                        flushPendingIfPresent()
+                        payload.events.forEach { event ->
+                            emitEvent("error", JsonInstant.encodeToString(event))
+                        }
+                    }
+                }
+
+                is ConversationStreamPayload.ErrorsState -> {
+                    flushPendingIfPresent()
+                    emitEvent("errors", JsonInstant.encodeToString(payload.event))
+                }
+
+                is ConversationStreamPayload.CacheWarm -> {
+                    val json = JsonInstant.encodeToString(
+                        payload.status.toEvent(
+                            conversationId = uuid.toString(),
+                            monotonicNowMs = cacheWarmNowMs(),
+                        )
+                    )
+                    emitEvent("cache_warm", json)
+                }
+
+                is ConversationStreamPayload.Compress -> {
+                    flushPendingIfPresent()
+                    emitEvent("compress_state", JsonInstant.encodeToString(payload.state.toDto(uuid)))
+                }
+
+                is ConversationStreamPayload.Suggestion -> {
+                    flushPendingIfPresent()
+                    emitEvent("compress_suggestion", JsonInstant.encodeToString(payload.suggestion.toEvent(uuid)))
+                }
+
+                is ConversationStreamPayload.Queue -> {
+                    flushPendingIfPresent()
+                    val json = JsonInstant.encodeToString(
+                        ConversationQueueEvent(
+                            conversationId = uuid.toString(),
+                            queue = payload.queueState.toDto(),
+                        )
+                    )
+                    emitEvent("queue_update", json)
+                }
+            }
+        }
+    } finally {
+        flushTimerJob?.cancel()
+        flushTicks.close()
+    }
 }
 
 private data class ConversationInjectionIds(

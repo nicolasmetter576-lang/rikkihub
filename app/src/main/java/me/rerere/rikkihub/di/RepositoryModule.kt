@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.di
 
+import me.rerere.rikkihub.data.repository.NoteRepository
 import android.content.Context
 import android.os.Environment
 import me.rerere.rikkihub.data.book.BookReplacer
@@ -111,7 +112,7 @@ val repositoryModule = module {
                     target = "/skills",
                 ),
                 WorkspaceBindMount(
-                    source = me.rerere.rikkihub.data.files.BuiltinSkills.workspaceMountSource(context),
+                    source = me.rerere.rikkihub.data.files.BuiltinSkills.workspaceMountDescriptor(context),
                     target = "/builtin_skills",
                     required = true,
                 ),
@@ -151,12 +152,18 @@ val repositoryModule = module {
         )
     }
 
+    single { NoteRepository(get(), get<AppScope>()) }
+
     single {
+        val context: Context = get()
         WorkspaceRepository(
             dao = get(), manager = get(), settingsStore = get(),
             runtimeGate = get(), sessionInvalidation = get(),
             deviceDirectoryService = get(),
             bookHistory = get(),
+            prepareBuiltinSkillsMount = {
+                me.rerere.rikkihub.data.files.BuiltinSkills.workspaceMountSource(context)
+            },
             onDeleted = { id ->
                 get<BookStore>().forget(id)
                 get<BookReplacer>().forget(id)
@@ -204,6 +211,7 @@ val repositoryModule = module {
 
     single { BookHistoryActions(store = get(), history = get()) }
     single { me.rerere.rikkihub.data.book.history.TurnReviewActions(store = get(), history = get()) }
+    single { me.rerere.rikkihub.data.book.history.BookBranchActions(store = get(), history = get(), replacer = get()) }
 
     single {
         SkillManager(get(), get())

@@ -1,23 +1,52 @@
 package me.rerere.rikkihub.service
 
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.datetime.LocalDateTime
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.ui.ContextCheckpointKind
+import me.rerere.ai.ui.ContextCheckpointMetadata
+import me.rerere.ai.ui.MessageStopReason
+import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.ai.CarryOriginalsMode
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.model.insertContextCheckpoint
 import me.rerere.rikkihub.data.model.toMessageNode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.uuid.Uuid
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 
 class ConversationCompressionTest {
+    @Test
+    fun `a tail checkpoint cannot be committed after append or in-place content edits`() {
+        val cut = checkpoint("Summary")
+        val snapshot = conversation(listOf(node("task"), cut))
+        val edited = cut.copy(messages = listOf(cut.currentMessage.copy(
+            parts = listOf(UIMessagePart.Text("edited in place")),
+        )))
+        val appended = snapshot.copy(messageNodes = snapshot.messageNodes + node("later"))
+        val changed = snapshot.copy(messageNodes = snapshot.messageNodes.dropLast(1) + edited)
+        val translated = cut.copy(messages = listOf(cut.currentMessage.copy(translation = "translation")))
+        assertNull(compressionCommitError(snapshot, snapshot, null, requireTailAnchor = true))
+        assertEquals(CompressErrorCodes.CONVERSATION_CHANGED, compressionCommitError(snapshot, appended, null, requireTailAnchor = true))
+        assertEquals(CompressErrorCodes.CONVERSATION_CHANGED, compressionCommitError(snapshot, changed, null, requireTailAnchor = true))
+        assertNull(compressionCommitError(snapshot, snapshot.copy(messageNodes = snapshot.messageNodes.dropLast(1) + translated),
+            null, requireTailAnchor = true))
+        assertNull(compressionCommitError(snapshot, appended, null))
+    }
+
     private fun node(text: String, alternatives: Int = 1, favorite: Boolean = false) = MessageNode(
         messages = (0 until alternatives).map { UIMessage.user("$text#$it") },
         selectIndex = alternatives - 1,
@@ -207,6 +236,165 @@ class ConversationCompressionTest {
             CarriedOriginalEdit(userText = "a".repeat(CarriedOriginalEdit.MAX_EDIT_LENGTH + 1))
         }
     }
+
+    @Test
+    fun `token cache tracks content mutations isolates streaming ring and packs dual slots safely`() {
+        clearMessageTokenCacheForTest()
+        val settledTime = LocalDateTime(2026, 12, 1, 12, 0, 0)
+        val base = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Text("Initial settled response body."),
+                UIMessagePart.Tool("tc1", "read", "{\"path\":\"a.kt\"}"),
+                UIMessagePart.ServerTool(
+                    toolCallId = "st1",
+                    toolName = "web_search",
+                    input = JsonObject(mapOf("q" to JsonPrimitive("kotlin coroutines"))),
+                    output = JsonObject(mapOf("hits" to JsonPrimitive(3))),
+                    status = ServerToolStatus.COMPLETED,
+                ),
+            ),
+            finishedAt = settledTime,
+        )
+
+        val est1 = base.estimatedTokens()
+        val body1 = base.historyBodyEstimatedTokens()
+        assertTrue(est1 > 0 && body1 > est1) // ServerTool counts in historyBodyEstimatedTokens only
+        assertTrue(isSettledTokenCachedForTest(base))
+        assertFalse(isUnsettledTokenCachedForTest(base))
+
+        // Outer metadata copy hits the same cache key and returns identical dual-slot values.
+        val outerCopy = base.copy(stopReason = MessageStopReason.MAX_TOKENS, translation = "译文")
+        assertEquals(est1, outerCopy.estimatedTokens())
+        assertEquals(body1, outerCopy.historyBodyEstimatedTokens())
+
+        // Editing text or appending tool output invalidates key and reflects new tokens immediately.
+        val editedText = base.copy(
+            parts = listOf(UIMessagePart.Text("Initial settled response body with extra words appended to grow token count.")) +
+                base.parts.drop(1),
+        )
+        assertTrue(editedText.estimatedTokens() > est1)
+        assertTrue(editedText.historyBodyEstimatedTokens() > body1)
+
+        val withToolOutput = base.copy(
+            parts = listOf(
+                base.parts[0],
+                (base.parts[1] as UIMessagePart.Tool).copy(output = listOf(UIMessagePart.Text("file content line 1\nline 2"))),
+                base.parts[2],
+            ),
+        )
+        assertTrue(withToolOutput.estimatedTokens() > est1)
+
+        // Empty Text vs Image with same id & partCount == 1 & totalChars == 0 must not collide.
+        val sharedId = Uuid.random()
+        val emptyTextMsg = UIMessage(id = sharedId, role = MessageRole.USER, parts = listOf(UIMessagePart.Text("")))
+        val imageMsg = UIMessage(id = sharedId, role = MessageRole.USER, parts = listOf(UIMessagePart.Image("https://example.com/a.png")))
+        assertNotEquals(emptyTextMsg.estimatedTokens(), imageMsg.estimatedTokens())
+
+        // 2,500 streaming frames (finishedAt == null) stay in unsettledCache and never evict settledCache.
+        val streamingId = Uuid.random()
+        val builder = StringBuilder("chunk")
+        repeat(2_500) { step ->
+            builder.append(' ').append(step)
+            val frame = UIMessage(
+                id = streamingId,
+                role = MessageRole.ASSISTANT,
+                parts = listOf(UIMessagePart.Text(builder.toString())),
+                finishedAt = null,
+            )
+            assertTrue(frame.estimatedTokens() > 0)
+        }
+        assertTrue(isSettledTokenCachedForTest(base))
+
+        // Legacy/static assistant message with finishedAt == null is still cached in unsettledCache.
+        val legacyAssistant = UIMessage.assistant("Static greeting without finishedAt timestamp")
+        assertEquals(legacyAssistant.estimatedTokens(), legacyAssistant.estimatedTokens())
+        assertTrue(isUnsettledTokenCachedForTest(legacyAssistant))
+    }
+
+    @Test
+    fun `estimateCompression single-pass reuse matches standalone planCarriedOriginals across all combinations`() {
+        val t1 = LocalDateTime(2026, 12, 1, 10, 0, 0)
+        val t2 = LocalDateTime(2026, 12, 1, 10, 5, 0)
+        val t3 = LocalDateTime(2026, 12, 1, 10, 10, 0)
+
+        val u1 = UIMessage.user("First user question about architecture").copy(createdAt = t1).toMessageNode()
+        val a1 = UIMessage.assistant("First assistant detailed answer").copy(createdAt = t1, finishedAt = t1).toMessageNode()
+        val summaryCp = UIMessage.user("Checkpoint summary of turn 1").copy(createdAt = t2, isContextCheckpoint = true).toMessageNode()
+        val clearCp = UIMessage(
+            role = MessageRole.USER,
+            parts = emptyList(),
+            createdAt = t2,
+            isContextCheckpoint = true,
+            checkpointMeta = ContextCheckpointMetadata(kind = ContextCheckpointKind.CLEAR),
+        ).toMessageNode()
+        val u2 = UIMessage.user("Second user follow-up after checkpoint").copy(createdAt = t3).toMessageNode()
+        val a2Plain = UIMessage.assistant("Second assistant reply without usage").copy(createdAt = t3, finishedAt = t3).toMessageNode()
+        val a2Reported = UIMessage.assistant("Second assistant reply with server usage").copy(
+            createdAt = t3,
+            finishedAt = t3,
+            lastUsage = TokenUsage(promptTokens = 620, completionTokens = 80, totalTokens = 700),
+        ).toMessageNode()
+        val u3 = UIMessage.user("Third user message near tail").copy(createdAt = t3).toMessageNode()
+        val a3Reported = UIMessage.assistant("Third assistant reply at tail").copy(
+            createdAt = t3,
+            finishedAt = t3,
+            lastUsage = TokenUsage(promptTokens = 800, completionTokens = 110, totalTokens = 910),
+        ).toMessageNode()
+
+        val conversations = listOf(
+            conversation(listOf(u1, a1, u2, a2Plain, u3)),
+            conversation(listOf(u1, a1, u2, a2Reported, u3, a3Reported)),
+            conversation(listOf(u1, a1, summaryCp, u2, a2Plain, u3)),
+            conversation(listOf(u1, a1, summaryCp, u2, a2Reported, u3, a3Reported)),
+            conversation(listOf(u1, a1, clearCp, u2, a2Reported, u3, a3Reported)),
+        )
+
+        for (conv in conversations) {
+            for (fromOriginal in listOf(false, true)) {
+                for (keepRecent in listOf(0, 1, 2)) {
+                    for (carryMode in CarryOriginalsMode.entries) {
+                        for (budget in listOf(null, 4_000)) {
+                            val est = conv.estimateCompression(
+                                keepRecent = keepRecent,
+                                summaryTokens = 512,
+                                budget = budget,
+                                fromOriginal = fromOriginal,
+                                carryMode = carryMode,
+                                carryCount = 2,
+                                carryIncludeReplies = true,
+                                targetPercent = 60,
+                            ) ?: continue
+
+                            val expectedUsage = conv.contextUsage()
+                            assertEquals(expectedUsage.tokens, est.beforeTokens)
+                            assertEquals(expectedUsage.exact, est.beforeExact)
+
+                            val standalonePlan = planCarriedOriginals(
+                                conversation = conv,
+                                keepRecent = keepRecent,
+                                fromOriginal = fromOriginal,
+                                mode = carryMode,
+                                count = 2,
+                                includeReplies = true,
+                                summaryTokens = 512,
+                                targetPercent = 60,
+                                chatBudget = budget,
+                            )
+                            assertEquals(standalonePlan, CarriedOriginalsPlan(
+                                items = est.carriedItems,
+                                totalTokens = est.carriedTokens,
+                                excludedCount = est.carriedExcludedCount,
+                                skippedForBudget = est.carriedSkippedForBudget,
+                                overBudget = est.carriedOverBudget,
+                                budgetTokens = standalonePlan.budgetTokens,
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 class ConversationSessionCompressionTest {
@@ -220,11 +408,14 @@ class ConversationSessionCompressionTest {
             assertTrue(!session.isCompressing && !session.isInUse)
             val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) { kotlinx.coroutines.awaitCancellation() }
             session.compressJob = job
+            assertTrue(session.isCompressing)
+            assertTrue(session.isInUse)
             job.start()
             assertTrue(session.isCompressing)
             assertTrue(session.isInUse)
             job.cancel()
             job.join()
+            session.compressJob = null
             assertTrue(!session.isCompressing && !session.isInUse)
         } finally {
             session.cleanup()

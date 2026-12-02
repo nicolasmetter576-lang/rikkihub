@@ -30,10 +30,14 @@ val LocalCodeHighlighter = staticCompositionLocalOf { CodeHighlighter() }
 class CodeHighlighter {
     private val engine = HighlightEngine(builtinLanguages())
 
-    fun highlight(code: String, language: String): List<HighlightToken> {
+    fun highlight(
+        code: String,
+        language: String,
+        checkCancelled: (() -> Unit)? = null,
+    ): List<HighlightToken> {
         if (code.isEmpty()) return emptyList()
 
-        return engine.highlight(code, language)
+        return engine.highlight(code, language, checkCancelled)
             ?: listOf(HighlightToken.Plain(code))
     }
 

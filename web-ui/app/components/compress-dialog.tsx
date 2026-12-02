@@ -69,6 +69,14 @@ export function compressErrorKey(code: string | null | undefined): string {
       return "conversations.compress.error_pending_tools";
     case "TOOL_CALL_RESPONSE":
       return "conversations.compress.error_tool_call";
+    case "TURN_NOT_COMPRESSIBLE":
+      return "conversations.compress.error_turn_not_compressible";
+    case "SUMMARY_TRUNCATED":
+      return "conversations.compress.error_summary_truncated";
+    case "SUMMARY_BLOCKED":
+      return "conversations.compress.error_summary_blocked";
+    case "SUMMARY_INCOMPLETE":
+      return "conversations.compress.error_summary_incomplete";
     case "REQUEST_LIMIT_EXCEEDED":
       return "conversations.compress.error_request_limit";
     case "REQUEST_TIMEOUT":

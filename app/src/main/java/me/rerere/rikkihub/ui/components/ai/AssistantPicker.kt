@@ -4,18 +4,21 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
@@ -40,6 +43,8 @@ import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.ui.components.ui.UIAvatar
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.hooks.rememberAssistantState
+import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
+import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 import kotlin.uuid.Uuid
 
 @Composable
@@ -55,35 +60,43 @@ fun AssistantPicker(
     val defaultAssistantName = stringResource(R.string.assistant_page_default_assistant)
     var showPicker by remember { mutableStateOf(false) }
 
-    NavigationDrawerItem(
-        icon = {
-            Icon(HugeIcons.LookTop, contentDescription = null)
-        },
-        label = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = state.currentAssistant.name.ifEmpty { defaultAssistantName },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+    val strong = LocalAmoledStrong.current
+    Surface(
+        onClick = { showPicker = true },
+        modifier = modifier.height(48.dp),
+        shape = CircleShape,
+        color = if (strong) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = amoledOutlineBorder(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 12.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = HugeIcons.LookTop,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+            )
 
-                Spacer(Modifier.weight(1f))
+            Text(
+                text = state.currentAssistant.name.ifEmpty { defaultAssistantName },
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
 
-                UIAvatar(
-                    name = state.currentAssistant.name.ifEmpty { defaultAssistantName },
-                    value = state.currentAssistant.avatar,
-                    onClick = onClickSetting
-                )
-            }
-        },
-        onClick = {
-            showPicker = true
-        },
-        modifier = modifier,
-        selected = false,
-    )
+            UIAvatar(
+                name = state.currentAssistant.name.ifEmpty { defaultAssistantName },
+                value = state.currentAssistant.avatar,
+                onClick = onClickSetting,
+            )
+        }
+    }
 
     if (showPicker) {
         AssistantPickerSheet(

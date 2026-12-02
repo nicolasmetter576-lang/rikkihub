@@ -1,0 +1,195 @@
+package me.rerere.rikkihub.data.sync
+
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.db.AppDatabase
+import me.rerere.rikkihub.data.mutation.MutationRuntime
+import me.rerere.rikkihub.utils.JsonInstant
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import androidx.room.InvalidationTracker
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Random
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+class BackupManagerTest {
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @After
+    fun tearDown() {
+        scope.cancel()
+    }
+
+    @Test
+    fun `shouldStoreUncompressed classifies pre-compressed media vs compressible text and db`() {
+        listOf(
+            "upload/photo.jpg", "upload/photo.JPEG", "upload/a.png", "upload/a.webp", "upload/a.gif",
+            "upload/a.heic", "upload/a.avif", "media_creation/s/r/clip.MP4", "media_creation/s/r/clip.webm",
+            "media_creation/s/r/clip.mov", "upload/voice.mp3", "upload/voice.m4a", "upload/voice.opus",
+            "characters/c/card.charx", "library/archive.zip", "fonts/ui.woff2",
+        ).forEach { name ->
+            assertTrue("$name should use STORED", BackupManager.shouldStoreUncompressed(name))
+        }
+
+        listOf(
+            "rikka_hub.db", "settings.json", "backup-manifest.json",
+            "skills/demo/SKILL.md", "fonts/serif.ttf", "library/notes.txt", "upload/no_ext",
+        ).forEach { name ->
+            assertFalse("$name should use DEFLATED", BackupManager.shouldStoreUncompressed(name))
+        }
+    }
+
+    @Test
+    fun `addArchiveFile writes valid STORED entries including zero-byte media and DEFLATED text`() {
+        val zipFile = temp.newFile("mixed.zip")
+        val jpgPayload = ByteArray(150_000).also { Random(42).nextBytes(it) }
+        val jpgFile = temp.newFile("sample.jpg").apply { writeBytes(jpgPayload) }
+        val emptyWebp = temp.newFile("empty.webp").apply { writeBytes(ByteArray(0)) }
+        val jsonText = """{"hello":"world"}""".repeat(200).toByteArray()
+        val jsonFile = temp.newFile("settings.json").apply { writeBytes(jsonText) }
+
+        ZipOutputStream(FileOutputStream(zipFile)).use { zip ->
+            BackupManager.addArchiveFile(zip, jpgFile, "upload/sample.jpg")
+            BackupManager.addArchiveFile(zip, emptyWebp, "upload/empty.webp")
+            BackupManager.addArchiveFile(zip, jsonFile, "settings.json")
+        }
+
+        ZipFile(zipFile).use { zip ->
+            val storedEntry = zip.getEntry("upload/sample.jpg")
+            assertNotNull(storedEntry)
+            assertEquals(ZipEntry.STORED, storedEntry.method)
+            assertEquals(jpgPayload.size.toLong(), storedEntry.size)
+            assertEquals(jpgPayload.size.toLong(), storedEntry.compressedSize)
+            assertArrayEquals(jpgPayload, zip.getInputStream(storedEntry).readBytes())
+
+            val emptyEntry = zip.getEntry("upload/empty.webp")
+            assertNotNull(emptyEntry)
+            assertEquals(ZipEntry.STORED, emptyEntry.method)
+            assertEquals(0L, emptyEntry.size)
+            assertArrayEquals(ByteArray(0), zip.getInputStream(emptyEntry).readBytes())
+
+            val deflatedEntry = zip.getEntry("settings.json")
+            assertNotNull(deflatedEntry)
+            assertEquals(ZipEntry.DEFLATED, deflatedEntry.method)
+            assertTrue(deflatedEntry.compressedSize < deflatedEntry.size)
+            assertArrayEquals(jsonText, zip.getInputStream(deflatedEntry).readBytes())
+        }
+    }
+
+    @Test
+    fun `createBackup and stageRestore round-trip mixed STORED media and DEFLATED files cleanly`() = runBlocking {
+        val root = temp.newFolder("backup-env")
+        val filesDir = File(root, "files").apply { mkdirs() }
+        val cacheDir = File(root, "cache").apply { mkdirs() }
+        val noBackupDir = File(root, "no_backup").apply { mkdirs() }
+        val dbDir = File(root, "databases").apply { mkdirs() }
+
+        val context = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = filesDir
+            override fun getCacheDir(): File = cacheDir
+            override fun getNoBackupFilesDir(): File = noBackupDir
+            override fun getDatabasePath(name: String): File = File(dbDir, name)
+        }
+
+        val dataStore = PreferenceDataStoreFactory.create(scope = scope) {
+            File(root, "settings.preferences_pb")
+        }
+        val settingsStore = SettingsStore.forTesting(
+            dataStore,
+            MutationRuntime(File(root, "mutation"), File(root, "restore.marker")),
+            scope,
+        )
+        settingsStore.update { it.copy(init = false) }
+
+        val jpgBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 1, 2, 3, 4)
+        val mp4Bytes = ByteArray(96 * 1024) { (it % 251).toByte() }
+        val mdBytes = "# Skill Doc\n".repeat(120).toByteArray()
+
+        File(filesDir, "upload").mkdirs()
+        File(filesDir, "upload/pic.jpg").writeBytes(jpgBytes)
+        File(filesDir, "media_creation/s1/r1").mkdirs()
+        File(filesDir, "media_creation/s1/r1/out.mp4").writeBytes(mp4Bytes)
+        File(filesDir, "media_creation/s1/r1/incomplete.mp4.part").writeBytes(byteArrayOf(9, 9))
+        File(filesDir, "skills/demo").mkdirs()
+        File(filesDir, "skills/demo/SKILL.md").writeBytes(mdBytes)
+
+        val dummyDb = UnusedAppDatabase()
+        val manager = BackupManager(context, dummyDb, settingsStore, JsonInstant)
+
+        val archive = manager.createBackup(includeDatabase = false, includeFiles = true)
+        ZipFile(archive).use { zip ->
+            assertEquals(ZipEntry.STORED, zip.getEntry("upload/pic.jpg").method)
+            assertEquals(ZipEntry.STORED, zip.getEntry("media_creation/s1/r1/out.mp4").method)
+            assertEquals(ZipEntry.DEFLATED, zip.getEntry("skills/demo/SKILL.md").method)
+            assertEquals(ZipEntry.DEFLATED, zip.getEntry("settings.json").method)
+            assertNull(zip.getEntry("media_creation/s1/r1/incomplete.mp4.part"))
+        }
+
+        // Wipe live files and verify stageRestore + applyPendingRestore restores exact bytes
+        filesDir.deleteRecursively()
+        filesDir.mkdirs()
+        manager.stageRestore(archive, includeDatabase = false, includeFiles = true)
+        var restoredSettings: Settings? = null
+        val applied = PendingRestore(
+            root = File(noBackupDir, "backup-restore"),
+            databaseFile = context.getDatabasePath("rikka_hub"),
+            filesDir = filesDir,
+        ).apply { rawJson ->
+            restoredSettings = JsonInstant.decodeFromString<Settings>(rawJson)
+        }
+        assertTrue(applied)
+        assertNotNull(restoredSettings)
+        assertArrayEquals(jpgBytes, File(filesDir, "upload/pic.jpg").readBytes())
+        assertArrayEquals(mp4Bytes, File(filesDir, "media_creation/s1/r1/out.mp4").readBytes())
+        assertArrayEquals(mdBytes, File(filesDir, "skills/demo/SKILL.md").readBytes())
+    }
+
+    private class UnusedAppDatabase : AppDatabase() {
+        override fun clearAllTables() = Unit
+        override fun createInvalidationTracker(): InvalidationTracker =
+            InvalidationTracker(this, emptyMap(), emptyMap(), "conversationentity")
+        override val openHelper: SupportSQLiteOpenHelper get() = error("unused when includeDatabase=false")
+        override fun conversationDao() = error("unused")
+        override fun memoryDao() = error("unused")
+        override fun memoryConsolidationDao() = error("unused")
+        override fun genMediaDao() = error("unused")
+        override fun messageNodeDao() = error("unused")
+        override fun managedFileDao() = error("unused")
+        override fun noteDao() = error("unused")
+        override fun favoriteDao() = error("unused")
+        override fun workspaceDao() = error("unused")
+        override fun workspaceDeviceMountDao() = error("unused")
+        override fun subagentPresetLibraryDao() = error("unused")
+        override fun folderDao() = error("unused")
+        override fun operationReceiptDao() = error("unused")
+        override fun attachmentRetentionDao() = error("unused")
+        override fun translationHistoryDao() = error("unused")
+        override fun mediaCreationDao() = error("unused")
+        override fun characterDao() = error("unused")
+        override fun usageRecordDao() = error("unused")
+    }
+}

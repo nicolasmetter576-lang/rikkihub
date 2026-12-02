@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.data.assistive.AssistiveBallConfig
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,6 +29,12 @@ class SettingVM(
     ViewModel() {
     val settings: StateFlow<Settings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Lazily, Settings(init = true, providers = emptyList()))
+
+    fun updateAssistiveBall(transform: (AssistiveBallConfig) -> AssistiveBallConfig) {
+        appScope.launch {
+            settingsStore.tryUpdate { latest -> latest.copy(assistiveBall = transform(latest.assistiveBall)) }
+        }
+    }
 
     internal suspend fun deleteSpeechProvider(target: SpeechDeletionTarget) {
         settingsStore.update { current -> deleteSpeechProvider(current, target) }

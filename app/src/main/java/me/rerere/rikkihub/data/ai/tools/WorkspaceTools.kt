@@ -1,16 +1,19 @@
 package me.rerere.rikkihub.data.ai.tools
 
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
-import kotlinx.serialization.json.JsonElement
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolExecutionContext
@@ -27,19 +30,24 @@ import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.data.repository.WorkspaceTextWindow
+import me.rerere.rikkihub.data.workspace.UpstreamCaptureTruncation
 import me.rerere.rikkihub.data.workspace.WorkspaceUnavailableException
 import me.rerere.rikkihub.utils.generateUnifiedDiff
+import me.rerere.workspace.MAX_OUTPUT_CHARS
 import me.rerere.workspace.WORKSPACE_TEMP_FILE_GLOB
 import me.rerere.workspace.WORKSPACE_TEMP_FILE_MAX_AGE_MINUTES
 import me.rerere.workspace.WorkspaceCommandResult
 import me.rerere.workspace.WorkspaceFileEntry
+import me.rerere.workspace.WorkspaceFileReadLimitExceededException
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.workspaceTempFileName
 import org.koin.java.KoinJavaComponent.getKoin
-import java.io.ByteArrayOutputStream
 
 private const val SHELL_TIMEOUT_MAX_SECONDS = 600L
 private const val MAX_READ_FILE_BYTES = 8L * 1024 * 1024
+internal const val WORKSPACE_READ_FILE_DEFAULT_MAX_CHARS = 24_000
+internal const val WORKSPACE_READ_FILE_HARD_JSON_LIMIT = 30_000
 
 val WorkspaceToolDefaultApprovals: Map<String, Boolean> = mapOf(
     "workspace_read_file" to false,
@@ -207,6 +215,14 @@ private fun createReadFileTool(
         InputSchema.Obj(
             properties = buildJsonObject {
                 putPathProperty(required = true)
+                put("offset", buildJsonObject {
+                    put("type", "integer")
+                    put("description", "Text only. Zero-based UTF-16 offset (default 0). Continue at the returned nextOffset.")
+                })
+                put("max_chars", buildJsonObject {
+                    put("type", "integer")
+                    put("description", "Text only. Positive page size in UTF-16 characters (default $WORKSPACE_READ_FILE_DEFAULT_MAX_CHARS).")
+                })
             },
             required = listOf("path"),
         )
@@ -215,26 +231,118 @@ private fun createReadFileTool(
     workspaceIdentity = workspaceToolIdentity(workspace, BuiltinToolIds.WORKSPACE_READ_FILE),
     execute = {
         val repo = requireWorkspaceRepo(workspaceRepository)
-        val path = it.jsonObject.absolutePath("path")
-        if (path.isImagePath()) {
-            repo.readImageInRootfs(workspace, workspace.id, path, filesScope)
-        } else {
-            // 超大文件的回读指引按「当前实体上 shell 族工具是否启用」分支：
-            // 关闭 workspace_shell 不推荐已禁用的 shell 命令路径；文件工具内部
-            // 命令执行（write/edit 走 executeCommand）不受该开关影响。
-            val latest = repo.getById(workspace.id) ?: workspace
-            val text = repo.readTextInRootfs(latest, workspace.id, path, filesScope)
-            listOf(
-                UIMessagePart.Text(
-                    buildJsonObject {
-                        put("path", path)
-                        put("text", text)
-                    }.toString()
+        val params = it.jsonObject
+        val path = params.absolutePath("path")
+        val offset = params.readFileInteger("offset", minimum = 0)
+        val requestedMaxChars = params.readFileInteger("max_chars", minimum = 1)
+        val paginated = offset != null || requestedMaxChars != null
+        try {
+            if (path.isImagePath()) {
+                require(!paginated) { "offset and max_chars are only supported for text files" }
+                repo.readImageInRootfs(workspace.id, path, filesScope)
+            } else {
+                if (encodeWholeFile(path, "").length > WORKSPACE_READ_FILE_HARD_JSON_LIMIT) {
+                    readFileBudgetExceeded(path)
+                }
+                val maxChars = requestedMaxChars?.coerceAtMost(WORKSPACE_READ_FILE_HARD_JSON_LIMIT.toLong())?.toInt()
+                    ?: WORKSPACE_READ_FILE_DEFAULT_MAX_CHARS
+                val start = offset?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt() ?: 0
+                val window = repo.readRootfsTextWindow(
+                    workspace.id,
+                    path,
+                    MAX_READ_FILE_BYTES,
+                    start,
+                    if (paginated) maxChars else WORKSPACE_READ_FILE_HARD_JSON_LIMIT,
+                    filesScope,
                 )
-            )
+                listOf(UIMessagePart.Text(formatReadFileJson(path, window, start, maxChars, allowWholeFile = !paginated)))
+            }
+        } catch (e: WorkspaceFileReadLimitExceededException) {
+            val latest = repo.getById(workspace.id) ?: workspace
+            error(oversizedFileReadMessage(latest, path, e.bytesRead))
         }
     },
 )
+
+private fun kotlinx.serialization.json.JsonObject.readFileInteger(name: String, minimum: Long): Long? {
+    val value = this[name]?.takeUnless { it is JsonNull } ?: return null
+    return (value as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull?.takeIf { it >= minimum }
+        ?: error("$name must be a ${if (minimum == 0L) "non-negative" else "positive"} integer")
+}
+
+private fun encodeWholeFile(path: String, text: String): String = buildJsonObject {
+    put("path", path)
+    put("text", text)
+}.toString()
+
+internal fun formatReadFileJson(
+    path: String,
+    window: WorkspaceTextWindow,
+    offset: Int,
+    maxChars: Int,
+    allowWholeFile: Boolean,
+): String {
+    val (windowStart, text, totalChars) = window
+    val budget = WORKSPACE_READ_FILE_HARD_JSON_LIMIT
+    if (allowWholeFile && totalChars <= budget) {
+        val whole = encodeWholeFile(path, text)
+        if (whole.length <= budget) return whole
+    }
+
+    val start = offset.coerceAtMost(totalChars) - windowStart
+    fun align(index: Int): Int =
+        if (index > 0 && index in text.indices && text[index].isLowSurrogate() && text[index - 1].isHighSurrogate()) {
+            index - 1
+        } else {
+            index
+        }
+    val safeStart = if (offset < totalChars) align(start) else start
+
+    fun encodePage(end: Int): String = buildJsonObject {
+        val nextOffset = windowStart + end
+        val hasMore = nextOffset < totalChars
+        put("path", path)
+        put("offset", windowStart + safeStart)
+        put("returnedChars", end - safeStart)
+        put("totalChars", totalChars)
+        put("hasMore", hasMore)
+        if (hasMore) put("nextOffset", nextOffset)
+        put("text", if (end == safeStart) "" else text.substring(safeStart, end))
+    }.toString()
+
+    val empty = encodePage(safeStart)
+    if (empty.length > budget) readFileBudgetExceeded(path)
+    if (offset >= totalChars) return empty
+
+    val minAdvanceEnd = safeStart + Character.charCount(text.codePointAt(safeStart))
+    val firstCodePoint = encodePage(minAdvanceEnd)
+    if (firstCodePoint.length > budget) readFileBudgetExceeded(path)
+    val initialEnd = maxOf(minAdvanceEnd, align(minOf(safeStart + maxChars, text.length)))
+    if (initialEnd == minAdvanceEnd) return firstCodePoint
+    // EOF omits nextOffset, so check that endpoint before searching the monotonic non-EOF range.
+    val initial = encodePage(initialEnd)
+    if (initial.length <= budget) return initial
+
+    var best = firstCodePoint
+    var low = minAdvanceEnd + 1
+    var high = initialEnd - 1
+    while (low <= high) {
+        val middle = (low + high) / 2
+        val candidate = encodePage(align(middle))
+        if (candidate.length <= budget) {
+            best = candidate
+            low = middle + 1
+        } else {
+            high = middle - 1
+        }
+    }
+    return best
+}
+
+private fun readFileBudgetExceeded(path: String): Nothing {
+    val pathPreview = path.take(120).dropLastWhile { it.isHighSurrogate() } + if (path.length > 120) "…" else ""
+    error("File response cannot fit the $WORKSPACE_READ_FILE_HARD_JSON_LIMIT-character JSON limit for path: $pathPreview")
+}
 
 private fun createWriteFileTool(
     workspace: WorkspaceEntity,
@@ -318,7 +426,13 @@ private fun createEditFileTool(
         val replaceAll = params["replace_all"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
         require(oldText.isNotEmpty()) { "old_text must not be empty" }
 
-        val original = repo.readTextInRootfs(workspace, workspace.id, path, filesScope)
+        val original = try {
+            repo.readRootfsBytesBounded(workspace.id, path, MAX_READ_FILE_BYTES, filesScope)
+                .toString(Charsets.UTF_8)
+        } catch (e: WorkspaceFileReadLimitExceededException) {
+            val latest = repo.getById(workspace.id) ?: workspace
+            error(oversizedFileReadMessage(latest, path, e.bytesRead))
+        }
         // 逐级尝试 exact -> line_trimmed -> block_anchor 替换器, 见 TextReplacers.kt
         val result = try {
             replaceText(original, oldText, newText, replaceAll)
@@ -650,52 +764,41 @@ private fun createShellTool(
             ?: WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS
         var lockReports = emptyList<LockReport>()
         val result = repo.executeCommand(workspace.id, command, cwd, timeoutMillis, filesScope = filesScope, onBookLocks = { lockReports = it })
-        listOf(
-            UIMessagePart.Text(
-                buildJsonObject {
-                    put("exitCode", result.exitCode)
-                    put("stdout", result.stdout)
-                    put("stderr", result.stderr)
-                    put("timedOut", result.timedOut)
-                    if (result.truncated) put("truncated", true)
-                    workspace.promptLanguage()?.takeIf { lockReports.isNotEmpty() }?.let { language ->
-                        put("book_locks", BookLockPrompts.restored(language, lockReports) { "${WorkspaceManager.ROOTFS_WORKSPACE_DIR}/$it" })
-                        // 给工具卡片看的：放回了没有
-                        put("book_locks_restored", lockReports.all { it.restored })
-                    }
-                }.toString()
-            )
-        )
+        listOf(formatShellResult(result, workspace.promptLanguage(), lockReports))
     },
 )
 
+internal fun formatShellResult(
+    result: WorkspaceCommandResult,
+    language: BookPromptLanguage?,
+    lockReports: List<LockReport>,
+): UIMessagePart.Text {
+    val capture = if (result.truncated) {
+        UpstreamCaptureTruncation(MAX_OUTPUT_CHARS, result.stdoutTruncated, result.stderrTruncated)
+    } else null
+    return UIMessagePart.Text(
+        buildJsonObject {
+            put("exitCode", result.exitCode)
+            put("timedOut", result.timedOut)
+            if (capture != null) {
+                put("truncated", true)
+                put("captureLimitCharsPerStream", capture.limitCharsPerStream)
+                put("stdoutTruncated", capture.stdoutTruncated)
+                put("stderrTruncated", capture.stderrTruncated)
+            }
+            if (language != null && lockReports.isNotEmpty()) {
+                put("book_locks_restored", lockReports.all { it.restored })
+                put("book_locks", BookLockPrompts.restored(language, lockReports) { "${WorkspaceManager.ROOTFS_WORKSPACE_DIR}/$it" })
+            }
+            put("stdout", result.stdout)
+            put("stderr", result.stderr)
+        }.toString(),
+        metadata = capture?.toMetadata(),
+    )
+}
+
 private fun kotlinx.serialization.json.JsonObject.string(name: String): String? =
     this[name]?.jsonPrimitive?.contentOrNull
-
-private suspend fun WorkspaceRepository.readTextInRootfs(
-    workspace: WorkspaceEntity,
-    workspaceId: String,
-    path: String,
-    filesScope: String?,
-): String = readRootfsBuffer(workspace, workspaceId, path, filesScope).toString(Charsets.UTF_8.name())
-
-/**
- * 按 Rootfs 内绝对路径读入内存。路径映射交给 WorkspaceManager, 由它统一处理
- * /workspace、bind mount 与 Rootfs 内部路径。
- */
-private suspend fun WorkspaceRepository.readRootfsBuffer(
-    workspace: WorkspaceEntity,
-    workspaceId: String,
-    path: String,
-    filesScope: String?,
-): ByteArrayOutputStream {
-    val size = rootfsFileSize(workspaceId, path, filesScope)
-    if (size > MAX_READ_FILE_BYTES) {
-        // 推荐回读方式以装配时刻实体的启用面为准：shell 族关闭时不建议 shell 命令。
-        error(oversizedFileReadMessage(workspace, path, size))
-    }
-    return ByteArrayOutputStream(size.toInt()).also { exportRootfsFile(workspaceId, path, it, filesScope) }
-}
 
 /** 超大文件错误文案：按 shell 族/编辑器的真实启用面给回读方案，不推荐已禁用工具。 */
 internal fun oversizedFileReadMessage(
@@ -727,23 +830,22 @@ internal fun oversizedFileReadMessage(
 }
 
 private suspend fun WorkspaceRepository.readImageInRootfs(
-    workspace: WorkspaceEntity,
     workspaceId: String,
     path: String,
     filesScope: String?,
 ): List<UIMessagePart> {
-    val bytes = readRootfsBuffer(workspace, workspaceId, path, filesScope).toByteArray()
+    val result = buildJsonObject {
+        put("path", path)
+        put("description", "Image file read successfully")
+    }.toString()
+    if (result.length > WORKSPACE_READ_FILE_HARD_JSON_LIMIT) readFileBudgetExceeded(path)
+    val bytes = readRootfsBytesBounded(workspaceId, path, MAX_READ_FILE_BYTES, filesScope)
 
     val filesManager = getKoin().get<FilesManager>()
     val uris = filesManager.createChatFilesByByteArrays(listOf(bytes))
     return listOf(
         UIMessagePart.Image(url = uris.first().toString()),
-        UIMessagePart.Text(
-            buildJsonObject {
-                put("path", path)
-                put("description", "Image file read successfully")
-            }.toString()
-        ),
+        UIMessagePart.Text(result),
     )
 }
 

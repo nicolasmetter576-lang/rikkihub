@@ -1,14 +1,26 @@
 package me.rerere.rikkihub.data.ai.transformers
 
+import kotlinx.coroutines.runBlocking
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.ai.FakeContext
+import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.model.Assistant
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import kotlin.time.Instant
 
 class ThinkTagTransformerTest {
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
     private val now = Instant.parse("2026-08-20T00:00:00Z")
 
     @Test
@@ -80,6 +92,70 @@ class ThinkTagTransformerTest {
         val finishedResult = visualResult.transformThinkTags(now, generationFinished = true).single()
 
         assertEquals(now, finishedResult.parts.filterIsInstance<UIMessagePart.Reasoning>().single().finishedAt)
+    }
+
+    @Test
+    fun `streaming frames reuse closed reasoning instance and detect prefix changes on multi step`() = runBlocking {
+        ThinkTagTransformer.clearCache()
+        val ctx = TransformerContext(
+            context = FakeContext(tempFolder.newFolder()),
+            model = Model(modelId = "test"),
+            assistant = Assistant(),
+            settings = Settings(),
+            isStreamingPreview = true,
+        )
+        val baseMsg = UIMessage.assistant("")
+
+        // Unclosed <think> frames stay unfinished.
+        for (partial in listOf("  <think>step 1", "  <think>step 1, step 2")) {
+            val preview = ThinkTagTransformer.visualTransform(
+                ctx,
+                listOf(baseMsg.copy(parts = listOf(UIMessagePart.Text(partial)))),
+            ).single()
+            assertNull(preview.parts.filterIsInstance<UIMessagePart.Reasoning>().single().finishedAt)
+            assertEquals("", preview.parts.filterIsInstance<UIMessagePart.Text>().single().text)
+        }
+
+        // First closed </think> frame creates and caches the Reasoning part.
+        val closedFrame0 = ThinkTagTransformer.visualTransform(
+            ctx,
+            listOf(baseMsg.copy(parts = listOf(UIMessagePart.Text("  <think>deep thought</think>Hello")))),
+        ).single()
+        val firstReasoning = closedFrame0.parts.filterIsInstance<UIMessagePart.Reasoning>().single()
+        assertEquals("deep thought", firstReasoning.reasoning)
+        assertNotNull(firstReasoning.finishedAt)
+        assertEquals("Hello", closedFrame0.parts.filterIsInstance<UIMessagePart.Text>().single().text)
+
+        // 20 subsequent body frames reuse the exact same Reasoning instance and finishedAt timestamp.
+        var body = "Hello"
+        repeat(20) { idx ->
+            body += " token$idx"
+            val frame = ThinkTagTransformer.visualTransform(
+                ctx,
+                listOf(baseMsg.copy(parts = listOf(UIMessagePart.Text("  <think>deep thought</think>$body")))),
+            ).single()
+            val frameReasoning = frame.parts.filterIsInstance<UIMessagePart.Reasoning>().single()
+            assertSame(firstReasoning, frameReasoning)
+            assertEquals(firstReasoning.finishedAt, frameReasoning.finishedAt)
+            assertEquals(body, frame.parts.filterIsInstance<UIMessagePart.Text>().single().text)
+        }
+
+        // Step finalization preserves the closed Reasoning and body text.
+        val settledVisual = ThinkTagTransformer.visualTransform(
+            ctx,
+            listOf(baseMsg.copy(parts = listOf(UIMessagePart.Text("  <think>deep thought</think>$body")))),
+        )
+        val finished = ThinkTagTransformer.onGenerationFinish(ctx, settledVisual).single()
+        assertSame(firstReasoning, finished.parts.filterIsInstance<UIMessagePart.Reasoning>().single())
+        assertEquals(body, finished.parts.filterIsInstance<UIMessagePart.Text>().single().text)
+
+        // Multi-step tool turn sharing the same message.id and same prefix length does NOT collide.
+        val step2Frame = ThinkTagTransformer.visualTransform(
+            ctx,
+            listOf(baseMsg.copy(parts = listOf(UIMessagePart.Text("  <think>next thought</think>Step2")))),
+        ).single()
+        assertEquals("next thought", step2Frame.parts.filterIsInstance<UIMessagePart.Reasoning>().single().reasoning)
+        assertEquals("Step2", step2Frame.parts.filterIsInstance<UIMessagePart.Text>().single().text)
     }
 
     private fun transform(text: String): UIMessage {

@@ -143,6 +143,7 @@ class MemoryConsolidationScheduler(
     private val timers = mutableMapOf<String, Job>()
     private val activeJobs = mutableMapOf<String, Job>()
     private val runLocks = mutableMapOf<String, Mutex>()
+    private var backgroundFlushJob: Job? = null
 
     // 上次整理失败、之后还没有新轮次的记忆库
     private val failed = mutableSetOf<String>()
@@ -155,10 +156,10 @@ class MemoryConsolidationScheduler(
     fun isRunning(memoryId: String): Boolean = status.value[memoryId]?.running == true
 
     /** 一轮对话结束：空闲一段时间后整理，攒够轮数就不再等 */
-    fun onTurnFinished(conversation: Conversation) {
+    fun onTurnFinished(conversation: Conversation, allowAutoHold: Boolean = true) {
         // 应用不在前台时，聊天生成的前台服务一释放进程就可能被冻结，空闲计时走不完。
-        // 所以趁它还在先把保活占住，一直占到这次整理结束；关了自动做梦就不用占
-        val hold = if (isAppVisible() || !config().autoDream) null else keepAlive.acquire()
+        // 所以趁它还在先把保活占住，一直占到这次整理结束；关了自动做梦或助手未开自动整理就不用占
+        val hold = if (!allowAutoHold || isAppVisible() || !config().autoDream) null else keepAlive.acquire()
         scope.launch {
             var handedOver = false
             try {
@@ -183,10 +184,26 @@ class MemoryConsolidationScheduler(
         worker.markConsolidated(fork)
     }
 
-    /** 应用被切到后台：之后空闲计时不一定还能走完，有待整理的就现在开始 */
+    /** 应用被切到后台：短防抖过滤瞬时切应用/弹窗，确认为持续退后台后立即开始整理（落在系统 15s FGS 宽限期内） */
     fun onAppHidden() {
         if (!config().let { it.autoDream && it.dreamOnBackground }) return
-        synchronized(lock) { pending.filterValues { it.hasAutomatic() }.keys.toList() }.forEach(::launchRun)
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            delay(BACKGROUND_DEBOUNCE_MS)
+            val self = currentCoroutineContext().job
+            synchronized(lock) { if (backgroundFlushJob === self) backgroundFlushJob = null }
+            if (!config().let { it.autoDream && it.dreamOnBackground }) return@launch
+            synchronized(lock) { pending.filterValues { it.hasAutomatic() }.keys.toList() }.forEach(::launchRun)
+        }
+        synchronized(lock) {
+            backgroundFlushJob?.cancel()
+            backgroundFlushJob = job
+        }
+        job.start()
+    }
+
+    /** 应用回到前台：取消尚未到期的退后台瞬时防抖 */
+    fun onAppShown() {
+        synchronized(lock) { backgroundFlushJob?.also { backgroundFlushJob = null } }?.cancel()
     }
 
     /** 用户离开了对话，不会马上再有新消息，不用等到空闲 */
@@ -475,5 +492,9 @@ class MemoryConsolidationScheduler(
 
     private fun updateStatus(memoryId: String, transform: (MemoryConsolidationStatus) -> MemoryConsolidationStatus) {
         status.update { it + (memoryId to transform(it[memoryId] ?: MemoryConsolidationStatus())) }
+    }
+
+    companion object {
+        internal const val BACKGROUND_DEBOUNCE_MS = 5_000L
     }
 }

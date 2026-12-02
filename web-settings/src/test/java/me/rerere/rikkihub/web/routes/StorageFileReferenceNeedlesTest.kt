@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.web.routes
 
+import android.database.sqlite.SQLiteBlobTooBigException
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -7,10 +9,16 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.db.dao.ActiveMessageNodeRow
+import me.rerere.rikkihub.data.repository.decodeUploadPercentUtf8
+import me.rerere.rikkihub.data.repository.extractReferencedUploadPathsFromMessages
+import me.rerere.rikkihub.data.repository.scanActiveUploadMessageRows
 import me.rerere.rikkihub.data.repository.storageFileReferenceNeedles
 import me.rerere.rikkihub.utils.JsonInstant
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 /**
@@ -138,5 +146,118 @@ class StorageFileReferenceNeedlesTest {
         assertTrue(needles.contains(relPath))
         // 空/短输入不产生误命中 needle
         assertTrue(storageFileReferenceNeedles("a", "b").isEmpty())
+    }
+
+    @Test
+    fun `json escaped slashes hit both single needles and batch token scanner`() {
+        val singleEscaped = """[{"role":"user","parts":[{"type":"text","text":"file:\/\/\/data\/user\/0\/pkg\/files\/upload\/foo.png"}]}]"""
+        val doubleEscaped = """[{"role":"user","parts":[{"type":"tool","input":"{\"url\":\"file:\\\/\\\/\\\/data\\\/files\\\/upload\\\/bar-2.webp\"}"}]}]"""
+
+        assertTrue(
+            storageFileReferenceNeedles(
+                "file:///data/user/0/pkg/files/upload/foo.png",
+                "upload/foo.png",
+            ).any { instrHits(singleEscaped, it) }
+        )
+        assertTrue(
+            storageFileReferenceNeedles(
+                "file:///data/files/upload/bar-2.webp",
+                "upload/bar-2.webp",
+            ).any { instrHits(doubleEscaped, it) }
+        )
+
+        assertTrue("upload/foo.png" in extractReferencedUploadPathsFromMessages(singleEscaped))
+        assertTrue("upload/bar-2.webp" in extractReferencedUploadPathsFromMessages(doubleEscaped))
+    }
+
+    @Test
+    fun `percent encoded spaces cjk and plus filenames match without corrupting literal plus`() {
+        val cjkSpaceRel = "upload/uuid.2026 会议纪要.pdf"
+        val cjkSpaceEncodedJson = persist(
+            UIMessagePart.Document(
+                url = "file:///data/user/0/me.rerere.rikkihub/files/upload/uuid.2026%20%E4%BC%9A%E8%AE%AE%E7%BA%AA%E8%A6%81.pdf",
+                fileName = "会议纪要.pdf",
+            )
+        )
+        assertTrue(cjkSpaceRel in extractReferencedUploadPathsFromMessages(cjkSpaceEncodedJson))
+        assertTrue(
+            storageFileReferenceNeedles(
+                "file:///data/user/0/me.rerere.rikkihub/files/upload/uuid.2026 会议纪要.pdf",
+                cjkSpaceRel,
+            ).any { instrHits(cjkSpaceEncodedJson, it) }
+        )
+
+        // 字面量 '+' 与 '%2B' 都必须归一到 '+'，绝不能像 URLDecoder 那样把 '+' 误转成空格
+        assertEquals("uuid.v1+patch+2.bin", decodeUploadPercentUtf8("uuid.v1+patch%2B2.bin"))
+        val literalPlusJson = persist(
+            UIMessagePart.Document(
+                url = "file:///data/user/0/pkg/files/upload/uuid.v1+patch.bin",
+                fileName = "v1+patch",
+            )
+        )
+        val encodedPlusJson = persist(
+            UIMessagePart.Document(
+                url = "file:///data/user/0/pkg/files/upload/uuid.v1%2Bpatch.bin",
+                fileName = "v1+patch",
+            )
+        )
+        val fromLiteralPlus = extractReferencedUploadPathsFromMessages(literalPlusJson)
+        assertTrue("upload/uuid.v1+patch.bin" in fromLiteralPlus)
+        assertFalse("upload/uuid.v1 patch.bin" in fromLiteralPlus)
+        assertTrue("upload/uuid.v1+patch.bin" in extractReferencedUploadPathsFromMessages(encodedPlusJson))
+
+        // 含括号 + 空格 + '+' 的历史特殊文件名（Android Uri.encode 不编码括号，定界符截断由候选针兜底）
+        val parenRel = "upload/my file (1)+v2.png"
+        val androidUriJson = persist(
+            UIMessagePart.Image(url = "file:///data/user/0/pkg/files/upload/my%20file%20(1)%2Bv2.png")
+        )
+        val rfcUriJson = persist(
+            UIMessagePart.Image(url = "file:///data/user/0/pkg/files/upload/my%20file%20%281%29%2Bv2.png")
+        )
+        val rawUnencodedJson = persist(
+            UIMessagePart.Image(url = "file:///data/user/0/pkg/files/upload/my file (1)+v2.png")
+        )
+        assertTrue(parenRel in extractReferencedUploadPathsFromMessages(androidUriJson, listOf(parenRel)))
+        assertTrue(parenRel in extractReferencedUploadPathsFromMessages(rfcUriJson, listOf(parenRel)))
+        assertTrue(parenRel in extractReferencedUploadPathsFromMessages(rawUnencodedJson, listOf(parenRel)))
+    }
+
+    @Test
+    fun `scanActiveUploadMessageRows falls back to limit 1 on multi row blob overflow and rethrows unreadable single row`() = runBlocking {
+        val rows = listOf(
+            ActiveMessageNodeRow(1L, persist(UIMessagePart.Image("file:///f/files/upload/one.png"))),
+            ActiveMessageNodeRow(2L, persist(UIMessagePart.Image("file:///f/files/upload/two.png"))),
+            ActiveMessageNodeRow(5L, """[{"text":"escaped upload\/three.jpg"}]"""),
+        )
+        val found = scanActiveUploadMessageRows(pageSize = 2) { afterRowId, limit ->
+            if (afterRowId == 0L && limit > 1) {
+                throw allocateBlobTooBig()
+            }
+            rows.filter { it.rowId > afterRowId }.take(limit)
+        }
+        assertTrue("upload/one.png" in found)
+        assertTrue("upload/two.png" in found)
+        assertTrue("upload/three.jpg" in found)
+
+        // 单行自身超限（limit=1 仍抛 SQLiteBlobTooBigException）：严禁静默跳过，必须原样重抛以触发 CHECK_FAILED
+        try {
+            scanActiveUploadMessageRows(pageSize = 2) { afterRowId, limit ->
+                if ((afterRowId == 0L && limit > 1) || afterRowId >= 1L) throw allocateBlobTooBig()
+                listOf(rows[0])
+            }
+            fail("Expected SQLiteBlobTooBigException to propagate for unreadable single active row")
+        } catch (_: SQLiteBlobTooBigException) {
+            // expected fail-closed propagation
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun allocateBlobTooBig(): SQLiteBlobTooBigException {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val field = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }
+        val unsafe = field.get(null)
+        return unsafeClass
+            .getMethod("allocateInstance", Class::class.java)
+            .invoke(unsafe, SQLiteBlobTooBigException::class.java) as SQLiteBlobTooBigException
     }
 }

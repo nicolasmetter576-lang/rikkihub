@@ -34,10 +34,16 @@ import me.rerere.rikkihub.data.workspace.WorkspaceDeviceUsage
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService
 import me.rerere.rikkihub.data.workspace.WorkspaceRootfsInstallService
-import me.rerere.rikkihub.service.ChatFloatingTracker
+import me.rerere.rikkihub.service.WebServerController
+import me.rerere.rikkihub.data.privilege.PrivilegeLocalStore
+import me.rerere.rikkihub.data.privilege.PrivilegeService
+import me.rerere.rikkihub.service.AssistiveKeepAliveCoordinator
+import me.rerere.rikkihub.ui.floating.assistive.AssistiveActivityBridge
+import me.rerere.rikkihub.ui.floating.assistive.AssistiveActionExecutor
+import me.rerere.rikkihub.ui.floating.assistive.AssistiveBallWindowController
+import me.rerere.rikkihub.ui.floating.assistive.AssistiveChatTargetTracker
 import me.rerere.rikkihub.service.ChatNotificationManager
 import me.rerere.rikkihub.service.ChatService
-import me.rerere.rikkihub.ui.floating.ChatFloatingWindows
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceTerminalSessionManager
 import me.rerere.rikkihub.web.routes.WebWorkspaceTerminalManager
 import me.rerere.rikkihub.utils.EmojiData
@@ -167,23 +173,34 @@ val appModule = module {
         )
     }
 
-    // ChatService 只在后台才用到，延迟创建
+    single { WebServerController(get(), get(), get(), lazy { get<WebServerManager>() }) }
+    single { PrivilegeLocalStore(get<Context>()) }
+    single { PrivilegeService(get(), get()) }
+    single { AssistiveKeepAliveCoordinator(get(), get(), get(), get(), get(), get()) }
+    single { AssistiveActivityBridge(get(), get()) }
+    single { AssistiveChatTargetTracker() }
     single {
-        ChatFloatingTracker(
-            appScope = get(),
-            lazyChatService = lazy { get() },
+        AssistiveActionExecutor(
+            app = get(),
+            scope = get(),
+            bridge = get(),
             settingsStore = get(),
+            service = lazy { get() },
+            conversations = lazy { get() },
+            repository = lazy { get() },
+            web = lazy { get() },
         )
     }
-
-    // 同上；进程启动即开始跟随 Tracker 显示悬浮窗
     single(createdAtStart = true) {
-        ChatFloatingWindows(
-            context = get(),
-            appScope = get(),
-            tracker = get(),
+        AssistiveBallWindowController(
+            app = get(),
+            scope = get(),
             settingsStore = get(),
+            privilegeLocal = get(),
             lazyChatService = lazy { get() },
+            tracker = get(),
+            actions = get(),
+            lazyNotes = lazy { get() },
         )
     }
 
@@ -343,6 +360,7 @@ val appModule = module {
             acpSessionManager = get(),
             skillManager = get(),
             bookHistory = get(),
+            noteRepository = get(),
         )
     }
 
@@ -398,7 +416,7 @@ val appModule = module {
             book = me.rerere.rikkihub.web.routes.WebBookServices(
                 store = get(), replacer = get(), importer = get(), outliner = get(), writer = get(),
                 tempDir = get<android.content.Context>().cacheDir,
-                history = get(), historyActions = get(), turnActions = get(),
+                history = get(), historyActions = get(), turnActions = get(), branchActions = get(),
                 conversationTitle = { id -> get<me.rerere.rikkihub.data.db.dao.ConversationDAO>().getConversationById(id)?.title?.takeIf { it.isNotBlank() } },
             ),
             acpSessionManager = get(),

@@ -1,9 +1,14 @@
 package me.rerere.rikkihub.data.db
 
 import android.content.Context
+import android.os.Process
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import me.rerere.rikkihub.data.db.fts.SimpleDictManager
 import me.rerere.rikkihub.data.db.fts.createMessageFtsTables
 import me.rerere.rikkihub.data.db.migrations.Migration_6_7
@@ -20,8 +25,15 @@ import me.rerere.rikkihub.data.db.migrations.Migration_46_47
 
 /** Shared schema, migrations and extensions for the app and staged backup validation. */
 internal object AppDatabaseFactory {
-    fun create(context: Context, name: String = SQLiteConfiguration.DATABASE_NAME): AppDatabase =
-        Room.databaseBuilder(context, AppDatabase::class.java, name)
+    private val prewarmScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    fun create(
+        context: Context,
+        name: String = SQLiteConfiguration.DATABASE_NAME,
+        initFts: Boolean = true,
+    ): AppDatabase {
+        val appContext = context.applicationContext ?: context
+        val builder = Room.databaseBuilder(context, AppDatabase::class.java, name)
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .addMigrations(
                 Migration_6_7,
@@ -36,25 +48,45 @@ internal object AppDatabaseFactory {
                 Migration_44_45,
                 Migration_46_47,
             )
-            .addCallback(object : RoomDatabase.Callback() {
+            .openHelperFactory(SQLiteConfiguration.openHelperFactory(context))
+        if (initFts) {
+            builder.addCallback(object : RoomDatabase.Callback() {
                 override fun onOpen(db: SupportSQLiteDatabase) {
-                    val dictDir = SimpleDictManager.extractDict(context)
-                    val cursor = db.query("SELECT jieba_dict(?)", arrayOf(dictDir.absolutePath))
+                    val dictPath = SimpleDictManager.dictPath(appContext)
+                    val cursor = db.query("SELECT jieba_dict(?)", arrayOf(dictPath))
                     cursor.use {
                         if (it.moveToFirst()) {
                             val result = it.getString(0)
-                            val success = result?.trimEnd('/') == dictDir.absolutePath.trimEnd('/')
+                            val success = result?.trimEnd('/') == dictPath.trimEnd('/')
                             if (!success) {
                                 android.util.Log.e(
                                     "DataSourceModule",
-                                    "jieba_dict failed: $result, path=${dictDir.absolutePath}"
+                                    "jieba_dict failed: $result, path=$dictPath"
                                 )
+                            }
+                        }
+                    }
+                    if (!SimpleDictManager.isReady(appContext)) {
+                        prewarmScope.launch {
+                            val prevPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
+                            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+                            try {
+                                SimpleDictManager.ensureExtracted(appContext)
+                            } catch (e: Exception) {
+                                android.util.Log.w("DataSourceModule", "simple_dict background prewarm failed", e)
+                            } finally {
+                                prevPriority?.let { runCatching { Process.setThreadPriority(it) } }
                             }
                         }
                     }
                     createMessageFtsTables(db)
                 }
             })
-            .openHelperFactory(SQLiteConfiguration.openHelperFactory(context))
-            .build()
+        }
+        return builder.build().also { db ->
+            if (initFts) {
+                SimpleDictManager.bindDatabase(db, appContext)
+            }
+        }
+    }
 }

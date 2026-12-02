@@ -1,6 +1,7 @@
 package me.rerere.workspace
 
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.Charset
@@ -312,6 +313,18 @@ class WorkspaceManager(
         outputStream.use { out -> file.inputStream().use { it.copyTo(out) } }
     }
 
+    fun openRootfsFileBounded(
+        root: String,
+        path: String,
+        maxBytes: Long,
+        mounts: List<WorkspaceBindMount> = bindMounts,
+        filesScope: String? = null,
+    ): InputStream {
+        val file = resolveRootfsFile(root, path, mounts, filesScope)
+        file.requireReadableFile(path)
+        return BoundedRootfsInputStream(file.inputStream(), maxBytes)
+    }
+
     fun rootfsStat(
         root: String,
         path: String,
@@ -576,3 +589,34 @@ data class RootfsLocation(
     val rootDir: File,
     val relativePath: String,
 )
+
+class WorkspaceFileReadLimitExceededException(val bytesRead: Long) :
+    IOException("File exceeds the read limit after $bytesRead bytes")
+
+private class BoundedRootfsInputStream(
+    private val stream: InputStream,
+    private val maxBytes: Long,
+) : InputStream() {
+    private var remaining = maxBytes
+
+    override fun read(): Int {
+        if (remaining < 0) throw WorkspaceFileReadLimitExceededException(maxBytes + 1)
+        val value = stream.read()
+        if (value >= 0) countBytes(1)
+        return value
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (remaining < 0) throw WorkspaceFileReadLimitExceededException(maxBytes + 1)
+        val count = stream.read(buffer, offset, minOf(length.toLong(), remaining + 1).toInt())
+        if (count > 0) countBytes(count)
+        return count
+    }
+
+    private fun countBytes(count: Int) {
+        remaining -= count
+        if (remaining < 0) throw WorkspaceFileReadLimitExceededException(maxBytes + 1)
+    }
+
+    override fun close() = stream.close()
+}

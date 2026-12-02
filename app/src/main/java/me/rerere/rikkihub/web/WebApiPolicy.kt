@@ -4,13 +4,11 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.Cookie
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
-import io.ktor.http.auth.HttpAuthHeader
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
 import io.ktor.server.application.install
-import io.ktor.server.auth.jwt.JWTPrincipal
-import io.ktor.server.auth.jwt.jwt
+import io.ktor.server.auth.AuthenticationFailedCause
 import io.ktor.server.auth.principal
 import io.ktor.server.plugins.origin
 import io.ktor.server.plugins.statuspages.StatusPages
@@ -326,45 +324,46 @@ fun io.ktor.server.auth.AuthenticationConfig.installWebJwtAuth(
             }
         }
     }
-    jwt(WEB_JWT_PROVIDER) {
-        realm = WEB_AUTH_REALM
-        verifier { _ -> security.sessionVerifier() }
-        authHeader { call ->
+    provider(WEB_JWT_PROVIDER) {
+        authenticate { context ->
+            val call = context.call
             val config = currentConfig()
             val cookie = call.request.cookies[WEB_SESSION_COOKIE]
             val bearer = if (!config.requireHttps) extractBearerToken(call.request.headers[HttpHeaders.Authorization]) else null
             val wsUpgrade = call.request.headers[HttpHeaders.Upgrade]?.equals("websocket", true) == true
             val ticket = call.request.queryParameters[WEB_TICKET_QUERY_KEY]?.trim()?.takeIf { it.isNotEmpty() }
             val token = if (wsUpgrade && config.requireHttps) ticket else ticket ?: cookie ?: bearer
-            token?.let { HttpAuthHeader.Single("Bearer", it) }
-        }
-        validate { credential ->
-            // Receiver is ApplicationCall (Ktor 3 jwt validate signature).
-            val call = this
-            val config = currentConfig()
-            if (webAuthState(config.jwtEnabled, config.accessPassword) != WebAuthState.ACTIVE) {
-                return@validate null
-            }
-            val payload = credential.payload
-            val admitted = when (payload.getClaim(WEB_JWT_TYPE_CLAIM).asString()) {
-                WEB_JWT_TYPE_SESSION -> security.validateSessionJwt(payload, config)
-                WEB_JWT_TYPE_TICKET -> {
-                    val rawTicket = call.request.queryParameters[WEB_TICKET_QUERY_KEY]
-                    rawTicket != null && security.isWsTicketAdmission(call, rawTicket, config)
+            val jwt = token?.let(security::verify)
+            val admitted = jwt != null &&
+                webAuthState(config.jwtEnabled, config.accessPassword) == WebAuthState.ACTIVE &&
+                when (jwt.claim(WEB_JWT_TYPE_CLAIM)) {
+                    WEB_JWT_TYPE_SESSION -> security.validateSessionJwt(jwt, config)
+                    WEB_JWT_TYPE_TICKET -> {
+                        val rawTicket = call.request.queryParameters[WEB_TICKET_QUERY_KEY]
+                        rawTicket != null && security.isWsTicketAdmission(call, rawTicket, config)
+                    }
+                    else -> false
                 }
-                else -> false
+            if (admitted) {
+                context.principal(jwt)
+            } else {
+                val cause = if (token == null) {
+                    AuthenticationFailedCause.NoCredentials
+                } else {
+                    AuthenticationFailedCause.InvalidCredentials
+                }
+                context.challenge(WEB_JWT_PROVIDER, cause) { challenge, challengeCall ->
+                    challengeCall.respond(
+                        HttpStatusCode.Unauthorized,
+                        ErrorResponse(
+                            "Unauthorized",
+                            HttpStatusCode.Unauthorized.value,
+                            errorCode = WEB_ERROR_UNAUTHORIZED,
+                        )
+                    )
+                    challenge.complete()
+                }
             }
-            if (admitted) JWTPrincipal(payload) else null
-        }
-        challenge { _, _ ->
-            call.respond(
-                HttpStatusCode.Unauthorized,
-                ErrorResponse(
-                    "Unauthorized",
-                    HttpStatusCode.Unauthorized.value,
-                    errorCode = WEB_ERROR_UNAUTHORIZED,
-                )
-            )
         }
     }
 }
@@ -440,7 +439,7 @@ fun Route.authenticatedWebAuthRoutes(
     currentConfig: () -> WebAuthConfig,
 ) {
     post("/auth/logout") {
-        val jti = call.principal<JWTPrincipal>()?.payload?.id
+        val jti = call.principal<WebJwt>()?.id
         if (jti != null) security.revokeSession(jti)
         call.response.cookies.append(sessionCookie("", 0, call.request.local.scheme.equals("https", true)))
         call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
@@ -451,9 +450,9 @@ fun Route.authenticatedWebAuthRoutes(
         if (call.principal<WebOpenAccessPrincipal>() != null) {
             return@post call.respond(HttpStatusCode.OK, WebAuthTicketResponse(ticket = "", expiresAt = 0L, scope = "ws"))
         }
-        val principal = call.principal<JWTPrincipal>()
+        val principal = call.principal<WebJwt>()
             ?: throw WebUnauthorizedException()
-        val sessionJti = principal.payload.id
+        val sessionJti = principal.id
             ?: throw WebUnauthorizedException()
         val request = call.receive<WebAuthTicketRequest>()
         val scope = WebTicketScope.fromSerialName(request.scope)
@@ -471,7 +470,7 @@ fun Route.authenticatedWebAuthRoutes(
             sessionJti = sessionJti,
             scope = scope,
             target = target,
-            sessionExpiresAtMillis = principal.payload.expiresAt?.time
+            sessionExpiresAtMillis = principal.expiresAtMillis
                 ?: throw WebUnauthorizedException(),
         )
         call.respond(
@@ -554,6 +553,7 @@ fun isPublicWebApiPath(path: String): Boolean =
     path == "/api/health" ||
         path == "/api/auth/status" ||
         path == "/api/ai-icon" ||
+        path == "/api/vendor/mermaid.min.js" ||
         path == "/api/auth/token"
 
 // ---- Origin checking ----

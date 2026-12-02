@@ -4,11 +4,16 @@ import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.BuiltInTools
+import me.rerere.ai.provider.CustomBody
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
@@ -22,6 +27,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.util.json
+import me.rerere.ai.util.HttpException
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -166,23 +172,28 @@ class VertexStreamedArgumentsTest {
         setting: ProviderSetting.Google,
         params: TextGenerationParams,
         responses: List<(Int) -> Response.Builder.() -> Unit>,
-        provider: (OkHttpClient) -> GoogleProvider = { GoogleProvider(it) },
+        observedKeys: MutableList<String?>? = null,
+        paramsForAttempt: (Throwable?) -> TextGenerationParams = { params },
     ): Pair<List<JsonObject?>, List<Throwable?>> {
         val toolConfigs = mutableListOf<JsonObject?>()
         var index = 0
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val body = Buffer().also { chain.request().body!!.writeTo(it) }.readUtf8()
             toolConfigs += json.parseToJsonElement(body).jsonObject["toolConfig"] as? JsonObject
+            observedKeys?.add(chain.request().url.queryParameter("key"))
             val script = responses[minOf(index++, responses.lastIndex)]
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).apply(script(index - 1)).build()
         }.build()
         val failures = mutableListOf<Throwable?>()
-        val google = provider(client)
+        val google = GoogleProvider(client)
         try {
             repeat(responses.size) {
+                val attemptParams = paramsForAttempt(failures.lastOrNull())
                 failures += runBlocking {
                     withTimeout(10_000) {
-                        runCatching { google.streamText(setting, listOf(UIMessage.user("go")), params).collect {} }.exceptionOrNull()
+                        runCatching {
+                            google.streamText(setting, listOf(UIMessage.user("go")), attemptParams).collect {}
+                        }.exceptionOrNull()
                     }
                 }
             }
@@ -204,8 +215,22 @@ class VertexStreamedArgumentsTest {
     }
 
     private val fieldName = "streamFunctionCallArguments"
+    private fun JsonObject?.functionConfig() = this?.get("functionCallingConfig") as? JsonObject
     private fun JsonObject?.streams() =
-        (this?.get("functionCallingConfig") as? JsonObject)?.get(fieldName)?.jsonPrimitive?.content == "true"
+        functionConfig()?.get(fieldName) == JsonPrimitive(true)
+
+    private fun streamedArgumentsBody(enabled: Boolean, withSiblings: Boolean = false) = listOf(
+        CustomBody("toolConfig", buildJsonObject {
+            put("functionCallingConfig", buildJsonObject {
+                put(fieldName, enabled)
+                if (withSiblings) {
+                    put("mode", "ANY")
+                    put("allowedFunctionNames", buildJsonArray { add(JsonPrimitive(writeFile.name)) })
+                }
+            })
+            if (withSiblings) put("includeServerSideToolInvocations", true)
+        }),
+    )
 
     @Test
     fun `signature-only parts from built-in search fold into the thought part with the last signature`() {
@@ -262,10 +287,24 @@ class VertexStreamedArgumentsTest {
         assertFalse(failures[0]!!.stackTraceToString().contains("synthetic-secret"))
         assertNull(failures[1])
         assertEquals(listOf(true, false, false), configs.map { it.streams() })
-        // 429 and 5xx are not fallback triggers.
+        // Rate limiting does not trigger this fallback.
         val (others, otherFailures) = requests(vertex, params, listOf(http(429)))
         assertTrue(others.single().streams())
         assertFalse(otherFailures.single()!!.message.orEmpty().contains("streamed tool arguments"))
+    }
+
+    @Test
+    fun `sticky HTTP 400 applies to the next credential and a second 400 is an ordinary error`() {
+        val vertex = ProviderSetting.Google(vertexAI = true, apiKey = "first,second")
+        val params = TextGenerationParams(model(), tools = listOf(writeFile))
+        val keys = mutableListOf<String?>()
+        val (configs, failures) = requests(vertex, params, listOf(http(400), http(400)), observedKeys = keys)
+
+        assertEquals(listOf("first", "second"), keys)
+        assertTrue(failures[0] is StreamedArgumentsFallbackException)
+        assertEquals(400, (failures[1] as? HttpException)?.statusCode)
+        assertTrue(configs.first().streams())
+        assertNull(configs.last().functionConfig()?.get(fieldName))
     }
 
     @Test
@@ -274,7 +313,9 @@ class VertexStreamedArgumentsTest {
         val params = TextGenerationParams(model(), tools = listOf(writeFile))
         val malformed = ok(start, piece("$.path", "/a", more = false), piece("$.text", "x"), frame("""{"text":""}""", "MALFORMED_FUNCTION_CALL"))
         val plain = ok(frame("""{"functionCall":{"name":"workspace_write_file","id":"c","args":{"path":"/a","text":"x"}}}"""), stop)
-        val (configs, failures) = requests(vertex, params, listOf(malformed, plain, ok(stop)))
+        val (configs, failures) = requests(vertex, params, listOf(malformed, plain, ok(stop))) { previous ->
+            if (previous is StreamedArgumentsFallbackException) params.copy(allowStreamedToolArguments = false) else params
+        }
         assertTrue("fallback must be a retryable IOException: ${failures[0]}", failures[0] is StreamedArgumentsFallbackException)
         assertEquals("google_incomplete_tool_call", (failures[0] as StreamedArgumentsFallbackException).code)
         assertTrue(failures[0]!!.message!!.contains("retrying without"))
@@ -288,12 +329,59 @@ class VertexStreamedArgumentsTest {
         val params = TextGenerationParams(model(), tools = listOf(writeFile))
         val unterminated = ok(start, piece("$.path", "/a", more = false), piece("$.text", "x"), stop)
         val plain = ok(frame("""{"functionCall":{"name":"workspace_write_file","id":"c","args":{"path":"/a","text":"x"}}}"""), stop)
-        val (configs, failures) = requests(vertex, params, listOf(unterminated, plain, ok(stop)))
+        val (configs, failures) = requests(vertex, params, listOf(unterminated, plain, ok(stop))) { previous ->
+            if (previous is StreamedArgumentsFallbackException) params.copy(allowStreamedToolArguments = false) else params
+        }
         assertTrue("fallback must be a retryable IOException: ${failures[0]}", failures[0] is StreamedArgumentsFallbackException)
         assertEquals(UNTERMINATED_STREAMED_ARGS_CODE, (failures[0] as StreamedArgumentsFallbackException).code)
         assertTrue(failures[0]!!.message!!.contains("retrying without"))
         assertNull(failures[1])
         assertEquals(listOf(true, false, true), configs.map { it.streams() })
+    }
+
+    @Test
+    fun `fallback and sticky rejection strip only the custom streamed arguments field`() {
+        val vertex = ProviderSetting.Google(vertexAI = true, apiKey = "k", streamFunctionCallArguments = false)
+        val params = TextGenerationParams(
+            model(), tools = listOf(writeFile), customBody = streamedArgumentsBody(true, withSiblings = true),
+        )
+        val malformed = ok(start, piece("$.text", "x"), frame("""{"text":""}""", "MALFORMED_FUNCTION_CALL"))
+        val (configs, failures) = requests(vertex, params, listOf(malformed, ok(stop), http(400), ok(stop))) { previous ->
+            if (previous is StreamedArgumentsFallbackException && previous.code != null) {
+                params.copy(allowStreamedToolArguments = false)
+            } else {
+                params
+            }
+        }
+
+        assertTrue(failures[0] is StreamedArgumentsFallbackException)
+        assertNull(failures[1])
+        assertTrue(failures[2] is StreamedArgumentsFallbackException)
+        assertNull(failures[3])
+        assertEquals(listOf(true, false, true, false), configs.map { it.streams() })
+        for (config in listOf(configs[1], configs[3])) {
+            assertNull(config.functionConfig()?.get(fieldName))
+            assertEquals(JsonPrimitive("ANY"), config.functionConfig()?.get("mode"))
+            assertEquals(buildJsonArray { add(JsonPrimitive(writeFile.name)) }, config.functionConfig()?.get("allowedFunctionNames"))
+            assertEquals(JsonPrimitive(true), config?.get("includeServerSideToolInvocations"))
+        }
+
+        val onlyLeaf = params.copy(customBody = streamedArgumentsBody(true), allowStreamedToolArguments = false)
+        assertNull(requests(vertex, onlyLeaf, listOf(ok(stop))).first.single())
+    }
+
+    @Test
+    fun `custom false override prevents HTTP 400 from disabling streamed arguments on later requests`() {
+        val vertex = ProviderSetting.Google(vertexAI = true, apiKey = "k")
+        val params = TextGenerationParams(model(), tools = listOf(writeFile))
+        val (configs, failures) = requests(vertex, params, listOf(http(400), ok(stop))) { previous ->
+            if (previous == null) params.copy(customBody = streamedArgumentsBody(false)) else params
+        }
+
+        assertEquals(JsonPrimitive(false), configs.first().functionConfig()?.get(fieldName))
+        assertEquals(400, (failures.first() as? HttpException)?.statusCode)
+        assertTrue(configs.last().streams())
+        assertNull(failures.last())
     }
 
     @Test

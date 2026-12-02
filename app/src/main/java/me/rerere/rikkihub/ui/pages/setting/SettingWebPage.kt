@@ -57,7 +57,7 @@ import kotlinx.coroutines.launch
 import me.rerere.hugeicons.stroke.Stop
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.SettingsStore
-import me.rerere.rikkihub.service.WebServerService
+import me.rerere.rikkihub.service.WebServerController
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.permission.PermissionLocalNetwork
@@ -74,6 +74,7 @@ import org.koin.compose.koinInject
 @Composable
 fun SettingWebPage() {
     val webServerManager: WebServerManager = koinInject()
+    val serverController: WebServerController = koinInject()
     val settingsStore: SettingsStore = koinInject()
     val settings = LocalSettings.current
     val serverState by webServerManager.state.collectAsStateWithLifecycle()
@@ -120,14 +121,16 @@ fun SettingWebPage() {
     var pendingStart by remember { mutableStateOf(false) }
 
     fun startWebServer() {
-        val intent = Intent(context, WebServerService::class.java).apply {
-            action = WebServerService.ACTION_START
-            putExtra(WebServerService.EXTRA_PORT, settings.webServerPort)
-            putExtra(WebServerService.EXTRA_LOCALHOST_ONLY, settings.webServerLocalhostOnly)
-        }
-        context.startForegroundService(intent)
         scope.launch {
-            settingsStore.tryUpdate { it.copy(webServerEnabled = true) }
+            when (val result = serverController.start()) {
+                WebServerController.Result.MissingPermission -> {
+                    pendingStart = true
+                    permissionState.requestPermissions()
+                }
+                is WebServerController.Result.Failed ->
+                    toaster.show(result.reason ?: context.getString(R.string.assistive_web_failed))
+                else -> Unit
+            }
         }
     }
 
@@ -164,13 +167,7 @@ fun SettingWebPage() {
                             permissionState.requestPermissions()
                         }
                     } else {
-                        val intent = Intent(context, WebServerService::class.java).apply {
-                            action = WebServerService.ACTION_STOP
-                        }
-                        context.startService(intent)
-                        scope.launch {
-                            settingsStore.tryUpdate { it.copy(webServerEnabled = false) }
-                        }
+                        scope.launch { serverController.stop() }
                     }
                 },
                 icon = {
@@ -265,6 +262,24 @@ fun SettingWebPage() {
                             )
                         },
                         searchKey = R.string.setting_page_web_server_localhost_only,
+                    )
+                    item(
+                        headlineContent = { Text(stringResource(R.string.setting_page_web_server_mdns_enabled)) },
+                        supportingContent = { Text(stringResource(R.string.setting_page_web_server_mdns_enabled_desc)) },
+                        trailingContent = {
+                            Switch(
+                                checked = settings.webServerMdnsEnabled,
+                                onCheckedChange = { checked ->
+                                    scope.launch {
+                                        settingsStore.tryUpdate {
+                                            it.copy(webServerMdnsEnabled = checked)
+                                        }
+                                    }
+                                },
+                                enabled = !settings.webServerLocalhostOnly,
+                            )
+                        },
+                        searchKey = R.string.setting_page_web_server_mdns_enabled,
                     )
                     item(
                         headlineContent = { Text(stringResource(R.string.setting_page_web_server_https)) },

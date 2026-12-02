@@ -19,8 +19,8 @@ import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.GenerationPhase
 import me.rerere.rikkihub.data.model.generationPhase
 import me.rerere.rikkihub.data.model.toMessageNode
-import me.rerere.rikkihub.service.ChatFloatingTracker.Action
-import me.rerere.rikkihub.service.ChatFloatingTracker.TrackingState
+import me.rerere.rikkihub.service.AssistiveChatActivity
+import me.rerere.rikkihub.ui.floating.assistive.AssistiveChatTargetTracker.TrackingState
 import me.rerere.rikkihub.service.MessageQueueState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -172,12 +172,12 @@ class FloatingChatCliStateTest {
     }
 
     @Test
-    fun `tracker does not preempt target when keepTarget is true`() {
+    fun `tracker does not preempt a CLI chat awaiting approval`() {
         val cliId = Uuid.random()
         val ordinaryId = Uuid.random()
         val state = TrackingState()
-            .reduce(Action.JobsChanged(setOf(cliId)))
-            .reduce(Action.JobsChanged(setOf(cliId, ordinaryId), keepTarget = true))
+            .withActivity(AssistiveChatActivity(generating = setOf(cliId)))
+            .withActivity(AssistiveChatActivity(generating = setOf(cliId, ordinaryId), awaitingApproval = setOf(cliId)))
         assertEquals(cliId, state.target)
     }
 
@@ -201,5 +201,40 @@ class FloatingChatCliStateTest {
             error = null,
         )
         assertEquals(MessageStopReason.MAX_TOKENS, state.stopReason)
+    }
+
+    @Test
+    fun `buildFloatingChatUiState extracts local CLI shell command output`() {
+        val localShell = UIMessagePart.Tool(
+            toolCallId = "local-1",
+            toolName = "acp_shell",
+            input = "{\"command\":\"ls -la\"}",
+            output = listOf(UIMessagePart.Text("file1.txt\nfile2.txt")),
+            metadata = buildJsonObject {
+                put(
+                    AcpParts.META_KEY,
+                    buildJsonObject {
+                        put("local", true)
+                        put("status", "completed")
+                    },
+                )
+            },
+        )
+        val reply = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(localShell))
+        val conversation = Conversation.ofId(Uuid.random()).copy(
+            cliSession = ConversationCliSession(agentId = CliAgent.AGY),
+            messageNodes = listOf(reply.toMessageNode()),
+        )
+        val state = buildFloatingChatUiState(
+            conversation = conversation,
+            replyMessageId = reply.id,
+            generating = false,
+            compressing = false,
+            processingStatus = null,
+            queue = MessageQueueState(),
+            error = null,
+        )
+        assertEquals(1, state.messages.size)
+        assertEquals("$ ls -la\nfile1.txt\nfile2.txt", state.messages[0].cliCommandOutput)
     }
 }

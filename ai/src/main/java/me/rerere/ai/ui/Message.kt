@@ -107,6 +107,9 @@ data class UIMessage(
     // 请求期间生成的内部消息；该标记仅在内存中使用
     @Transient
     val isSynthetic: Boolean = false,
+    // User messages sent by quick instructions keep their input literal and retain the chat binding after reload.
+    val literalInput: Boolean = false,
+    val chatModelOverrideId: Uuid? = null,
 ) {
     fun summaryAsText(maxLength: Int = Int.MAX_VALUE): String {
         val text = "[${role.name}]: " + parts.joinToString(separator = "\n") { part ->
@@ -264,6 +267,8 @@ data class ContextCheckpointMetadata(
     val summarizedCount: Int? = null,
     val supersededCheckpointNodeId: Uuid? = null,
     val usage: TokenUsage? = null,
+    val inTurnContinuation: Boolean = false,
+    val anchorUserMessageId: String? = null,
 )
 
 /**
@@ -451,14 +456,16 @@ fun List<UIMessagePart>.toSortedMessageParts(): List<UIMessagePart> {
 }
 
 fun UIMessage.finishReasoning(): UIMessage {
+    if (parts.none { it is UIMessagePart.Reasoning && it.finishedAt == null }) {
+        return this
+    }
+    val now = Clock.System.now()
     return copy(
         parts = parts.map { part ->
             when (part) {
                 is UIMessagePart.Reasoning -> {
                     if (part.finishedAt == null) {
-                        part.copy(
-                            finishedAt = Clock.System.now()
-                        )
+                        part.copy(finishedAt = now)
                     } else {
                         part
                     }

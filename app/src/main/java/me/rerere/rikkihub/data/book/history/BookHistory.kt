@@ -3,8 +3,11 @@ package me.rerere.rikkihub.data.book.history
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -21,6 +24,7 @@ import kotlinx.serialization.Serializable
 import me.rerere.workspace.WorkspaceChange
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
 
 private const val TAG = "BookHistory"
@@ -127,10 +131,17 @@ class BookHistory(
     /** 审阅记录变了的作品（工作区 id）：对话卡片、作品页横幅据此刷新。 */
     val turnChanges: SharedFlow<String> = _turnChanges.asSharedFlow()
 
+    private val _branchChanges = MutableSharedFlow<String>(extraBufferCapacity = 64)
+    val branchChanges: SharedFlow<String> = _branchChanges.asSharedFlow()
+
     /** 每一轮碰过哪些书（收尾只处理这些；进程重启后丢了由补收尾接上）。 */
     private val touched = ConcurrentHashMap<TurnKey, MutableSet<String>>()
     private val finishing = ConcurrentHashMap<String, Mutex>()
     private val cleanedAt = ConcurrentHashMap<String, Long>()
+    private val indexFlushJobs = ConcurrentHashMap<String, Job>()
+    private val scanAllMutex = Mutex()
+    private val requestedScanAllGen = AtomicLong(0L)
+    private var completedScanAllGen = 0L
 
     /** 这条回复正在生成吗（App 启动时接上 ChatService）：在生成的不收尾、不判已删除。 */
     @Volatile
@@ -150,20 +161,40 @@ class BookHistory(
     @Volatile
     var writeBack: (suspend (workspaceId: String, path: String, compute: (String) -> String?) -> Boolean)? = null
 
-    /** 现在开着作品模式的工作区 id → 它的 FILES 目录。同一本书一直用同一个 store（同一把锁）。 */
-    fun setBooks(filesDirs: Map<String, File>) {
-        books = filesDirs.mapValues { (id, dir) ->
-            stores.getOrPut(id) {
-                BookHistoryStore(dir.canonicalFile, clock, freeSpace, onLocksChanged = { _lockChanges.tryEmit(id) }, onTurnChanged = { turn ->
-                    touched.getOrPut(turn) { ConcurrentHashMap.newKeySet() }.add(id)
-                    _turnChanges.tryEmit(id)
-                })
-            }
+    /** 现在开着作品模式的工作区 id → 它的 FILES 目录。同一本书一直用同一个 store（同一把锁），返回本次新加入的作品 id。 */
+    @Synchronized
+    fun setBooks(filesDirs: Map<String, File>): Set<String> {
+        val previous = books
+        val removed = previous.keys - filesDirs.keys
+        removed.forEach { id ->
+            cancelIndexFlush(id)
+            previous[id]?.let { store -> guarded { store.flushIndex() } }
         }
+        books = filesDirs.mapValues { (id, dir) -> storeFor(id, dir) }
+        return filesDirs.keys - previous.keys
+    }
+
+    @Synchronized
+    internal fun ensureBookRegistered(workspaceId: String, filesDir: File) {
+        if (workspaceId !in books) books = books + (workspaceId to storeFor(workspaceId, filesDir))
+    }
+
+    private fun storeFor(id: String, dir: File): BookHistoryStore = stores.getOrPut(id) {
+        BookHistoryStore(
+            dir.canonicalFile, clock, freeSpace,
+            onLocksChanged = { _lockChanges.tryEmit(id) },
+            onTurnChanged = { turn ->
+                touched.getOrPut(turn) { ConcurrentHashMap.newKeySet() }.add(id)
+                _turnChanges.tryEmit(id)
+            },
+            onBranchesChanged = { _branchChanges.tryEmit(id) },
+        )
     }
 
     /** 工作区删除：历史目录随工作区目录一起删，这里只丢掉内存里的。 */
+    @Synchronized
     fun forget(workspaceId: String) {
+        cancelIndexFlush(workspaceId)
         stores.remove(workspaceId)
         cleanedAt.remove(workspaceId)
         touched.values.forEach { it.remove(workspaceId) }
@@ -171,6 +202,30 @@ class BookHistory(
     }
 
     fun isBook(workspaceId: String): Boolean = workspaceId in books
+
+    fun flush(workspaceId: String) {
+        cancelIndexFlush(workspaceId)
+        books[workspaceId]?.let { store -> guarded { store.flushIndex() } }
+    }
+
+    fun flushAll() {
+        for ((id, store) in books) {
+            cancelIndexFlush(id)
+            guarded { store.flushIndex() }
+        }
+    }
+
+    private fun scheduleIndexFlush(workspaceId: String, store: BookHistoryStore) {
+        indexFlushJobs.remove(workspaceId)?.cancel()
+        indexFlushJobs[workspaceId] = scope.launch(Dispatchers.IO) {
+            delay(MANUAL_INDEX_FLUSH_DELAY_MS)
+            guarded { store.flushIndex() }
+        }
+    }
+
+    private fun cancelIndexFlush(workspaceId: String) {
+        indexFlushJobs.remove(workspaceId)?.cancel()
+    }
 
     /**
      * 写入钩子。先查定稿锁：拒绝（[BookLockedException]）原样抛给写入方，锁自己出了别的错只记日志、放行；
@@ -182,19 +237,50 @@ class BookHistory(
         val source = raw ?: HistorySource.Manual
         lockGuarded {
             when (change) {
-                is WorkspaceChange.Overwrite -> storeOf(change.file)?.checkOverwrite(change.file, change.content, raw, context)
-                is WorkspaceChange.Moving -> storeOf(change.from)?.let { book -> book.checkMoving(change.from, storeOf(change.to) === book, context) }
-                is WorkspaceChange.Delete -> storeOf(change.file)?.delete(change.file, source, foreign = context?.foreign == true)
+                is WorkspaceChange.Overwrite -> storeOf(change.file)?.checkOverwrite(
+                    file = change.file,
+                    content = change.content,
+                    source = raw,
+                    context = context,
+                    previousBytes = change.previousBytes,
+                    previousSha256 = change.previousSha256,
+                    contentSha256 = change.contentSha256,
+                )
+                is WorkspaceChange.Moving -> storeOf(change.from)?.let { book -> book.checkMoving(change.from, change.to, storeOf(change.to) === book, context) }
+                is WorkspaceChange.Delete -> entryOf(change.file)?.let { (id, store) ->
+                    cancelIndexFlush(id)
+                    store.delete(change.file, source, foreign = context?.foreign == true)
+                }
                 is WorkspaceChange.Written, is WorkspaceChange.Created, is WorkspaceChange.Moved -> Unit
             }
         }
         guarded {
             when (change) {
-                is WorkspaceChange.Overwrite -> storeOf(change.file)?.overwrite(change.file, change.content, source, restore = context?.restore == true)
-                is WorkspaceChange.Written -> storeOf(change.file)?.written(change.file, change.content, source)
-                is WorkspaceChange.Created -> storeOf(change.file)?.created(change.file, change.content, source)
-                is WorkspaceChange.Moved -> storeOf(change.from)?.let { book ->
-                    book.moved(change.from, change.to.takeIf { storeOf(it) === book }, source)
+                is WorkspaceChange.Overwrite -> entryOf(change.file)?.let { (id, store) ->
+                    val deferred = store.overwrite(
+                        file = change.file,
+                        content = change.content,
+                        source = source,
+                        restore = context?.restore == true,
+                        previousBytes = change.previousBytes,
+                        previousSha256 = change.previousSha256,
+                        contentSha256 = change.contentSha256,
+                    )
+                    if (deferred) scheduleIndexFlush(id, store) else cancelIndexFlush(id)
+                }
+                is WorkspaceChange.Written -> storeOf(change.file)?.written(
+                    file = change.file,
+                    content = change.content,
+                    source = source,
+                    contentSha256 = change.contentSha256,
+                )
+                is WorkspaceChange.Created -> entryOf(change.file)?.let { (id, store) ->
+                    cancelIndexFlush(id)
+                    store.created(change.file, change.content, source, branchCreating.get() == true)
+                }
+                is WorkspaceChange.Moved -> entryOf(change.from)?.let { (id, store) ->
+                    cancelIndexFlush(id)
+                    store.moved(change.from, change.to, source)
                 }
                 is WorkspaceChange.Delete, is WorkspaceChange.Moving -> Unit
             }
@@ -204,24 +290,44 @@ class BookHistory(
     // ---- 扫描 ------------------------------------------------------------------------------------
 
     /** 扫一遍历史外的改动（回到前台、打开作品、终端打开时）。 */
-    suspend fun scan(workspaceId: String) {
-        val store = books[workspaceId] ?: return
+    suspend fun scan(workspaceId: String) = withContext(Dispatchers.IO) {
+        val store = books[workspaceId] ?: return@withContext
         enforce(workspaceId, store, scanSafely(store, HistorySource.External), HistorySource.External)
     }
 
-    /** 扫所有作品、补收尾，并给到期的作品做一次清理（启动、回到前台）。 */
-    suspend fun scanAll() {
-        for ((id, store) in books) {
-            enforce(id, store, scanSafely(store, HistorySource.External), HistorySource.External)
-            verifyAll(id, store)
-            finishOpenTurns(store)
-            val now = monotonic()
-            val last = cleanedAt[id]
-            if (last == null || now - last >= CLEANUP_INTERVAL_MS) {
-                cleanedAt[id] = now
-                io { guarded { store.cleanup(LIMIT_BYTES) } }
-                ageTurns(store)
+    /** 仅扫描指定作品集合（新增入册作品增量初始化）。 */
+    suspend fun scanBooks(ids: Set<String>) = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext
+        for (id in ids) {
+            val store = books[id] ?: continue
+            scanOneBook(id, store)
+        }
+    }
+
+    /** 扫所有作品、补收尾，并给到期的作品做一次清理（启动、回到前台）；并发调用按世代号合并。 */
+    suspend fun scanAll() = withContext(Dispatchers.IO) {
+        val target = requestedScanAllGen.incrementAndGet()
+        scanAllMutex.withLock {
+            while (completedScanAllGen < target) {
+                val gen = requestedScanAllGen.get()
+                for ((id, store) in books) {
+                    scanOneBook(id, store)
+                }
+                completedScanAllGen = gen
             }
+        }
+    }
+
+    private suspend fun scanOneBook(id: String, store: BookHistoryStore) {
+        enforce(id, store, scanSafely(store, HistorySource.External, ensureHeadObjects = false), HistorySource.External)
+        verifyAll(id, store)
+        finishOpenTurns(store)
+        val now = monotonic()
+        val last = cleanedAt[id]
+        if (last == null || now - last >= CLEANUP_INTERVAL_MS) {
+            cleanedAt[id] = now
+            io { guarded { store.cleanup(LIMIT_BYTES) } }
+            ageTurns(store)
         }
     }
 
@@ -244,7 +350,7 @@ class BookHistory(
                 val source = ai?.takeIf { reason == null } ?: HistorySource.External
                 val changes = scanSafely(store, source, attribute = true)
                 val late = watch?.let { store.endWatch(it) }
-                if (ai != null && changes.isNotEmpty()) (reason ?: late)?.let { guarded { store.markUnattributed(ai.turn, it) } }
+                if (ai != null && changes.any { !isBranchPath(it.path) }) (reason ?: late)?.let { guarded { store.markUnattributed(ai.turn, it) } }
                 // 这一轮对话里的命令改了锁定内容：放回；别的来源只提醒
                 val reports = enforce(workspaceId, store, changes, source)
                 if (reports.isNotEmpty()) runCatching { onLocks(reports) }
@@ -257,7 +363,7 @@ class BookHistory(
         val store = books[workspaceId] ?: return
         // 开着的终端随时可能改文件：期间的命令改动不归到任何一轮
         store.shellOpened()
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             try {
                 runCatching { awaitDone() }
             } finally {
@@ -340,15 +446,16 @@ class BookHistory(
     private suspend fun verifyAll(workspaceId: String, store: BookHistoryStore) {
         val targets = io { runCatching { store.lockTargets() }.getOrDefault(emptyList()) }
         for ((path, key, locks) in targets) {
-            val file = store.resolve(path) ?: continue
+            val file = io { store.resolve(path) } ?: continue
+            if (io { store.isLockVerificationFresh(key, file, locks) }) continue
             val bytes = io { runCatching { file.readBytes() }.getOrNull() } ?: continue
-            io { guarded { store.verified(key, path, locks, bytes) } }
+            io { guarded { store.verified(key, path, locks, bytes, file) } }
         }
     }
 
     /** 打开作品、重新打开作品模式后：扫描并全量核对锁。 */
-    suspend fun verify(workspaceId: String) {
-        val store = books[workspaceId] ?: return
+    suspend fun verify(workspaceId: String) = withContext(Dispatchers.IO) {
+        val store = books[workspaceId] ?: return@withContext
         enforce(workspaceId, store, scanSafely(store, HistorySource.External), HistorySource.External)
         verifyAll(workspaceId, store)
         finishOpenTurns(store)
@@ -421,6 +528,71 @@ class BookHistory(
     suspend fun usage(workspaceId: String): Long = books[workspaceId]?.let { store -> io { store.usage() } } ?: 0L
 
     fun paused(workspaceId: String): Boolean = books[workspaceId]?.paused == true
+
+    // ---- 平行稿 --------------------------------------------------------------------------------
+
+    fun isBranchPath(path: String): Boolean = me.rerere.rikkihub.data.book.history.isBranchPath(path)
+
+    suspend fun keyOf(workspaceId: String, path: String): String? =
+        books[workspaceId]?.let { store -> io { store.keyOf(path) } }
+
+    suspend fun branches(workspaceId: String): List<BranchRecord> =
+        books[workspaceId]?.let { store -> io { store.branches() } }.orEmpty()
+
+    suspend fun activeBranches(workspaceId: String, chapterKey: String? = null): List<BranchRecord> =
+        books[workspaceId]?.let { store -> io { store.activeBranches(chapterKey) } }.orEmpty()
+
+    suspend fun branchById(workspaceId: String, id: String): BranchRecord? =
+        books[workspaceId]?.let { store -> io { store.branchById(id) } }
+
+    suspend fun branchByPath(workspaceId: String, path: String): BranchRecord? =
+        books[workspaceId]?.let { store -> io { store.branchByPath(path) } }
+
+    fun branchesBroken(workspaceId: String): Boolean = books[workspaceId]?.branchesBroken == true
+
+    suspend fun reloadBranches(workspaceId: String) {
+        books[workspaceId]?.let { store -> io { store.reloadBranches() } }
+    }
+
+    suspend fun branchShas(workspaceId: String): Set<String> =
+        books[workspaceId]?.let { store -> io { store.branchShas() } }.orEmpty()
+
+    fun branchFlow(workspaceId: String): Flow<List<BranchRecord>> =
+        branchChanges.filter { it == workspaceId }.onStart { emit(workspaceId) }.map { branches(workspaceId) }
+
+    /** 调用方在存储根锁里按版本读出 [bytes]，定底与预占在同一把历史锁里完成。 */
+    fun pinAndReserveBranch(workspaceId: String, path: String, bytes: ByteArray, rawName: String, baseUndoIds: Set<String>): BranchRecord {
+        val store = books[workspaceId] ?: throw IllegalStateException("Not a book")
+        val file = store.resolve(path) ?: throw BranchRefusedException(BranchRefusedException.Reason.NOT_TRACKED)
+        return store.pinAndReserveBranch(file, bytes, rawName, baseUndoIds)
+    }
+
+    suspend fun reserveBranchFromVersion(workspaceId: String, path: String, versionSha: String, rawName: String): Pair<BranchRecord, ByteArray> {
+        val store = books[workspaceId] ?: throw IllegalStateException("Not a book")
+        return io {
+            val file = store.resolve(path) ?: throw BranchRefusedException(BranchRefusedException.Reason.NOT_TRACKED)
+            store.reserveBranchFromVersion(file, versionSha, rawName)
+        }
+    }
+
+    suspend fun commitBranch(workspaceId: String, id: String, bytes: ByteArray): BranchRecord {
+        val store = books[workspaceId] ?: throw IllegalStateException("Not a book")
+        return io { store.commitBranch(id, bytes) }
+    }
+
+    suspend fun abortBranch(workspaceId: String, id: String) {
+        books[workspaceId]?.let { store -> io { store.abortBranch(id) } }
+    }
+
+    suspend fun markReplacesApplied(workspaceId: String, branchId: String, replaceIds: Set<String>) {
+        val store = books[workspaceId] ?: throw IllegalStateException("Not a book")
+        io { store.markReplacesApplied(branchId, replaceIds) }
+    }
+
+    suspend fun validateBranchRename(workspaceId: String, branchId: String, rawName: String): Pair<BranchRecord, String> {
+        val store = books[workspaceId] ?: throw IllegalStateException("Not a book")
+        return io { store.validateRename(branchId, rawName) }
+    }
 
     // ---- 逐处审阅 ------------------------------------------------------------------------------
 
@@ -758,7 +930,10 @@ class BookHistory(
         books[workspaceId]?.let { store -> io { store.reloadLocks() } }
     }
 
-    private fun storeOf(file: File): BookHistoryStore? = books.values.firstOrNull { it.contains(file) }
+    private fun entryOf(file: File): Map.Entry<String, BookHistoryStore>? =
+        books.entries.firstOrNull { it.value.contains(file) }
+
+    private fun storeOf(file: File): BookHistoryStore? = entryOf(file)?.value
 
     private inline fun lockGuarded(block: () -> Unit) {
         try {
@@ -785,9 +960,14 @@ class BookHistory(
     }
 
     /** 扫描出错只记日志，不挡命令和终端。 */
-    private suspend fun scanSafely(store: BookHistoryStore, source: HistorySource, attribute: Boolean? = null): List<ScanChange> = io {
+    private suspend fun scanSafely(
+        store: BookHistoryStore,
+        source: HistorySource,
+        attribute: Boolean? = null,
+        ensureHeadObjects: Boolean = true,
+    ): List<ScanChange> = io {
         try {
-            store.scan(source, attribute = attribute)
+            store.scan(source, attribute = attribute, ensureHeadObjects = ensureHeadObjects)
         } catch (error: Exception) {
             Log.w(TAG, "Version history skipped a scan", error)
             emptyList()
@@ -798,12 +978,16 @@ class BookHistory(
     private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { block() }
 
     companion object {
+        internal const val MANUAL_INDEX_FLUSH_DELAY_MS = 2_500L
         private const val CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000L
         private const val JUMP_MS = 24 * 60 * 60 * 1000L
         private const val LIMIT_BYTES = 200L * 1024 * 1024
 
         private val source = ThreadLocal<HistorySource?>()
         private val lockContext = ThreadLocal<BookLockContext?>()
+        private val branchCreating = ThreadLocal<Boolean>()
+
+        fun branchCreatingElement(): CoroutineContext.Element = branchCreating.asContextElement(true)
 
         /** 把这段协程里的作品写入带上定稿锁的放行 [value]。 */
         fun lockElement(value: BookLockContext): CoroutineContext.Element = lockContext.asContextElement(value)

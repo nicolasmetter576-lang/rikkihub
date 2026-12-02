@@ -1,6 +1,6 @@
 package me.rerere.rikkihub.ui.floating
 
-import androidx.compose.animation.core.animateDpAsState
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.MutatorMutex
 import androidx.compose.foundation.background
@@ -9,9 +9,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -19,31 +21,36 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.contextmenu.data.TextContextMenuItem
+import androidx.compose.foundation.text.contextmenu.data.TextContextMenuKeys
 import androidx.compose.foundation.text.contextmenu.data.TextContextMenuSession
 import androidx.compose.foundation.text.contextmenu.provider.LocalTextContextMenuToolbarProvider
 import androidx.compose.foundation.text.contextmenu.provider.TextContextMenuDataProvider
 import androidx.compose.foundation.text.contextmenu.provider.TextContextMenuProvider
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -56,29 +63,40 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.ContextCheckpointKind
 import me.rerere.ai.ui.MessageStopReason
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.displayTextOf
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert01
+import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Fullscreen
-import me.rerere.hugeicons.stroke.Remove01
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.Stop
 import me.rerere.hugeicons.stroke.Tick01
@@ -86,10 +104,23 @@ import me.rerere.hugeicons.stroke.Wrench01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.datastore.findModelById
+import me.rerere.rikkihub.data.datastore.getAssistantById
+import me.rerere.rikkihub.data.datastore.getCurrentAssistant
+import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.GenerationPhase
+import me.rerere.rikkihub.data.model.generationPhase
+import me.rerere.rikkihub.data.model.pendingToolCalls
 import me.rerere.rikkihub.service.ChatError
+import me.rerere.rikkihub.service.MessageQueueState
 import me.rerere.rikkihub.ui.components.message.labelRes
 import me.rerere.rikkihub.ui.components.ui.RabbitLoadingIndicator
+import me.rerere.rikkihub.ui.theme.JetbrainsMono
+import me.rerere.rikkihub.ui.theme.amoledOutline
+import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.utils.writeClipboardText
 import kotlin.uuid.Uuid
 
 /** 预览只取回复末尾这么多字：纯文本不怕截断，太长的文本每次流式更新都要重新排版 */
@@ -97,6 +128,36 @@ private const val PREVIEW_MAX_CHARS = 3000
 
 /** 横条只放一行，取末尾这么多字就够滚动了 */
 private const val TICKER_MAX_CHARS = 160
+
+/** 全文面板白名单，过滤 PROCESS_TEXT 避免无 Activity 的系统悬浮窗崩溃 */
+private val ALLOWED_TEXT_MENU_KEYS = setOf(
+    TextContextMenuKeys.CutKey,
+    TextContextMenuKeys.CopyKey,
+    TextContextMenuKeys.PasteKey,
+    TextContextMenuKeys.SelectAllKey,
+)
+
+/** 悬浮聊天面板展示的单条消息 */
+@Immutable
+data class FloatingChatMessageItem(
+    val id: Uuid,
+    val role: MessageRole,
+    val text: String,
+    val reasoning: String = "",
+    val attachments: List<String> = emptyList(),
+    val cliCommandOutput: String? = null,
+    val toolStatus: String? = null,
+    val checkpointKind: ContextCheckpointKind? = null,
+    val isStreaming: Boolean = false,
+) {
+    fun copyableText(): String = buildList {
+        if (attachments.isNotEmpty()) add(attachments.joinToString(" "))
+        if (text.isNotEmpty()) add(text)
+        else if (reasoning.isNotEmpty()) add(reasoning)
+        if (!cliCommandOutput.isNullOrEmpty()) add(cliCommandOutput)
+        if (isEmpty() && !toolStatus.isNullOrEmpty()) add(toolStatus)
+    }.joinToString("\n\n")
+}
 
 /** 悬浮窗展示的会话状态 */
 data class FloatingChatUiState(
@@ -124,76 +185,9 @@ data class FloatingChatUiState(
     val stopReason: MessageStopReason? = null,
     val isCliSession: Boolean = false,
     val sendBlockedReason: String? = null,
+    val messages: List<FloatingChatMessageItem> = emptyList(),
 ) {
     val failed: Boolean get() = !generating && error != null
-}
-
-/** 气泡角上标的结果。变化时贴边半藏的气泡要弹出来让人看到 */
-internal enum class BubbleBadge { None, Busy, Pending, Error, Done }
-
-internal fun FloatingChatUiState.bubbleBadge(): BubbleBadge = when {
-    pendingTools.isNotEmpty() -> BubbleBadge.Pending
-    generating || compressing -> BubbleBadge.Busy
-    error != null -> BubbleBadge.Error
-    hasReply -> BubbleBadge.Done
-    else -> BubbleBadge.None
-}
-
-/** 气泡贴着屏幕哪一边 */
-enum class BubbleEdge { Start, End }
-
-private val BUBBLE_SIZE = 44.dp
-
-// 圆和窗口边的距离，给阴影留地方；窗口本身紧贴屏幕边
-private val BUBBLE_INSET = 14.dp
-
-/**
- * 收起时的小图标：应用图标，生成中换成加载动画，结束后在朝屏幕内侧的角上标出结果。
- * [tucked] 时内容往屏幕外平移，只露出圆朝内的一半，另一半被窗口边（也就是屏幕边）裁掉。
- * 窗口尺寸保持不变：尺寸一变 FloatingX 就按记下的锚点重新摆放，会打断正在开始的拖动
- */
-@Composable
-fun ChatFloatingBubble(
-    state: FloatingChatUiState,
-    edge: BubbleEdge,
-    tucked: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = MaterialTheme.colorScheme
-    val outward = if (edge == BubbleEdge.End) 1 else -1
-    val offset by animateDpAsState(
-        targetValue = if (tucked) (BUBBLE_INSET + BUBBLE_SIZE / 2) * outward else 0.dp,
-        label = "bubble_tuck",
-    )
-    Box(modifier = modifier.padding(horizontal = BUBBLE_INSET, vertical = 6.dp)) {
-        // 不用 Surface：它会吃掉触摸事件，拖动交给 FloatingX 处理
-        Box(modifier = Modifier.graphicsLayer { translationX = offset.toPx() }) {
-            Box(
-                modifier = Modifier
-                    .size(BUBBLE_SIZE)
-                    .shadow(5.dp, CircleShape)
-                    .clip(CircleShape)
-                    .background(colors.surfaceContainerHigh)
-                    .clickable(onClick = onClick)
-                    .testTag("floating_chat_bubble"),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (state.generating || state.compressing) {
-                    RabbitLoadingIndicator(modifier = Modifier.size(36.dp))
-                } else {
-                    LauncherIcon(BUBBLE_SIZE)
-                }
-            }
-            val badgeAlignment = if (edge == BubbleEdge.End) Alignment.TopStart else Alignment.TopEnd
-            when (state.bubbleBadge()) {
-                BubbleBadge.Pending -> StatusBadge(HugeIcons.Wrench01, colors.error, colors.onError, badgeAlignment)
-                BubbleBadge.Error -> StatusBadge(HugeIcons.Alert01, colors.error, colors.onError, badgeAlignment)
-                BubbleBadge.Done -> StatusBadge(HugeIcons.Tick01, colors.primary, colors.onPrimary, badgeAlignment)
-                BubbleBadge.Busy, BubbleBadge.None -> {}
-            }
-        }
-    }
 }
 
 /**
@@ -201,7 +195,7 @@ fun ChatFloatingBubble(
  * 前景和 ic_launcher.xml 一样按 [R.fraction.launcher_foreground_inset] 往里缩
  */
 @Composable
-private fun LauncherIcon(size: Dp) {
+internal fun LauncherIcon(size: Dp) {
     val canvas = size * 1.5f
     val inset = LocalResources.current.getFraction(R.fraction.launcher_foreground_inset, 1, 1)
     Image(
@@ -217,7 +211,7 @@ private fun LauncherIcon(size: Dp) {
 }
 
 /**
- * 生成中代替气泡的横条：左边加载动画，右边一行滚动显示正在写的正文（还没写正文时是思考内容），
+ * 生成时可与悬浮窗同时显示的横条：左边加载动画，右边一行滚动显示正在写的正文（还没写正文时是思考内容），
  * 新字出来时往左滚，始终露出最新的部分。执行工具、等审批或还没有输出时显示状态
  */
 @Composable
@@ -225,36 +219,30 @@ fun ChatFloatingStrip(state: FloatingChatUiState, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val showsPreview = state.preview.isNotEmpty() && state.pendingTools.isEmpty() &&
         state.phase !is GenerationPhase.RunningTool
-    // 不用 Surface：它会吃掉触摸事件，拖动交给 FloatingX 处理
-    Box(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-        contentAlignment = Alignment.TopCenter,
+    Row(
+        modifier = Modifier
+            .widthIn(max = 560.dp)
+            .fillMaxWidth()
+            .height(44.dp)
+            .shadow(6.dp, CircleShape)
+            .clip(CircleShape)
+            .background(colors.surfaceContainerHigh)
+            .clickable(onClick = onClick)
+            .padding(start = 6.dp, end = 16.dp)
+            .testTag("assistive_strip"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .widthIn(max = 560.dp)
-                .fillMaxWidth()
-                .height(44.dp)
-                .shadow(6.dp, CircleShape)
-                .clip(CircleShape)
-                .background(colors.surfaceContainerHigh)
-                .clickable(onClick = onClick)
-                .padding(start = 6.dp, end = 16.dp)
-                .testTag("floating_chat_strip"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            RabbitLoadingIndicator(modifier = Modifier.size(32.dp))
-            TickerText(
-                text = if (showsPreview) state.preview.takeLast(TICKER_MAX_CHARS).replace('\n', ' ') else state.statusText(),
-                color = when {
-                    state.pendingTools.isNotEmpty() -> colors.error
-                    showsPreview && !state.previewIsReasoning -> colors.onSurface
-                    else -> colors.onSurfaceVariant
-                },
-                modifier = Modifier.weight(1f),
-            )
-        }
+        RabbitLoadingIndicator(modifier = Modifier.size(32.dp))
+        TickerText(
+            text = if (showsPreview) state.preview.takeLast(TICKER_MAX_CHARS).replace('\n', ' ') else state.statusText(),
+            color = when {
+                state.pendingTools.isNotEmpty() -> colors.error
+                showsPreview && !state.previewIsReasoning -> colors.onSurface
+                else -> colors.onSurfaceVariant
+            },
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
@@ -277,73 +265,75 @@ private fun TickerText(text: String, color: Color, modifier: Modifier) {
     )
 }
 
-@Composable
-private fun BoxScope.StatusBadge(icon: ImageVector, containerColor: Color, contentColor: Color, alignment: Alignment) {
-    Box(
-        modifier = Modifier
-            .align(alignment)
-            .size(18.dp)
-            .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
-            .padding(2.dp)
-            .clip(CircleShape)
-            .background(containerColor),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(9.dp))
-    }
-}
-
-/** 展开后的面板：看进度、审批工具、停止生成和快速回复。[maxHeight] 是窗口能占的高度 */
+/** 半屏半透明聊天面板：紧凑顶底栏 + 中间多轮对话流（点击进入全文面板），支持工具审批和快速回复 */
 @Composable
 fun ChatFloatingPanel(
     state: FloatingChatUiState,
-    maxHeight: Dp,
-    onCollapse: () -> Unit,
+    panelHeight: Dp,
+    opacity: Float,
     onDismiss: () -> Unit,
     onOpenConversation: () -> Unit,
+    onOpenFullText: () -> Unit,
     onToolApproval: (toolCallId: String, approved: Boolean) -> Unit,
     onStop: () -> Unit,
     onSend: (String) -> Unit,
     onResumeQueue: () -> Unit,
+    scrollRequest: Int = 0,
+    draft: String? = null,
+    onDraftChange: ((String) -> Unit)? = null,
 ) {
+    val colors = MaterialTheme.colorScheme
     val textMenu = remember { InlineTextContextMenu() }
-    // 窗口和屏幕一样宽，大屏上限制宽度并居中
-    Box(modifier = Modifier.fillMaxWidth().heightIn(max = maxHeight), contentAlignment = Alignment.TopCenter) {
+    val bgAlpha = (0.58f + ((opacity.coerceIn(0.3f, 1f) - 0.3f) / 0.7f) * 0.32f).coerceIn(0.58f, 0.90f)
+    val shape = RoundedCornerShape(16.dp)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(panelHeight)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
         Surface(
             modifier = Modifier
                 .widthIn(max = 560.dp)
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .fillMaxSize()
+                .border(1.dp, colors.outlineVariant.copy(alpha = 0.45f), shape)
+                .amoledOutline(shape)
                 .testTag("floating_chat_panel"),
-            shape = MaterialTheme.shapes.extraLarge,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shadowElevation = 8.dp,
+            shape = shape,
+            color = colors.surfaceContainerHigh.copy(alpha = bgAlpha),
+            shadowElevation = 0.dp,
+            onClick = {},
         ) {
             Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PanelHeader(
+                CompactPanelHeader(
                     state = state,
                     onOpenConversation = onOpenConversation,
-                    onCollapse = onCollapse,
                     onDismiss = onDismiss,
                 )
-                // 多个审批、横屏或大字体时放不下，中间这段滚动，标题和输入栏始终可见
-                if (state.preview.isNotEmpty() || state.pendingTools.isNotEmpty() || state.queuedCount > 0) {
+
+                HalfScreenMessageStream(
+                    conversationId = state.conversationId,
+                    messages = state.messages,
+                    scrollRequest = scrollRequest,
+                    onOpenFullText = onOpenFullText,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                )
+
+                if (state.pendingTools.isNotEmpty() || state.queuedCount > 0) {
                     Column(
                         modifier = Modifier
-                            .weight(1f, fill = false)
+                            .fillMaxWidth()
+                            .heightIn(max = 110.dp)
                             .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        if (state.preview.isNotEmpty()) {
-                            MessagePreview(
-                                text = state.preview,
-                                isReasoning = state.previewIsReasoning,
-                                generating = state.generating,
-                            )
-                        }
                         state.pendingTools.forEach { tool ->
                             PendingToolCard(
                                 tool = tool,
@@ -356,6 +346,7 @@ fun ChatFloatingPanel(
                         }
                     }
                 }
+
                 textMenu.Bar()
                 CompositionLocalProvider(LocalTextContextMenuToolbarProvider provides textMenu) {
                     key(state.conversationId) {
@@ -364,6 +355,8 @@ fun ChatFloatingPanel(
                             generating = state.generating,
                             onSend = onSend,
                             onStop = onStop,
+                            draft = draft,
+                            onDraftChange = onDraftChange,
                         )
                     }
                 }
@@ -372,9 +365,474 @@ fun ChatFloatingPanel(
     }
 }
 
+/** 点击半屏对话区展开的可上下滑动全文面板：高不透明阅读底色、完整对话历史、选字与一键复制 */
+@Composable
+fun ChatFullTextPanel(
+    state: FloatingChatUiState,
+    maxHeight: Dp,
+    onBack: () -> Unit,
+    onDismiss: () -> Unit,
+    onOpenConversation: () -> Unit,
+    scrollRequest: Int = 0,
+) {
+    val colors = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val textMenu = remember { InlineTextContextMenu() }
+    val userLabel = stringResource(R.string.user_default_name)
+    val shape = RoundedCornerShape(18.dp)
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = state.messages.size.coerceAtLeast(0),
+    )
+
+    LaunchedEffect(scrollRequest) {
+        if (scrollRequest != 0 && state.messages.isNotEmpty()) {
+            listState.scrollToItem(state.messages.size)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(maxHeight)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Surface(
+            modifier = Modifier
+                .widthIn(max = 600.dp)
+                .fillMaxSize()
+                .border(1.dp, colors.outlineVariant.copy(alpha = 0.5f), shape)
+                .amoledOutline(shape)
+                .testTag("floating_chat_full_panel"),
+            shape = shape,
+            color = colors.surfaceContainerHigh.copy(alpha = 0.95f),
+            shadowElevation = 0.dp,
+            onClick = {},
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    CompactHeaderAction(
+                        icon = HugeIcons.ArrowLeft01,
+                        contentDescription = stringResource(R.string.back),
+                        onClick = onBack,
+                        modifier = Modifier.testTag("floating_chat_full_back"),
+                    )
+                    Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
+                        Text(
+                            text = state.title.ifBlank { stringResource(R.string.floating_chat_full_text) },
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = state.statusText(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (state.failed) colors.error else colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    CompactHeaderAction(
+                        icon = HugeIcons.Copy01,
+                        contentDescription = stringResource(R.string.copy),
+                        enabled = state.messages.isNotEmpty(),
+                        onClick = {
+                            val transcript = state.messages.mapNotNull { item ->
+                                if (item.checkpointKind != null && item.text.isBlank()) return@mapNotNull null
+                                val body = item.copyableText()
+                                if (body.isBlank()) null
+                                else {
+                                    val prefix = if (item.role == MessageRole.USER) userLabel else "AI"
+                                    "[$prefix]\n$body"
+                                }
+                            }.joinToString("\n\n")
+                            if (transcript.isNotEmpty()) {
+                                context.writeClipboardText(transcript)
+                                Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                    )
+                    CompactHeaderAction(
+                        icon = HugeIcons.Fullscreen,
+                        contentDescription = stringResource(R.string.floating_chat_open_conversation),
+                        onClick = onOpenConversation,
+                    )
+                    CompactHeaderAction(
+                        icon = HugeIcons.Cancel01,
+                        contentDescription = stringResource(R.string.floating_chat_close),
+                        onClick = onDismiss,
+                    )
+                }
+
+                HorizontalDivider(thickness = 0.5.dp, color = colors.outlineVariant.copy(alpha = 0.6f))
+                textMenu.Bar()
+
+                CompositionLocalProvider(LocalTextContextMenuToolbarProvider provides textMenu) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .testTag("floating_chat_full_list"),
+                        contentPadding = PaddingValues(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(state.messages, key = { it.id }) { item ->
+                            FullTextMessageCard(item = item, userLabel = userLabel)
+                        }
+                        item(key = "__full_bottom_anchor__") {
+                            Spacer(Modifier.height(1.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HalfScreenMessageStream(
+    conversationId: Uuid,
+    messages: List<FloatingChatMessageItem>,
+    scrollRequest: Int,
+    onOpenFullText: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(colors.surfaceContainerLowest.copy(alpha = 0.42f))
+            .clickable(
+                enabled = messages.isNotEmpty(),
+                onClickLabel = stringResource(R.string.floating_chat_tap_for_full),
+                onClick = onOpenFullText,
+            )
+            .testTag("floating_chat_messages"),
+        contentAlignment = if (messages.isEmpty()) Alignment.Center else Alignment.TopStart,
+    ) {
+        if (messages.isEmpty()) {
+            Text(
+                text = stringResource(R.string.floating_chat_empty),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+            return@Box
+        }
+
+        val listState = rememberLazyListState()
+        var stickToBottom by remember(conversationId) { mutableStateOf(true) }
+        LaunchedEffect(listState) {
+            snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
+                .collect { (scrolling, canForward) ->
+                    if (scrolling) stickToBottom = !canForward
+                }
+        }
+        val lastItem = messages.lastOrNull()
+        val tailSignature = lastItem?.let {
+            Triple(it.id, it.text.length, it.reasoning.length + (it.cliCommandOutput?.length ?: 0))
+        }
+        LaunchedEffect(conversationId, scrollRequest, messages.size, tailSignature, stickToBottom) {
+            if (scrollRequest != 0) stickToBottom = true
+            if (scrollRequest != 0 || stickToBottom) {
+                listState.scrollToItem(messages.size)
+            }
+        }
+
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            items(messages, key = { it.id }) { item ->
+                CompactMessageBubble(
+                    item = item,
+                    isLastAssistant = item.id == lastItem?.id && item.role == MessageRole.ASSISTANT,
+                )
+            }
+            item(key = "__bottom_anchor__") {
+                Spacer(Modifier.height(1.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactMessageBubble(item: FloatingChatMessageItem, isLastAssistant: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    if (item.checkpointKind != null) {
+        CheckpointDivider(kind = item.checkpointKind, compact = true)
+        return
+    }
+    val bodyStyle = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp)
+    if (item.role == MessageRole.USER) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Surface(
+                modifier = Modifier.widthIn(max = 300.dp),
+                shape = RoundedCornerShape(12.dp, 12.dp, 4.dp, 12.dp),
+                color = colors.primaryContainer.copy(alpha = 0.85f),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (item.attachments.isNotEmpty()) {
+                        Text(
+                            text = item.attachments.joinToString(" · "),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onPrimaryContainer.copy(alpha = 0.85f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (item.text.isNotEmpty()) {
+                        FloatingMarkdown(
+                            content = item.text,
+                            isStreaming = false,
+                            interactiveLinks = false,
+                            textStyle = bodyStyle,
+                            textColor = colors.onPrimaryContainer,
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .let { if (isLastAssistant) it.testTag("floating_chat_preview") else it },
+            shape = RoundedCornerShape(12.dp, 12.dp, 12.dp, 4.dp),
+            color = colors.surfaceContainer.copy(alpha = 0.78f),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (item.attachments.isNotEmpty()) {
+                    Text(
+                        text = item.attachments.joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                when {
+                    item.text.isNotEmpty() -> {
+                        FloatingMarkdown(
+                            content = item.text,
+                            isStreaming = item.isStreaming,
+                            interactiveLinks = false,
+                            textStyle = bodyStyle,
+                            textColor = colors.onSurface,
+                        )
+                    }
+                    item.reasoning.isNotEmpty() -> {
+                        Text(
+                            text = previewTail(item.reasoning),
+                            style = bodyStyle.copy(fontStyle = FontStyle.Italic),
+                            color = colors.onSurfaceVariant,
+                            maxLines = 6,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (!item.cliCommandOutput.isNullOrEmpty()) {
+                    CliOutputBox(item.cliCommandOutput)
+                }
+                if (item.text.isEmpty() && item.reasoning.isEmpty() && item.cliCommandOutput.isNullOrEmpty() && !item.toolStatus.isNullOrEmpty()) {
+                    Text(
+                        text = item.toolStatus,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FullTextMessageCard(item: FloatingChatMessageItem, userLabel: String) {
+    val colors = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    if (item.checkpointKind != null) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            CheckpointDivider(kind = item.checkpointKind, compact = false)
+            if (item.text.isNotEmpty()) {
+                val content = @Composable {
+                    FloatingMarkdown(
+                        content = item.text,
+                        isStreaming = false,
+                        interactiveLinks = true,
+                        textStyle = MaterialTheme.typography.bodySmall,
+                        textColor = colors.onSurfaceVariant,
+                    )
+                }
+                if (!item.isStreaming) SelectionContainer { content() } else content()
+            }
+        }
+        return
+    }
+
+    val isUser = item.role == MessageRole.USER
+    val bgColor = if (isUser) colors.primaryContainer.copy(alpha = 0.72f) else colors.surfaceContainerLowest
+    val fgColor = if (isUser) colors.onPrimaryContainer else colors.onSurface
+    val cardShape = RoundedCornerShape(12.dp)
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(0.5.dp, colors.outlineVariant.copy(alpha = 0.5f), cardShape),
+        shape = cardShape,
+        color = bgColor,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (isUser) userLabel else "AI",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isUser) colors.onPrimaryContainer else colors.primary,
+                    modifier = Modifier.weight(1f),
+                )
+                val copyText = item.copyableText()
+                if (copyText.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                context.writeClipboardText(copyText)
+                                Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Copy01,
+                            contentDescription = stringResource(R.string.copy),
+                            tint = fgColor.copy(alpha = 0.7f),
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
+            }
+
+            val messageBody: @Composable () -> Unit = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (item.attachments.isNotEmpty()) {
+                        Text(
+                            text = item.attachments.joinToString(" · "),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = fgColor.copy(alpha = 0.8f),
+                        )
+                    }
+                    if (item.reasoning.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = colors.surfaceContainer.copy(alpha = 0.65f),
+                        ) {
+                            Text(
+                                text = item.reasoning,
+                                style = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic),
+                                color = colors.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth().padding(8.dp),
+                            )
+                        }
+                    }
+                    if (item.text.isNotEmpty()) {
+                        FloatingMarkdown(
+                            content = item.text,
+                            isStreaming = item.isStreaming,
+                            interactiveLinks = true,
+                            textStyle = MaterialTheme.typography.bodyMedium,
+                            textColor = fgColor,
+                        )
+                    }
+                    if (!item.cliCommandOutput.isNullOrEmpty()) {
+                        CliOutputBox(item.cliCommandOutput)
+                    }
+                    if (item.text.isEmpty() && item.reasoning.isEmpty() && item.cliCommandOutput.isNullOrEmpty() && !item.toolStatus.isNullOrEmpty()) {
+                        Text(
+                            text = item.toolStatus,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            // 流式输出中跳过 SelectionContainer，避免节点高频增删触发选区排序 ConcurrentModificationException
+            if (!item.isStreaming) {
+                SelectionContainer { messageBody() }
+            } else {
+                messageBody()
+            }
+        }
+    }
+}
+
+@Composable
+private fun CheckpointDivider(kind: ContextCheckpointKind, compact: Boolean) {
+    val label = stringResource(
+        if (kind == ContextCheckpointKind.CLEAR) R.string.chat_page_context_cleared_title
+        else R.string.chat_page_compress_checkpoint_title
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = if (compact) 2.dp else 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        HorizontalDivider(modifier = Modifier.weight(1f), thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        HorizontalDivider(modifier = Modifier.weight(1f), thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+    }
+}
+
+@Composable
+private fun CliOutputBox(output: String) {
+    Text(
+        text = output,
+        fontFamily = JetbrainsMono,
+        fontSize = 11.sp,
+        lineHeight = 15.sp,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.85f))
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+    )
+}
+
 /**
- * 悬浮窗没有 Activity，系统的文本工具栏（ActionMode）起不来，长按输入框什么都不出。
- * 这里接管 Compose 的文本菜单，把复制、粘贴等菜单项显示成面板里输入框上方的一行按钮，不另开窗口。
+ * 悬浮窗没有 Activity，系统的文本工具栏（ActionMode）起不来，长按输入框或选区什么都不出。
+ * 这里接管 Compose 的文本菜单，并白名单保留基础编辑项，规避无 Activity 窗口触发 PROCESS_TEXT 崩溃。
  */
 private class InlineTextContextMenu : TextContextMenuProvider {
     private class Shown(val dataProvider: TextContextMenuDataProvider, val session: TextContextMenuSession)
@@ -383,7 +841,6 @@ private class InlineTextContextMenu : TextContextMenuProvider {
     private var shown by mutableStateOf<Shown?>(null)
 
     override suspend fun showTextContextMenu(dataProvider: TextContextMenuDataProvider) {
-        // 新的菜单请求会取消正在显示的那个
         mutex.mutate {
             val closed = CompletableDeferred<Unit>()
             val session = object : TextContextMenuSession {
@@ -403,111 +860,114 @@ private class InlineTextContextMenu : TextContextMenuProvider {
     @Composable
     fun Bar() {
         val current = shown ?: return
-        // data() 读的是快照状态，选区变化时跟着重组
-        val items = current.dataProvider.data().components.filterIsInstance<TextContextMenuItem>()
+        val items = current.dataProvider.data().components
+            .filterIsInstance<TextContextMenuItem>()
+            .filter { it.key in ALLOWED_TEXT_MENU_KEYS }
         if (items.isEmpty()) return
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 4.dp)
                 .testTag("floating_chat_text_menu"),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             items.forEach { item ->
-                TextButton(onClick = { item.onClick(current.session) }) { Text(item.label) }
+                TextButton(
+                    onClick = { item.onClick(current.session) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 32.dp),
+                ) {
+                    Text(item.label, style = MaterialTheme.typography.labelMedium)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun PanelHeader(
+private fun CompactPanelHeader(
     state: FloatingChatUiState,
     onOpenConversation: () -> Unit,
-    onCollapse: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     Row(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 32.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (state.generating || state.compressing) {
-            RabbitLoadingIndicator(modifier = Modifier.size(40.dp))
+            RabbitLoadingIndicator(modifier = Modifier.size(20.dp))
         } else {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(if (state.failed) colors.errorContainer else colors.primaryContainer),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = state.statusIcon(),
-                    contentDescription = null,
-                    tint = if (state.failed) colors.onErrorContainer else colors.onPrimaryContainer,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
+            Icon(
+                imageVector = state.statusIcon(),
+                contentDescription = null,
+                tint = if (state.failed) colors.error else colors.primary,
+                modifier = Modifier.size(18.dp),
+            )
         }
-        Column(modifier = Modifier.weight(1f)) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
             Text(
                 text = state.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Text(
+                text = "·",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant,
             )
             Text(
                 text = state.statusText(),
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelSmall,
                 color = if (state.failed) colors.error else colors.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.testTag("floating_chat_status"),
             )
         }
-        IconButton(onClick = onOpenConversation) {
-            Icon(HugeIcons.Fullscreen, contentDescription = stringResource(R.string.floating_chat_open_conversation))
-        }
-        IconButton(onClick = onCollapse) {
-            Icon(HugeIcons.Remove01, contentDescription = stringResource(R.string.floating_chat_collapse))
-        }
-        IconButton(onClick = onDismiss) {
-            Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.floating_chat_close))
-        }
+        CompactHeaderAction(
+            icon = HugeIcons.Fullscreen,
+            contentDescription = stringResource(R.string.floating_chat_open_conversation),
+            onClick = onOpenConversation,
+        )
+        CompactHeaderAction(
+            icon = HugeIcons.Cancel01,
+            contentDescription = stringResource(R.string.floating_chat_close),
+            onClick = onDismiss,
+        )
     }
 }
 
-// 纯文本预览：应用里的 MarkdownBlock 依赖导航、Toaster 和 Activity，悬浮窗里没有
 @Composable
-private fun MessagePreview(text: String, isReasoning: Boolean, generating: Boolean) {
-    val scrollState = rememberScrollState()
-    // 生成中跟随最新内容；生成完再打开时停在末尾
-    LaunchedEffect(generating) {
-        if (generating) {
-            snapshotFlow { scrollState.maxValue }.collect { scrollState.scrollTo(it) }
-        } else {
-            scrollState.scrollTo(snapshotFlow { scrollState.maxValue }.first { it > 0 })
-        }
-    }
-    Surface(
-        shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        contentColor = if (isReasoning) {
-            MaterialTheme.colorScheme.onSurfaceVariant
-        } else {
-            MaterialTheme.colorScheme.onSurface
-        },
+private fun CompactHeaderAction(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val tint = MaterialTheme.colorScheme.onSurfaceVariant.let { if (enabled) it else it.copy(alpha = 0.38f) }
+    Box(
+        modifier = modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, onClickLabel = contentDescription, onClick = onClick),
+        contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 200.dp)
-                .verticalScroll(scrollState)
-                .padding(12.dp)
-                .testTag("floating_chat_preview"),
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(17.dp),
         )
     }
 }
@@ -520,12 +980,12 @@ private fun PendingToolCard(
 ) {
     val isAskUser = tool.isAskUserTool()
     Surface(
-        shape = MaterialTheme.shapes.large,
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.secondaryContainer,
     ) {
         Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
                 text = if (isAskUser) {
@@ -538,16 +998,16 @@ private fun PendingToolCard(
                     }
                     stringResource(R.string.floating_chat_tool_request, toolTitle)
                 },
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
             )
             if (!isAskUser && tool.input.isNotBlank()) {
                 Text(
-                    text = tool.input.take(300),
+                    text = tool.input.take(200),
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
-                    maxLines = 3,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -556,11 +1016,25 @@ private fun PendingToolCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
             ) {
                 if (isAskUser) {
-                    // 问答有多个问题和选项，在应用里回答
-                    Button(onClick = onOpenConversation, shape = MaterialTheme.shapes.medium) { Text(stringResource(R.string.floating_chat_answer)) }
+                    Button(
+                        onClick = onOpenConversation,
+                        shape = MaterialTheme.shapes.small,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 32.dp),
+                    ) { Text(stringResource(R.string.floating_chat_answer)) }
                 } else {
-                    OutlinedButton(onClick = { onApproval(false) }, shape = MaterialTheme.shapes.medium) { Text(stringResource(R.string.chat_message_tool_deny)) }
-                    Button(onClick = { onApproval(true) }, shape = MaterialTheme.shapes.medium) { Text(stringResource(R.string.chat_message_tool_approve)) }
+                    OutlinedButton(
+                        onClick = { onApproval(false) },
+                        shape = MaterialTheme.shapes.small,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 32.dp),
+                    ) { Text(stringResource(R.string.chat_message_tool_deny)) }
+                    Button(
+                        onClick = { onApproval(true) },
+                        shape = MaterialTheme.shapes.small,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 32.dp),
+                    ) { Text(stringResource(R.string.chat_message_tool_approve)) }
                 }
             }
         }
@@ -575,12 +1049,14 @@ private fun QueueRow(count: Int, paused: Boolean, onResume: () -> Unit) {
                 if (paused) R.string.chat_page_queue_paused_count else R.string.chat_page_queue_pending_count,
                 count,
             ),
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.weight(1f),
         )
         if (paused) {
-            TextButton(onClick = onResume) { Text(stringResource(R.string.chat_page_queue_resume)) }
+            TextButton(onClick = onResume, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                Text(stringResource(R.string.chat_page_queue_resume), style = MaterialTheme.typography.labelSmall)
+            }
         }
     }
 }
@@ -591,53 +1067,74 @@ private fun ReplyBar(
     generating: Boolean,
     onSend: (String) -> Unit,
     onStop: () -> Unit,
+    draft: String?,
+    onDraftChange: ((String) -> Unit)?,
 ) {
+    val colors = MaterialTheme.colorScheme
     val focusManager = LocalFocusManager.current
-    var text by remember(conversationId) { mutableStateOf("") }
+    var localText by remember(conversationId) { mutableStateOf("") }
+    val text = draft ?: localText
+    fun updateText(value: String) {
+        if (onDraftChange != null) onDraftChange(value) else localText = value
+    }
 
     fun send() {
         val content = text.trim()
         if (content.isEmpty()) return
         onSend(content)
-        text = ""
+        updateText("")
         focusManager.clearFocus()
     }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        TextField(
+        BasicTextField(
             value = text,
-            onValueChange = { text = it },
+            onValueChange = ::updateText,
             modifier = Modifier.weight(1f).testTag("floating_chat_input"),
-            // 生成中发送的消息会排队，等这一轮结束后再发
-            placeholder = {
-                Text(
-                    text = stringResource(
-                        if (generating) R.string.floating_chat_reply_queued_placeholder else R.string.floating_chat_reply_placeholder
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            },
-            maxLines = 4,
-            shape = RoundedCornerShape(24.dp),
-            colors = TextFieldDefaults.colors(
-                focusedIndicatorColor = Color.Transparent,
-                unfocusedIndicatorColor = Color.Transparent,
-                disabledIndicatorColor = Color.Transparent,
-            ),
+            textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+            cursorBrush = SolidColor(colors.primary),
+            maxLines = 3,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
             keyboardActions = KeyboardActions(onSend = { send() }),
+            decorationBox = { innerTextField ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 34.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(colors.surfaceContainerHighest.copy(alpha = 0.80f))
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (text.isEmpty()) {
+                        Text(
+                            text = stringResource(
+                                if (generating) R.string.floating_chat_reply_queued_placeholder else R.string.floating_chat_reply_placeholder
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    innerTextField()
+                }
+            },
         )
         if (generating) {
-            FilledTonalIconButton(onClick = onStop) {
-                Icon(HugeIcons.Stop, contentDescription = stringResource(R.string.stop))
+            FilledTonalIconButton(onClick = onStop, modifier = Modifier.size(34.dp)) {
+                Icon(HugeIcons.Stop, contentDescription = stringResource(R.string.stop), modifier = Modifier.size(18.dp))
             }
         }
-        FilledIconButton(onClick = ::send, enabled = text.isNotBlank(), modifier = Modifier.testTag("floating_chat_send")) {
-            Icon(HugeIcons.ArrowUp02, contentDescription = stringResource(R.string.send))
+        FilledIconButton(
+            onClick = ::send,
+            enabled = text.isNotBlank(),
+            modifier = Modifier.size(34.dp).testTag("floating_chat_send"),
+        ) {
+            Icon(HugeIcons.ArrowUp02, contentDescription = stringResource(R.string.send), modifier = Modifier.size(18.dp))
         }
     }
 }
@@ -685,4 +1182,218 @@ internal fun previewTail(text: String): String {
     val tail = text.takeLast(PREVIEW_MAX_CHARS)
     val lineStart = tail.indexOf('\n')
     return if (lineStart in 0 until tail.length - 1) tail.substring(lineStart + 1) else tail
+}
+
+/** 这一轮（[since] 之后）让回复失败的最近一个错误；标题生成失败这类不影响回复的不算 */
+internal fun turnError(errors: List<ChatError>, conversationId: Uuid, since: Long?): ChatError? =
+    since?.let { errors.lastOrNull { it.conversationId == conversationId && it.timestamp >= since && it.affectsReply } }
+
+internal fun resolveSendBlockedReason(
+    conversation: Conversation,
+    settings: Settings,
+    noModelMessage: String,
+    noWorkspaceMessage: String,
+    noAgentMessage: String,
+): String? {
+    val cli = conversation.cliSession
+    return if (cli != null) {
+        val assistant = settings.getAssistantById(conversation.assistantId)
+        when {
+            assistant?.workspaceId == null -> noWorkspaceMessage
+            CliAgent.find(settings, cli.agentId) == null -> noAgentMessage
+            else -> null
+        }
+    } else {
+        val assistant = settings.getAssistantById(conversation.assistantId) ?: settings.getCurrentAssistant()
+        if (settings.findModelById(assistant.chatModelId ?: settings.chatModelId) == null) noModelMessage else null
+    }
+}
+
+internal class FloatingMessageItemCache {
+    private class Entry(
+        val messageRef: UIMessage,
+        val isStreaming: Boolean,
+        val item: FloatingChatMessageItem?,
+    )
+
+    private val entries = HashMap<Uuid, Entry>()
+
+    @Synchronized
+    fun resolve(
+        nodeId: Uuid,
+        message: UIMessage,
+        isStreaming: Boolean,
+        builder: (UIMessage, Boolean) -> FloatingChatMessageItem?,
+    ): FloatingChatMessageItem? {
+        val cached = entries[nodeId]
+        if (cached != null && cached.messageRef === message && cached.isStreaming == isStreaming) {
+            return cached.item
+        }
+        val built = builder(message, isStreaming)
+        entries[nodeId] = Entry(message, isStreaming, built)
+        return built
+    }
+
+    @Synchronized
+    fun trimIfNeeded(activeCount: Int) {
+        if (entries.size > activeCount + 32) {
+            entries.clear()
+        }
+    }
+}
+
+/** 提取整场对话的多轮悬浮展示消息；重新生成早先节点时以正在生成的分支为准并截断后续旧节点 */
+internal fun buildFloatingChatMessages(
+    conversation: Conversation,
+    replyMessageId: Uuid?,
+    generating: Boolean,
+    cache: FloatingMessageItemCache? = null,
+): List<FloatingChatMessageItem> {
+    cache?.trimIfNeeded(conversation.messageNodes.size)
+    val result = ArrayList<FloatingChatMessageItem>(conversation.messageNodes.size)
+    for (node in conversation.messageNodes) {
+        val matchedGenerating = if (generating && replyMessageId != null) {
+            node.messages.firstOrNull { it.id == replyMessageId }
+        } else null
+        val isStreaming = matchedGenerating != null
+        val message = matchedGenerating ?: node.messages.getOrNull(node.selectIndex) ?: continue
+        if (!message.isSynthetic && (message.role == MessageRole.USER || message.role == MessageRole.ASSISTANT)) {
+            val item = if (cache != null) {
+                cache.resolve(node.id, message, isStreaming, ::toFloatingChatMessageItem)
+            } else {
+                toFloatingChatMessageItem(message, isStreaming)
+            }
+            if (item != null) result.add(item)
+        }
+        if (isStreaming) break
+    }
+    return result
+}
+
+private fun toFloatingChatMessageItem(message: UIMessage, isStreaming: Boolean): FloatingChatMessageItem? {
+    if (message.isContextCheckpoint) {
+        val kind = if (message.isClearContextCheckpoint) ContextCheckpointKind.CLEAR
+        else (message.checkpointMeta?.kind ?: ContextCheckpointKind.MANUAL)
+        val summary = if (kind == ContextCheckpointKind.CLEAR) "" else message.toText().trim()
+        return FloatingChatMessageItem(
+            id = message.id,
+            role = message.role,
+            text = summary,
+            checkpointKind = kind,
+            isStreaming = isStreaming,
+        )
+    }
+
+    val text = message.parts
+        .filterIsInstance<UIMessagePart.Text>()
+        .map { message.displayTextOf(it, streaming = isStreaming).trim() }
+        .filter { it.isNotEmpty() }
+        .joinToString("\n\n")
+    val reasoning = if (message.role == MessageRole.ASSISTANT) {
+        message.parts
+            .filterIsInstance<UIMessagePart.Reasoning>()
+            .map { it.reasoning.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n\n")
+    } else ""
+
+    val attachments = message.parts.mapNotNull { part ->
+        when (part) {
+            is UIMessagePart.Document -> part.fileName.ifBlank { "file" }
+            is UIMessagePart.Image -> "🖼"
+            is UIMessagePart.Video -> "🎬"
+            is UIMessagePart.Audio -> "🎵"
+            else -> null
+        }
+    }
+
+    val cliCommandOutput = message.parts
+        .filter { AcpParts.isLocalCommand(it) }
+        .filterIsInstance<UIMessagePart.Tool>()
+        .mapNotNull { tool ->
+            val command = runCatching {
+                JsonInstant.parseToJsonElement(tool.input).jsonObject["command"]?.jsonPrimitive?.contentOrNull
+            }.getOrNull()?.trim()
+            val out = tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }.trim()
+            listOfNotNull(
+                command?.takeIf { it.isNotEmpty() }?.let { "$ $it" },
+                out.takeIf { it.isNotEmpty() },
+            ).joinToString("\n").takeIf { it.isNotEmpty() }
+        }
+        .joinToString("\n\n")
+        .takeIf { it.isNotEmpty() }
+
+    val toolStatus = if (message.role == MessageRole.ASSISTANT && text.isEmpty() && reasoning.isEmpty() && cliCommandOutput == null) {
+        when (val phase = message.generationPhase()) {
+            is GenerationPhase.RunningTool -> phase.toolName
+            else -> message.parts.filterIsInstance<UIMessagePart.Tool>().lastOrNull()?.let { tool ->
+                if (AcpParts.isAcpTool(tool)) AcpParts.titleOf(tool)
+                else tool.toolName.substringAfterLast("__")
+            }
+        }
+    } else null
+
+    if (text.isEmpty() && reasoning.isEmpty() && attachments.isEmpty() && cliCommandOutput == null && toolStatus == null) {
+        return null
+    }
+    return FloatingChatMessageItem(
+        id = message.id,
+        role = message.role,
+        text = text,
+        reasoning = reasoning,
+        attachments = attachments,
+        cliCommandOutput = cliCommandOutput,
+        toolStatus = toolStatus,
+        isStreaming = isStreaming,
+    )
+}
+
+/** [replyMessageId] 是本轮正在写的助手消息，这一轮还没有输出时为空 */
+internal fun buildFloatingChatUiState(
+    conversation: Conversation,
+    replyMessageId: Uuid?,
+    generating: Boolean,
+    compressing: Boolean,
+    processingStatus: String?,
+    queue: MessageQueueState,
+    error: ChatError?,
+    sendBlockedReason: String? = null,
+    includeMessages: Boolean = true,
+    messageCache: FloatingMessageItemCache? = null,
+): FloatingChatUiState {
+    // 不看末尾也不看节点选中的分支：重新生成较早的消息时，后面的节点还在，用户也可能切回了旧回复
+    val reply = replyMessageId?.let { id ->
+        conversation.messageNodes.firstNotNullOfOrNull { node -> node.messages.firstOrNull { it.id == id } }
+    }
+    val text = reply?.parts?.filterIsInstance<UIMessagePart.Text>()
+        ?.map { reply.displayTextOf(it, streaming = true).trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.joinToString("\n\n")
+        .orEmpty()
+    val reasoning = reply?.parts?.filterIsInstance<UIMessagePart.Reasoning>()?.lastOrNull()?.reasoning?.trim().orEmpty()
+    return FloatingChatUiState(
+        conversationId = conversation.id,
+        title = conversation.title,
+        generating = generating,
+        compressing = compressing,
+        processingStatus = processingStatus,
+        phase = reply?.generationPhase() ?: GenerationPhase.Waiting,
+        hasReply = reply != null,
+        // 还没写正文时显示思考内容
+        preview = previewTail(text.ifEmpty { reasoning }),
+        previewIsReasoning = text.isEmpty(),
+        // 和 ChatService 判断是否在等审批用同一个条件，否则快速回复会被审批挡住却看不到原因
+        pendingTools = conversation.pendingToolCalls,
+        queuedCount = queue.messages.size,
+        queuePaused = queue.paused,
+        error = error,
+        stopReason = reply?.stopReason,
+        isCliSession = conversation.cliSession != null,
+        sendBlockedReason = sendBlockedReason,
+        messages = if (includeMessages) {
+            buildFloatingChatMessages(conversation, replyMessageId, generating, messageCache)
+        } else {
+            emptyList()
+        },
+    )
 }

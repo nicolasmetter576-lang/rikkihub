@@ -15,9 +15,12 @@ import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
 import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -33,9 +36,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
-import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 
@@ -43,6 +46,8 @@ private const val TAG = "McpSessionRegistry"
 private const val MAX_RECONNECT_ATTEMPTS = 5
 private const val BASE_RECONNECT_DELAY_MS = 1000L
 private const val MAX_RECONNECT_DELAY_MS = 30000L
+internal const val MCP_BACKGROUND_IDLE_SUSPEND_MS = 60_000L
+internal const val MCP_BACKGROUND_BUSY_RECHECK_MS = 30_000L
 
 /** 单个 MCP Server 的全部运行时状态。 */
 private class McpSession(initialConfig: McpServerConfig) {
@@ -93,16 +98,111 @@ internal class McpStatusStore {
  */
 internal class McpSessionRegistry(
     private val settingsStore: SettingsStore,
-    private val appScope: AppScope,
+    private val appScope: CoroutineScope,
     private val httpClient: HttpClient,
     private val oauthCoordinator: McpOAuthCoordinator,
     private val statusStore: McpStatusStore,
+    private val hasActiveExternalWork: () -> Boolean = { false },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val transportFactory: ((McpServerConfig) -> AbstractTransport)? = null,
 ) {
     private val sessions = ConcurrentHashMap<Uuid, McpSession>()
+    private val activeToolCalls = AtomicInteger(0)
+    private val suspendScheduleLock = Any()
+
+    @Volatile
+    private var inForeground: Boolean = true
+
+    @Volatile
+    private var backgroundSuspended: Boolean = false
+
+    private var backgroundSuspendJob: Job? = null
+
+    private fun hasActiveWork(): Boolean =
+        oauthCoordinator.hasPendingAuthorization() || hasActiveExternalWork()
 
     fun getClient(configId: Uuid): Client? = sessions[configId]?.client
 
     fun getStatus(configId: Uuid): Flow<McpStatus> = statusStore.get(configId)
+
+    fun onAppForegroundChanged(inForeground: Boolean) {
+        val shouldResume: Boolean
+        synchronized(suspendScheduleLock) {
+            this.inForeground = inForeground
+            backgroundSuspendJob?.cancel()
+            backgroundSuspendJob = null
+            if (inForeground) {
+                shouldResume = backgroundSuspended
+                backgroundSuspended = false
+            } else {
+                shouldResume = false
+                scheduleBackgroundSuspendLocked()
+            }
+        }
+        if (shouldResume) {
+            resumeSuspendedSessions()
+        }
+    }
+
+    private fun scheduleBackgroundSuspendLocked() {
+        backgroundSuspendJob?.cancel()
+        backgroundSuspendJob = appScope.launch {
+            delay(MCP_BACKGROUND_IDLE_SUSPEND_MS)
+            while (!inForeground) {
+                if (activeToolCalls.get() == 0 && !hasActiveWork()) {
+                    suspendIdleSessions()
+                    if (sessions.values.all { it.client == null }) {
+                        break
+                    }
+                }
+                delay(MCP_BACKGROUND_BUSY_RECHECK_MS)
+            }
+        }
+    }
+
+    private suspend fun suspendIdleSessions() {
+        if (inForeground || activeToolCalls.get() > 0 || hasActiveWork()) return
+        backgroundSuspended = true
+        val snapshot = sessions.values.toList()
+        withContext(ioDispatcher) {
+            coroutineScope {
+                snapshot.forEach { session ->
+                    launch {
+                        session.lifecycleMutex.withLock {
+                            if (inForeground ||
+                                !backgroundSuspended ||
+                                activeToolCalls.get() > 0 ||
+                                hasActiveWork()
+                            ) {
+                                return@withLock
+                            }
+                            if (sessions[session.config.id] !== session) return@withLock
+                            session.reconnectJob?.cancel()
+                            session.reconnectJob = null
+                            session.reconnectAttempt = 0
+                            val sdkClient = session.client
+                            session.client = null
+                            session.connectedConfig = null
+                            sdkClient?.let { closeClient(it, session.config.commonOptions.name) }
+                            if (statusStore.status.value[session.config.id] != McpStatus.NeedsAuthorization) {
+                                statusStore.update(session.config.id, McpStatus.Idle)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun resumeSuspendedSessions() {
+        sessions.values.toList().forEach { session ->
+            if (session.client == null &&
+                statusStore.status.value[session.config.id] != McpStatus.NeedsAuthorization
+            ) {
+                appScope.launch { addClient(session.config, isExplicitSync = false) }
+            }
+        }
+    }
 
     fun reconcile(configs: List<McpServerConfig>) {
         val activeConfigs = configs
@@ -121,7 +221,11 @@ internal class McpSessionRegistry(
             if (existing == null) {
                 val session = McpSession(newConfig)
                 if (sessions.putIfAbsent(newConfig.id, session) == null) {
-                    appScope.launch { addClient(newConfig) }
+                    if (backgroundSuspended) {
+                        statusStore.update(newConfig.id, McpStatus.Idle)
+                    } else {
+                        appScope.launch { addClient(newConfig, isExplicitSync = false) }
+                    }
                 }
                 return@forEach
             }
@@ -129,47 +233,82 @@ internal class McpSessionRegistry(
             val mustReconnect = !hasSameConnectionParameters(existing.config, newConfig)
             existing.config = newConfig
             if (mustReconnect) {
-                appScope.launch { addClient(newConfig) }
+                if (backgroundSuspended) {
+                    appScope.launch {
+                        closeSession(existing)
+                        if (sessions[newConfig.id] === existing &&
+                            statusStore.status.value[newConfig.id] != McpStatus.NeedsAuthorization
+                        ) {
+                            statusStore.update(newConfig.id, McpStatus.Idle)
+                        }
+                    }
+                } else {
+                    appScope.launch { addClient(newConfig, isExplicitSync = false) }
+                }
             }
         }
     }
 
     suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): CallToolResult {
-        val session = sessions[serverId]
-            ?: throw McpClientUnavailableException("No MCP session for server $serverId")
-        val freshConfig = oauthCoordinator.ensureFreshToken(session.config)
-        if (!hasSameConnectionParameters(session.connectedConfig, freshConfig)) {
-            session.config = freshConfig
-            addClient(freshConfig)
-        }
-
-        val sdkClient = session.client
-            ?: throw McpClientUnavailableException("MCP client $serverId is not connected")
-        val config = session.connectedConfig ?: session.config
-        Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
-        return try {
-            sdkClient.callTool(
-                request = CallToolRequest(
-                    params = CallToolRequestParams(name = toolName, arguments = args),
-                ),
-                options = RequestOptions(timeout = 120.seconds),
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (oauthCoordinator.needsAuthorization(config, e)) {
-                statusStore.update(config.id, McpStatus.NeedsAuthorization)
+        activeToolCalls.incrementAndGet()
+        try {
+            val session = sessions[serverId]
+                ?: throw McpClientUnavailableException("No MCP session for server $serverId")
+            val freshConfig = oauthCoordinator.ensureFreshToken(session.config)
+            if (!hasSameConnectionParameters(session.connectedConfig, freshConfig)) {
+                session.config = freshConfig
+                addClient(freshConfig, isExplicitSync = false)
             }
-            throw e
+
+            val sdkClient = session.client
+                ?: throw McpClientUnavailableException("MCP client $serverId is not connected")
+            val config = session.connectedConfig ?: session.config
+            Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
+            return try {
+                sdkClient.callTool(
+                    request = CallToolRequest(
+                        params = CallToolRequestParams(name = toolName, arguments = args),
+                    ),
+                    options = RequestOptions(timeout = 120.seconds),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (oauthCoordinator.needsAuthorization(config, e)) {
+                    statusStore.update(config.id, McpStatus.NeedsAuthorization)
+                }
+                throw e
+            }
+        } finally {
+            if (activeToolCalls.decrementAndGet() == 0 && !inForeground) {
+                synchronized(suspendScheduleLock) {
+                    if (!inForeground && backgroundSuspendJob?.isActive != true) {
+                        scheduleBackgroundSuspendLocked()
+                    }
+                }
+            }
         }
     }
 
-    suspend fun addClient(configInput: McpServerConfig) {
+    suspend fun addClient(configInput: McpServerConfig, isExplicitSync: Boolean = false) {
         // SettingsStore 是配置真源。旧任务排队后可能晚于新配置执行，不能再写回旧快照。
-        val desiredConfig = settingsStore.settingsFlow.value.mcpServers.find { it.id == configInput.id }
-        if (desiredConfig == null) {
+        val storedConfig = settingsStore.settingsFlow.value.mcpServers.find { it.id == configInput.id }
+        if (storedConfig == null) {
             removeClient(configInput)
             return
+        }
+        val storedOauth = storedConfig.commonOptions.oauth
+        val inputOauth = configInput.commonOptions.oauth
+        val desiredConfig = if (
+            storedOauth?.enabled == true &&
+            inputOauth?.enabled == true &&
+            inputOauth.expiresAt > storedOauth.expiresAt
+        ) {
+            storedConfig.clone(
+                commonOptions = storedConfig.commonOptions.copy(oauth = inputOauth)
+            )
+        } else {
+            storedConfig
         }
         if (!desiredConfig.commonOptions.enable || desiredConfig.commonOptions.name.isBlank()) {
             removeClient(desiredConfig)
@@ -183,6 +322,7 @@ internal class McpSessionRegistry(
             requestedConfig = desiredConfig,
             cancelPendingReconnect = true,
             forceReconnect = false,
+            isExplicitSync = isExplicitSync,
         )
     }
 
@@ -202,10 +342,19 @@ internal class McpSessionRegistry(
         requestedConfig: McpServerConfig,
         cancelPendingReconnect: Boolean,
         forceReconnect: Boolean,
-    ): ConnectResult = withContext(Dispatchers.IO) {
+        isExplicitSync: Boolean = false,
+    ): ConnectResult = withContext(ioDispatcher) {
         session.lifecycleMutex.withLock {
             if (sessions[requestedConfig.id] !== session) return@withLock ConnectResult.Stale
             if (!hasSameConnectionParameters(session.config, requestedConfig)) {
+                return@withLock ConnectResult.Stale
+            }
+            if (backgroundSuspended && activeToolCalls.get() == 0 && !isExplicitSync) {
+                if (session.client == null &&
+                    statusStore.status.value[requestedConfig.id] != McpStatus.NeedsAuthorization
+                ) {
+                    statusStore.update(requestedConfig.id, McpStatus.Idle)
+                }
                 return@withLock ConnectResult.Stale
             }
 
@@ -243,6 +392,12 @@ internal class McpSessionRegistry(
                     closeClient(sdkClient, config.commonOptions.name)
                     return@withLock ConnectResult.Stale
                 }
+                if (backgroundSuspended && activeToolCalls.get() == 0 && !isExplicitSync) {
+                    session.config = syncedConfig
+                    closeClient(sdkClient, config.commonOptions.name)
+                    statusStore.update(config.id, McpStatus.Idle)
+                    return@withLock ConnectResult.Stale
+                }
 
                 session.config = syncedConfig
                 session.connectedConfig = syncedConfig
@@ -271,12 +426,12 @@ internal class McpSessionRegistry(
     private suspend fun syncSession(session: McpSession) {
         val config = session.config
         if (session.client == null) {
-            addClient(config)
+            addClient(config, isExplicitSync = true)
             return
         }
 
         var reconnectConfig: McpServerConfig? = null
-        withContext(Dispatchers.IO) {
+        withContext(ioDispatcher) {
             session.lifecycleMutex.withLock {
                 val sdkClient = session.client ?: return@withLock
                 val connectedConfig = session.connectedConfig ?: return@withLock
@@ -301,7 +456,7 @@ internal class McpSessionRegistry(
                 }
             }
         }
-        reconnectConfig?.let { addClient(it) }
+        reconnectConfig?.let { addClient(it, isExplicitSync = true) }
     }
 
     private suspend fun syncTools(
@@ -311,14 +466,51 @@ internal class McpSessionRegistry(
     ): McpServerConfig {
         val serverTools = sdkClient.listTools().tools
         Log.i(TAG, "Synced ${serverTools.size} tools from ${connectionConfig.id}")
-        var updatedConfig = connectionConfig
+        val stored = settingsStore.settingsFlow.value.mcpServers.find { it.id == connectionConfig.id }
+        val merged = mergeTools(
+            storedTools = stored?.commonOptions?.tools ?: connectionConfig.commonOptions.tools,
+            serverTools = serverTools,
+        )
+        if (stored != null && merged == stored.commonOptions.tools) {
+            val unchangedConfig = connectionConfig.clone(
+                commonOptions = connectionConfig.commonOptions.copy(tools = merged)
+            )
+            session.config = unchangedConfig
+            return unchangedConfig
+        }
+
+        var updatedConfig = connectionConfig.clone(
+            commonOptions = connectionConfig.commonOptions.copy(tools = merged)
+        )
         settingsStore.update { old ->
+            val currentStored = old.mcpServers.find { it.id == connectionConfig.id } ?: return@update old
+            val latestTools = mergeTools(currentStored.commonOptions.tools, serverTools)
+            if (latestTools == currentStored.commonOptions.tools) {
+                updatedConfig = connectionConfig.clone(
+                    commonOptions = connectionConfig.commonOptions.copy(tools = latestTools)
+                )
+                return@update old
+            }
             old.copy(
                 mcpServers = old.mcpServers.map { storedConfig ->
                     if (storedConfig.id != connectionConfig.id) return@map storedConfig
-                    val tools = mergeTools(storedConfig.commonOptions.tools, serverTools)
-                    storedConfig.clone(commonOptions = storedConfig.commonOptions.copy(tools = tools))
-                        .also { updatedConfig = it }
+                    val freshOauth = connectionConfig.commonOptions.oauth
+                    val storedOauth = storedConfig.commonOptions.oauth
+                    val effectiveOauth = if (
+                        storedOauth?.enabled == true &&
+                        freshOauth?.enabled == true &&
+                        freshOauth.expiresAt >= storedOauth.expiresAt
+                    ) {
+                        freshOauth
+                    } else {
+                        storedOauth
+                    }
+                    storedConfig.clone(
+                        commonOptions = storedConfig.commonOptions.copy(
+                            tools = latestTools,
+                            oauth = effectiveOauth,
+                        )
+                    ).also { updatedConfig = it }
                 }
             )
         }
@@ -351,6 +543,7 @@ internal class McpSessionRegistry(
             val session = sessions[configId] ?: return@launch
             session.lifecycleMutex.withLock {
                 if (sessions[configId] !== session) return@withLock
+                if (backgroundSuspended && activeToolCalls.get() == 0) return@withLock
                 if (sourceClient != null && session.client !== sourceClient) return@withLock
                 if (!retryAfterFailure && statusStore.status.value[configId] != McpStatus.Connected) {
                     return@withLock
@@ -381,6 +574,7 @@ internal class McpSessionRegistry(
         var retry = false
         try {
             delay(delayMs)
+            if (backgroundSuspended && activeToolCalls.get() == 0) return
             val latestConfig = settingsStore.settingsFlow.value.mcpServers.find {
                 it.id == session.config.id &&
                     it.commonOptions.enable &&
@@ -392,6 +586,7 @@ internal class McpSessionRegistry(
                 requestedConfig = latestConfig,
                 cancelPendingReconnect = false,
                 forceReconnect = true,
+                isExplicitSync = false,
             ) == ConnectResult.Failed
         } catch (e: CancellationException) {
             throw e
@@ -406,7 +601,7 @@ internal class McpSessionRegistry(
         if (retry) requestReconnect(session.config.id, sourceClient = null, retryAfterFailure = true)
     }
 
-    private suspend fun closeSession(session: McpSession) = withContext(Dispatchers.IO) {
+    private suspend fun closeSession(session: McpSession) = withContext(ioDispatcher) {
         session.lifecycleMutex.withLock {
             session.reconnectJob?.cancel()
             session.reconnectJob = null
@@ -427,19 +622,20 @@ internal class McpSessionRegistry(
         clientInfo = Implementation(name = config.commonOptions.name, version = "1.0")
     )
 
-    private fun createTransport(config: McpServerConfig): AbstractTransport = when (config) {
-        is McpServerConfig.SseTransportServer -> SseClientTransport(
-            urlString = config.url,
-            client = httpClient,
-            requestBuilder = { appendResolvedHeaders(config) },
-        )
+    private fun createTransport(config: McpServerConfig): AbstractTransport =
+        transportFactory?.invoke(config) ?: when (config) {
+            is McpServerConfig.SseTransportServer -> SseClientTransport(
+                urlString = config.url,
+                client = httpClient,
+                requestBuilder = { appendResolvedHeaders(config) },
+            )
 
-        is McpServerConfig.StreamableHTTPServer -> StreamableHttpClientTransport(
-            url = config.url,
-            client = httpClient,
-            requestBuilder = { appendResolvedHeaders(config) },
-        )
-    }
+            is McpServerConfig.StreamableHTTPServer -> StreamableHttpClientTransport(
+                url = config.url,
+                client = httpClient,
+                requestBuilder = { appendResolvedHeaders(config) },
+            )
+        }
 
     private fun HttpRequestBuilder.appendResolvedHeaders(config: McpServerConfig) {
         headers.appendAll(StringValues.build {

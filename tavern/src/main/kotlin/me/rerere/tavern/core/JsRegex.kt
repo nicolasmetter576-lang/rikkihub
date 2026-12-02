@@ -13,7 +13,26 @@ interface JsRegexFactory {
      * 标志不合法时把整串当模式。解析逻辑在 JS 引擎里执行，与上游逐字一致。非法返回 null。
      */
     suspend fun compileFromString(input: String): JsRegex?
+
+    /**
+     * 对同一段文本批量执行多条正则匹配；单条语法不合法或执行超时时对应项返回空列表，其余规则结果保留。
+     */
+    suspend fun matchAllBatch(specs: List<JsRegexSpec>, text: String): List<List<JsMatch>> =
+        specs.map { spec ->
+            try {
+                compile(spec.source, spec.flags).matchAll(text)
+            } catch (_: JsRegexSyntaxException) {
+                emptyList()
+            } catch (_: JsRegexTimeoutException) {
+                emptyList()
+            }
+        }
 }
+
+data class JsRegexSpec(
+    val source: String,
+    val flags: String,
+)
 
 interface JsRegex {
     val source: String

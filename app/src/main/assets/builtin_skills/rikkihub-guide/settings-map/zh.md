@@ -55,11 +55,39 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 - 通知
   - 生成消息后启用通知
   - 实时更新通知 [switch]
-  - 后台悬浮窗
-  - 输出时显示滚动横条 [switch]
+- 悬浮窗
+  - 启用悬浮窗
+  - 开机自动显示 [switch]
+  - 不透明度
   - 贴边自动隐藏 [switch]
-  - 悬浮窗不透明度
+  - 生成时顶部滚动横条 [switch]
+  - 自动隐藏页面
+  - 九宫格
+  - 长按
+  - 便签贴入对话方式
   - 授予悬浮窗权限
+  - 快捷指令
+  - 从 JSON 文件导入
+  - 导出为 JSON 文件
+  - 从剪贴板导入
+  - 复制 JSON 到剪贴板
+  - ColorOS 自启动与后台弹出
+  - 常驻前台保活
+  - 电池优化白名单
+  - 无障碍保活
+  - 跨应用选区可读
+  - 跨应用选区采集（供 {选中文字} 使用）
+  - 打开系统无障碍设置
+  - Root 保活
+  - Root 授权
+- Root 授权
+  - 启用 Root
+  - 申请或重新检测 Root 授权
+  - 悬浮窗授权
+  - 设备空闲白名单
+  - 活跃待机分组
+  - 保活看门狗
+  - Root 能力使用者清单
 - 编辑器
   - 工作区文件编辑器与预览的字体、字号和间距。Web 端编辑器另有一套设置。
   - 自动补全成对符号 [switch]
@@ -76,7 +104,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 
 ## 模型与服务
 
-- 默认模型和提示词
+- 默认模型
   - 自动生成对话标题 [switch]
   - 启用聊天建议 [switch]
   - 思考预算
@@ -162,6 +190,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 - Web服务器
   - 端口
   - 仅本地主机 [switch]
+  - 局域网 .local 域名广播 (mDNS) [switch]
   - HTTPS [switch]
   - 启用身份验证 [switch]
   - 访问密码

@@ -2,6 +2,11 @@ package me.rerere.rikkihub.data.ai
 
 import android.content.Context
 import android.content.ContextWrapper
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.JsonElement
@@ -24,11 +29,27 @@ import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
+import me.rerere.rikkihub.data.ai.tools.createWorkspaceToolSnapshot
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
+import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.mutation.MutationRuntime
+import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.data.workspace.WorkspaceRequestCapabilities
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.workspace.LocalWorkspaceBackend
+import me.rerere.workspace.RootfsInstaller
+import me.rerere.workspace.WorkspaceBindMount
+import me.rerere.workspace.WorkspaceManager
+import me.rerere.workspace.WorkspaceShellStatus
 import okhttp3.OkHttpClient
+import java.io.Closeable
 import java.io.File
+import java.lang.reflect.Proxy
 import kotlin.uuid.Uuid
 
 /**
@@ -202,3 +223,49 @@ internal fun fileWritingTool(name: String = "workspace_write_file"): Tool = Tool
 )
 
 internal fun testAssistant(streamOutput: Boolean = true): Assistant = Assistant(streamOutput = streamOutput)
+
+internal class WorkspaceToolFixture(val appFiles: File, enabledTool: String) : Closeable {
+    val outputsDir = File(appFiles, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
+    private val workspace = WorkspaceEntity(
+        id = "w", name = "test", root = "w", shellStatus = WorkspaceShellStatus.READY.name,
+        createdAt = 0, updatedAt = 0, exposeUpload = false, exposeSkills = false,
+        toolEnablement = WorkspaceToolEnablement.validatedJson(
+            WorkspaceToolEnablement.normalIds.associateWith { it == enabledTool },
+        ),
+    )
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val manager = WorkspaceManager(
+        File(appFiles, "workspaces"),
+        bindMounts = listOf(WorkspaceBindMount(outputsDir, WorkspaceRequestCapabilities.TOOL_OUTPUTS_GUEST_PATH)),
+    ).apply { ensureWorkspace(workspace.root) }
+    val workspaceFiles = manager.filesDir(workspace.root)
+
+    private val dao = Proxy.newProxyInstance(
+        WorkspaceDAO::class.java.classLoader, arrayOf(WorkspaceDAO::class.java),
+    ) { _, method, args ->
+        check(method.name == "getById") { "Unexpected DAO call: ${method.name}" }
+        workspace.takeIf { args?.firstOrNull() == it.id }
+    } as WorkspaceDAO
+    private val settings = SettingsStore.forTesting(
+        PreferenceDataStoreFactory.create(scope = scope) { File(appFiles, "settings.preferences_pb") },
+        MutationRuntime(File(appFiles, "mutation"), File(appFiles, "restore.marker")),
+        scope,
+    )
+    private val repository = WorkspaceRepository(
+        dao, LocalWorkspaceBackend(manager, RootfsInstaller(manager), File(appFiles, "native"), null), settings,
+    )
+
+    suspend fun snapshot() = createWorkspaceToolSnapshot(
+        workspace = workspace,
+        workspaceRepository = repository,
+        loadWorkspace = repository::getById,
+        exposedTargets = repository.executionMountTargets(workspace.id),
+    )
+
+    override fun close() = scope.cancel()
+}
+
+internal fun ScriptedProvider.sentToolText(toolCallId: String): String = streamMessages.last()
+    .flatMap { it.getTools() }
+    .single { it.toolCallId == toolCallId }
+    .output.filterIsInstance<UIMessagePart.Text>().single().text

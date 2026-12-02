@@ -63,6 +63,9 @@ import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.mergeCustomHeaders
+import me.rerere.ai.util.releaseOnFirstChunk
+import me.rerere.ai.util.streamingJsonObjectBody
+import okhttp3.RequestBody
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
@@ -94,8 +97,7 @@ class ChatCompletionsAPI(
             params = params,
             providerSetting = providerSetting,
         )
-        val encodedBody = json.encodeToString(builtRequest.body)
-        Log.i(TAG, "generateText: $encodedBody")
+        val requestBody = json.streamingJsonObjectBody(builtRequest.body)
 
         credentialPool.executeWithFailover(
             providerId = providerSetting.id.toString(),
@@ -106,7 +108,7 @@ class ChatCompletionsAPI(
             val request = Request.Builder()
                 .url("${providerSetting.baseUrl}${providerSetting.chatCompletionsPath}")
                 .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
-                .post(encodedBody.toRequestBody("application/json".toMediaType()))
+                .post(requestBody)
                 .addHeader("Authorization", "Bearer ${cred.value}")
                 .apply {
                     if (cred.displayLabel.isNotBlank()) {
@@ -164,8 +166,7 @@ class ChatCompletionsAPI(
             providerSetting = providerSetting,
             stream = true,
         )
-        val encodedBody = json.encodeToString(builtRequest.body)
-        Log.i(TAG, "streamText: $encodedBody")
+        val requestBody = json.streamingJsonObjectBody(builtRequest.body)
 
         return credentialPool.streamWithFailover(
             providerId = providerSetting.id.toString(),
@@ -173,22 +174,22 @@ class ChatCompletionsAPI(
             candidates = providerSetting.apiKeyCandidates(),
             strategy = providerSetting.rotationStrategyOrDefault(),
         ) { cred ->
-            streamSingleRequest(providerSetting, params, builtRequest.wireToolNames, encodedBody, cred.value, cred.displayLabel)
-        }
+            streamSingleRequest(providerSetting, params, builtRequest.wireToolNames, requestBody, cred.value, cred.displayLabel)
+        }.releaseOnFirstChunk(requestBody)
     }
 
     private fun streamSingleRequest(
         providerSetting: ProviderSetting.OpenAI,
         params: TextGenerationParams,
         wireToolNames: Set<String>,
-        encodedBody: String,
+        requestBody: RequestBody,
         apiKey: String,
         credentialLabel: String,
     ): Flow<StreamChunk> = callbackFlow {
         val request = Request.Builder()
             .url("${providerSetting.baseUrl}${providerSetting.chatCompletionsPath}")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
-            .post(encodedBody.toRequestBody("application/json".toMediaType()))
+            .post(requestBody)
             .addHeader("Authorization", "Bearer $apiKey")
             .apply {
                 if (credentialLabel.isNotBlank()) {

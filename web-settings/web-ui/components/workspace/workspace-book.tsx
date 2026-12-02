@@ -29,6 +29,7 @@ import {
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
 import { WorkspaceBookHistory, WorkspaceBookTrash } from "@overlay/components/workspace/workspace-book-history";
+import { BranchTableRetry, useBookBranches, WorkspaceBookBranchMergeDialog, WorkspaceBookBranchRow, WorkspaceBookBranchesDialog } from "@overlay/components/workspace/workspace-book-branches";
 import { WorkspaceBookReview } from "@overlay/components/workspace/workspace-book-review";
 import { WorkspaceBookOutline } from "@overlay/components/workspace/workspace-book-outline";
 import { WorkspaceBookReplace } from "@overlay/components/workspace/workspace-book-replace";
@@ -36,6 +37,7 @@ import { WorkspaceBookExport, WorkspaceBookImport } from "@overlay/components/wo
 import {
   CHAPTER_STATUSES,
   bookApi,
+  bookBranchesQueryKey,
   bookLocksQueryKey,
   bookTurnLatestQueryKey,
   bookQueryKey,
@@ -45,6 +47,7 @@ import {
   type Book,
   type BookEdit,
   type BookItem,
+  type BranchSummary,
   type ChapterStatus,
   type LockNotice,
 } from "@overlay/lib/book";
@@ -62,6 +65,9 @@ export function WorkspaceBook({
   const queryClient = useQueryClient();
   const key = bookQueryKey(workspaceId);
   const query = useQuery({ queryKey: key, queryFn: () => bookApi.get(workspaceId), retry: false });
+  const branches = useBookBranches(workspaceId);
+  const [branchChapter, setBranchChapter] = React.useState<{ path: string; title: string; create?: boolean } | null>(null);
+  const [mergingBranch, setMergingBranch] = React.useState<BranchSummary | null>(null);
   const [creating, setCreating] = React.useState(false);
   const [newVolume, setNewVolume] = React.useState(false);
   const [renamingVolume, setRenamingVolume] = React.useState<BookItem | null>(null);
@@ -113,7 +119,10 @@ export function WorkspaceBook({
 
   const mutation = useMutation({
     mutationFn: (run: () => Promise<Book>) => run(),
-    onSuccess: (book) => queryClient.setQueryData(key, book),
+    onSuccess: (book) => {
+      queryClient.setQueryData(key, book);
+      void queryClient.invalidateQueries({ queryKey: bookBranchesQueryKey(workspaceId) });
+    },
     onError: (error) => {
       reportSettingsError(error, t("book.save_failed"));
       void queryClient.invalidateQueries({ queryKey: key });
@@ -160,6 +169,15 @@ export function WorkspaceBook({
   const chapters = book.items.filter((item) => item.type === "chapter");
   const volumes = book.items.filter((item) => item.type === "volume");
   const number = (value: number | null | undefined) => (value ?? 0).toLocaleString();
+  const branchCounts = new Map<string, number>();
+  for (const branch of branches.data?.branches ?? []) {
+    branchCounts.set(branch.chapterPath, (branchCounts.get(branch.chapterPath) ?? 0) + 1);
+  }
+  const rows = book.items.map(item => {
+    const chapterPath = item.type === "chapter" && !item.missing ? item.path : null;
+    return { item, chapterPath, count: chapterPath ? branchCounts.get(chapterPath) ?? 0 : 0 };
+  });
+  const orphaned = branches.data?.orphaned ?? [];
 
   return (
     <div className="space-y-3" data-testid="workspace-book">
@@ -206,6 +224,7 @@ export function WorkspaceBook({
         </div>
       </div>
 
+      {branches.data?.broken ? <BranchTableRetry workspaceId={workspaceId} /> : null}
       {locksQuery.data?.broken ? (
         <p className="rounded-lg border border-destructive/40 px-3 py-2 text-xs text-destructive">{t("book.lock.broken")}</p>
       ) : notices.length > 0 ? (
@@ -255,52 +274,60 @@ export function WorkspaceBook({
         </p>
       ) : (
         <div className="divide-y overflow-hidden rounded-xl border">
-          {book.items.map((item) => (
+          {rows.map(({ item, chapterPath, count }) => (
             <div key={item.id} className="flex min-h-11 items-center gap-2 px-3 py-1">
               {item.type === "volume" ? (
                 <p className="min-w-0 flex-1 truncate text-sm font-medium text-primary">{item.title}</p>
               ) : (
-                <button
-                  type="button"
-                  className="flex min-w-0 flex-1 items-baseline gap-3 py-1 text-left"
-                  onClick={() => {
-                    if (item.missing) setRelinking(item);
-                    else if (item.path) onOpenFile(item.path);
-                  }}
-                >
-                  <span className="w-8 shrink-0 text-xs text-muted-foreground">{item.number}</span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm">{item.title}</span>
-                    {item.synopsis ? (
-                      <span className="line-clamp-2 block text-xs text-muted-foreground">
-                        {item.synopsis}
-                      </span>
-                    ) : null}
-                  </span>
-                  <span
-                    className={
-                      item.missing
-                        ? "shrink-0 text-xs text-destructive"
-                        : "shrink-0 text-xs text-muted-foreground"
-                    }
+                <div className="min-w-0 flex-1">
+                  <button
+                    type="button"
+                    className="flex w-full min-w-0 items-baseline gap-3 py-1 text-left"
+                    onClick={() => {
+                      if (item.missing) setRelinking(item);
+                      else if (item.path) onOpenFile(item.path);
+                    }}
                   >
-                    {item.missing
-                      ? t("book.missing")
-                      : item.targetWords
-                        ? `${number(item.words)}/${number(item.targetWords)}`
-                        : number(item.words)}
-                  </span>
-                  <span className="flex w-16 shrink-0 items-center justify-end gap-1 text-xs text-muted-foreground">
-                    {item.lock ? (
-                      <Lock
-                        className={item.lock.chapter ? "size-3 text-primary" : "size-3 text-muted-foreground"}
-                        aria-label={item.lock.chapter ? t("book.lock.locked") : t("book.lock.has_passages", { count: item.lock.passages })}
-                        data-testid="book-lock-mark"
-                      />
-                    ) : null}
-                    {t(`book.status_${item.status ?? "draft"}`)}
-                  </span>
-                </button>
+                    <span className="w-8 shrink-0 text-xs text-muted-foreground">{item.number}</span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm">{item.title}</span>
+                      {item.synopsis ? (
+                        <span className="line-clamp-2 block text-xs text-muted-foreground">
+                          {item.synopsis}
+                        </span>
+                      ) : null}
+                    </span>
+                    <span
+                      className={
+                        item.missing
+                          ? "shrink-0 text-xs text-destructive"
+                          : "shrink-0 text-xs text-muted-foreground"
+                      }
+                    >
+                      {item.missing
+                        ? t("book.missing")
+                        : item.targetWords
+                          ? `${number(item.words)}/${number(item.targetWords)}`
+                          : number(item.words)}
+                    </span>
+                    <span className="flex w-16 shrink-0 items-center justify-end gap-1 text-xs text-muted-foreground">
+                      {item.lock ? (
+                        <Lock
+                          className={item.lock.chapter ? "size-3 text-primary" : "size-3 text-muted-foreground"}
+                          aria-label={item.lock.chapter ? t("book.lock.locked") : t("book.lock.has_passages", { count: item.lock.passages })}
+                          data-testid="book-lock-mark"
+                        />
+                      ) : null}
+                      {t(`book.status_${item.status ?? "draft"}`)}
+                    </span>
+                  </button>
+                  {chapterPath && count > 0 ? (
+                    <button type="button" className="ml-11 rounded bg-muted px-1.5 py-0.5 text-xs text-primary hover:bg-muted/60"
+                      onClick={() => setBranchChapter({ path: chapterPath, title: item.title })}>
+                      {t("book.branch.count", { count })}
+                    </button>
+                  ) : null}
+                </div>
               )}
               {([-1, 1] as const).map((delta) => {
                 const order = movedOrder(book.items, item.id, delta);
@@ -343,10 +370,17 @@ export function WorkspaceBook({
                         <DropdownMenuItem onSelect={() => setRelinking(item)}>
                           {t("book.relink")}
                         </DropdownMenuItem>
-                      ) : item.path ? (
+                      ) : chapterPath ? (
                         <>
                           <DropdownMenuItem onSelect={() => setHistoryPath(item.path ?? null)}>
                             {t("book.history_title")}
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onSelect={() => setBranchChapter({
+                            path: chapterPath,
+                            title: item.title,
+                            create: count === 0 && !!branches.data && !branches.data.broken,
+                          })}>
+                            {count ? t("book.branch.menu_count", { count }) : t("book.branch.start")}
                           </DropdownMenuItem>
                           {item.lock?.chapter ? (
                             <DropdownMenuItem disabled>{t("book.lock.unlock_in_app")}</DropdownMenuItem>
@@ -384,17 +418,19 @@ export function WorkspaceBook({
         </div>
       )}
 
-      {book.unlisted.length > 0 ? (
+      {book.unlisted.length > 0 || orphaned.length > 0 ? (
         <div className="space-y-2">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-medium">
               {t("book.unlisted", { count: book.unlisted.length })}
             </h3>
-            <Button size="sm" variant="ghost" onClick={() => edit({ op: "add", paths: book.unlisted })}>
-              {t("book.add_all")}
-            </Button>
+            {book.unlisted.length > 0 ? (
+              <Button size="sm" variant="ghost" onClick={() => edit({ op: "add", paths: book.unlisted })}>
+                {t("book.add_all")}
+              </Button>
+            ) : null}
           </div>
-          <div className="divide-y overflow-hidden rounded-xl border">
+          {book.unlisted.length > 0 ? <div className="divide-y overflow-hidden rounded-xl border">
             {book.unlisted.map((path) => (
               <div key={path} className="flex items-center gap-2 px-3 py-1">
                 <button
@@ -412,7 +448,17 @@ export function WorkspaceBook({
                 </Button>
               </div>
             ))}
-          </div>
+          </div> : null}
+          {orphaned.length > 0 ? (
+            <details className="rounded-xl border">
+              <summary className="cursor-pointer px-3 py-2 text-sm">{t("book.branch.orphaned", { count: orphaned.length })}</summary>
+              <div className="divide-y border-t">
+                {orphaned.map(branch => (
+                  <WorkspaceBookBranchRow key={branch.id} workspaceId={workspaceId} branch={branch} onOpenFile={onOpenFile} />
+                ))}
+              </div>
+            </details>
+          ) : null}
         </div>
       ) : null}
 
@@ -426,6 +472,31 @@ export function WorkspaceBook({
             setHistoryNotice(undefined);
           }}
           onChanged={refreshLocks}
+          onOpenFile={onOpenFile}
+        />
+      ) : null}
+      {branchChapter ? (
+        <WorkspaceBookBranchesDialog
+          workspaceId={workspaceId}
+          chapter={branchChapter}
+          startWithCreate={branchChapter.create}
+          onOpenFile={onOpenFile}
+          onClose={() => setBranchChapter(null)}
+          onHistory={path => {
+            setBranchChapter(null);
+            setHistoryPath(path);
+          }}
+          onMerge={branch => {
+            setBranchChapter(null);
+            setMergingBranch(branch);
+          }}
+        />
+      ) : null}
+      {mergingBranch ? (
+        <WorkspaceBookBranchMergeDialog
+          workspaceId={workspaceId}
+          branchId={mergingBranch.id}
+          onClose={() => setMergingBranch(null)}
         />
       ) : null}
       {reviewing ? (

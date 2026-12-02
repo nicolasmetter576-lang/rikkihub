@@ -62,7 +62,10 @@ import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.stringSafe
+import me.rerere.ai.util.releaseOnFirstChunk
+import me.rerere.ai.util.streamingJsonObjectBody
 import me.rerere.common.http.await
+import okhttp3.RequestBody
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
@@ -92,7 +95,9 @@ internal class InteractionsAPI(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): TextGenerationResult = withContext(Dispatchers.IO) {
-        val requestBody = buildRequestBody(messages, params, stream = false)
+        val builtJson = buildRequestBody(messages, params, stream = false)
+        val knownToolNames = interactionsClientToolNames(builtJson)
+        val requestBody = json.streamingJsonObjectBody(builtJson)
         val candidates = providerSetting.apiKeyCandidates()
 
         credentialPool.executeWithFailover(
@@ -113,7 +118,7 @@ internal class InteractionsAPI(
                     )
                 }
                 val bodyJson = json.parseToJsonElement(response.body.string()).jsonObject
-                parseInteraction(bodyJson, fallbackModel = params.model.modelId, knownToolNames = interactionsClientToolNames(requestBody))
+                parseInteraction(bodyJson, fallbackModel = params.model.modelId, knownToolNames = knownToolNames)
             }
         }
     }
@@ -123,8 +128,9 @@ internal class InteractionsAPI(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): Flow<StreamChunk> {
-        val requestBody = buildRequestBody(messages, params, stream = true)
-        Log.i(TAG, "streamText: ${json.encodeToString(requestBody)}")
+        val builtJson = buildRequestBody(messages, params, stream = true)
+        val knownToolNames = interactionsClientToolNames(builtJson)
+        val requestBody = json.streamingJsonObjectBody(builtJson)
         val candidates = providerSetting.apiKeyCandidates()
         return credentialPool.streamWithFailover(
             providerId = providerSetting.id.toString(),
@@ -132,19 +138,20 @@ internal class InteractionsAPI(
             candidates = candidates,
             strategy = providerSetting.rotationStrategyOrDefault(),
         ) { cred ->
-            streamSingleRequest(providerSetting, params, requestBody, cred)
-        }
+            streamSingleRequest(providerSetting, params, requestBody, knownToolNames, cred)
+        }.releaseOnFirstChunk(requestBody)
     }
 
     private fun streamSingleRequest(
         providerSetting: ProviderSetting.Google,
         params: TextGenerationParams,
-        requestBody: JsonObject,
+        requestBody: RequestBody,
+        knownToolNames: Set<String>,
         credential: PooledCredential<String>,
     ): Flow<StreamChunk> = callbackFlow {
         val request = buildRequest(providerSetting, params, requestBody, credential)
 
-        val decoder = InteractionsStreamDecoder(fallbackModel = params.model.modelId, knownToolNames = interactionsClientToolNames(requestBody))
+        val decoder = InteractionsStreamDecoder(fallbackModel = params.model.modelId, knownToolNames = knownToolNames)
 
         fun sendChunks(chunks: Iterable<StreamChunk>) {
             chunks.forEach { chunk ->
@@ -217,7 +224,7 @@ internal class InteractionsAPI(
     private fun buildRequest(
         providerSetting: ProviderSetting.Google,
         params: TextGenerationParams,
-        requestBody: JsonObject,
+        requestBody: RequestBody,
         credential: PooledCredential<String>,
     ): Request {
         val url = "${providerSetting.baseUrl}/interactions"
@@ -225,7 +232,7 @@ internal class InteractionsAPI(
             .url(url)
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .configureSessionHeaders(url, params.resolvedSessionId(providerSetting))
-            .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+            .post(requestBody)
             .addHeader("x-goog-api-key", credential.value)
             .apply {
                 if (credential.displayLabel.isNotBlank()) {

@@ -1,5 +1,12 @@
 package me.rerere.rikkihub.data.workspace
 
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.ai.tools.BookToolPrompts
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
@@ -120,6 +127,7 @@ fun availableWorkspaceToolsBlock(
 fun workspaceMountPromptLines(
     exposedTargets: Set<String>,
     canReadFiles: Boolean,
+    capabilities: WorkspaceRequestCapabilities? = null,
 ): String = buildString {
     append(deviceDirectoryPromptLines(exposedTargets))
     if ("/skills" in exposedTargets) {
@@ -141,8 +149,20 @@ fun workspaceMountPromptLines(
     } else {
         appendLine("- This workspace does not mount `/upload`. Chat attachments are provided in the conversation text, not as files under `/upload`.")
     }
-    if (WorkspaceRequestCapabilities.TOOL_OUTPUTS_GUEST_PATH in exposedTargets) {
-        if (canReadFiles) {
+    val outputDir = WorkspaceRequestCapabilities.TOOL_OUTPUTS_GUEST_PATH
+    if (outputDir in exposedTargets) {
+        if (capabilities != null && capabilities.readbackStableId != null) {
+            val guidance = when (capabilities.readbackStableId) {
+                BuiltinToolIds.WORKSPACE_SHELL, BuiltinToolIds.BASH ->
+                    "Use the shell to read parts of those files (for example with `head`, `sed`, or `grep`) as directed in the tool result."
+                BuiltinToolIds.WORKSPACE_READ_FILE ->
+                    "Use the file read tool with the path and `offset` / `nextOffset` reported in the tool result to read it in chunks."
+                BuiltinToolIds.STR_REPLACE_EDITOR ->
+                    "Use the file editor tool with `command=\"view\"` and `view_range` as directed in the tool result to read it in chunks."
+                else -> "Follow the instructions in the tool result to read those files."
+            }
+            appendLine("- Truncated tool output may be saved at `$outputDir`. $guidance")
+        } else if (capabilities == null && canReadFiles) {
             appendLine("- Truncated tool output may be saved at `/tool_outputs`. Use the shell to read those files if a tool result says the full output was saved there.")
         } else {
             appendLine("- `/tool_outputs` is mounted for saved tool outputs, but no file-reading or shell tool is enabled to read them.")
@@ -229,6 +249,7 @@ fun workspaceReminderPrompt(
             workspaceMountPromptLines(
                 exposedTargets = capabilities.exposedTargets,
                 canReadFiles = capabilities.hasReadbackTool,
+                capabilities = capabilities,
             )
     }
     return interpolateToolText(
@@ -263,7 +284,7 @@ private fun bookReminderPrompt(
     val mounts = if (chinese) {
         BookToolPrompts.zhMountLines(capabilities.exposedTargets, capabilities.hasReadbackTool)
     } else {
-        workspaceMountPromptLines(capabilities.exposedTargets, capabilities.hasReadbackTool)
+        workspaceMountPromptLines(capabilities.exposedTargets, capabilities.hasReadbackTool, capabilities)
     }
     val placeholders = builtinToolPlaceholders(cwd = cwd, workspaceName = workspaceName, extraMounts = scope + mounts) + mapOf(
         WORKSPACE_TOOLS_PLACEHOLDER to BookToolPrompts.availableTools(language, capabilities),
@@ -285,10 +306,34 @@ private fun bookReminderPrompt(
 // 工具输出截断策略（提示侧；GenerationLoop.maybeTruncateToolOutput 接入）
 // ---------------------------------------------------------------------------
 
+private const val UPSTREAM_CAPTURE_TRUNCATION_KEY = "upstreamCaptureTruncation"
+
+data class UpstreamCaptureTruncation(
+    val limitCharsPerStream: Int,
+    val stdoutTruncated: Boolean,
+    val stderrTruncated: Boolean,
+) {
+    fun toMetadata(): JsonObject = buildJsonObject {
+        put(UPSTREAM_CAPTURE_TRUNCATION_KEY, buildJsonObject {
+            put("limitCharsPerStream", limitCharsPerStream)
+            put("stdoutTruncated", stdoutTruncated)
+            put("stderrTruncated", stderrTruncated)
+        })
+    }
+}
+
+internal fun UIMessagePart.Text.upstreamCaptureTruncation(): UpstreamCaptureTruncation? {
+    val value = metadata?.get(UPSTREAM_CAPTURE_TRUNCATION_KEY) as? JsonObject ?: return null
+    val limit = (value["limitCharsPerStream"] as? JsonPrimitive)?.intOrNull ?: return null
+    val stdout = (value["stdoutTruncated"] as? JsonPrimitive)?.booleanOrNull ?: return null
+    val stderr = (value["stderrTruncated"] as? JsonPrimitive)?.booleanOrNull ?: return null
+    return UpstreamCaptureTruncation(limit, stdout, stderr)
+}
+
 /**
  * 截断决策：
  * - 返回 null = 不超阈值，原样返回 output；
- * - [persistFullOutput]=true = 把全文写入 `/tool_outputs/<file>` 并给回读指引
+ * - [persistFullOutput]=true = 把已采集的结果写入 `/tool_outputs/<file>` 并给回读指引
  *   （仅当确有可用回读工具且 `/tool_outputs` 已挂载）；
  * - 否则明确截断：不保存全文、不宣称可回读。
  */
@@ -299,6 +344,7 @@ data class ToolOutputTruncationPlan(
     val readbackWireName: String?,
     /** 回读工具的 stableId（决定指引措辞：shell 族 vs 读文件族）。 */
     val readbackStableId: String?,
+    val upstreamCaptureTruncation: UpstreamCaptureTruncation? = null,
 )
 
 /**
@@ -322,50 +368,83 @@ fun planToolOutputTruncation(
     maxOutputChars: Int,
     capabilities: WorkspaceRequestCapabilities?,
     fallbackCanSave: Boolean,
+    upstreamCaptureTruncation: UpstreamCaptureTruncation? = null,
 ): ToolOutputTruncationPlan? {
     if (totalChars <= maxOutputChars) return null
     val canSave = capabilities?.canSaveToolOutputs ?: fallbackCanSave
-    return if (canSave) {
-        ToolOutputTruncationPlan(
-            totalChars = totalChars,
-            persistFullOutput = true,
-            readbackWireName = capabilities?.readbackWireName
-                ?: BuiltinToolIds.WORKSPACE_SHELL,
-            readbackStableId = capabilities?.readbackStableId
-                ?: BuiltinToolIds.WORKSPACE_SHELL,
-        )
-    } else {
-        ToolOutputTruncationPlan(totalChars = totalChars, persistFullOutput = false, readbackWireName = null, readbackStableId = null)
+    return ToolOutputTruncationPlan(
+        totalChars = totalChars,
+        persistFullOutput = canSave,
+        readbackWireName = if (canSave) capabilities?.readbackWireName ?: BuiltinToolIds.WORKSPACE_SHELL else null,
+        readbackStableId = if (canSave) capabilities?.readbackStableId ?: BuiltinToolIds.WORKSPACE_SHELL else null,
+        upstreamCaptureTruncation = upstreamCaptureTruncation,
+    )
+}
+
+private fun toolOutputReadbackGuidance(stableId: String?, wireName: String, path: String): String = when (stableId) {
+    BuiltinToolIds.WORKSPACE_SHELL, BuiltinToolIds.BASH -> {
+        val tool = if (wireName == BuiltinToolIds.BASH) "the bash tool" else "`$wireName`"
+        "Use $tool to read in chunks with `head -n 200 \"$path\"` or `sed -n '1,200p' \"$path\"`, " +
+            "or find matches with `grep -n \"pattern\" \"$path\"`."
     }
+    BuiltinToolIds.WORKSPACE_READ_FILE ->
+        "Use `$wireName` with `path=\"$path\"` and `offset=0`, then pass each returned `nextOffset` as `offset`."
+    BuiltinToolIds.STR_REPLACE_EDITOR ->
+        "Use `$wireName` with `path=\"$path\"`, `command=\"view\"` and `view_range` to read by line. " +
+            "Lines longer than 16,000 characters are clipped."
+    else -> "Use `$wireName` to read `$path`."
 }
 
 /**
  * 渲染截断提示正文（preview 之后的头部分）。
  * [fileName] 仅在 persistFullOutput 时提供（已落盘的文件名，不含目录）。
  */
-fun ToolOutputTruncationPlan.renderNotice(fileName: String?, preview: String): String = buildString {
-    appendLine("[Tool output truncated: $totalChars characters total]")
+fun ToolOutputTruncationPlan.renderNotice(
+    fileName: String?,
+    preview: String,
+    persistError: String? = null,
+): String = buildString {
+    val capture = upstreamCaptureTruncation
+    if (capture == null) {
+        appendLine("[Tool output truncated: $totalChars characters total]")
+    } else {
+        val streams = listOfNotNull(
+            "stdout".takeIf { capture.stdoutTruncated },
+            "stderr".takeIf { capture.stderrTruncated },
+        ).joinToString(", ")
+        appendLine("[Tool output truncated: $totalChars encoded characters captured; upstream command output exceeded the ${capture.limitCharsPerStream}-character per-stream capture limit ($streams) and later output was discarded]")
+    }
     if (persistFullOutput && fileName != null) {
         val dir = WorkspaceRequestCapabilities.TOOL_OUTPUTS_GUEST_PATH
-        appendLine("Full output saved to: $dir/$fileName")
-        when (readbackStableId) {
-            BuiltinToolIds.WORKSPACE_SHELL -> {
-                appendLine("Use shell to read: `cat $dir/$fileName`")
-                appendLine("Use shell to search: `grep \"pattern\" $dir/$fileName`")
-            }
-            BuiltinToolIds.BASH -> {
-                appendLine("Use the bash tool to read: `cat $dir/$fileName`")
-                appendLine("Use the bash tool to search: `grep \"pattern\" $dir/$fileName`")
-            }
-            else -> {
-                val tool = readbackWireName ?: "the file read tool"
-                appendLine("Use `$tool` to read `$dir/$fileName`.")
-            }
+        if (capture == null) {
+            appendLine("Full output saved to: $dir/$fileName")
+        } else {
+            appendLine("Captured prefix only saved to: $dir/$fileName (output beyond the per-stream capture limit was NOT captured and is NOT in this file; redirect output to a file or narrow it with tail/grep to inspect later output).")
         }
-        appendLine()
+        appendLine(toolOutputReadbackGuidance(readbackStableId, readbackWireName ?: "the file read tool", "$dir/$fileName"))
+    } else if (persistFullOutput && persistError != null) {
+        if (capture == null) {
+            appendLine(
+                "The tool call completed and returned output, but saving the full output to /tool_outputs failed ($persistError). " +
+                    "Only the preview below is shown. Check the preview for the tool's actual status; " +
+                    "do not blindly re-run actions with side effects solely because saving the full output failed. " +
+                    "For future calls, consider narrowing output if needed."
+            )
+        } else {
+            appendLine(
+                "The tool call completed and returned output, but saving the captured prefix to /tool_outputs failed ($persistError). " +
+                    "Output beyond the per-stream capture limit was already discarded, and only the preview below is shown. " +
+                    "Check the preview for the tool's actual status; do not blindly re-run actions with side effects. " +
+                    "For future calls, redirect output to a file or narrow it with tail/grep if needed."
+            )
+        }
+    } else if (capture != null) {
+        appendLine("The captured prefix was not saved. Output beyond the per-stream capture limit was discarded. Redirect output to a file or narrow it with tail/grep to inspect later output.")
+    } else if (persistFullOutput) {
+        appendLine("The full output was not saved.")
     } else {
         appendLine("The full output was not saved: no shell/read tool is enabled or `/tool_outputs` is not mounted for this workspace.")
-        appendLine()
     }
+    appendLine()
     append(preview)
 }

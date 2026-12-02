@@ -13,6 +13,8 @@ class SettingSearchTest {
         Screen.SettingPreferencesUI to "SettingPreferencesUIPage",
         Screen.SettingPreferencesGeneral to "SettingPreferencesGeneralPage",
         Screen.SettingPreferencesNotification to "SettingPreferencesNotificationPage",
+        Screen.SettingAssistiveBall to "SettingAssistiveBallPage",
+        Screen.SettingRootPrivilege to "SettingRootPrivilegePage",
         Screen.SettingPreferencesWorkspace to "SettingPreferencesWorkspacePage",
         Screen.SettingPreferencesNetwork to "SettingPreferencesNetworkPage",
         Screen.SettingModels to "SettingModelPage",

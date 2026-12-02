@@ -11,7 +11,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * This test class generates a basic startup baseline profile for the target package.
+ * Generates the startup profile (cold start only) and the baseline profile (chat rendering, drawer, settings).
  *
  * We recommend you start with this but add important user flows to the profile to improve their performance.
  * Refer to the [baseline profile documentation](https://d.android.com/topic/performance/baselineprofiles)
@@ -40,54 +40,68 @@ class BaselineProfileGenerator {
     @get:Rule
     val rule = BaselineProfileRule()
 
+    private val packageName: String
+        get() = InstrumentationRegistry.getArguments().getString("targetAppId")
+            ?: throw Exception("targetAppId not passed as instrumentation runner arg")
+
+    /** Cold start up to an interactive chat page; the only journey in the startup profile (DEX layout). */
     @Test
-    fun generate() {
-        // The application id for the running build variant is read from the instrumentation arguments.
-        rule.collect(
-            packageName = InstrumentationRegistry.getArguments().getString("targetAppId")
-                ?: throw Exception("targetAppId not passed as instrumentation runner arg"),
+    fun startup() = rule.collect(packageName = packageName, includeInStartupProfile = true) {
+        pressHome()
+        startActivityAndWait()
+        device.wait(Until.hasObject(By.res("chat_input")), 10_000)
+    }
 
-            // See: https://d.android.com/topic/performance/baselineprofiles/dex-layout-optimizations
-            includeInStartupProfile = true
-        ) {
-            // This block defines the app's critical user journey. Here we are interested in
-            // optimizing for app startup. But you can also navigate and scroll through your most important UI.
+    /**
+     * Hot paths after startup: long-press send adds a user message without calling a model,
+     * so Markdown, table, code highlighting and formula rendering run offline; then the
+     * drawer (absent on wide screens, where it is always open) and the settings page.
+     */
+    @Test
+    fun chatRenderingAndSettings() = rule.collect(packageName = packageName, includeInStartupProfile = false) {
+        pressHome()
+        startActivityAndWait()
+        device.wait(Until.hasObject(By.res("chat_input")), 10_000)
 
-            // Start default activity for your app
-            pressHome()
-            startActivityAndWait()
+        val input = device.findObject(By.res("chat_input")) ?: error("chat input not found")
+        input.click()
+        input.text = MESSAGE
+        device.wait(Until.hasObject(By.res("chat_send_button")), 3_000)
+        device.findObject(By.res("chat_send_button"))?.longClick()
+        device.wait(Until.hasObject(By.textContains("Hello Rikkihub")), 10_000)
+        device.waitForIdle()
 
-            // 等待聊天输入框出现（testTag 通过 testTagsAsResourceId 暴露为 resource-id）
-            device.wait(Until.hasObject(By.res("chat_input")), 5_000)
+        device.findObject(By.res("chat_drawer_button"))?.click()
+        device.wait(Until.hasObject(By.res("drawer_settings_button")), 5_000)
+        device.findObject(By.res("drawer_settings_button"))?.click()
+        device.waitForIdle()
+        device.pressBack()
+        device.waitForIdle()
+    }
 
-            // 点击输入框并输入一条 Markdown 文本（覆盖 Markdown / 代码块渲染路径）
-            val input = device.findObject(By.res("chat_input"))
-            if (input != null) {
-                input.click()
-                input.text = """
-                    # Hello Rikkihub
+    private companion object {
+        val MESSAGE = """
+            # Hello Rikkihub
 
-                    这是一段 **Markdown** 文本，包含 *斜体*、`行内代码` 和列表：
+            这是一段 **Markdown** 文本，包含 *斜体*、`行内代码` 和列表：
 
-                    - 第一项
-                    - 第二项
-                    - [链接](https://github.com)
+            - 第一项
+            - [链接](https://github.com)
 
-                    > 引用块示例
+            > 引用块示例
 
-                    ```kotlin
-                    fun main() {
-                        println("Hello, world!")
-                    }
-                    ```
-                """.trimIndent()
-                device.waitForIdle()
+            | 名称 | 数值 |
+            | --- | --- |
+            | alpha | 1 |
+            | beta | 2 |
 
-                // 等待发送按钮并点击
-                device.wait(Until.hasObject(By.res("chat_send_button")), 3_000)
-                device.findObject(By.res("chat_send_button"))?.click()
-                device.waitForIdle()
+            公式：${'$'}E=mc^2${'$'}
+
+            ```kotlin
+            fun main() {
+                println("Hello, world!")
             }
-        }
+            ```
+        """.trimIndent()
     }
 }

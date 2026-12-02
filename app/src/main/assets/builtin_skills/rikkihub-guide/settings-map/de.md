@@ -55,11 +55,39 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - Benachrichtigungen
   - Benachrichtigung nach generierter Nachricht aktivieren
   - Live-Update-Benachrichtigung [switch]
-  - Schwebefenster im Hintergrund
-  - Laufleiste während der Antwort [switch]
+- Schwebendes Fenster
+  - Schwebendes Fenster einschalten
+  - Beim Gerätestart anzeigen [switch]
+  - Deckkraft
   - Am Rand automatisch ausblenden [switch]
-  - Deckkraft des schwebenden Fensters
-  - Overlay-Berechtigung erteilen
+  - Laufleiste beim Generieren [switch]
+  - Auf diesen Seiten ausblenden
+  - Raster
+  - Langes Drücken
+  - Notizen in den Chat einfügen
+  - Anzeige über anderen Apps erlauben
+  - Schnellanweisungen
+  - Aus JSON-Datei importieren
+  - Als JSON-Datei exportieren
+  - Aus der Zwischenablage importieren
+  - JSON in die Zwischenablage kopieren
+  - ColorOS: Autostart und Start im Hintergrund
+  - Dauerhafter Vordergrunddienst
+  - Ausnahme von der Akkuoptimierung
+  - Hintergrundbetrieb per Bedienungshilfe
+  - Textauswahl in anderen Apps lesbar
+  - Textauswahl aus anderen Apps für {选中文字} erfassen
+  - Einstellungen für Bedienungshilfen öffnen
+  - Hintergrundbetrieb mit Root
+  - Root-Berechtigung
+- Root-Berechtigung
+  - Root aktivieren
+  - Root-Zugriff anfordern oder erneut prüfen
+  - Berechtigung für schwebende Fenster
+  - Ausnahme vom Geräteleerlauf
+  - Aktive Standby-Kategorie
+  - Überwachungsprozess
+  - Funktionen mit Root-Zugriff
 - Editor
   - Schriftart, Größe und Abstände des Dateieditors im Arbeitsbereich und seiner Vorschau. Der Web-Editor hat eigene Einstellungen.
   - Paare automatisch schließen [switch]
@@ -76,7 +104,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 
 ## Modelle & Dienste
 
-- Standardmodell und Prompt
+- Standardmodell
   - Gesprächstitel automatisch generieren [switch]
   - Chat-Vorschläge aktivieren [switch]
   - Denkbudget
@@ -162,6 +190,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - Webserver
   - Port
   - Nur localhost [switch]
+  - mDNS-Broadcast (.local) [switch]
   - HTTPS [switch]
   - Authentifizierung aktivieren [switch]
   - Zugriffspasswort

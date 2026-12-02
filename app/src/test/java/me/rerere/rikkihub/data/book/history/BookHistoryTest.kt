@@ -242,4 +242,43 @@ class BookHistoryTest {
         val version = entries("a.md").single() as HistoryEntry.Version
         assertArrayEquals(bytes, disk().read(version.sha))
     }
+
+    @Test
+    fun `manual continues window defers index write and crash recovery preserves manual attribution`() {
+        seed("a.md", "v0")
+        save("a.md", "h1")
+        val indexFile = File(files.parentFile, "history/index.json")
+        val dirtyMarker = File(files.parentFile, "history/.index_manual_dirty")
+        val indexAfterFirst = indexFile.readText()
+        assertFalse(dirtyMarker.exists())
+
+        now += 1_000
+        save("a.md", "h2")
+        now += 1_000
+        save("a.md", "h3")
+        // 连续手写合并窗口内不重复重写 index.json，但落盘 .index_manual_dirty 守护归因
+        assertEquals(indexAfterFirst, indexFile.readText())
+        assertTrue(dirtyMarker.exists())
+
+        // 模拟未刷盘时进程被强杀重启，且重启后直接进入 AI 回合观察扫描：h3 必须认回为 Manual，绝不并入 AI 审阅
+        val restarted = BookHistory(scope) { now }.apply { setBooks(mapOf("w" to files)) }
+        WorkspaceChanges.observer = restarted::onChange
+        runBlocking {
+            withContext(BookHistory.sourceElement(turn1)) {
+                restarted.watching("w") {}
+            }
+            restarted.scanAll()
+        }
+        assertEquals(HistorySource.Manual, runBlocking { restarted.currentWriter("w", "a.md") })
+        assertTrue(runBlocking { restarted.turns("w") }.isEmpty())
+        assertFalse(dirtyMarker.exists())
+
+        // 正常调用 flush 也会立即将延迟的手写索引刷盘并移除标记
+        now += 1_000
+        save("a.md", "h4")
+        assertTrue(dirtyMarker.exists())
+        restarted.flush("w")
+        assertFalse(dirtyMarker.exists())
+        assertTrue(indexFile.readText().contains(BookHistoryStore.sha256("h4".toByteArray())))
+    }
 }

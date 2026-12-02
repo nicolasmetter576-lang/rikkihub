@@ -117,6 +117,42 @@ class ResponseApiStreamDecoderTest {
     }
 
     @Test
+    fun `non-streaming refusal content is reported as a refusal finish reason`() {
+        val result = api.parseResponseOutput(refusalResponse("completed"))
+        assertEquals("refusal", result.finishReason)
+        assertEquals("I cannot respond to this request.", result.message.toText())
+    }
+
+    @Test
+    fun `non-streaming refusal content preserves incomplete status and reason`() {
+        val result = api.parseResponseOutput(refusalResponse("incomplete", "max_output_tokens"))
+        assertEquals("incomplete:max_output_tokens", result.finishReason)
+        assertEquals("incomplete", api.parseResponseOutput(refusalResponse("incomplete")).finishReason)
+    }
+
+    private fun refusalResponse(status: String, reason: String? = null) =
+        buildJsonObject {
+            put("id", "resp_refusal")
+            put("model", "gpt-5")
+            put("status", status)
+            if (reason != null) {
+                put("incomplete_details", buildJsonObject { put("reason", reason) })
+            }
+            put("output", buildJsonArray {
+                add(buildJsonObject {
+                    put("type", "message")
+                    put("role", "assistant")
+                    put("content", buildJsonArray {
+                        add(buildJsonObject {
+                            put("type", "refusal")
+                            put("refusal", "I cannot respond to this request.")
+                        })
+                    })
+                })
+            })
+        }
+
+    @Test
     fun `failed response should terminate with provider error`() {
         val decoder = ResponseApiStreamDecoder()
 

@@ -29,10 +29,13 @@ class AttachmentRetentionSweeper(
 
     suspend fun sweep(): Result {
         val now = nowMillis()
+        val entries = expired(now)
+        if (entries.isEmpty()) return Result(deleted = 0, revived = 0, kept = 0)
+        val batch = evaluator.prepareBatch(entries.map { it.relativePath }, now)
         var deleted = 0
         var revived = 0
         var kept = 0
-        for (entry in expired(now)) {
+        for (entry in entries) {
             val facts = StorageProtectionFacts(
                 relativePath = entry.relativePath,
                 canonicalFileUrl = canonicalUrl(entry.relativePath),
@@ -40,7 +43,10 @@ class AttachmentRetentionSweeper(
                 leaseExpiresAt = leaseExpiry(entry.relativePath),
                 nowMillis = now,
             )
-            val reasons = evaluator.evaluateProtection(facts) - StorageProtectionReason.RETAINED
+            var reasons = batch.evaluateProtection(facts) - StorageProtectionReason.RETAINED
+            if (reasons.isEmpty() && evaluator.hasRestoreGenerationChanged(batch)) {
+                reasons = evaluator.evaluateProtection(facts) - StorageProtectionReason.RETAINED
+            }
             when {
                 reasons.any { it in REFERENCED } -> { release(entry.relativePath); revived++ }
                 reasons.isNotEmpty() -> kept++

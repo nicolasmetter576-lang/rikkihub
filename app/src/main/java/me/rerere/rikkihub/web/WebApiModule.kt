@@ -1,13 +1,19 @@
 package me.rerere.rikkihub.web
 
 import android.content.Context
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.withCharset
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
 import io.ktor.server.auth.Authentication
 import io.ktor.server.auth.authenticate
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.server.response.header
+import io.ktor.server.response.respondOutputStream
 import io.ktor.server.routing.Route
+import io.ktor.server.routing.get
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import me.rerere.ai.provider.ProviderManager
@@ -132,6 +138,17 @@ fun Application.configureWebApi(
             )
 
             aiIconRoutes(context)
+
+            get("/vendor/mermaid.min.js") {
+                context.assets.open("html/mermaid.min.js").use { input ->
+                    call.response.header(HttpHeaders.CacheControl, "public, max-age=86400")
+                    call.respondOutputStream(
+                        contentType = ContentType.Text.JavaScript.withCharset(Charsets.UTF_8),
+                    ) {
+                        input.copyTo(this)
+                    }
+                }
+            }
 
             authenticate(WEB_OPEN_PROVIDER, WEB_JWT_PROVIDER) {
                 authenticatedWebAuthRoutes(

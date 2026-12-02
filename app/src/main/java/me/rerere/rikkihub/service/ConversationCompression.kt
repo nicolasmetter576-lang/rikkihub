@@ -10,12 +10,15 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.ui.ContextCheckpointKind
 import me.rerere.ai.ui.ContextCheckpointMetadata
+import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.displayTextOf
 import me.rerere.rikkihub.data.ai.CarryOriginalsMode
 import me.rerere.rikkihub.data.ai.CompressionConfig
 import me.rerere.rikkihub.data.ai.CompressionTemplates
+import me.rerere.rikkihub.data.ai.hasUnavailableOutcome
+import me.rerere.rikkihub.data.ai.prompts.IN_TURN_CONTINUATION_INSTRUCTION
 import me.rerere.rikkihub.data.ai.prompts.buildChunkFinalPrompt
 import me.rerere.rikkihub.data.ai.prompts.buildChunkStagePrompt
 import me.rerere.rikkihub.data.ai.prompts.buildCompressPrompt
@@ -78,6 +81,10 @@ object CompressErrorCodes {
     const val CONVERSATION_BUSY = "CONVERSATION_BUSY"
     /** 模型没写摘要而是发起了工具调用 */
     const val TOOL_CALL_RESPONSE = "TOOL_CALL_RESPONSE"
+    const val TURN_NOT_COMPRESSIBLE = "TURN_NOT_COMPRESSIBLE"
+    const val SUMMARY_TRUNCATED = "SUMMARY_TRUNCATED"
+    const val SUMMARY_BLOCKED = "SUMMARY_BLOCKED"
+    const val SUMMARY_INCOMPLETE = "SUMMARY_INCOMPLETE"
     /** 分段压缩所需或实际发起的请求次数超过上限 */
     const val REQUEST_LIMIT_EXCEEDED = "REQUEST_LIMIT_EXCEEDED"
     /** 单次压缩请求超过配置的超时 */
@@ -154,6 +161,11 @@ data class CompressRequest(
     val carryEdits: Map<Uuid, CarriedOriginalEdit> = emptyMap(),
     /** true = 生成摘要后新建会话并带入摘要与保留消息，原会话保持不变 */
     val createNewConversation: Boolean = false,
+    val inTurnContinuation: Boolean = false,
+    val anchorUserMessageId: Uuid? = null,
+    val continuationTaskNodeId: Uuid? = null,
+    val continuationTaskText: String? = null,
+    val requireTailAnchor: Boolean = false,
 ) {
     init {
         require(additionalPrompt.length <= MAX_ADDITIONAL_PROMPT) {
@@ -185,6 +197,122 @@ data class CompressRequest(
 
 internal fun hasContextCheckpoint(nodes: List<MessageNode>): Boolean =
     nodes.any { it.currentMessage.isContextCheckpoint }
+
+internal enum class OverflowRetryStage { HISTORY_BEFORE_TURN, IN_TURN_CONTINUATION }
+
+internal sealed interface OverflowRetryPlan {
+    data class Ready(
+        val stage: OverflowRetryStage,
+        val keepRecent: Int,
+        val anchorUserMessageId: Uuid,
+        val continuationTaskNodeId: Uuid? = null,
+        val continuationTaskText: String? = null,
+    ) : OverflowRetryPlan {
+        fun toCompressRequest() = CompressRequest(
+            keepRecent = keepRecent,
+            retryMessageId = anchorUserMessageId,
+            inTurnContinuation = stage == OverflowRetryStage.IN_TURN_CONTINUATION,
+            anchorUserMessageId = anchorUserMessageId,
+            continuationTaskNodeId = continuationTaskNodeId,
+            continuationTaskText = continuationTaskText,
+            requireTailAnchor = stage == OverflowRetryStage.IN_TURN_CONTINUATION,
+        )
+    }
+
+    data class Rejected(val code: String) : OverflowRetryPlan
+}
+
+internal fun UIMessagePart.Tool.hasOverflowExecutionResult(allowLegacyResult: Boolean): Boolean =
+    isExecuted && (startedAt != null || allowLegacyResult) &&
+        (approvalState == ToolApprovalState.Auto || approvalState == ToolApprovalState.Approved) &&
+        !hasUnavailableOutcome(Json)
+
+internal fun UIMessage.isMidTurnAfterToolExecution(): Boolean =
+    role == MessageRole.ASSISTANT && getTools().none { it.isPending || it.canResumeExecution } &&
+        parts.asReversed().takeWhile { it is UIMessagePart.Tool || it is UIMessagePart.ServerTool }
+            .any { it is UIMessagePart.Tool && it.hasOverflowExecutionResult(allowLegacyResult = true) }
+
+internal fun ContextCheckpointMetadata?.inTurnAnchor(): Uuid? =
+    this?.takeIf { it.kind == ContextCheckpointKind.OVERFLOW_RETRY && it.inTurnContinuation }
+        ?.anchorUserMessageId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+
+internal fun planOverflowRetry(
+    conversation: Conversation,
+    failure: OverflowFailureContext?,
+    chatBudget: Int?,
+    forceInTurn: Boolean,
+): OverflowRetryPlan {
+    val nodes = conversation.messageNodes
+    if (failure != null && !failure.matches(nodes)) {
+        return OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED)
+    }
+    val historical = failure?.isHistoricalRegenerate == true
+    val requestEnd = if (failure?.isHistoricalRegenerate == true) {
+        nodes.indexOfLast { it.id == failure.requestEndNodeId }
+    } else nodes.lastIndex
+    val checkpointIndex = nodes.indexOfLast { it.currentMessage.isContextCheckpoint }
+    val lastUserIndex = (requestEnd downTo 0).firstOrNull { index ->
+        nodes[index].currentMessage.let { it.role == MessageRole.USER && !it.isContextCheckpoint }
+    } ?: -1
+    val tailReply = nodes.lastOrNull()?.currentMessage?.takeIf { it.role == MessageRole.ASSISTANT }
+    val hasExecutedTools = failure?.midTurnAfterToolExecution ?: (tailReply?.isMidTurnAfterToolExecution() == true)
+    val unavailable = OverflowRetryPlan.Rejected(CompressErrorCodes.TURN_NOT_COMPRESSIBLE)
+
+    if (lastUserIndex > checkpointIndex) {
+        val task = nodes[lastUserIndex]
+        if (failure != null && task.currentMessage.id != failure.anchorUserMessageId) {
+            return OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED)
+        }
+        val turnExceedsBudget = !historical && hasExecutedTools && chatBudget != null &&
+            conversation.fixedContextTokens().toLong() +
+            nodes.subList(lastUserIndex, nodes.size).sumOf { it.currentMessage.estimatedTokens().toLong() } > chatBudget
+        if (lastUserIndex > checkpointIndex + 1 && !forceInTurn && !turnExceedsBudget) {
+            return OverflowRetryPlan.Ready(
+                OverflowRetryStage.HISTORY_BEFORE_TURN, nodes.size - lastUserIndex, task.currentMessage.id,
+            )
+        }
+        if (historical || !hasExecutedTools || tailReply == null) return unavailable
+        return OverflowRetryPlan.Ready(
+            OverflowRetryStage.IN_TURN_CONTINUATION, 0, task.currentMessage.id, task.id, task.currentMessage.toText(),
+        )
+    }
+
+    val checkpoint = nodes.getOrNull(checkpointIndex)?.currentMessage
+        ?: return OverflowRetryPlan.Rejected(CompressErrorCodes.NOTHING_TO_COMPRESS)
+    val meta = checkpoint.checkpointMeta
+    if (historical || meta?.kind != ContextCheckpointKind.OVERFLOW_RETRY || !meta.inTurnContinuation ||
+        !hasExecutedTools || nodes.lastIndex <= checkpointIndex || tailReply == null
+    ) return unavailable
+
+    val anchor = meta.inTurnAnchor() ?: checkpoint.id
+    if (failure != null && failure.anchorUserMessageId != anchor) {
+        return OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED)
+    }
+    val clearIndex = nodes.indexOfLast { it.currentMessage.isClearContextCheckpoint }
+    val task = nodes.subList(clearIndex + 1, checkpointIndex).firstOrNull {
+        it.currentMessage.id == anchor && it.currentMessage.role == MessageRole.USER && !it.currentMessage.isContextCheckpoint
+    }
+    return OverflowRetryPlan.Ready(
+        OverflowRetryStage.IN_TURN_CONTINUATION, 0, anchor, task?.id, task?.currentMessage?.toText(),
+    )
+}
+
+internal fun overflowCompressionRetrySolution(
+    request: CompressRequest,
+    result: CompressState,
+    failure: OverflowFailureContext?,
+    nodes: List<MessageNode>,
+): ChatErrorSolution? {
+    val canRetry = when (result.status) {
+        CompressStatus.CANCELLED -> true
+        CompressStatus.FAILED -> result.errorCode != CompressErrorCodes.TURN_NOT_COMPRESSIBLE &&
+            result.errorCode != CompressErrorCodes.NOTHING_TO_COMPRESS
+        else -> false
+    }
+    return ChatErrorSolution.CompressAndRetry.takeIf {
+        canRetry && request.retryMessageId == failure?.anchorUserMessageId && failure?.matches(nodes) == true
+    }
+}
 
 /**
  * 要压缩的范围：
@@ -236,11 +364,18 @@ internal fun compressionCommitError(
     snapshot: Conversation,
     current: Conversation,
     busyReason: String?,
+    requireTailAnchor: Boolean = false,
 ): String? {
     if (busyReason != null) return CompressErrorCodes.CONVERSATION_BUSY
     val cut = snapshot.messageNodes.lastOrNull() ?: return CompressErrorCodes.CONVERSATION_CHANGED
     val index = current.messageNodes.indexOfFirst { it.id == cut.id }
     if (index < 0) return CompressErrorCodes.CONVERSATION_CHANGED
+    if (requireTailAnchor) {
+        val actualCut = current.messageNodes[index].currentMessage
+        if (index != current.messageNodes.lastIndex || actualCut.parts != cut.currentMessage.parts) {
+            return CompressErrorCodes.CONVERSATION_CHANGED
+        }
+    }
     val planned = snapshot.messageNodes.map { it.id to it.currentMessage.id }
     val actual = current.messageNodes.subList(0, index + 1).map { it.id to it.currentMessage.id }
     return if (planned == actual) null else CompressErrorCodes.CONVERSATION_CHANGED
@@ -270,16 +405,201 @@ private const val IMAGE_TOKEN_ESTIMATE = 1_000
 /** 每条消息的角色与分隔开销 */
 private const val MESSAGE_OVERHEAD_TOKENS = 4
 
-/** 一条消息发给模型时的大约 token 数（cl100k 近似）：文字、工具调用的参数与结果、图片。 */
-internal fun UIMessage.estimatedTokens(): Int = MESSAGE_OVERHEAD_TOKENS + parts.sumOf { part ->
-    when (part) {
-        is UIMessagePart.Text -> TokenCounter.count(part.text)
-        is UIMessagePart.Tool -> TokenCounter.count(part.input) +
-            part.output.sumOf { (it as? UIMessagePart.Text)?.let { text -> TokenCounter.count(text.text) } ?: 0 }
-        is UIMessagePart.Image -> IMAGE_TOKEN_ESTIMATE
-        else -> 0
+private object MessageTokenCache {
+    private const val SETTLED_MAX_ENTRIES = 2048
+    private const val UNSETTLED_MAX_ENTRIES = 128
+    private const val CARRIED_MAX_ENTRIES = 1024
+    private const val UNSET = -1
+
+    data class Key(
+        val messageId: Uuid,
+        val partCount: Int,
+        val totalChars: Int,
+        val contentStamp: Int,
+    )
+
+    private data class CarriedKey(
+        val nodeId: Uuid,
+        val userLen: Int,
+        val userHash: Int,
+        val replyLen: Int,
+        val replyHash: Int,
+    )
+
+    private val lock = Any()
+    private val settledCache = lruMap(256, SETTLED_MAX_ENTRIES)
+    private val unsettledCache = lruMap(32, UNSETTLED_MAX_ENTRIES)
+
+    private val carriedLock = Any()
+    private val carriedCache = object : LinkedHashMap<CarriedKey, Int>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CarriedKey, Int>?): Boolean =
+            size > CARRIED_MAX_ENTRIES
+    }
+
+    private fun lruMap(initialCapacity: Int, maxEntries: Int) =
+        object : LinkedHashMap<Key, Long>(initialCapacity, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Long>?): Boolean =
+                size > maxEntries
+        }
+
+    private fun isSettled(message: UIMessage): Boolean =
+        message.role != MessageRole.ASSISTANT || message.finishedAt != null
+
+    private fun packTokens(est: Int, body: Int): Long =
+        (est.toLong() shl 32) or (body.toLong() and 0xFFFF_FFFFL)
+
+    private fun unpackEst(packed: Long): Int = (packed shr 32).toInt()
+    private fun unpackBody(packed: Long): Int = packed.toInt()
+
+    @Suppress("DEPRECATION")
+    fun keyOf(message: UIMessage): Key {
+        var totalChars = 0
+        var stamp = 1
+        for (part in message.parts) {
+            when (part) {
+                is UIMessagePart.Text -> {
+                    totalChars += part.text.length
+                    stamp = 31 * stamp + 1
+                    stamp = 31 * stamp + part.text.length
+                    stamp = 31 * stamp + part.text.hashCode()
+                }
+                is UIMessagePart.Tool -> {
+                    totalChars += part.input.length
+                    stamp = 31 * stamp + 2
+                    stamp = 31 * stamp + part.input.length
+                    stamp = 31 * stamp + part.input.hashCode()
+                    stamp = 31 * stamp + part.output.size
+                    for (out in part.output) {
+                        if (out is UIMessagePart.Text) {
+                            totalChars += out.text.length
+                            stamp = 31 * stamp + out.text.length
+                            stamp = 31 * stamp + out.text.hashCode()
+                        } else {
+                            stamp = 31 * stamp + 17
+                        }
+                    }
+                }
+                is UIMessagePart.ServerTool -> {
+                    stamp = 31 * stamp + 3
+                    stamp = 31 * stamp + (part.input?.hashCode() ?: 0)
+                    stamp = 31 * stamp + (part.output?.hashCode() ?: 0)
+                }
+                is UIMessagePart.Image -> stamp = 31 * stamp + 4
+                is UIMessagePart.Video -> stamp = 31 * stamp + 5
+                is UIMessagePart.Audio -> stamp = 31 * stamp + 6
+                is UIMessagePart.Document -> stamp = 31 * stamp + 7
+                is UIMessagePart.Reasoning -> stamp = 31 * stamp + 8
+                is UIMessagePart.Search -> stamp = 31 * stamp + 9
+                is UIMessagePart.ToolCall -> stamp = 31 * stamp + 10
+                is UIMessagePart.ToolResult -> stamp = 31 * stamp + 11
+            }
+        }
+        return Key(
+            messageId = message.id,
+            partCount = message.parts.size,
+            totalChars = totalChars,
+            contentStamp = stamp,
+        )
+    }
+
+    fun estimatedTokens(message: UIMessage): Int {
+        val key = keyOf(message)
+        val settled = isSettled(message)
+        synchronized(lock) {
+            val ring = if (settled) settledCache else unsettledCache
+            ring[key]?.let { packed ->
+                val cached = unpackEst(packed)
+                if (cached != UNSET) return cached
+            }
+        }
+        val computed = MESSAGE_OVERHEAD_TOKENS + message.parts.sumOf { part ->
+            when (part) {
+                is UIMessagePart.Text -> TokenCounter.count(part.text)
+                is UIMessagePart.Tool -> TokenCounter.count(part.input) +
+                    part.output.sumOf { (it as? UIMessagePart.Text)?.let { text -> TokenCounter.count(text.text) } ?: 0 }
+                is UIMessagePart.Image -> IMAGE_TOKEN_ESTIMATE
+                else -> 0
+            }
+        }
+        synchronized(lock) {
+            val ring = if (settled) settledCache else unsettledCache
+            val prevBody = ring[key]?.let(::unpackBody) ?: UNSET
+            ring[key] = packTokens(computed, prevBody)
+        }
+        return computed
+    }
+
+    fun historyBodyTokens(message: UIMessage): Int {
+        val key = keyOf(message)
+        val settled = isSettled(message)
+        synchronized(lock) {
+            val ring = if (settled) settledCache else unsettledCache
+            ring[key]?.let { packed ->
+                val cached = unpackBody(packed)
+                if (cached != UNSET) return cached
+            }
+        }
+        val computed = MESSAGE_OVERHEAD_TOKENS + message.parts.sumOf { part ->
+            when (part) {
+                is UIMessagePart.Text -> TokenCounter.count(part.text)
+                is UIMessagePart.Tool -> TokenCounter.count(part.input) +
+                    part.output.sumOf { (it as? UIMessagePart.Text)?.let { text -> TokenCounter.count(text.text) } ?: 0 }
+                is UIMessagePart.ServerTool -> (part.input?.toString()?.let(TokenCounter::count) ?: 0) +
+                    (part.output?.toString()?.let(TokenCounter::count) ?: 0)
+                else -> 0
+            }
+        }
+        synchronized(lock) {
+            val ring = if (settled) settledCache else unsettledCache
+            val prevEst = ring[key]?.let(::unpackEst) ?: UNSET
+            ring[key] = packTokens(prevEst, computed)
+        }
+        return computed
+    }
+
+    fun carriedCandidateTokens(nodeId: Uuid, userText: String, replyText: String?): Int {
+        val key = CarriedKey(
+            nodeId = nodeId,
+            userLen = userText.length,
+            userHash = userText.hashCode(),
+            replyLen = replyText?.length ?: -1,
+            replyHash = replyText?.hashCode() ?: 0,
+        )
+        synchronized(carriedLock) {
+            carriedCache[key]?.let { return it }
+        }
+        val computed = TokenCounter.count(userText) + 8 + (replyText?.let { TokenCounter.count(it) + 6 } ?: 0)
+        synchronized(carriedLock) {
+            carriedCache[key] = computed
+        }
+        return computed
+    }
+
+    fun hasSettled(message: UIMessage): Boolean = synchronized(lock) {
+        settledCache.containsKey(keyOf(message))
+    }
+
+    fun hasUnsettled(message: UIMessage): Boolean = synchronized(lock) {
+        unsettledCache.containsKey(keyOf(message))
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            settledCache.clear()
+            unsettledCache.clear()
+        }
+        synchronized(carriedLock) {
+            carriedCache.clear()
+        }
     }
 }
+
+internal fun isSettledTokenCachedForTest(message: UIMessage): Boolean = MessageTokenCache.hasSettled(message)
+internal fun isUnsettledTokenCachedForTest(message: UIMessage): Boolean = MessageTokenCache.hasUnsettled(message)
+internal fun clearMessageTokenCacheForTest() = MessageTokenCache.clear()
+
+/** 一条消息发给模型时的大约 token 数（cl100k 近似）：文字、工具调用的参数与结果、图片。 */
+internal fun UIMessage.estimatedTokens(): Int = MessageTokenCache.estimatedTokens(this)
 
 /** 当前上下文用量：[exact] 表示基数来自服务端返回的真实用量，否则全部是本地估算。 */
 data class ContextUsage(val tokens: Int, val exact: Boolean)
@@ -348,24 +668,31 @@ internal fun planCarriedOriginals(
     summaryTokens: Int = CompressionConfig.DEFAULT_SUMMARY_TOKENS,
     targetPercent: Int = CompressionConfig.DEFAULT_TARGET_PERCENT,
     chatBudget: Int? = null,
+    precomputedRange: List<MessageNode>? = null,
+    precomputedSummarizedTokens: Int? = null,
+    precomputedKeptTokens: Int? = null,
+    precomputedFixedTokens: Int? = null,
 ): CarriedOriginalsPlan {
     if (mode == CarryOriginalsMode.OFF) {
         return CarriedOriginalsPlan(emptyList(), 0, 0, 0, overBudget = false, budgetTokens = null)
     }
-    val range = compressionRange(conversation.messageNodes, keepRecent, fromOriginal)
+    val range = precomputedRange ?: compressionRange(conversation.messageNodes, keepRecent, fromOriginal)
         ?: return CarriedOriginalsPlan(emptyList(), 0, 0, 0, overBudget = false, budgetTokens = null)
 
-    val checkpointIndex = conversation.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
-    val previousSummary = if (fromOriginal) {
-        null
-    } else {
-        conversation.messageNodes.getOrNull(checkpointIndex)?.currentMessage?.takeUnless { it.isClearContextCheckpoint }
+    val summarizedTokens = precomputedSummarizedTokens ?: run {
+        val checkpointIndex = conversation.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
+        val previousSummary = if (fromOriginal) {
+            null
+        } else {
+            conversation.messageNodes.getOrNull(checkpointIndex)?.currentMessage?.takeUnless { it.isClearContextCheckpoint }
+        }
+        (listOfNotNull(previousSummary) + range.map { it.currentMessage }).sumOf { it.estimatedTokens() }
     }
-    val summarizedTokens = (listOfNotNull(previousSummary) + range.map { it.currentMessage }).sumOf { it.estimatedTokens() }
-    val keptTokens = conversation.messageNodes.takeLast(keepRecent.coerceAtMost(conversation.messageNodes.size)).sumOf {
-        it.currentMessage.estimatedTokens()
-    }
-    val fixed = conversation.fixedContextTokens()
+    val keptTokens = precomputedKeptTokens
+        ?: conversation.messageNodes.takeLast(keepRecent.coerceAtLeast(0).coerceAtMost(conversation.messageNodes.size)).sumOf {
+            it.currentMessage.estimatedTokens()
+        }
+    val fixed = precomputedFixedTokens ?: conversation.fixedContextTokens()
     val summaryReserve = ceil(summarizedTokens * 0.3).toInt().coerceAtMost(summaryTokens)
     val carryBudget = chatBudget?.let { budget ->
         val targetTotal = (budget.toLong() * targetPercent / 100L).toInt()
@@ -402,7 +729,7 @@ internal fun planCarriedOriginals(
         } else null
 
         val edited = edit != null && (userText != rawUser || replyText != rawReply)
-        val tokens = TokenCounter.count(userText) + 8 + (replyText?.let { TokenCounter.count(it) + 6 } ?: 0)
+        val tokens = MessageTokenCache.carriedCandidateTokens(node.id, userText, replyText)
         candidates.add(CarriedOriginalItem(node.id, userText, replyText, tokens, edited))
     }
 
@@ -485,8 +812,72 @@ internal fun appendCarriedOriginals(summary: String, items: List<CarriedOriginal
     }
 }
 
+internal const val IN_TURN_CHECKPOINT_OVERHEAD = 32
+private const val MAX_IN_TURN_ORIGINAL_TOKENS = 2_000
+
+internal fun buildInTurnCheckpoint(
+    summary: String,
+    carried: List<CarriedOriginalItem>,
+    request: CompressRequest,
+    availableChatTokens: Int?,
+): Pair<String, Int> {
+    fun checkpoint(items: List<CarriedOriginalItem>) =
+        appendCarriedOriginals(summary, items) + "\n\n" + IN_TURN_CONTINUATION_INSTRUCTION
+
+    val base = checkpoint(emptyList())
+    val baseTokens = TokenCounter.count(base)
+    val bodyBudget = (availableChatTokens ?: Int.MAX_VALUE) - MESSAGE_OVERHEAD_TOKENS
+    check(baseTokens <= bodyBudget) { "The compression summary exceeds the available context budget." }
+    val limit = minOf(bodyBudget, baseTokens + MAX_IN_TURN_ORIGINAL_TOKENS)
+    val items = mutableListOf<CarriedOriginalItem>()
+    val taskId = request.continuationTaskNodeId
+    val taskText = request.continuationTaskText?.trim().orEmpty()
+    if (taskId != null && taskText.isNotEmpty()) {
+        val task = CarriedOriginalItem(taskId, taskText, replyText = null, tokens = 0, edited = false)
+        if (TokenCounter.count(checkpoint(listOf(task))) <= limit) {
+            items.add(task)
+        } else {
+            var low = 1
+            var high = taskText.lastIndex
+            var best: CarriedOriginalItem? = null
+            while (low <= high) {
+                val middle = (low + high) ushr 1
+                val end = utf16SafeEnd(taskText, middle)
+                val shortened = task.copy(userText = taskText.take(end).trimEnd() + "…")
+                if (end == 0 || TokenCounter.count(checkpoint(listOf(shortened))) <= limit) {
+                    if (end > 0) best = shortened
+                    low = middle + 1
+                } else {
+                    high = middle - 1
+                }
+            }
+            best?.let(items::add)
+        }
+    }
+    for (item in carried) {
+        if (item.nodeId != taskId && TokenCounter.count(checkpoint(items + item)) <= limit) items.add(item)
+    }
+    return checkpoint(items) to items.size
+}
+
+private fun UIMessagePart.mediaPlaceholder(): String? = when (this) {
+    is UIMessagePart.Document -> "[Document: ${fileName.ifBlank { url }}]"
+    is UIMessagePart.Image -> "[Image]"
+    is UIMessagePart.Audio -> "[Audio]"
+    is UIMessagePart.Video -> "[Video]"
+    else -> null
+}
+
+internal fun List<MessageNode>.hasNonTextMediaInRange(): Boolean =
+    any { node ->
+        node.currentMessage.parts.any { part ->
+            part.mediaPlaceholder() != null ||
+                (part is UIMessagePart.Tool && part.output.any { it.mediaPlaceholder() != null })
+        }
+    }
+
 /** 把单条消息序列化为分段压缩输入（略过检查点与思考内容）。 */
-internal fun serializeMessageForChunking(index: Int, message: UIMessage): String? {
+internal fun serializeMessageForChunking(index: Int, message: UIMessage, includeToolMedia: Boolean = false): String? {
     if (message.isContextCheckpoint) return null
     val roleLabel = when (message.role) {
         MessageRole.USER -> "User"
@@ -508,8 +899,9 @@ internal fun serializeMessageForChunking(index: Int, message: UIMessage): String
                     if (isNotEmpty()) append("\n\n")
                     append("[Tool: ").append(part.toolName).append("]")
                     if (part.input.isNotBlank()) append("\nInput: ").append(part.input.trim())
-                    val outText = part.output.filterIsInstance<UIMessagePart.Text>()
-                        .joinToString("\n") { it.text }.trim()
+                    val outText = part.output.mapNotNull {
+                        (it as? UIMessagePart.Text)?.text ?: if (includeToolMedia) it.mediaPlaceholder() else null
+                    }.joinToString("\n").trim()
                     if (outText.isNotEmpty()) append("\nOutput: ").append(outText)
                 }
                 is UIMessagePart.ServerTool -> {
@@ -518,23 +910,10 @@ internal fun serializeMessageForChunking(index: Int, message: UIMessage): String
                     part.input?.let { append("\nInput: ").append(it.toString()) }
                     part.output?.let { append("\nOutput: ").append(it.toString()) }
                 }
-                is UIMessagePart.Document -> {
+                else -> part.mediaPlaceholder()?.let { placeholder ->
                     if (isNotEmpty()) append("\n\n")
-                    append("[Document: ").append(part.fileName.ifBlank { part.url }).append("]")
+                    append(placeholder)
                 }
-                is UIMessagePart.Image -> {
-                    if (isNotEmpty()) append("\n\n")
-                    append("[Image]")
-                }
-                is UIMessagePart.Audio -> {
-                    if (isNotEmpty()) append("\n\n")
-                    append("[Audio]")
-                }
-                is UIMessagePart.Video -> {
-                    if (isNotEmpty()) append("\n\n")
-                    append("[Video]")
-                }
-                else -> Unit
             }
         }
     }.trim()
@@ -542,8 +921,8 @@ internal fun serializeMessageForChunking(index: Int, message: UIMessage): String
     return "[Message #${index + 1} | $roleLabel]\n$body"
 }
 
-internal fun serializeForChunkedCompression(nodes: List<MessageNode>): List<String> =
-    nodes.mapIndexedNotNull { index, node -> serializeMessageForChunking(index, node.currentMessage) }
+internal fun serializeForChunkedCompression(nodes: List<MessageNode>, includeToolMedia: Boolean = false): List<String> =
+    nodes.mapIndexedNotNull { index, node -> serializeMessageForChunking(index, node.currentMessage, includeToolMedia) }
 
 /** 避免在 UTF-16 高低代理对中间截断，破坏 emoji 等增补平面字符。 */
 internal fun utf16SafeEnd(text: String, end: Int): Int {
@@ -864,8 +1243,15 @@ internal fun Conversation.estimateCompression(
     val kept = messageNodes.takeLast(keptLimit.coerceAtLeast(0)).map { it.currentMessage }
     val summarizedTokens = summarized.sumOf { it.estimatedTokens() }
     val keptTokens = kept.sumOf { it.estimatedTokens() }
-    val usage = contextUsage()
-    val fixed = fixedContextTokens()
+    val activeTokens = if (!fromOriginal || !hasPrevCheckpoint) {
+        summarizedTokens + keptTokens
+    } else {
+        activeHistory().sumOf { it.estimatedTokens() }
+    }
+    val reported = lastContextTokens()
+    val beforeTokens = reported ?: activeTokens
+    val beforeExact = reported != null
+    val fixed = if (reported != null) (reported - activeTokens).coerceAtLeast(0) else 0
     val summaryMin = (summarizedTokens * 0.1).toInt().coerceAtMost(summaryTokens)
     val summaryMax = ceil(summarizedTokens * 0.3).toInt().coerceAtMost(summaryTokens)
 
@@ -881,6 +1267,10 @@ internal fun Conversation.estimateCompression(
         summaryTokens = summaryTokens,
         targetPercent = targetPercent,
         chatBudget = budget,
+        precomputedRange = range,
+        precomputedSummarizedTokens = summarizedTokens,
+        precomputedKeptTokens = keptTokens,
+        precomputedFixedTokens = fixed,
     )
 
     val promptTokens = TokenCounter.count(buildCompressPrompt(structure, focus, summaryTokens, locale))
@@ -914,8 +1304,8 @@ internal fun Conversation.estimateCompression(
         summarizedTokens = summarizedTokens,
         keptMessages = kept.size,
         keptTokens = keptTokens,
-        beforeTokens = usage.tokens,
-        beforeExact = usage.exact,
+        beforeTokens = beforeTokens,
+        beforeExact = beforeExact,
         afterMinTokens = fixed + summaryMin + keptTokens + carriedPlan.totalTokens,
         afterMaxTokens = fixed + summaryMax + keptTokens + carriedPlan.totalTokens,
         budgetTokens = budget,
@@ -1127,16 +1517,7 @@ internal fun estimateAttachmentPartTokens(
     else -> 0
 }
 
-internal fun UIMessage.historyBodyEstimatedTokens(): Int = MESSAGE_OVERHEAD_TOKENS + parts.sumOf { part ->
-    when (part) {
-        is UIMessagePart.Text -> TokenCounter.count(part.text)
-        is UIMessagePart.Tool -> TokenCounter.count(part.input) +
-            part.output.sumOf { (it as? UIMessagePart.Text)?.let { text -> TokenCounter.count(text.text) } ?: 0 }
-        is UIMessagePart.ServerTool -> (part.input?.toString()?.let(TokenCounter::count) ?: 0) +
-            (part.output?.toString()?.let(TokenCounter::count) ?: 0)
-        else -> 0
-    }
-}
+internal fun UIMessage.historyBodyEstimatedTokens(): Int = MessageTokenCache.historyBodyTokens(this)
 
 internal fun estimateDraftPartsTokens(
     parts: List<UIMessagePart>,

@@ -15,6 +15,9 @@ object PromptAssembler {
 
     /** ST:script.js `MAX_INJECTION_DEPTH`（getExtensionPromptMaxDepth 恒返回它）。 */
     private const val MAX_INJECTION_DEPTH = 10000
+    private val NON_WORD_CHAR_REGEX = Regex("\\W")
+    private val START_TAG_REGEX = Regex("<START>", RegexOption.IGNORE_CASE)
+    private val LAST_CHAT_MESSAGE_MACRO_REGEX = Regex("\\{\\{lastChatMessage\\}\\}", RegexOption.IGNORE_CASE)
 
     fun assemble(input: AssemblyInput, host: PromptHost): AssemblyResult =
         Session(input, host).run()
@@ -319,7 +322,7 @@ object PromptAssembler {
                 if (ep.position != ExtensionPromptType.BEFORE_PROMPT && ep.position != ExtensionPromptType.IN_PROMPT) continue
                 if (ep.filter?.invoke() == false) continue
                 systemPrompts.add(P(
-                    key.replace(Regex("\\W"), "_"), ep.role ?: PromptRole.SYSTEM, ep.value, true,
+                    key.replace(NON_WORD_CHAR_REGEX, "_"), ep.role ?: PromptRole.SYSTEM, ep.value, true,
                     position = if (ep.position == ExtensionPromptType.BEFORE_PROMPT) "start" else "end",
                     extension = true,
                 ))
@@ -377,7 +380,7 @@ object PromptAssembler {
                 var s = examplesStr
                 if (s.isEmpty() || s == "<START>") return emptyList()
                 if (!s.startsWith("<START>")) s = "<START>\n" + s.jsTrim()
-                return s.split(Regex("<START>", RegexOption.IGNORE_CASE)).drop(1)
+                return s.split(START_TAG_REGEX).drop(1)
                     .map { "<START>\n" + it.jsTrim() + "\n" }
             }
 
@@ -391,7 +394,7 @@ object PromptAssembler {
             if (o.stripExamples) array.clear()
 
             return array.map { item ->
-                val replaced = item.replaceFirst(Regex("<START>", RegexOption.IGNORE_CASE), "{Example Dialogue:}").replace("\r", "")
+                val replaced = item.replaceFirst(START_TAG_REGEX, "{Example Dialogue:}").replace("\r", "")
                 parseExampleIntoIndividual(replaced)
             }
         }
@@ -683,7 +686,7 @@ object PromptAssembler {
                 // substituteParamsExtended(…, {lastChatMessage})：动态宏先由 substitute 保留（未知宏原样），再替换；
                 // 这样被续消息里的 {{…}} 不会被二次求值，与上游一致
                 val nudgeContent = substitute(o.continueNudgePrompt).replace(
-                    Regex("\\{\\{lastChatMessage\\}\\}", RegexOption.IGNORE_CASE), cyclePrompt.jsTrim())
+                    LAST_CHAT_MESSAGE_MACRO_REGEX, cyclePrompt.jsTrim())
                 continueCollection.add(makeMessage(PromptRole.SYSTEM, substitute(nudgeContent), "continueNudge"))
                 chatCompletion.reserveBudget(continueCollection)
             }

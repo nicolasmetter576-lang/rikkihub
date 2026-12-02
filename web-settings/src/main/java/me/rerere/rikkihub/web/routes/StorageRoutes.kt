@@ -57,8 +57,19 @@ fun Route.storageRoutes(
                 conversationRepo.hasStorageFileReference(url, relativePath)
             },
             sessionRefUrls = { chatService.referencedFileUrlsSnapshot() },
-            settingsRefUrls = { collectSettingsFileRefs(settingsStore.settingsFlow.value) },
+            settingsRefUrls = {
+                collectSettingsFileRefs(
+                    settingsStore.settingsFlow.value.takeUnless { it.init } ?: error("settings not loaded")
+                )
+            },
             isRetained = { relativePath -> conversationRepo.isRetained(relativePath) },
+            dbCollectReferencedUploadPaths = { candidates ->
+                conversationRepo.collectReferencedUploadPaths(candidates)
+            },
+            activeRetainedPaths = { now ->
+                conversationRepo.getActiveRetainedPaths(now)
+            },
+            restoreGeneration = { conversationRepo.getRestoreGenerationStamp() },
         )
         val deleter = StorageDeleter(
             evaluator = evaluator,
@@ -78,41 +89,49 @@ fun Route.storageRoutes(
                 ?.toIntOrNull()
                 ?.also { if (it < 0) throw BadRequestException("olderThanDays must be >= 0") }
 
+            if (settingsStore.settingsFlow.value.init) {
+                runCatching { settingsStore.settingsSnapshot() }
+            }
             val now = System.currentTimeMillis()
             // upload 登记全集（DAO 按 createdAt DESC）；内存过滤+分页，limit 有界保护响应体。
             val all = filesManager.list(FileFolders.UPLOAD)
             val filtered = filterStorageFiles(all, query, olderThanDays, now)
             val pageEntities = filtered.drop(offset).take(limit)
 
-            val files = pageEntities.map { entity ->
-                val file = filesManager.resolveUploadFile(entity)
-                val existsOnDisk = file?.exists() == true
-                // 与消息中持久化的形态保持一致：file:// + absolutePath
-                // （android.net.Uri.toString 产物），不是 JDK File.toURI 的 file:/ 形态
-                val canonicalUrl = "file://" +
-                    (file?.absolutePath ?: "${filesManager.filesDir().absolutePath}/${entity.relativePath}")
-                val reasons = evaluator.evaluateProtection(
-                    StorageProtectionFacts(
-                        relativePath = entity.relativePath,
-                        canonicalFileUrl = canonicalUrl,
-                        createdAt = entity.createdAt,
-                        leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
-                        nowMillis = now,
+            val files = if (pageEntities.isEmpty()) {
+                emptyList()
+            } else {
+                val batch = evaluator.prepareBatch(pageEntities.map { it.relativePath }, now)
+                pageEntities.map { entity ->
+                    val file = filesManager.resolveUploadFile(entity)
+                    val existsOnDisk = file?.exists() == true
+                    // 与消息中持久化的形态保持一致：file:// + absolutePath
+                    // （android.net.Uri.toString 产物），不是 JDK File.toURI 的 file:/ 形态
+                    val canonicalUrl = "file://" +
+                        (file?.absolutePath ?: "${filesManager.filesDir().absolutePath}/${entity.relativePath}")
+                    val reasons = batch.evaluateProtection(
+                        StorageProtectionFacts(
+                            relativePath = entity.relativePath,
+                            canonicalFileUrl = canonicalUrl,
+                            createdAt = entity.createdAt,
+                            leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
+                            nowMillis = now,
+                        )
                     )
-                )
-                StorageFileDto(
-                    id = entity.id,
-                    displayName = entity.displayName,
-                    mimeType = entity.mimeType,
-                    sizeBytes = entity.sizeBytes,
-                    createdAt = entity.createdAt,
-                    existsOnDisk = existsOnDisk,
-                    isProtected = reasons.isNotEmpty(),
-                    protectionReasons = reasons
-                        .sortedBy { it.ordinal }
-                        .map { it.wireName },
-                    leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
-                )
+                    StorageFileDto(
+                        id = entity.id,
+                        displayName = entity.displayName,
+                        mimeType = entity.mimeType,
+                        sizeBytes = entity.sizeBytes,
+                        createdAt = entity.createdAt,
+                        existsOnDisk = existsOnDisk,
+                        isProtected = reasons.isNotEmpty(),
+                        protectionReasons = reasons
+                            .sortedBy { it.ordinal }
+                            .map { it.wireName },
+                        leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
+                    )
+                }
             }
 
             call.respond(
@@ -167,6 +186,9 @@ fun Route.storageRoutes(
                 throw BadRequestException("Too many ids: max $STORAGE_CLEANUP_MAX_IDS")
             }
 
+            if (settingsStore.settingsFlow.value.init) {
+                runCatching { settingsStore.settingsSnapshot() }
+            }
             val now = System.currentTimeMillis()
             // 候选 = ids 解析出的实体 ∩ olderThanDays 过滤。 ids 解析失败项记为失败项。
             val byId = mutableListOf<Pair<Long, Pair<ManagedFileEntity, File>?>>()
@@ -199,45 +221,48 @@ fun Route.storageRoutes(
                 )
             }
             var deletedBytes = 0L
-            candidates.take(STORAGE_CLEANUP_MAX_CANDIDATES).forEach { entity ->
-                // 协程取消时立即停：不继续遍历剩余候选。
-                coroutineContext.ensureActive()
-                // 逐项走完整管线：每次重查 DB/session/settings，失败 fail-closed。
-                val resolvedFile = try {
-                    filesManager.resolveUploadFile(entity)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    null
-                }
-                val outcome = if (resolvedFile == null) {
-                    StorageDeleteOutcome.Failed("unsafe_path")
-                } else {
-                    deleter.deleteResolved(entity, resolvedFile)
-                }
-                items += when (outcome) {
-                    is StorageDeleteOutcome.Protected -> StorageDeleteResult(
-                        status = "skipped",
-                        id = entity.id,
-                        reasons = outcome.reasons,
-                    )
-
-                    is StorageDeleteOutcome.Deleted -> {
-                        deletedBytes += outcome.bytesFreed
-                        StorageDeleteResult(
-                            status = "deleted",
+            val targetCandidates = candidates.take(STORAGE_CLEANUP_MAX_CANDIDATES)
+            if (targetCandidates.isNotEmpty()) {
+                val batch = evaluator.prepareBatch(targetCandidates.map { it.relativePath }, now)
+                targetCandidates.forEach { entity ->
+                    // 协程取消时立即停：不继续遍历剩余候选。
+                    coroutineContext.ensureActive()
+                    val resolvedFile = try {
+                        filesManager.resolveUploadFile(entity)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val outcome = if (resolvedFile == null) {
+                        StorageDeleteOutcome.Failed("unsafe_path")
+                    } else {
+                        deleter.deleteResolved(entity, resolvedFile, batch)
+                    }
+                    items += when (outcome) {
+                        is StorageDeleteOutcome.Protected -> StorageDeleteResult(
+                            status = "skipped",
                             id = entity.id,
-                            bytesFreed = outcome.bytesFreed,
-                            alreadyMissing = outcome.alreadyMissing,
-                            error = if (!outcome.rowRemoved) "row_cleanup_pending" else null,
+                            reasons = outcome.reasons,
+                        )
+
+                        is StorageDeleteOutcome.Deleted -> {
+                            deletedBytes += outcome.bytesFreed
+                            StorageDeleteResult(
+                                status = "deleted",
+                                id = entity.id,
+                                bytesFreed = outcome.bytesFreed,
+                                alreadyMissing = outcome.alreadyMissing,
+                                error = if (!outcome.rowRemoved) "row_cleanup_pending" else null,
+                            )
+                        }
+
+                        is StorageDeleteOutcome.Failed -> StorageDeleteResult(
+                            status = "failed",
+                            id = entity.id,
+                            error = outcome.error,
                         )
                     }
-
-                    is StorageDeleteOutcome.Failed -> StorageDeleteResult(
-                        status = "failed",
-                        id = entity.id,
-                        error = outcome.error,
-                    )
                 }
             }
 
@@ -256,6 +281,9 @@ fun Route.storageRoutes(
             delete {
                 val idParam = call.pathParameters["id"] ?: throw BadRequestException("Missing file id")
                 val id = idParam.toLongOrNull() ?: throw BadRequestException("Invalid file id")
+                if (settingsStore.settingsFlow.value.init) {
+                    runCatching { settingsStore.settingsSnapshot() }
+                }
                 when (val resolved = deleter.resolve(id)) {
                     is StorageDeleter.Resolve.NotFound -> throw NotFoundException("File not found")
                     is StorageDeleter.Resolve.Found -> {

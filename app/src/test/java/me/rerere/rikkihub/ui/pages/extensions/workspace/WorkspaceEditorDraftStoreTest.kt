@@ -379,5 +379,40 @@ class WorkspaceEditorDraftStoreTest {
         assertEquals(3, restored.selEnd)
     }
 
+    @Test
+    fun `header check overwrites corrupt existing draft and rejects cross file token on large text`() {
+        val store = newStore()
+        val bigA = "甲乙丙丁\n".repeat(40_000)
+        val bigB = "戊己庚辛\n".repeat(40_000)
+        val token = store.save(key, bigA, 10, 20, originalText = bigA, revision = "a".repeat(64), openedText = bigA)!!
+        assertEquals(token, store.save(key, bigB, 5, 15, existingToken = token, originalText = bigA, revision = "a".repeat(64), openedText = bigA))
+        assertNull(store.save("w1\u0000FILES\u0000other.md", "hijack", 0, 0, existingToken = token))
+        assertEquals(bigB, store.restore(token)!!.text)
+
+        // 若旧 token 文件头已损坏，save 会清掉坏文件并用同一 token 写下新草稿
+        File(draftDir, "$token.draft").writeBytes(byteArrayOf(1, 2, 3))
+        assertEquals(token, store.save(key, "recovered", 0, 4, existingToken = token))
+        assertEquals("recovered", store.restore(token)!!.text)
+    }
+
+    @Test
+    fun `pruneStaleDrafts removes expired drafts and pre-process tmp files only`() {
+        val store = newStore()
+        val now = 1_800_000_000_000L
+        val recentToken = store.save(key, "recent", 0, 0)!!
+        val expiredToken = store.save(key, "expired", 0, 0)!!
+        val recentFile = File(draftDir, "$recentToken.draft").apply { setLastModified(now - 2L * 86_400_000L) }
+        val expiredFile = File(draftDir, "$expiredToken.draft").apply { setLastModified(now - 8L * 86_400_000L) }
+        val staleTmp = File(draftDir, ".leftover.tmp").apply { writeText("x"); setLastModified(now - 1_000L) }
+        val activeTmp = File(draftDir, ".active.tmp").apply { writeText("y"); setLastModified(now + 1_000L) }
+
+        val removed = store.pruneStaleDrafts(nowMillis = now)
+        assertEquals(2, removed)
+        assertTrue(recentFile.exists())
+        assertFalse(expiredFile.exists())
+        assertFalse(staleTmp.exists())
+        assertTrue(activeTmp.exists())
+    }
+
     private fun selection(start: Int, end: Int) = TextRange(start, end)
 }

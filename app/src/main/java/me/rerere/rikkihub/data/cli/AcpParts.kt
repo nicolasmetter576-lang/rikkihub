@@ -358,3 +358,8 @@ fun UIMessage.displayModelOrNull(providers: List<ProviderSetting>): Model? =
     modelId?.let { providers.findModelById(it) }
         ?: snapshotModel()
         ?: modelSnapshot?.let { Model(modelId = it.modelId, displayName = it.displayName, id = Uuid.NIL) }
+
+fun UIMessage.displayModelOrNull(modelsById: Map<Uuid, Model>): Model? =
+    modelId?.let { modelsById[it] }
+        ?: snapshotModel()
+        ?: modelSnapshot?.let { Model(modelId = it.modelId, displayName = it.displayName, id = Uuid.NIL) }

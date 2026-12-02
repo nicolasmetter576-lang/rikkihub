@@ -58,7 +58,10 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.Avatar
 import me.rerere.rikkihub.ui.components.ai.useCropLauncher
-import me.rerere.rikkihub.ui.hooks.rememberAvatarShape
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.RectangleShape
+import me.rerere.rikkihub.ui.hooks.avatarOutlineClip
+import me.rerere.rikkihub.ui.hooks.rememberAvatarRotation
 import org.koin.compose.koinInject
 
 @Composable
@@ -68,10 +71,11 @@ fun TextAvatar(
     loading: Boolean = false,
     color: Color = MaterialTheme.colorScheme.secondaryContainer
 ) {
+    val rotationState = rememberAvatarRotation(loading)
     Box(
         modifier = modifier
             .then(Modifier.size(32.dp))
-            .clip(shape = rememberAvatarShape(loading))
+            .avatarOutlineClip(rotationState)
             .background(color),
         contentAlignment = Alignment.Center
     ) {
@@ -129,10 +133,15 @@ fun UIAvatar(
         uri?.let { selectedUri -> launchImageCrop(selectedUri, null) }
     }
 
+    val rotationState = rememberAvatarRotation(loading)
     Box(modifier = modifier.then(Modifier.size(32.dp))) {
         Surface(
-            shape = rememberAvatarShape(loading),
-            modifier = Modifier.fillMaxSize(),
+            shape = if (rotationState == null) CircleShape else RectangleShape,
+            modifier = if (rotationState == null) {
+                Modifier.fillMaxSize()
+            } else {
+                Modifier.fillMaxSize().avatarOutlineClip(rotationState)
+            },
             onClick = {
                 onClick?.invoke()
                 if (onUpdate != null) showPickOption = true

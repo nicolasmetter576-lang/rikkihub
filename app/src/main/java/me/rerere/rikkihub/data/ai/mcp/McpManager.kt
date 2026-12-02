@@ -43,8 +43,10 @@ class McpManager(
     private val settingsStore: SettingsStore,
     private val appScope: AppScope,
     private val filesManager: FilesManager,
+    baseOkHttpClient: OkHttpClient? = null,
+    hasActiveExternalWork: () -> Boolean = { false },
 ) {
-    private val okHttpClient = OkHttpClient.Builder()
+    private val okHttpClient = baseOkHttpClient ?: OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.MINUTES)
         .writeTimeout(120, TimeUnit.SECONDS)
@@ -58,7 +60,6 @@ class McpManager(
         }
         install(ContentNegotiation) {
             json(Json {
-                prettyPrint = true
                 isLenient = true
             })
         }
@@ -86,6 +87,7 @@ class McpManager(
         httpClient = httpClient,
         oauthCoordinator = oauthCoordinator,
         statusStore = statusStore,
+        hasActiveExternalWork = hasActiveExternalWork,
     )
 
     init {
@@ -132,7 +134,12 @@ class McpManager(
         }
     }
 
-    suspend fun addClient(config: McpServerConfig) = sessionRegistry.addClient(config)
+    fun onAppForegroundChanged(inForeground: Boolean) {
+        sessionRegistry.onAppForegroundChanged(inForeground)
+    }
+
+    suspend fun addClient(config: McpServerConfig) =
+        sessionRegistry.addClient(config, isExplicitSync = true)
 
     suspend fun removeClient(config: McpServerConfig) = sessionRegistry.removeClient(config)
 
@@ -148,7 +155,7 @@ class McpManager(
 
     suspend fun clearAuthorization(config: McpServerConfig) {
         val freshConfig = oauthCoordinator.clearAuthorization(config)
-        sessionRegistry.addClient(freshConfig)
+        sessionRegistry.addClient(freshConfig, isExplicitSync = true)
     }
 
     private suspend fun convertImageContentToFilePart(image: ImageContent): UIMessagePart.Image {

@@ -10,6 +10,7 @@ import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "~/components/ui/sheet";
 import { Textarea } from "~/components/ui/textarea";
+import { copyTextToClipboard } from "~/lib/clipboard";
 import { extractErrorMessage } from "~/lib/error";
 import { getModelDisplayName } from "~/lib/display";
 import { cn } from "~/lib/utils";
@@ -36,6 +37,8 @@ export function WorkspaceBeatsPanel({
   getText,
   getCursor,
   readOnly,
+  branchMode = false,
+  fileName,
   onInsert,
   onReplace,
   onClose,
@@ -47,6 +50,8 @@ export function WorkspaceBeatsPanel({
   getText: () => string;
   getCursor: () => number;
   readOnly: boolean;
+  branchMode?: boolean;
+  fileName?: string;
   onInsert: (insertions: BeatInsertion[]) => void;
   onReplace: (from: number, to: number, text: string) => void;
   onClose: () => void;
@@ -85,7 +90,7 @@ export function WorkspaceBeatsPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [marker]);
 
-  const inserted = beats
+  const inserted = branchMode ? "" : beats
     .filter((beat) => beat.inserted)
     .map((beat) => `${beat.id}:${beat.chosen}:${beat.inserted.length}`)
     .join();
@@ -130,6 +135,21 @@ export function WorkspaceBeatsPanel({
         Object.fromEntries(insertions.map((item) => [item.beat, item.block])),
       );
     });
+  // The placement endpoint only returns beats that are still pending in the main draft.
+  const insertBranchDraft = (beat: string, draft: string) => {
+    const source = getText();
+    const offset = getCursor();
+    const block = draft.trim();
+    if (!block) return;
+    const breaks = /\.m(?:d|arkdown)$/i.test(fileName ?? "") ? 2 : 1;
+    const before = source.slice(0, offset);
+    const after = source.slice(offset);
+    const lead = before.trim() ? "\n".repeat(Math.max(0, breaks - (before.match(/\n*$/)?.[0].length ?? 0))) : "";
+    const tail = after.trim()
+      ? "\n".repeat(Math.max(0, breaks - (after.match(/^\n*/)?.[0].length ?? 0)))
+      : after ? "" : "\n";
+    onInsert([{ beat, offset, text: lead + block + tail, block }]);
+  };
   const replace = (beat: BookBeat) =>
     run(async () => {
       const source = getText();
@@ -168,6 +188,7 @@ export function WorkspaceBeatsPanel({
             {t("book.beats_count", { count: beats.length, words: beats.reduce((sum, beat) => sum + beat.words, 0) })}
           </SheetDescription>
         </SheetHeader>
+        {branchMode ? <p className="px-4 text-xs text-muted-foreground">{t("book.branch.beats_note")}</p> : null}
         <div className="flex flex-wrap gap-2 px-4">
           <Button size="sm" variant="outline" onClick={() => setEditing({})}>
             <Plus className="size-4" />
@@ -213,7 +234,7 @@ export function WorkspaceBeatsPanel({
                   ? "queued"
                   : !draft
                     ? "unwritten"
-                    : !beat.inserted
+                    : branchMode || !beat.inserted
                       ? null
                       : state && !state.found
                         ? "edited"
@@ -269,7 +290,20 @@ export function WorkspaceBeatsPanel({
                       <span className="ml-1 text-amber-600">{t("book.beats_outdated")}</span>
                     ) : null}
                   </span>
-                  {state?.replacement && !readOnly ? (
+                  {branchMode && draft ? (
+                    <>
+                      <Button size="sm" variant="ghost" disabled={readOnly} onClick={() => insertBranchDraft(beat.id, draft.text)}>
+                        {t("book.branch.beats_insert")}
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => {
+                        void copyTextToClipboard(draft.text).then(
+                          () => toast.success(t("tuiqiao.copied")),
+                          () => toast.error(t("files.copy_failed")),
+                        );
+                      }}>{t("book.branch.copy")}</Button>
+                    </>
+                  ) : null}
+                  {!branchMode && state?.replacement && !readOnly ? (
                     <Button size="sm" variant="ghost" onClick={() => void replace(beat)}>
                       {t("book.beats_replace")}
                     </Button>
@@ -303,7 +337,7 @@ export function WorkspaceBeatsPanel({
                       <Trash2 className="size-4" />
                     </Button>
                   ) : null}
-                  {status === "edited" ? (
+                  {!branchMode && status === "edited" ? (
                     <Button size="sm" variant="ghost" onClick={() => op("forget")}>
                       {t("book.beats_forget")}
                     </Button>
@@ -323,7 +357,7 @@ export function WorkspaceBeatsPanel({
           })}
         </div>
         <div className="space-y-2 border-t p-4">
-          {inserting ? (
+          {!branchMode && inserting ? (
             <div className="flex flex-wrap gap-2">
               <Button
                 size="sm"
@@ -366,9 +400,11 @@ export function WorkspaceBeatsPanel({
                 {t("book.beats_write_all")}
               </Button>
             )}
-            <Button className="flex-1" disabled={readOnly || pending.length === 0} onClick={() => setInserting(!inserting)}>
-              {t("book.beats_insert", { count: pending.length })}
-            </Button>
+            {!branchMode ? (
+              <Button className="flex-1" disabled={readOnly || pending.length === 0} onClick={() => setInserting(!inserting)}>
+                {t("book.beats_insert", { count: pending.length })}
+              </Button>
+            ) : null}
           </div>
         </div>
         {editing ? (

@@ -5,10 +5,12 @@ import { useTranslation } from "react-i18next";
 import Markdown from "~/components/markdown/markdown";
 import { markdownStylesDegraded } from "@overlay/lib/workspace-markdown-styles";
 import { cn } from "~/lib/utils";
-import { WorkspaceSourceEditor } from "@overlay/components/workspace/workspace-source-editor";
+import { WorkspaceSourceEditor, workspaceFileOf } from "@overlay/components/workspace/workspace-source-editor";
+import { WorkspaceBranchEditorBar } from "@overlay/components/workspace/workspace-book-branches";
 import { WorkspaceStatusBar } from "@overlay/components/workspace/workspace-status-bar";
 import { WorkspaceTypographyButton, useEditorTypographyWithFont } from "@overlay/components/workspace/workspace-typography";
 import { editorFocusMaxWidth, editorTypographyStyle } from "@overlay/lib/editor-typography";
+import { isBranchPath } from "@overlay/lib/book";
 import {
   isWorkspaceMarkdownFile,
   WORKSPACE_MARKDOWN_SAFE_PROPS,
@@ -43,6 +45,8 @@ export interface WorkspaceTextEditorProps {
   tuiqiaoKey?: string;
   /** 作品版本历史整章还原或取回一段后：重新读文件。 */
   onFileReplaced?: () => void;
+  onOpenFile?: (path: string) => void;
+  beforeBranchAction?: () => Promise<boolean>;
 }
 
 /**
@@ -67,11 +71,17 @@ export function WorkspaceTextEditor({
   centered = false,
   tuiqiaoKey,
   onFileReplaced,
+  onOpenFile,
+  beforeBranchAction,
 }: WorkspaceTextEditorProps) {
   const { t } = useTranslation("workspace");
   // 字体/字号/间距（Web 那一套），编辑与预览共用
   const { typography } = useEditorTypographyWithFont();
   const markdown = isMarkdownFileName(fileName);
+  const workspaceFile = workspaceFileOf(tuiqiaoKey);
+  const branchBar = workspaceFile && isBranchPath(workspaceFile.path) ? (
+    <WorkspaceBranchEditorBar {...workspaceFile} onOpenFile={onOpenFile} beforeBranchAction={beforeBranchAction} />
+  ) : null;
   const [tab, setTab] = React.useState<"source" | "semantic" | "preview">("semantic");
   // The editor's selection, for the status bar's 选中 counts.
   const [selection, setSelection] = React.useState<{ from: number; to: number } | null>(null);
@@ -94,7 +104,8 @@ export function WorkspaceTextEditor({
   if (!markdown) {
     return (
       <div className={cn("relative flex min-h-0 flex-col", className)}>
-        <div className="absolute right-3 top-1 z-10">
+        {branchBar}
+        <div className={cn("absolute right-3 top-1 z-10", branchBar && "top-8")}>
           <WorkspaceTypographyButton className="rounded border bg-background/90 px-1.5 py-1 text-xs text-muted-foreground shadow-sm hover:bg-muted hover:text-foreground" />
         </div>
         <WorkspaceSourceEditor
@@ -107,6 +118,7 @@ export function WorkspaceTextEditor({
           centered={centered}
           tuiqiaoKey={tuiqiaoKey}
           onFileReplaced={onFileReplaced}
+          onOpenFile={onOpenFile}
           onSelectionChange={setSelection}
         />
         <WorkspaceStatusBar text={value} selection={selection} />
@@ -154,6 +166,7 @@ export function WorkspaceTextEditor({
           <WorkspaceTypographyButton />
         </span>
       </div>
+      {branchBar}
       {markdownStylesDegraded(value) ? <p role="status" className="px-3 py-1 text-xs text-muted-foreground">{t("markdown_preview.degraded", { limit: documentLimit === "device" ? "1 MiB" : "512 KiB" })}</p> : null}
       <div className="min-h-0 flex-1">
         <div className={cn("h-full", tab === "preview" && "hidden")} aria-hidden={tab === "preview"}>
@@ -168,6 +181,7 @@ export function WorkspaceTextEditor({
             centered={centered}
             tuiqiaoKey={tuiqiaoKey}
             onFileReplaced={onFileReplaced}
+            onOpenFile={onOpenFile}
             onSelectionChange={setSelection}
           />
         </div>

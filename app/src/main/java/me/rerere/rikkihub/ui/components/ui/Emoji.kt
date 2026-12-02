@@ -25,6 +25,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -34,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -48,13 +50,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.utils.Emoji
 import me.rerere.rikkihub.utils.EmojiData
-import org.koin.compose.koinInject
+import me.rerere.rikkihub.utils.EmojiUtils
+import org.koin.compose.getKoin
 
 @Preview
 @Composable
@@ -64,7 +69,12 @@ fun EmojiPicker(
     showSearch: Boolean = true,
     height: Int = 400
 ) {
-    val emojiData = koinInject<EmojiData>()
+    val koin = getKoin()
+    val emojiData by produceState<EmojiData?>(initialValue = EmojiUtils.loaded) {
+        if (value == null) {
+            value = withContext(Dispatchers.IO) { koin.get<EmojiData>() }
+        }
+    }
     var searchQuery by remember { mutableStateOf("") }
     var selectedCategoryIndex by remember { mutableIntStateOf(0) }
     var showModifierPicker by remember { mutableStateOf(false) }
@@ -74,7 +84,18 @@ fun EmojiPicker(
     val lazyListState: LazyGridState = rememberLazyGridState()
     val coroutineScope = rememberCoroutineScope()
 
-    emojiData.let { data ->
+    val data = emojiData
+    if (data == null) {
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .height(height.dp)
+                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+        }
+    } else {
         Box(modifier = modifier) {
             Column(
                 modifier = Modifier

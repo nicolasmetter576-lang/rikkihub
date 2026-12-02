@@ -11,6 +11,8 @@ import java.io.RandomAccessFile
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.util.TimeZone
 import java.util.zip.Deflater
@@ -39,17 +41,24 @@ internal class BookHistoryStore(
     private val onLocksChanged: () -> Unit = {},
     /** 一轮的记录变了：界面据此刷新；[TurnKey] 告诉上层这一轮碰过这本书（收尾时只处理碰过的书）。 */
     private val onTurnChanged: (TurnKey) -> Unit = {},
+    private val onBranchesChanged: () -> Unit = {},
 ) {
     private val dir = File(filesDir.parentFile, "history")
     private val objects = File(dir, "objects")
     private val lists = File(dir, "files")
     private val trash = File(dir, "trash")
     private val indexFile = File(dir, "index.json")
+    private val manualDirtyFile = File(dir, ".index_manual_dirty")
     private var index: Map<String, Tracked>? = null
+    private var persistedIndex: Map<String, Tracked>? = null
+    private val dirtyManualPaths = LinkedHashSet<String>()
+    private var recoveredManualDirtyPaths: Set<String>? = null
 
     private val lockTable = BookLockTable(dir)
 
     private val turnTable = BookTurnTable(dir)
+    private val branchTable = BookBranchTable(dir)
+    private val inFlightReserves = HashSet<String>()
 
     /** 这本书上进行中的命令或 CLI 回合（[watching] 之间）：[turn] 为 null 是不属于任何一轮的命令（终端单条命令、CLI 的 `!命令`）。 */
     class Watch internal constructor(internal val turn: TurnKey?) {
@@ -71,7 +80,26 @@ internal class BookHistoryStore(
     /** 手写跟随：写前算好、写成功（[written]）后才提交；按相对路径。 */
     private val pendingFollows = HashMap<String, PendingFollow>()
 
-    private class PendingFollow(val sha: String, val key: String, val follows: Map<String, Pair<PassageLock, BookLocks.Follow>>)
+    private class PendingFollow(
+        val sha: String,
+        val key: String,
+        val newDoc: BookLocks.Doc,
+        val follows: Map<String, Pair<PassageLock, BookLocks.Follow>>,
+    )
+
+    private data class FileAttrStamp(
+        val size: Long,
+        val lastModifiedTime: FileTime,
+        val fileKey: Any?,
+    )
+
+    private data class VerifiedStamp(
+        val fileAttr: FileAttrStamp,
+        val locks: FileLocks,
+        val chapterBaseAttr: FileAttrStamp?,
+    )
+
+    private val verifiedStamps = HashMap<String, VerifiedStamp>()
 
     /** 每个键清单里最后一版的哈希（删掉后为 null）。 */
     private val lastShas = HashMap<String, String?>()
@@ -114,52 +142,78 @@ internal class BookHistoryStore(
      * AI 的写入记进这一轮（写前的样子强制留底）；[restore]：这是带放回许可的还原（系统放回锁定内容）。
      */
     @Synchronized
-    fun overwrite(file: File, content: () -> ByteArray, source: HistorySource, restore: Boolean = false) {
-        val path = relative(file)?.takeIf(::tracks) ?: return
+    fun overwrite(
+        file: File,
+        content: () -> ByteArray,
+        source: HistorySource,
+        restore: Boolean = false,
+        previousBytes: (() -> ByteArray)? = null,
+        previousSha256: String? = null,
+        contentSha256: String? = null,
+    ): Boolean {
+        val path = relative(file)?.takeIf(::tracks) ?: return false
+        val branch = isBranchPath(path)
         val files = index()
         val tracked = files[path] ?: Tracked(newKey())
         val now = clock()
         val bytes = content()
-        val sha = sha256(bytes)
+        val sha = contentSha256 ?: sha256(bytes)
         writtenShas[path] = sha
-        if (source == HistorySource.Restore && restore && bytes.size <= MAX_BYTES && storeTurn(sha, bytes)) restoredShas[tracked.key] = sha
+        if (!branch && source == HistorySource.Restore && restore && bytes.size <= MAX_BYTES && storeTurn(sha, bytes)) restoredShas[tracked.key] = sha
+        var canDeferManual = false
         val head = if (file.isFile && file.length() <= MAX_BYTES) {
-            val old = file.readBytes()
-            val oldSha = sha256(old)
-            var current = currentHead(tracked, oldSha, file)
+            val old = previousBytes?.invoke() ?: file.readBytes()
+            val oldSha = if (previousBytes != null && previousSha256 != null) previousSha256 else sha256(old)
+            var current = currentHead(path, tracked, oldSha, file)
             // 命令进行中你在 App 里改了它刚改过的文件：命令写的那版记在那一轮名下
-            val command = soleCommand().takeIf { source !is HistorySource.Ai && current.source == HistorySource.External }
+            val command = if (!branch && source !is HistorySource.Ai && current.source == HistorySource.External) soleCommand() else null
             if (command != null) current = current.copy(source = HistorySource.Ai(command.conversationId, command.messageId))
             val continues = source.continues(current, now)
             if (!continues && !current.kept) keep(tracked.key, path, current, old)
-            if (source is HistorySource.Ai) touchTurn(source.turn, tracked.key, path, before = oldSha, beforeBytes = old)
+            if (!branch && source is HistorySource.Ai) touchTurn(source.turn, tracked.key, path, before = oldSha, beforeBytes = old)
             if (command != null) touchTurn(command, tracked.key, path, before = tracked.head?.sha, created = tracked.head == null, mixed = true)
             // 刚存过一版（编辑器应用推敲之类之前）：这次写进来的也自成一段，接着的手写不会把它并掉
             val alone = current.kept && current.since == 0L
+            canDeferManual = !restore && source == HistorySource.Manual && !branch && command == null &&
+                continues && !alone && persistedIndex?.get(path)?.key == tracked.key && indexFile.exists()
             Head(sha, source, now, since = if (continues) current.since else if (alone) 0 else now)
         } else {
             Head(sha, source, now, now)
         }
-        save(files + (path to tracked.copy(head = head)))
+        val nextFiles = files + (path to tracked.copy(head = head))
+        if (canDeferManual) {
+            deferManualIndexSave(path, nextFiles)
+            return true
+        }
+        save(nextFiles)
+        return false
     }
 
     /** 新文件 [file] 刚建好（进程内）：建索引，内容存成对象；AI 新建的记进这一轮。 */
     @Synchronized
-    fun created(file: File, content: () -> ByteArray, source: HistorySource) {
-        // 只为 AI 这一轮记（新建文件进审阅）；别的来源照 2.59.0，留给扫描记成“初始”
-        if (source !is HistorySource.Ai) return
-        val path = relative(file)?.takeIf(::tracks) ?: return
+    fun created(file: File, content: () -> ByteArray, source: HistorySource, branchCreating: Boolean = false) {
+        val path = relative(file) ?: return
+        val branch = isBranchPath(path)
+        // 主动新建平行稿由 commitBranch 提交。普通文件只在 AI 新建时立即记录。
+        if (branch && branchCreating || !branch && source !is HistorySource.Ai || !tracks(path)) return
         val bytes = content()
-        if (bytes.size > MAX_BYTES) return
+        if (!branch && bytes.size > MAX_BYTES) return
         val files = index()
         val tracked = files[path] ?: Tracked(newKey())
-        // 索引里还留着外面删掉、还没扫到的旧文件：先把它记着的那版留下
-        tracked.head?.takeIf { !it.kept && objectOf(it.sha).exists() }?.let { keep(tracked.key, path, it, null) }
-        val sha = sha256(bytes)
-        storeTurn(sha, bytes)
         val now = clock()
-        save(files + (path to tracked.copy(head = Head(sha, source, now, now))))
-        touchTurn(source.turn, tracked.key, path, before = null, created = true)
+        if (bytes.size <= MAX_BYTES) {
+            // 索引里还留着外面删掉、还没扫到的旧文件：先把它记着的那版留下
+            tracked.head?.takeIf { !it.kept && objectOf(it.sha).exists() }?.let { keep(tracked.key, path, it, null) }
+            val sha = sha256(bytes)
+            if (branch) store(sha, bytes) else storeTurn(sha, bytes)
+            save(files + (path to tracked.copy(head = Head(sha, source, now, now))))
+        }
+        if (branch) syncBranches { records ->
+            val record = externalBranch(records, path, tracked.key, files, now) ?: return@syncBranches records
+            if (bytes.size > MAX_BYTES) save(files + (path to tracked))
+            records + record
+        }
+        if (!branch && source is HistorySource.Ai) touchTurn(source.turn, tracked.key, path, before = null, created = true)
     }
 
     /**
@@ -173,6 +227,7 @@ internal class BookHistoryStore(
         val lockedKeys = activeLocks().keys
         val (locked, others) = trackedFiles(target).partition { files[it.second]?.key in lockedKeys }
         val moved = ArrayList<Triple<File, File, String>>()
+        val deletedBranches = ArrayList<Pair<String, HistoryEntry.Deleted>>()
         for ((file, path) in locked) {
             val slot = trashSlot(files.getValue(path).key, now, file.extension)
             if (!file.renameTo(slot)) {
@@ -186,7 +241,9 @@ internal class BookHistoryStore(
             val keys = moved.map { (_, _, path) -> path to files.getValue(path).key }
             for ((index, entry) in moved.withIndex()) {
                 val (path, key) = keys[index]
-                append(key, HistoryEntry.Deleted(now, path, source, entry.second.name), sync = true)
+                val deleted = HistoryEntry.Deleted(now, path, source, entry.second.name)
+                append(key, deleted, sync = true)
+                if (isBranchPath(path)) deletedBranches += key to deleted
                 table.locks[key]?.let { table = table.copy(locks = table.locks + (key to it.copy(path = path, trashed = entry.second.name))) }
                 files -= path
             }
@@ -198,16 +255,25 @@ internal class BookHistoryStore(
                 val key = files[path]?.key ?: newKey()
                 val slot = trashSlot(key, now, file.extension)
                 if (!file.renameTo(slot)) throw IOException("Cannot move a file into the trash")
-                append(key, HistoryEntry.Deleted(now, path, source, slot.name), sync = true)
+                val deleted = HistoryEntry.Deleted(now, path, source, slot.name)
+                append(key, deleted, sync = true)
+                if (isBranchPath(path)) deletedBranches += key to deleted
                 files -= path
             } catch (error: IOException) {
                 Log.w(TAG, "Deleted without keeping a copy", error)
             }
         }
         save(files)
+        if (deletedBranches.isNotEmpty()) syncBranches { records ->
+            val next = deletedBranches.fold(records) { current, (key, entry) ->
+                updateActiveBranch(current, key, entry.path) { it.copy(trashed = entry.trash) }
+            }
+            deletedBranches.forEach { (_, entry) -> pruneBranchParent(entry.path, next) }
+            next
+        }
     }
 
-    /** [from] 刚被移到 [to]（文件或目录）；[to] 为 null 表示移出了这本书。 */
+    /** [from] 刚被移到 [to]（文件或目录）；目标可能在作品之外。 */
     @Synchronized
     fun moved(from: File, to: File?, source: HistorySource) {
         val fromPath = relative(from) ?: return
@@ -215,18 +281,42 @@ internal class BookHistoryStore(
         val files = index()
         val moving = files.filterKeys { it == fromPath || it.startsWith("$fromPath/") }
         if (moving.isEmpty()) return
+        val affectsBranches = includesBranches(fromPath) || toPath?.let(::includesBranches) == true
         val now = clock()
-        val arrived = moving.mapNotNull { (path, tracked) ->
-            val target = toPath?.let { it + path.removePrefix(fromPath) }?.takeIf(::tracks) ?: return@mapNotNull null
-            append(tracked.key, HistoryEntry.Renamed(now, target, source, from = path), sync = false)
-            target to tracked
+        val arrived = LinkedHashMap<String, Tracked>()
+        val departedBranches = ArrayList<String>()
+        var records = if (affectsBranches) branches() else emptyList()
+        for ((path, tracked) in moving) {
+            val suffix = path.removePrefix(fromPath)
+            val target = toPath?.let { it + suffix }
+            val wasBranch = isBranchPath(path)
+            if (wasBranch != (target?.let(::isBranchPath) == true)) {
+                val slot = trashLastVersion(tracked, path, source, now) { to?.let { File(it.path + suffix) } }
+                if (wasBranch && slot != null) {
+                    records = updateActiveBranch(records, tracked.key, path) { it.copy(trashed = slot) }
+                    departedBranches += path
+                }
+                if (target != null && tracks(target)) arrived[target] = Tracked(newKey())
+            } else if (target != null && tracks(target)) {
+                append(tracked.key, HistoryEntry.Renamed(now, target, source, from = path), sync = false)
+                arrived[target] = tracked
+                if (wasBranch) records = updateActiveBranch(records, tracked.key, path) { it.atPath(target) }
+            }
         }
-        save(files - moving.keys + arrived)
+        val next = files - moving.keys + arrived
+        save(next)
+        if (affectsBranches) syncBranches {
+            for ((path, tracked) in arrived) {
+                if (isBranchPath(path)) externalBranch(records, path, tracked.key, next, now)?.let { records = records + it }
+            }
+            departedBranches.forEach { pruneBranchParent(it, records) }
+            records
+        }
         // 锁跟着走；移出了这本书的（App 里确认过）解除
         if (!lockTable.broken) {
             val table = lockTable.read()
-            val gone = moving.values.map { it.key }.toSet() - arrived.map { it.second.key }.toSet()
-            val renamed = arrived.associate { (path, tracked) -> tracked.key to path }
+            val gone = moving.values.map { it.key }.toSet() - arrived.values.map { it.key }.toSet()
+            val renamed = arrived.entries.associate { (path, tracked) -> tracked.key to path }
             val locks = (table.locks - gone).mapValues { (key, locks) -> renamed[key]?.let { locks.copy(path = it) } ?: locks }
             saveLocks(table.copy(locks = locks))
         }
@@ -239,7 +329,15 @@ internal class BookHistoryStore(
      * （你自己的写入：[source] 是手写或还原，或 [context] 放行了这几处）。跟随的结果等写成功（[written]）才提交。
      */
     @Synchronized
-    fun checkOverwrite(file: File, content: () -> ByteArray, source: HistorySource?, context: BookLockContext?) {
+    fun checkOverwrite(
+        file: File,
+        content: () -> ByteArray,
+        source: HistorySource?,
+        context: BookLockContext?,
+        previousBytes: (() -> ByteArray)? = null,
+        previousSha256: String? = null,
+        contentSha256: String? = null,
+    ) {
         val path = relative(file) ?: return
         val key = index()[path]?.key ?: return
         val locks = activeLocks()[key] ?: return
@@ -247,7 +345,8 @@ internal class BookHistoryStore(
         if (locks.chapter != null) throw BookLockedException(path, BookLockedException.Reason.CHAPTER)
         if (locks.passages.isEmpty() || !file.isFile) return
         val bytes = content()
-        val old = BookLocks.Doc(file.readText())
+        val oldText = (previousBytes?.invoke() ?: file.readBytes()).decodeToString()
+        val old = BookLocks.Doc(oldText)
         val new = BookLocks.Doc(bytes.decodeToString())
         val manual = source == HistorySource.Manual || source == HistorySource.Restore
         val following = locks.passages.filter { manual || it.id in context?.passages.orEmpty() }
@@ -257,7 +356,8 @@ internal class BookHistoryStore(
         BookLocks.lost(old, guarded).firstOrNull()?.let { notice(key, path, LockNotice.Kind.LOST) }
         pendingFollows.remove(path)
         if (following.isNotEmpty()) {
-            pendingFollows[path] = PendingFollow(sha256(bytes), key, following.associate { it.id to (it to BookLocks.follow(old, new, it)) })
+            val newSha = contentSha256 ?: sha256(bytes)
+            pendingFollows[path] = PendingFollow(newSha, key, new, following.associate { it.id to (it to BookLocks.follow(old, new, it)) })
         }
     }
 
@@ -266,19 +366,25 @@ internal class BookHistoryStore(
      * 提交写前算好的跟随，按段落 id 合进现在的锁表（这期间解掉的锁不会复活）。
      */
     @Synchronized
-    fun written(file: File, content: () -> ByteArray, source: HistorySource = HistorySource.Manual) {
+    fun written(
+        file: File,
+        content: () -> ByteArray,
+        source: HistorySource = HistorySource.Manual,
+        contentSha256: String? = null,
+    ) {
         val path = relative(file) ?: return
-        val sha = writtenShas.remove(path)
+        val sha = writtenShas.remove(path) ?: contentSha256
         val pending = pendingFollows.remove(path)
-        if (pending == null && (source !is HistorySource.Ai || !tracks(path))) return
-        val bytes = content()
-        val writtenSha = sha ?: sha256(bytes)
-        if (source is HistorySource.Ai && tracks(path) && bytes.size <= MAX_BYTES) storeTurn(writtenSha, bytes)
+        val review = source is HistorySource.Ai && !isBranchPath(path) && tracks(path)
+        if (pending == null && !review) return
+        val b = content()
+        val writtenSha = sha ?: sha256(b)
+        if (review && b.size <= MAX_BYTES) storeTurn(writtenSha, b)
         if (pending == null || writtenSha != pending.sha || lockTable.broken) return
         val table = lockTable.read()
         val locks = table.locks[pending.key] ?: return
         val now = clock()
-        val doc = BookLocks.Doc(bytes.decodeToString())
+        val doc = pending.newDoc
         val passages = locks.passages.mapNotNull { passage ->
             val (seen, follow) = pending.follows[passage.id] ?: return@mapNotNull passage
             if (seen != passage) return@mapNotNull passage
@@ -303,15 +409,25 @@ internal class BookHistoryStore(
         return passage.takeIf { now - since < DORMANT_MS }
     }
 
-    /** [from] 马上要移到 [to]：里面有锁定的文件、又要移出这本书（[inBook] 为 false）时，没有 [context] 的放行就拒绝。 */
+    /** 移出作品需先确认。跨正文与平行稿的边界时，锁定文件不能移动。 */
     @Synchronized
-    fun checkMoving(from: File, inBook: Boolean, context: BookLockContext?) {
-        if (inBook || context?.moveOut == true) return
+    fun checkMoving(from: File, to: File?, inBook: Boolean, context: BookLockContext?) {
         val fromPath = relative(from) ?: return
+        val toPath = to?.let(::relative)
+        val needsPermission = !inBook && context?.moveOut != true
+        if (!needsPermission && !includesBranches(fromPath) && toPath?.let(::includesBranches) != true) return
         val locked = activeLocks().keys
-        val hit = index().entries.firstOrNull { (path, tracked) -> (path == fromPath || path.startsWith("$fromPath/")) && tracked.key in locked }
-        if (hit != null) throw BookLockedException(hit.key, BookLockedException.Reason.MOVE_OUT)
+        if (locked.isEmpty()) return
+        for ((path, tracked) in index()) {
+            if (tracked.key !in locked || path != fromPath && !path.startsWith("$fromPath/")) continue
+            val target = toPath?.let { it + path.removePrefix(fromPath) }
+            if (needsPermission || isBranchPath(path) != (target?.let(::isBranchPath) == true)) {
+                throw BookLockedException(path, BookLockedException.Reason.MOVE_OUT)
+            }
+        }
     }
+
+    private fun includesBranches(path: String): Boolean = isBranchPath(path) || BRANCH_PATH_PREFIX.startsWith("$path/")
 
     // ---- 定稿锁：加锁、解锁、查询 -------------------------------------------------------------------
 
@@ -337,6 +453,7 @@ internal class BookHistoryStore(
      */
     @Synchronized
     fun lockChapter(file: File, bytes: ByteArray, web: Boolean): FileLocks? {
+        refuseBranchLock(file)
         val (path, key, sha) = pin(file, bytes)
         val table = lockTable.read()
         val previous = table.locks[key]
@@ -350,6 +467,7 @@ internal class BookHistoryStore(
      */
     @Synchronized
     fun lockPassage(file: File, bytes: ByteArray, rows: IntRange, web: Boolean): Pair<PassageLock, FileLocks?> {
+        refuseBranchLock(file)
         val doc = BookLocks.Doc(bytes.decodeToString())
         val range = BookLocks.wholeParagraphs(doc, rows) ?: throw LockRefusedException(LockRefusedException.Reason.EMPTY)
         val lines = range.filter { doc.keys[it].isNotEmpty() }.map { doc.lines[it] }
@@ -365,6 +483,10 @@ internal class BookHistoryStore(
         val next = (previous ?: FileLocks(path)).copy(path = path, passages = previous?.passages.orEmpty() + passage, trashed = null)
         saveLocks(table.copy(locks = table.locks + (key to next)))
         return passage to previous
+    }
+
+    private fun refuseBranchLock(file: File) {
+        if (relative(file)?.let(::isBranchPath) == true) throw LockRefusedException(LockRefusedException.Reason.BRANCH_NOT_LOCKABLE)
     }
 
     /** 解锁：整章锁（[chapter]）和/或这几处段落锁。返回解锁前的锁（撤销用）。 */
@@ -428,19 +550,24 @@ internal class BookHistoryStore(
         val sha = sha256(bytes)
         val tracked = files[path] ?: Tracked(newKey())
         if (!store(sha, bytes, force = true)) throw IOException("Cannot keep the locked version")
-        // 文件现在的样子和记着的不一样（之前被外面改过）：先把记着的那版留下
-        tracked.head?.takeIf { it.sha != sha && !it.kept && objectOf(it.sha).exists() }?.let { keep(tracked.key, path, it, null) }
-        val head = currentHead(tracked, sha, file)
-        keep(tracked.key, path, head, null)
-        save(files + (path to tracked.copy(head = head.copy(since = 0, kept = true))))
+        save(files + (path to keepPinnedHead(file, path, tracked, sha)))
         val table = lockTable.read()
         saveLocks(table.copy(pinned = table.pinned + sha))
         return Triple(path, tracked.key, sha)
     }
 
+    private fun keepPinnedHead(file: File, path: String, tracked: Tracked, sha: String): Tracked {
+        // 文件现在的样子和记着的不一样（之前被外面改过）：先把记着的那版留下
+        tracked.head?.takeIf { it.sha != sha && !it.kept && objectOf(it.sha).exists() }?.let { keep(tracked.key, path, it, null) }
+        val head = currentHead(path, tracked, sha, file)
+        keep(tracked.key, path, head, null)
+        return tracked.copy(head = head.copy(since = 0, kept = true))
+    }
+
     private fun saveLocks(data: LockTableData) {
         if (data == lockTable.read()) return
         lockTable.write(data)
+        verifiedStamps.keys.retainAll(data.locks.keys)
         onLocksChanged()
     }
 
@@ -511,7 +638,223 @@ internal class BookHistoryStore(
     @Synchronized
     fun reloadLocks() {
         lockTable.reload()
+        verifiedStamps.clear()
         onLocksChanged()
+    }
+
+    // ---- 平行稿 --------------------------------------------------------------------------------
+
+    @Synchronized
+    fun branches(): List<BranchRecord> = branchTable.read().branches
+
+    @Synchronized
+    fun activeBranches(chapterKey: String? = null): List<BranchRecord> =
+        branches().filter { it.active && (chapterKey == null || it.chapterKey == chapterKey) }
+
+    @Synchronized
+    fun branchById(id: String): BranchRecord? = branches().firstOrNull { it.id == id }
+
+    @Synchronized
+    fun branchByPath(path: String): BranchRecord? = branches().firstOrNull { it.active && it.path == path }
+
+    val branchesBroken: Boolean
+        @Synchronized get() = branchTable.broken
+
+    @Synchronized
+    fun reloadBranches() {
+        branchTable.reload()
+        onBranchesChanged()
+    }
+
+    @Synchronized
+    fun branchShas(): Set<String> = branches().mapNotNull { it.baseSha }.toSet()
+
+    @Synchronized
+    fun keyOf(path: String): String? = index()[path]?.key
+
+    @Synchronized
+    fun pinAndReserveBranch(file: File, bytes: ByteArray, rawName: String, baseUndoIds: Set<String>): BranchRecord {
+        val path = branchSourcePath(file)
+        if (bytes.size > MAX_BYTES) throw BranchRefusedException(BranchRefusedException.Reason.TOO_LARGE)
+        val files = index()
+        val tracked = files[path] ?: Tracked(newKey())
+        val record = branchReservation(path, tracked.key, rawName)
+        val sha = sha256(bytes)
+        if (!storeForced(sha, bytes)) throw IOException("Cannot keep the branch base")
+        save(files + (path to keepPinnedHead(file, path, tracked, sha)))
+        return reserve(record.copy(baseSha = sha, baseUndoIds = baseUndoIds))
+    }
+
+    @Synchronized
+    fun reserveBranchFromVersion(file: File, versionSha: String, rawName: String): Pair<BranchRecord, ByteArray> {
+        val path = branchSourcePath(file)
+        val key = keyOf(path) ?: throw BranchRefusedException(BranchRefusedException.Reason.VERSION_MISSING)
+        val record = branchReservation(path, key, rawName)
+        val version = readList(key).filterIsInstance<HistoryEntry.Version>().lastOrNull { it.sha == versionSha }
+            ?: throw BranchRefusedException(BranchRefusedException.Reason.VERSION_MISSING)
+        val bytes = read(version.sha) ?: throw BranchRefusedException(BranchRefusedException.Reason.VERSION_MISSING)
+        if (bytes.size > MAX_BYTES) throw BranchRefusedException(BranchRefusedException.Reason.TOO_LARGE)
+        return reserve(record.copy(baseSha = version.sha, baseAt = version.at, forkedFromHistoryAt = version.at)) to bytes
+    }
+
+    @Synchronized
+    fun commitBranch(id: String, bytes: ByteArray): BranchRecord {
+        if (branchTable.broken) throw BranchTableBrokenException()
+        val record = branchById(id)?.takeIf { it.pending } ?: throw BranchRefusedException(BranchRefusedException.Reason.NOT_FOUND)
+        val fileKey = newKey()
+        val now = clock()
+        val sha = sha256(bytes)
+        store(sha, bytes)
+        save(index() + (record.path to Tracked(fileKey, Head(sha, HistorySource.Manual, now, now))))
+        val committed = record.copy(fileKey = fileKey, pending = false)
+        saveBranches(branches().map { if (it.id == id) committed else it })
+        inFlightReserves -= id
+        return committed
+    }
+
+    @Synchronized
+    fun abortBranch(id: String) {
+        inFlightReserves -= id
+        val records = branches()
+        val record = records.firstOrNull { it.id == id && it.pending } ?: return
+        saveBranches(records - record)
+        val file = File(filesDir, record.path)
+        runCatching {
+            if (Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) file.delete()
+            pruneBranchParent(record.path, records - record)
+        }.onFailure { Log.w(TAG, "Could not remove an unfinished branch", it) }
+        val files = index()
+        if (record.path in files) save(files - record.path)
+    }
+
+    @Synchronized
+    fun markReplacesApplied(branchId: String, replaceIds: Set<String>) {
+        if (branchTable.broken) throw BranchTableBrokenException()
+        val record = branchById(branchId) ?: throw BranchRefusedException(BranchRefusedException.Reason.NOT_FOUND)
+        saveBranches(branches().map { if (it.id == record.id) it.copy(appliedReplaces = it.appliedReplaces + replaceIds) else it })
+    }
+
+    @Synchronized
+    fun validateRename(branchId: String, rawName: String): Pair<BranchRecord, String> {
+        if (branchTable.broken) throw BranchTableBrokenException()
+        val record = branchById(branchId)?.takeIf { it.active } ?: throw BranchRefusedException(BranchRefusedException.Reason.NOT_FOUND)
+        val extension = record.path.substringAfterLast('.', "md")
+        val name = normalizeBranchName(rawName, extension) ?: throw BranchRefusedException(BranchRefusedException.Reason.INVALID_NAME)
+        val target = "${record.path.substringBeforeLast('/')}/$name.$extension"
+        checkBranchTarget(record.chapterKey, name, target, record)
+        return record to target
+    }
+
+    private fun branchSourcePath(file: File): String {
+        if (branchTable.broken) throw BranchTableBrokenException()
+        val path = relative(file) ?: throw BranchRefusedException(BranchRefusedException.Reason.NOT_TRACKED)
+        if (isBranchPath(path)) throw BranchRefusedException(BranchRefusedException.Reason.FROM_BRANCH)
+        if (!tracks(path)) throw BranchRefusedException(BranchRefusedException.Reason.NOT_TRACKED)
+        return path
+    }
+
+    private fun branchReservation(path: String, key: String, rawName: String): BranchRecord {
+        val extension = path.substringAfterLast('.', "md")
+        val name = normalizeBranchName(rawName, extension) ?: throw BranchRefusedException(BranchRefusedException.Reason.INVALID_NAME)
+        val target = branchPath(key, name, extension)
+        checkBranchTarget(key, name, target)
+        // 预占也占一个名额，直到提交或撤销。
+        val occupied = branches().filter { it.trashed == null }
+        if (occupied.count { it.chapterKey == key } >= MAX_BRANCHES_PER_CHAPTER) {
+            throw BranchRefusedException(BranchRefusedException.Reason.CHAPTER_LIMIT)
+        }
+        if (occupied.size >= MAX_BRANCHES_PER_BOOK) throw BranchRefusedException(BranchRefusedException.Reason.BOOK_LIMIT)
+        val now = clock()
+        return BranchRecord(newKey(), key, path = target, name = name, baseAt = now, createdAt = now, chapterPathHint = path, pending = true)
+    }
+
+    private fun checkBranchTarget(chapterKey: String, name: String, target: String, current: BranchRecord? = null) {
+        if (branches().any { it.id != current?.id && it.trashed == null && it.chapterKey == chapterKey && it.name.equals(name, ignoreCase = true) } ||
+            target != current?.path && File(filesDir, target).exists()
+        ) throw BranchRefusedException(BranchRefusedException.Reason.DUPLICATE_NAME)
+    }
+
+    private fun reserve(record: BranchRecord): BranchRecord {
+        saveBranches(branches() + record)
+        inFlightReserves += record.id
+        return record
+    }
+
+    private fun saveBranches(records: List<BranchRecord>) {
+        if (records == branches()) return
+        branchTable.write(BranchTableData(records))
+        onBranchesChanged()
+    }
+
+    /** 文件钩子的平行稿记录独立更新，写表失败不影响历史或定稿锁。 */
+    private inline fun syncBranches(update: (List<BranchRecord>) -> List<BranchRecord>) {
+        try {
+            if (!branchTable.broken) saveBranches(update(branches()))
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not update the branch table", error)
+        }
+    }
+
+    private fun updateActiveBranch(
+        records: List<BranchRecord>,
+        key: String,
+        path: String,
+        change: (BranchRecord) -> BranchRecord,
+    ): List<BranchRecord> {
+        val record = records.firstOrNull { it.active && it.fileKey == key }
+            ?: records.firstOrNull { it.active && it.path == path } ?: return records
+        return records.map { if (it.id == record.id) change(it).copy(fileKey = key) else it }
+    }
+
+    private fun BranchRecord.atPath(path: String): BranchRecord =
+        copy(path = path, name = path.substringAfterLast('/').substringBeforeLast('.'))
+
+    private fun externalBranch(records: List<BranchRecord>, path: String, key: String, files: Map<String, Tracked>, now: Long): BranchRecord? {
+        val chapterKey = branchChapterKeyOf(path) ?: return null
+        val fileName = path.substringAfterLast('/')
+        val extension = fileName.substringAfterLast('.')
+        val name = normalizeBranchName(fileName, extension) ?: return null
+        if ("$name.$extension" != fileName || records.any {
+                it.trashed == null && (it.fileKey == key || it.path == path ||
+                    it.chapterKey == chapterKey && it.name.equals(name, ignoreCase = true))
+            }
+        ) return null
+        val chapter = files.entries.firstOrNull { it.value.key == chapterKey }?.key
+            ?: readList(chapterKey).lastOrNull()?.path
+            ?: return null
+        if (isBranchPath(chapter)) return null
+        return BranchRecord(newKey(), chapterKey, key, path, name, baseAt = now, createdAt = now, chapterPathHint = chapter)
+    }
+
+    private fun pruneBranchParent(path: String, records: List<BranchRecord>) {
+        if (branchChapterKeyOf(path) == null) return
+        val parent = path.substringBeforeLast('/')
+        if (records.none { it.pending && it.path.substringBeforeLast('/') == parent }) File(filesDir, parent).delete()
+    }
+
+    private fun recoverPendingBranches(files: MutableMap<String, Tracked>, onlyPath: String?, now: Long) {
+        syncBranches { records ->
+            val recovered = records.mapNotNull { record ->
+                if (!record.pending || record.id in inFlightReserves || onlyPath != null && record.path != onlyPath) return@mapNotNull record
+                val file = File(filesDir, record.path)
+                val bytes = file.takeIf { Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) }?.readBytes()
+                val base = if (bytes == null) null else record.baseSha?.let(::read)
+                if (bytes == null || base != null && (bytes.isEmpty() && base.isNotEmpty() ||
+                        BookLocks.normalize(bytes.decodeToString()) != BookLocks.normalize(base.decodeToString()))
+                ) {
+                    if (bytes != null && !file.delete() && file.exists()) return@mapNotNull record
+                    files -= record.path
+                    return@mapNotNull null
+                }
+                val key = files[record.path]?.key ?: newKey()
+                val sha = sha256(bytes)
+                store(sha, bytes)
+                files[record.path] = Tracked(key, Head(sha, HistorySource.Manual, now, now, bytes.size.toLong(), file.lastModified()))
+                record.copy(fileKey = key, pending = false)
+            }
+            if (recovered != records) save(files.toMap())
+            recovered
+        }
     }
 
     // ---- 主动留底与扫描 ------------------------------------------------------------------------
@@ -527,7 +870,7 @@ internal class BookHistoryStore(
         val files = index()
         val tracked = files[path] ?: Tracked(newKey())
         val bytes = file.readBytes()
-        val current = currentHead(tracked, sha256(bytes), file)
+        val current = currentHead(path, tracked, sha256(bytes), file)
         keep(tracked.key, path, current, bytes)
         if (content != null && content.size <= MAX_BYTES) keep(tracked.key, path, Head(sha256(content), source, clock(), 0), content)
         save(files + (path to tracked.copy(head = current.copy(since = 0, kept = true))))
@@ -539,73 +882,124 @@ internal class BookHistoryStore(
      * [only] 只看这一个文件（外部 App 写完时）。
      */
     @Synchronized
-    fun scan(source: HistorySource, only: File? = null, attribute: Boolean? = null): List<ScanChange> {
+    fun scan(
+        source: HistorySource,
+        only: File? = null,
+        attribute: Boolean? = null,
+        ensureHeadObjects: Boolean = true,
+    ): List<ScanChange> {
         // 有命令在进行时，别的扫描只留底、不归属：改动留给命令收尾的扫描（命令自己的扫描显式传 [attribute]）
         val attributing = attribute ?: watches.isEmpty()
         val turn = (source as? HistorySource.Ai)?.turn
         val changes = ArrayList<ScanChange>()
         val firstScan = !indexFile.exists() && !lists.exists()
         val files = index().toMutableMap()
+        val now = clock()
+        if (branches().any { it.pending }) recoverPendingBranches(files, only?.let(::relative), now)
+        var records = branches()
+        val pendingPaths = records.filter { it.pending }.mapTo(HashSet()) { it.path }
         val present = if (only != null) {
             listOfNotNull(relative(only)?.takeIf { tracks(it) && Files.isRegularFile(only.toPath(), LinkOption.NOFOLLOW_LINKS) }?.let { only to it })
         } else {
             trackedFiles(filesDir)
         }
-        val now = clock()
         val appeared = ArrayList<Triple<String, Head, ByteArray>>()
+        val presentBranches = ArrayList<String>()
+        val departedBranches = ArrayList<String>()
         for ((file, path) in present) {
+            if (path in pendingPaths) continue
+            val branch = isBranchPath(path)
+            if (branch) presentBranches += path
             val size = file.length()
             val modifiedAt = file.lastModified()
             if (size > MAX_BYTES) continue
             val tracked = files[path]
             val head = tracked?.head
-            if (head != null && head.size == size && head.modifiedAt == modifiedAt && objectOf(head.sha).exists()) continue
+            if (head != null && head.size >= 0 && head.modifiedAt > 0 && head.size == size && head.modifiedAt == modifiedAt &&
+                (!ensureHeadObjects || objectOf(head.sha).exists())
+            ) continue
             val bytes = file.readBytes()
             val sha = sha256(bytes)
             when {
                 tracked == null -> if (attributing) appeared += Triple(path, Head(sha, HistorySource.Initial, modifiedAt, modifiedAt, size, modifiedAt), bytes)
                 head != null && head.sha == sha -> {
-                    store(sha, bytes)
+                    if (ensureHeadObjects) store(sha, bytes)
                     files[path] = tracked.copy(head = head.copy(size = size, modifiedAt = modifiedAt))
+                }
+                !branch && head != null && head.source == HistorySource.Manual && isRecoveredManualDirty(path) -> {
+                    if (!head.kept && objectOf(head.sha).exists()) keep(tracked.key, path, head, null)
+                    if (ensureHeadObjects) store(sha, bytes)
+                    files[path] = tracked.copy(head = Head(sha, HistorySource.Manual, modifiedAt, head.since, size, modifiedAt))
                 }
                 attributing -> {
                     if (head != null && !head.kept && objectOf(head.sha).exists()) keep(tracked.key, path, head, null)
-                    if (turn != null) storeTurn(sha, bytes) else store(sha, bytes)
+                    if (turn != null && !branch) storeTurn(sha, bytes) else store(sha, bytes)
                     files[path] = tracked.copy(head = Head(sha, source, now, now, size, modifiedAt))
                     changes += ScanChange(tracked.key, path, head?.sha, sha, trashed = null)
-                    if (turn != null) touchTurn(turn, tracked.key, path, before = head?.sha)
+                    if (turn != null && !branch) touchTurn(turn, tracked.key, path, before = head?.sha)
                 }
             }
         }
         if (only == null && attributing) {
             val gone = files.keys - present.map { it.second }.toSet()
             for (path in gone) {
+                if (path in pendingPaths) continue
                 val tracked = files.getValue(path)
                 val head = tracked.head
-                val renamedTo = head?.let { appeared.firstOrNull { it.second.sha == head.sha } }
+                val branch = isBranchPath(path)
+                val renamedTo = head?.let { appeared.firstOrNull { it.second.sha == head.sha && isBranchPath(it.first) == branch } }
                 if (head != null && renamedTo != null) {
                     appeared -= renamedTo
                     append(tracked.key, HistoryEntry.Renamed(now, renamedTo.first, source, from = path), sync = false)
                     files[renamedTo.first] = tracked.copy(head = head.copy(size = renamedTo.second.size, modifiedAt = renamedTo.second.modifiedAt))
                     relocateLock(tracked.key) { it.copy(path = renamedTo.first) }
-                    if (turn != null) touchTurn(turn, tracked.key, renamedTo.first, before = head.sha, renamedFrom = path)
+                    if (branch) {
+                        records = updateActiveBranch(records, tracked.key, path) { it.atPath(renamedTo.first) }
+                    } else if (turn != null) {
+                        touchTurn(turn, tracked.key, renamedTo.first, before = head.sha, renamedFrom = path)
+                    }
                 } else {
-                    val slot = trashLastVersion(tracked, path, source, now)
-                    if (slot != null) relocateLock(tracked.key) { it.copy(path = path, trashed = slot) }
+                    val slot = trashLastVersion(tracked, path, source, now) {
+                        head?.let { previous ->
+                            appeared.firstOrNull { it.second.sha == previous.sha && isBranchPath(it.first) != branch }
+                                ?.let { File(filesDir, it.first) }
+                        }
+                    }
+                    if (slot != null) {
+                        relocateLock(tracked.key) { it.copy(path = path, trashed = slot) }
+                        if (branch) records = updateActiveBranch(records, tracked.key, path) { it.copy(trashed = slot) }
+                    }
+                    if (branch) departedBranches += path
                     changes += ScanChange(tracked.key, path, head?.sha, null, trashed = slot)
-                    if (turn != null) touchTurn(turn, tracked.key, path, before = head?.sha, trashed = slot, deleted = slot == null)
+                    if (turn != null && !branch) touchTurn(turn, tracked.key, path, before = head?.sha, trashed = slot, deleted = slot == null)
                 }
                 files -= path
             }
         }
         for ((path, head, bytes) in appeared) {
             val key = newKey()
-            if (turn != null) storeTurn(head.sha, bytes) else store(head.sha, bytes)
+            val branch = isBranchPath(path)
+            if (turn != null && !branch) storeTurn(head.sha, bytes) else store(head.sha, bytes)
             files[path] = Tracked(key, if (firstScan) head else head.copy(source = source.takeUnless { it == HistorySource.External } ?: HistorySource.Initial))
             if (!firstScan) changes += ScanChange(key, path, null, head.sha, trashed = null)
-            if (turn != null) touchTurn(turn, key, path, before = null, created = true)
+            if (turn != null && !branch) touchTurn(turn, key, path, before = null, created = true)
         }
         save(files)
+        syncBranches {
+            if (attributing) {
+                val newFiles = LinkedHashMap<String, Tracked>()
+                for (path in presentBranches) {
+                    val tracked = files[path] ?: Tracked(newKey())
+                    val record = externalBranch(records, path, tracked.key, files, now) ?: continue
+                    records = records + record
+                    if (path !in files) newFiles[path] = tracked
+                }
+                if (newFiles.isNotEmpty()) save(files + newFiles)
+            }
+            if (only == null) records = records.filterNot { it.active && it.path !in index() && !File(filesDir, it.path).exists() }
+            departedBranches.forEach { pruneBranchParent(it, records) }
+            records
+        }
         return changes
     }
 
@@ -668,34 +1062,92 @@ internal class BookHistoryStore(
         return activeLocks().mapNotNull { (key, locks) -> paths[key]?.let { Triple(it, key, locks) } }
     }
 
+    @Synchronized
+    fun isLockVerificationFresh(key: String, file: File, locks: FileLocks): Boolean {
+        if (watches.isNotEmpty() || lockTable.broken) return false
+        val stamp = verifiedStamps[key] ?: return false
+        if (stamp.locks != locks) return false
+        val currentFileAttr = readFileAttrStamp(file) ?: return false
+        if (currentFileAttr != stamp.fileAttr) return false
+        if (locks.chapter != null) {
+            val baseStamp = stamp.chapterBaseAttr ?: return false
+            val currentBaseAttr = readFileAttrStamp(objectOf(locks.chapter.sha)) ?: return false
+            if (currentBaseAttr != baseStamp) return false
+        }
+        return true
+    }
+
     /** 全量核对的结果：整章锁的底稿丢了但文件没变就补存；变了的记提醒（已处理过的同一状态不再记）。 */
     @Synchronized
-    fun verified(key: String, path: String, locks: FileLocks, bytes: ByteArray) {
+    fun verified(key: String, path: String, locks: FileLocks, bytes: ByteArray, file: File? = null) {
         // 命令进行中：它收尾时会扫描、放回，这时记的提醒会和放回后的状态重复
         if (watches.isNotEmpty()) return
+        val targetFile = file ?: resolve(path)
         val sha = sha256(bytes)
         val chapter = locks.chapter
         if (chapter != null) {
             val baseMissing = read(chapter.sha) == null
             when {
-                sha == chapter.sha && baseMissing -> store(sha, bytes, force = true)
-                sha != chapter.sha && baseMissing -> notice(key, path, LockNotice.Kind.BASE_MISSING, changedSha = sha.takeIf { store(it, bytes) }, currentSha = sha)
-                sha != chapter.sha -> notice(key, path, LockNotice.Kind.CHANGED, chapter.sha, sha.takeIf { store(it, bytes) }, currentSha = sha)
+                sha == chapter.sha && baseMissing -> {
+                    if (store(sha, bytes, force = true)) {
+                        recordVerifiedStamp(key, targetFile, bytes.size, locks)
+                    } else {
+                        verifiedStamps.remove(key)
+                    }
+                }
+                sha == chapter.sha -> {
+                    recordVerifiedStamp(key, targetFile, bytes.size, locks)
+                }
+                baseMissing -> {
+                    verifiedStamps.remove(key)
+                    notice(key, path, LockNotice.Kind.BASE_MISSING, changedSha = sha.takeIf { store(it, bytes) }, currentSha = sha)
+                }
+                else -> {
+                    verifiedStamps.remove(key)
+                    notice(key, path, LockNotice.Kind.CHANGED, chapter.sha, sha.takeIf { store(it, bytes) }, currentSha = sha)
+                }
             }
             return
         }
         val doc = BookLocks.Doc(bytes.decodeToString())
         if (locks.passages.any { it.dormantSince == null && BookLocks.locate(it, doc) == null }) {
+            verifiedStamps.remove(key)
             notice(key, path, LockNotice.Kind.CHANGED, locks.passages.firstOrNull()?.sha, sha.takeIf { store(it, bytes) }, currentSha = sha)
+        } else {
+            recordVerifiedStamp(key, targetFile, bytes.size, locks)
         }
     }
 
+    private fun recordVerifiedStamp(key: String, file: File?, expectedSize: Int, locks: FileLocks) {
+        val resolved = file ?: return
+        val fileAttr = readFileAttrStamp(resolved)?.takeIf { it.size == expectedSize.toLong() } ?: run {
+            verifiedStamps.remove(key)
+            return
+        }
+        val baseAttr = if (locks.chapter != null) {
+            readFileAttrStamp(objectOf(locks.chapter.sha)) ?: run {
+                verifiedStamps.remove(key)
+                return
+            }
+        } else null
+        verifiedStamps[key] = VerifiedStamp(fileAttr, locks, baseAttr)
+    }
+
+    private fun readFileAttrStamp(file: File): FileAttrStamp? = try {
+        val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (!attrs.isRegularFile) null
+        else FileAttrStamp(attrs.size(), attrs.lastModifiedTime(), attrs.fileKey())
+    } catch (_: Exception) {
+        null
+    }
+
     /** 外面删掉的文件：把最后一版放进回收站，返回回收站里的文件名。 */
-    private fun trashLastVersion(tracked: Tracked, path: String, source: HistorySource, now: Long): String? {
-        val bytes = tracked.head?.let { read(it.sha) } ?: return null
+    private fun trashLastVersion(tracked: Tracked, path: String, source: HistorySource, now: Long, movedTo: () -> File?): String? {
+        val bytes = tracked.head?.let { read(it.sha) }
         return try {
+            val copyFrom = if (bytes == null) movedTo() ?: return null else null
             val slot = trashSlot(tracked.key, now, path.substringAfterLast('.', "txt"))
-            slot.writeBytes(bytes)
+            if (bytes != null) slot.writeBytes(bytes) else copyFrom!!.copyTo(slot)
             append(tracked.key, HistoryEntry.Deleted(now, path, source, slot.name), sync = true)
             slot.name
         } catch (error: IOException) {
@@ -748,24 +1200,41 @@ internal class BookHistoryStore(
         val folder = entry.path.substringBeforeLast('/', "")
         val stem = entry.path.substringAfterLast('/').substringBeforeLast('.')
         val extension = entry.path.substringAfterLast('.')
-        File(filesDir, folder).mkdirs()
+        val directory = File(filesDir, folder).apply { mkdirs() }
+        val branch = isBranchPath(entry.path)
+        val records = if (branch) branches() else emptyList()
+        val restoring = records.firstOrNull { it.trashed == name && it.fileKey == key }
+        val chapterKey = restoring?.chapterKey ?: branchChapterKeyOf(entry.path)
+        val occupied = if (branch) directory.list().orEmpty() else emptyArray()
         var path = entry.path
+        var restoredName = stem
         var n = 0
         while (true) {
-            try {
-                Files.move(source.toPath(), File(filesDir, path).toPath())
-                break
-            } catch (_: FileAlreadyExistsException) {
-                path = (if (folder.isEmpty()) "" else "$folder/") + "$stem (${++n}).$extension"
+            val fileName = path.substringAfterLast('/')
+            val clashes = branch && (occupied.any { it.equals(fileName, ignoreCase = true) } ||
+                records.any { it.trashed == null && (it.path.equals(path, ignoreCase = true) ||
+                    it.chapterKey == chapterKey && it.name.equals(restoredName, ignoreCase = true)) })
+            if (!clashes) {
+                try {
+                    Files.move(source.toPath(), File(filesDir, path).toPath())
+                    break
+                } catch (_: FileAlreadyExistsException) {
+                    // 并发写入抢先用了这个名字。
+                }
             }
+            restoredName = "$stem (${++n})"
+            path = (if (folder.isEmpty()) "" else "$folder/") + "$restoredName.$extension"
         }
         val file = File(filesDir, path)
         val bytes = file.readBytes()
         val now = clock()
         val head = Head(sha256(bytes), HistorySource.Restore, now, 0, file.length(), file.lastModified(), kept = bytes.size <= MAX_BYTES)
         if (bytes.size <= MAX_BYTES) keep(key, path, head, bytes)
-        if (bytes.size <= MAX_BYTES && storeTurn(head.sha, bytes)) restoredShas[key] = head.sha
+        if (!branch && bytes.size <= MAX_BYTES && storeTurn(head.sha, bytes)) restoredShas[key] = head.sha
         save(index() + (path to Tracked(key, head)))
+        if (restoring != null) syncBranches { current ->
+            current.map { if (it.id == restoring.id) it.atPath(path).copy(trashed = null) else it }
+        }
         // 随文件进了回收站的锁恢复
         relocateLock(key) { locks -> if (locks.trashed == name) locks.copy(path = path, trashed = null) else locks }
         return path
@@ -773,7 +1242,10 @@ internal class BookHistoryStore(
 
     @Synchronized
     fun deleteTrashed(key: String, name: String) {
-        File(trash, "$key/$name").delete()
+        val slot = File(trash, "$key/$name")
+        if (slot.delete() || !slot.exists()) syncBranches { records ->
+            records.filterNot { it.fileKey == key && it.trashed == name }
+        }
         if (!lockTable.broken) {
             val table = lockTable.read()
             if (table.locks[key]?.trashed == name) saveLocks(table.copy(locks = table.locks - key))
@@ -782,7 +1254,10 @@ internal class BookHistoryStore(
 
     @Synchronized
     fun emptyTrash() {
-        trash.deleteRecursively()
+        val emptied = trash.deleteRecursively()
+        syncBranches { records ->
+            records.filterNot { it.trashed != null && (emptied || !File(trash, "${it.fileKey}/${it.trashed}").exists()) }
+        }
         if (!lockTable.broken) {
             val table = lockTable.read()
             saveLocks(table.copy(locks = table.locks.filterValues { it.trashed == null }))
@@ -792,9 +1267,11 @@ internal class BookHistoryStore(
     /** 删掉某个文件的一版（隐私）；全文等下次清理时没人引用了才删。锁还在用的永久版本不能删。 */
     @Synchronized
     fun deleteVersion(path: String, version: HistoryEntry.Version) {
-        if (lockTable.broken) throw LockTableBrokenException()
-        val key = index()[path]?.key ?: return
         val table = lockTable.read()
+        if (lockTable.broken) throw LockTableBrokenException()
+        if (branchTable.broken) throw BranchTableBrokenException()
+        if (version.sha in branchShas()) throw LockRefusedException(LockRefusedException.Reason.BRANCH_IN_USE)
+        val key = index()[path]?.key ?: return
         if (version.sha in lockShas(table)) throw LockRefusedException(LockRefusedException.Reason.VERSION_IN_USE)
         if (version.sha in table.pinned) saveLocks(table.copy(pinned = table.pinned - version.sha))
         rewriteList(key, readList(key) - version)
@@ -809,13 +1286,16 @@ internal class BookHistoryStore(
     /** 清空历史：回收站（删除记录要跟着它）和永久版本保留。 */
     @Synchronized
     fun clear() {
+        val table = lockTable.read()
         if (lockTable.broken) throw LockTableBrokenException()
-        val pinned = lockTable.read().pinned
+        if (branchTable.broken) throw BranchTableBrokenException()
+        val pinned = table.pinned + branchShas()
         lists.listFiles().orEmpty().filter { it.name.endsWith(".jsonl") }.forEach { list ->
             val key = list.name.removeSuffix(".jsonl")
             rewriteList(key, readList(key).filter { it is HistoryEntry.Deleted || it is HistoryEntry.Version && it.sha in pinned })
         }
         turnTable.clear()
+        verifiedStamps.clear()
         collectGarbage()
     }
 
@@ -824,8 +1304,8 @@ internal class BookHistoryStore(
      */
     @Synchronized
     fun cleanup(limitBytes: Long) {
-        // 锁表读不出来时不知道哪些是永久版本：先不清理
-        if (lockTable.broken) return
+        lockTable.read()
+        if (lockTable.broken || branchTable.broken) return
         val now = clock()
         archiveNotices(now)
         // 审阅记录保护的版本超过上限的一半：最老的待审记录提前归档
@@ -833,7 +1313,7 @@ internal class BookHistoryStore(
             val oldest = turnTable.all().filter { it.status == TurnStatus.PENDING }.minByOrNull { it.finishedAt ?: it.startedAt } ?: break
             putTurn(oldest.copy(archivedAt = now))
         }
-        val pinned = lockTable.read().pinned + turnShas()
+        val pinned = lockTable.read().pinned + turnShas() + branchShas()
         val all = lists.listFiles().orEmpty().filter { it.name.endsWith(".jsonl") }.associate { list ->
             val key = list.name.removeSuffix(".jsonl")
             key to readList(key)
@@ -871,13 +1351,14 @@ internal class BookHistoryStore(
 
     /** 全文对象：清单和索引都不引用、且放了一小时以上的删掉（刚写的对象可能还没来得及记进清单）。 */
     private fun collectGarbage() {
-        if (lockTable.broken) return
+        val table = lockTable.read()
+        if (lockTable.broken || branchTable.broken) return
         val referenced = HashSet<String>()
         index().values.mapNotNullTo(referenced) { it.head?.sha }
-        val table = lockTable.read()
         referenced += table.pinned
         referenced += lockShas(table)
         referenced += turnShas()
+        referenced += branchShas()
         lists.listFiles().orEmpty().filter { it.name.endsWith(".jsonl") }.forEach { list ->
             readList(list.name.removeSuffix(".jsonl")).filterIsInstance<HistoryEntry.Version>().mapTo(referenced) { it.sha }
         }
@@ -945,8 +1426,10 @@ internal class BookHistoryStore(
         onTurnChanged(key)
     }
 
-    /** 一轮的版本强制留底：不受历史暂停（< 1 GB）限制，只在剩余空间不到 [TURN_MIN_FREE_BYTES] 时放弃；成功也不解除暂停。 */
-    private fun storeTurn(sha: String, bytes: ByteArray): Boolean {
+    private fun storeTurn(sha: String, bytes: ByteArray): Boolean = storeForced(sha, bytes)
+
+    /** 强制留底优先于历史暂停，只在剩余空间不足 [TURN_MIN_FREE_BYTES] 时放弃。 */
+    private fun storeForced(sha: String, bytes: ByteArray): Boolean {
         val target = objectOf(sha)
         if (target.exists()) return true
         objects.mkdirs()
@@ -956,7 +1439,7 @@ internal class BookHistoryStore(
             fastGzip(temp.outputStream()).use { it.write(bytes) }
             temp.renameTo(target)
         } catch (error: IOException) {
-            Log.w(TAG, "Could not keep a version for review", error)
+            Log.w(TAG, "Could not keep a required version", error)
             false
         }
     }
@@ -1137,11 +1620,11 @@ internal class BookHistoryStore(
     fun keepForReview(path: String, bytes: ByteArray): String? {
         if (!tracks(path) || bytes.size > MAX_BYTES) return null
         val files = index()
-        val tracked = files[path] ?: return null
+        val tracked = files[path] ?: Tracked(newKey())
         val sha = sha256(bytes)
-        if (!storeTurn(sha, bytes)) return null
+        if (!storeForced(sha, bytes)) return null
         val file = File(filesDir, path)
-        val current = currentHead(tracked, sha, file)
+        val current = currentHead(path, tracked, sha, file)
         keep(tracked.key, path, current, null)
         save(files + (path to tracked.copy(head = current.copy(since = 0, kept = true))))
         return sha
@@ -1189,10 +1672,28 @@ internal class BookHistoryStore(
     // ---- 内部 ------------------------------------------------------------------------------------
 
     /** 文件现在的内容是谁写的；与记着的对不上，就是历史外改的（命令行等）。 */
-    private fun currentHead(tracked: Tracked, sha: String, file: File): Head {
+    private fun currentHead(path: String, tracked: Tracked, sha: String, file: File): Head {
         tracked.head?.takeIf { it.sha == sha }?.let { return it }
         val at = file.lastModified()
+        if (!isBranchPath(path) && tracked.head?.source == HistorySource.Manual && isRecoveredManualDirty(path)) {
+            return Head(sha, HistorySource.Manual, at, tracked.head.since)
+        }
         return Head(sha, if (tracked.head == null) HistorySource.Initial else HistorySource.External, at, at)
+    }
+
+    private fun isRecoveredManualDirty(path: String): Boolean {
+        if (dirtyManualPaths.isNotEmpty()) return false
+        val recovered = recoveredManualDirtyPaths ?: run {
+            val loaded = if (manualDirtyFile.isFile) {
+                runCatching {
+                    val lines = manualDirtyFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+                    lines.ifEmpty { setOf("*") }
+                }.getOrDefault(setOf("*"))
+            } else emptySet()
+            recoveredManualDirtyPaths = loaded
+            loaded
+        }
+        return "*" in recovered || path in recovered
     }
 
     /** 同一段手写（10 分钟内）、同一轮对话里的连续写入只留第一次之前的。 */
@@ -1289,9 +1790,43 @@ internal class BookHistoryStore(
         }
     }
 
-    private fun index(): Map<String, Tracked> = index ?: (
-        runCatching { JsonInstant.decodeFromString<Map<String, Tracked>>(indexFile.readText()) }.getOrNull() ?: rebuildIndex()
-        ).also { index = it }
+    private fun index(): Map<String, Tracked> = index ?: run {
+        val disk = if (indexFile.exists()) {
+            runCatching { JsonInstant.decodeFromString<Map<String, Tracked>>(indexFile.readText()) }.getOrNull()
+        } else null
+        val loaded = disk ?: rebuildIndex()
+        index = loaded
+        persistedIndex = disk
+        loaded
+    }
+
+    private fun deferManualIndexSave(path: String, files: Map<String, Tracked>) {
+        index = files
+        if (dirtyManualPaths.add(path)) {
+            runCatching {
+                dir.mkdirs()
+                manualDirtyFile.writeText(dirtyManualPaths.joinToString("\n"))
+            }
+        }
+    }
+
+    private fun clearManualDirtyMarker() {
+        dirtyManualPaths.clear()
+        recoveredManualDirtyPaths = emptySet()
+        if (manualDirtyFile.exists()) {
+            manualDirtyFile.delete()
+        }
+    }
+
+    @Synchronized
+    fun flushIndex() {
+        val current = index
+        if (current == null) {
+            clearManualDirtyMarker()
+            return
+        }
+        save(current)
+    }
 
     /** 索引丢了或坏了：每个清单最后记的路径上要是还有文件，就认回来（文件现在的内容算不知道谁写的）。 */
     private fun rebuildIndex(): Map<String, Tracked> {
@@ -1299,16 +1834,28 @@ internal class BookHistoryStore(
             val key = file.name.removeSuffix(".jsonl")
             readList(key).lastOrNull()?.takeIf { it !is HistoryEntry.Deleted && File(filesDir, it.path).isFile }?.let { key to it }
         }
-        return claims.groupBy { it.second.path }.mapValues { (_, same) -> Tracked(same.maxBy { it.second.at }.first) }
+        val files = claims.groupBy { it.second.path }.mapValuesTo(LinkedHashMap()) { (_, same) -> Tracked(same.maxBy { it.second.at }.first) }
+        if (!branchTable.broken) {
+            for (record in branches()) {
+                val key = record.fileKey ?: continue
+                if (record.active && File(filesDir, record.path).isFile) files[record.path] = Tracked(key)
+            }
+        }
+        return files
     }
 
     private fun save(files: Map<String, Tracked>) {
-        if (files == index && indexFile.exists()) return
         index = files
+        if (files == persistedIndex && indexFile.exists()) {
+            clearManualDirtyMarker()
+            return
+        }
         dir.mkdirs()
         val temp = File(dir, ".index.json.tmp")
         temp.writeText(JsonInstant.encodeToString(files))
         if (!temp.renameTo(indexFile)) throw IOException("Cannot save the history index")
+        persistedIndex = files
+        clearManualDirtyMarker()
     }
 
     private fun relative(file: File): String? =
@@ -1331,7 +1878,7 @@ internal class BookHistoryStore(
         /** 只记 md / txt；点开头的文件和目录、`node_modules` 不记，`.book/` 里只记平行稿。 */
         fun tracks(path: String): Boolean {
             if (path.substringAfterLast('.', "").lowercase() !in TEXT_EXTENSIONS) return false
-            val rest = path.removePrefix("${BookStore.BRANCHES_DIR}/")
+            val rest = path.removePrefix(BRANCH_PATH_PREFIX)
             return rest.split('/').none { it.startsWith(".") || it == "node_modules" }
         }
 
@@ -1392,6 +1939,9 @@ class LockRefusedException(val reason: Reason) : IllegalArgumentException(reason
 
         /** 这一版是锁正在用的底稿。 */
         VERSION_IN_USE,
+
+        BRANCH_IN_USE,
+        BRANCH_NOT_LOCKABLE,
     }
 }
 

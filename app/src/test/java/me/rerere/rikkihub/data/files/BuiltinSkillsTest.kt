@@ -277,7 +277,7 @@ class BuiltinSkillsTest {
         assertTrue(startup.indexOf("BackupManager.applyPendingRestore") < startup.indexOf("startKoin {"))
         assertTrue(startup.indexOf("startKoin {") < startup.indexOf("prewarmBuiltinSkills()"))
         assertFalse(startup.contains("BuiltinSkills.ensure"))
-        val prewarm = source.substringAfter("private fun prewarmBuiltinSkills() {").substringBefore("private fun warmupEmojiData()")
+        val prewarm = source.substringAfter("private fun prewarmBuiltinSkills() {").substringBefore("private fun startClaudeLife()")
         assertTrue(prewarm.contains("get<AppScope>().launch(Dispatchers.IO)"))
         assertTrue(prewarm.contains("BuiltinSkills.ensure(this@RikkihubApp)"))
         assertTrue(prewarm.contains("throw cancelled"))

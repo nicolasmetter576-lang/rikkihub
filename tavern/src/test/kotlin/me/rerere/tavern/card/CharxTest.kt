@@ -107,6 +107,47 @@ class CharxTest {
         try { CardFiles.read(ByteArray(0)); fail() } catch (_: CardFormatException) {}
     }
 
+    @Test
+    fun streamingWriteToAndReadFileRoundTripAndKeepCallerStreamOpen() {
+        val plain = card.withData("assets", kotlinx.serialization.json.JsonArray(listOf(
+            asset("background", "embeded://assets/bg/orchard.png", "orchard", "png"),
+        )))
+        var closed = false
+        val buffer = object : ByteArrayOutputStream() {
+            override fun close() {
+                closed = true
+                super.close()
+            }
+        }
+        Charx.writeTo(
+            output = buffer,
+            card = plain,
+            avatarStream = { icon.inputStream() },
+            avatarExt = "png",
+            assetPaths = setOf("assets/bg/orchard.png"),
+            openAsset = { path -> if (path == "assets/bg/orchard.png") background.inputStream() else null },
+        )
+        org.junit.Assert.assertFalse("writeTo must not close caller output stream", closed)
+
+        val sfxFile = java.io.File.createTempFile("charx-stream", ".charx")
+        try {
+            val prefix = "MZ-sfx-stub".toByteArray()
+            sfxFile.writeBytes(prefix + buffer.toByteArray())
+            val extracted = LinkedHashMap<String, ByteArray>()
+            val unpacked = Charx.readFile(sfxFile, sfxOffset = prefix.size) { path, input ->
+                extracted[path] = input.readBytes()
+            }
+            assertEquals(plain.name, unpacked.card.name)
+            assertArrayEquals(icon, unpacked.avatar)
+            assertEquals("png", unpacked.avatarExt)
+            assertEquals(2, unpacked.assetCount)
+            assertArrayEquals(icon, extracted["assets/icon/images/main.png"])
+            assertArrayEquals(background, extracted["assets/bg/orchard.png"])
+        } finally {
+            sfxFile.delete()
+        }
+    }
+
     private fun asset(type: String, uri: String, name: String, ext: String) = kotlinx.serialization.json.JsonObject(mapOf(
         "type" to kotlinx.serialization.json.JsonPrimitive(type), "uri" to kotlinx.serialization.json.JsonPrimitive(uri),
         "name" to kotlinx.serialization.json.JsonPrimitive(name), "ext" to kotlinx.serialization.json.JsonPrimitive(ext),

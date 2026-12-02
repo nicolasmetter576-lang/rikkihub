@@ -19,9 +19,12 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.WebDavConfig
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.sync.s3.S3Config
+import me.rerere.rikkihub.web.routes.summaryJson
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.uuid.Uuid
@@ -380,5 +383,71 @@ class WebSettingsProjectionTest {
         assertEquals("proj-sa-1", sa1.str("projectId"))
         assertEquals("", sa1.str("privateKey"))
         assertEquals(true, sa1["privateKeyConfigured"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun `lorebook summary cache reuses identical instance and updates rev when entries change`() {
+        val book = me.rerere.rikkihub.data.model.Lorebook(
+            name = "Chronicles",
+            entries = (1..20).map { uid ->
+                me.rerere.tavern.worldinfo.WorldInfoEntry(uid = uid, comment = "e$uid", content = "lore-$uid")
+            },
+        )
+        val packs = listOf(
+            me.rerere.rikkihub.data.ai.qubagu.QubaguRulePack(
+                id = "pack-1",
+                rules = listOf(me.rerere.rikkihub.data.ai.qubagu.QubaguRule.Replace(id = "r1", find = "phrase-alpha")),
+            )
+        )
+        val settings1 = Settings(
+            lorebooks = listOf(book),
+            qubagu = me.rerere.rikkihub.data.ai.qubagu.QubaguConfig(enabled = true, packs = packs),
+        )
+        val settings2 = settings1.copy(webServerPort = 9091)
+
+        val projected1 = projectSettingsForWeb(settings1)
+        val projected2 = projectSettingsForWeb(settings2)
+
+        val summary1 = projected1["lorebooks"]!!.jsonArray.single().jsonObject
+        val summary2 = projected2["lorebooks"]!!.jsonArray.single().jsonObject
+        assertSame(summary1, summary2)
+        assertEquals(book.summaryJson()["rev"], summary1["rev"])
+        assertEquals(20, summary1["entryCount"]!!.jsonPrimitive.content.toInt())
+        assertFalse(projected1.toString().contains("lore-1"))
+        assertFalse(projected1.toString().contains("phrase-alpha"))
+
+        val editedBook = book.copy(
+            entries = book.entries + me.rerere.tavern.worldinfo.WorldInfoEntry(uid = 21, content = "lore-21")
+        )
+        val projectedEdited = projectSettingsForWeb(settings1.copy(lorebooks = listOf(editedBook)))
+        val summaryEdited = projectedEdited["lorebooks"]!!.jsonArray.single().jsonObject
+        assertEquals(21, summaryEdited["entryCount"]!!.jsonPrimitive.content.toInt())
+        assertNotEquals(summary1["rev"], summaryEdited["rev"])
+        assertEquals(editedBook.summaryJson()["rev"], summaryEdited["rev"])
+    }
+
+    @Test
+    fun `assistant projection in settings snapshot matches standalone assistant projection with masked overrides`() {
+        val preset = me.rerere.rikkihub.data.model.AssistantPresets.withSystemPrompt("roleplay").let {
+            it.copy(
+                extra = kotlinx.serialization.json.buildJsonObject {
+                    put("apiKey", kotlinx.serialization.json.JsonPrimitive("preset-user-text"))
+                }
+            )
+        }
+        val assistant = Assistant(
+            name = "Custom Assistant",
+            customHeaders = listOf(CustomHeader("X-Secret", "assistant-header-secret")),
+            customBodies = listOf(CustomBody("token", kotlinx.serialization.json.JsonPrimitive("assistant-body-secret"))),
+            promptPreset = preset,
+        )
+        val settings = Settings(assistants = listOf(assistant))
+        val fromSnapshot = projectSettingsForWeb(settings)["assistants"]!!.jsonArray
+        val standalone = projectAssistantListForWeb(settings.assistants)
+        assertEquals(standalone, fromSnapshot)
+        val serialized = fromSnapshot.toString()
+        assertFalse(serialized.contains("assistant-header-secret"))
+        assertFalse(serialized.contains("assistant-body-secret"))
+        assertTrue(serialized.contains("preset-user-text"))
     }
 }

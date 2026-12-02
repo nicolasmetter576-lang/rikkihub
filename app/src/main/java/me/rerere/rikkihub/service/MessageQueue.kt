@@ -5,6 +5,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyInputMessage
+import me.rerere.rikkihub.data.ai.tavern.ProcessedInput
+import me.rerere.rikkihub.data.assistive.AssistivePostAction
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.localFileUrls
 import kotlin.uuid.Uuid
@@ -16,7 +18,14 @@ data class QueuedMessage(
     val isEditing: Boolean = false,
     // Optional in-memory observer; null result means the queued message was withdrawn.
     val reply: CompletableDeferred<String?>? = null,
+    val runId: Uuid = Uuid.random(),
+    val modelOverrideId: Uuid? = null,
+    val literalInput: Boolean = false,
+    val postAction: AssistivePostAction = AssistivePostAction.NONE,
 )
+
+internal inline fun QueuedMessage.processInput(process: () -> ProcessedInput): ProcessedInput =
+    if (literalInput) ProcessedInput(parts, metadata = null, globalVariables = null) else process()
 
 data class MessageQueueState(
     val messages: List<QueuedMessage> = emptyList(),
@@ -41,18 +50,17 @@ class MessageQueue {
     private val mutableState = MutableStateFlow(MessageQueueState())
     val state = mutableState.asStateFlow()
 
+    fun enqueue(parts: List<UIMessagePart>, answer: Boolean = true, reply: CompletableDeferred<String?>? = null) =
+        enqueue(QueuedMessage(parts = parts, answer = answer, reply = reply))
+
     @Synchronized
-    fun enqueue(parts: List<UIMessagePart>, answer: Boolean = true, reply: CompletableDeferred<String?>? = null) {
-        if (parts.isEmptyInputMessage()) {
-            reply?.complete(null)
+    internal fun enqueue(message: QueuedMessage) {
+        if (message.parts.isEmptyInputMessage()) {
+            message.reply?.complete(null)
             return
         }
         mutableState.value = state.value.copy(
-            messages = state.value.messages + QueuedMessage(
-                parts = parts.toList(),
-                answer = answer,
-                reply = reply,
-            ),
+            messages = state.value.messages + message.copy(parts = message.parts.toList()),
         )
     }
 
@@ -71,6 +79,11 @@ class MessageQueue {
         val next = current.messages.firstOrNull()?.takeUnless { it.isEditing } ?: return null
         mutableState.value = current.copy(messages = current.messages.drop(1))
         return next
+    }
+
+    @Synchronized
+    internal fun returnToFront(message: QueuedMessage) {
+        mutableState.value = state.value.copy(messages = listOf(message) + state.value.messages)
     }
 
     fun remove(id: Uuid): QueuedMessage? {

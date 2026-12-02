@@ -122,15 +122,13 @@ class BackupDeviceStateStore(
 
     suspend fun update(transform: (BackupDeviceState) -> BackupDeviceState): BackupDeviceState {
         return mutex.withLock {
-            val current = readStateFromDisk()
+            val current = _state.value
             val updated = transform(current)
             if (updated != current) {
                 check(rootDir.isDirectory || rootDir.mkdirs()) {
                     "Cannot create backup state directory: ${rootDir.path}"
                 }
                 PendingRestore.writeDurably(stateFile, stateJson.encodeToString(updated))
-                _state.value = updated
-            } else if (_state.value != updated) {
                 _state.value = updated
             }
             updated

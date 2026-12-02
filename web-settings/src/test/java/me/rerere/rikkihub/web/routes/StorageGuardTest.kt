@@ -14,6 +14,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val NOW = 10_000_000_000L
 private val NEW_FILE_GUARD = AttachmentLeaseRegistry.NEW_FILE_GUARD_MILLIS
@@ -209,6 +210,116 @@ class StorageGuardTest {
             ),
         )
         assertTrue(collectSettingsFileRefs(settings).isEmpty())
+    }
+
+    @Test
+    fun `settings refs cover chatCustomFontPath and protect custom font uploads`() = runBlocking {
+        val fontInFontsDir = Settings(
+            displaySetting = DisplaySetting(chatCustomFontPath = "fonts/chat_font.1.ttf"),
+        )
+        assertEquals(setOf("fonts/chat_font.1.ttf"), collectSettingsFileRefs(fontInFontsDir))
+
+        val fontInUpload = Settings(
+            displaySetting = DisplaySetting(chatCustomFontPath = "file:///data/user/0/me.rerere.rikkihub/files/upload/custom_font.ttf"),
+        )
+        val eval = StorageProtectionEvaluator(
+            dbHasReference = { _, _ -> false },
+            sessionRefUrls = { emptySet() },
+            settingsRefUrls = { collectSettingsFileRefs(fontInUpload) },
+        )
+        val reasons = eval.evaluateProtection(
+            facts(
+                relativePath = "upload/custom_font.ttf",
+                canonicalFileUrl = "file:///data/user/0/me.rerere.rikkihub/files/upload/custom_font.ttf",
+            )
+        )
+        assertTrue(StorageProtectionReason.REFERENCED_SETTINGS in reasons)
+
+        val remoteIgnored = Settings(
+            displaySetting = DisplaySetting(chatCustomFontPath = "https://example.com/font.ttf"),
+        )
+        assertTrue(collectSettingsFileRefs(remoteIgnored).isEmpty())
+    }
+
+    @Test
+    fun `normalize keys decodes percent encoded spaces cjk and preserves plus`() = runBlocking {
+        val eval = evaluator(
+            session = {
+                setOf("file:///data/user/0/me.rerere.rikkihub/files/upload/report%20%E4%B8%AD%E6%96%87+v1%2B2.pdf")
+            },
+        )
+        val reasons = eval.evaluateProtection(
+            facts(
+                relativePath = "upload/report 中文+v1+2.pdf",
+                canonicalFileUrl = "file:///data/user/0/me.rerere.rikkihub/files/upload/report 中文+v1+2.pdf",
+            )
+        )
+        assertTrue(StorageProtectionReason.REFERENCED_SESSION in reasons)
+    }
+
+    @Test
+    fun `prepareBatch evaluates all sources in one pass and fails closed on db error`() = runBlocking {
+        val dbBatchCalls = AtomicInteger(0)
+        val retainedBatchCalls = AtomicInteger(0)
+        val eval = StorageProtectionEvaluator(
+            dbHasReference = { _, _ -> error("per-item dbHasReference must not run when batch collector is provided") },
+            sessionRefUrls = { setOf("file:///data/user/0/me.rerere.rikkihub/files/upload/sess.png") },
+            settingsRefUrls = { setOf("upload/font.ttf") },
+            isRetained = { error("per-item isRetained must not run when activeRetainedPaths is provided") },
+            dbCollectReferencedUploadPaths = { candidates ->
+                dbBatchCalls.incrementAndGet()
+                assertTrue("upload/db.png" in candidates)
+                setOf("upload/db.png")
+            },
+            activeRetainedPaths = {
+                retainedBatchCalls.incrementAndGet()
+                setOf("upload/ret.png")
+            },
+            restoreGeneration = { 7L },
+        )
+
+        val candidates = listOf("upload/db.png", "upload/ret.png", "upload/sess.png", "upload/font.ttf", "upload/free.png")
+        val batch = eval.prepareBatch(candidates, NOW)
+        assertEquals(1, dbBatchCalls.get())
+        assertEquals(1, retainedBatchCalls.get())
+
+        assertEquals(
+            setOf(StorageProtectionReason.REFERENCED_DB),
+            batch.evaluateProtection(facts(relativePath = "upload/db.png", canonicalFileUrl = "file:///f/upload/db.png")),
+        )
+        assertEquals(
+            setOf(StorageProtectionReason.RETAINED),
+            batch.evaluateProtection(facts(relativePath = "upload/ret.png", canonicalFileUrl = "file:///f/upload/ret.png")),
+        )
+        assertEquals(
+            setOf(StorageProtectionReason.REFERENCED_SESSION),
+            batch.evaluateProtection(facts(relativePath = "upload/sess.png", canonicalFileUrl = "file:///f/upload/sess.png")),
+        )
+        assertEquals(
+            setOf(StorageProtectionReason.REFERENCED_SETTINGS),
+            batch.evaluateProtection(facts(relativePath = "upload/font.ttf", canonicalFileUrl = "file:///f/upload/font.ttf")),
+        )
+        assertTrue(
+            batch.evaluateProtection(facts(relativePath = "upload/free.png", canonicalFileUrl = "file:///f/upload/free.png")).isEmpty()
+        )
+
+        // DB 扫描抛异常时整批必须 fail-closed 标为 CHECK_FAILED
+        val failingEval = StorageProtectionEvaluator(
+            dbHasReference = { _, _ -> false },
+            sessionRefUrls = { emptySet() },
+            settingsRefUrls = { emptySet() },
+            dbCollectReferencedUploadPaths = { throw IllegalStateException("cursor window overflow") },
+            activeRetainedPaths = { emptySet() },
+        )
+        val failingBatch = failingEval.prepareBatch(listOf("upload/free1.png", "upload/free2.png"), NOW)
+        assertEquals(
+            setOf(StorageProtectionReason.CHECK_FAILED),
+            failingBatch.evaluateProtection(facts(relativePath = "upload/free1.png", canonicalFileUrl = "file:///f/upload/free1.png")),
+        )
+        assertEquals(
+            setOf(StorageProtectionReason.CHECK_FAILED),
+            failingBatch.evaluateProtection(facts(relativePath = "upload/free2.png", canonicalFileUrl = "file:///f/upload/free2.png")),
+        )
     }
 
     // ---- sanitizeStoragePageParams / filterStorageFiles ----

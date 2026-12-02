@@ -10,6 +10,9 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -40,6 +43,7 @@ class FilesManager(
         private const val TAG = "FilesManager"
         /** Same bounded window as conversation-command releases. */
         const val RELEASE_RETENTION_MILLIS: Long = 24L * 60 * 60 * 1000
+        private const val SYNC_SQL_CHUNK_SIZE = 500
     }
 
     /**
@@ -222,6 +226,46 @@ class FilesManager(
         ).also { trackUploadLeaseIfNeeded(folder, it.relativePath) }
     }
 
+    suspend fun createChatMarkdownAttachments(notes: List<Pair<String, String>>): List<LocalAttachment> {
+        val attachments = mutableListOf<LocalAttachment>()
+        try {
+            withContext(Dispatchers.IO) {
+                for ((name, content) in notes) {
+                    currentCoroutineContext().ensureActive()
+                    // A completed insert must be recorded for rollback even if cancellation arrives during Room IO.
+                    withContext(NonCancellable) {
+                        val mime = "text/markdown"
+                        val file = createTargetFile(FileFolders.UPLOAD, name, mime)
+                        val entity = try {
+                            file.writeText(content)
+                            createManagedFileEntity(FileFolders.UPLOAD, file, name, mime)
+                        } catch (error: Exception) {
+                            file.delete()
+                            throw error
+                        }
+                        trackUploadLeaseIfNeeded(FileFolders.UPLOAD, entity.relativePath)
+                        attachments += LocalAttachment(
+                            UIMessagePart.Document(url = file.toUri().toString(), fileName = name, mime = mime),
+                            entity,
+                        )
+                    }
+                }
+            }
+            return attachments
+        } catch (error: Exception) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                for (attachment in attachments) {
+                    try {
+                        deleteManagedUpload(attachment.file.id)
+                    } catch (cleanup: Exception) {
+                        error.addSuppressed(cleanup)
+                    }
+                }
+            }
+            throw error
+        }
+    }
+
     fun observe(folder: String = FileFolders.UPLOAD): Flow<List<ManagedFileEntity>> =
         repository.listByFolder(folder)
 
@@ -335,8 +379,14 @@ class FilesManager(
         byteArrays: List<ByteArray>,
         displayName: String = "image.png",
         mimeType: String = "image/png",
-    ): List<Uri> {
-        val newUris = mutableListOf<Uri>()
+    ): List<Uri> = writeChatFilesByByteArrays(byteArrays, displayName, mimeType).map { it.toUri() }
+
+    private fun writeChatFilesByByteArrays(
+        byteArrays: List<ByteArray>,
+        displayName: String = "image.png",
+        mimeType: String = "image/png",
+    ): List<File> {
+        val savedFiles = mutableListOf<File>()
         val dir = context.filesDir.resolve(FileFolders.UPLOAD)
         if (!dir.exists()) {
             dir.mkdirs()
@@ -347,7 +397,6 @@ class FilesManager(
             if (!file.exists()) {
                 file.createNewFile()
             }
-            val newUri = file.toUri()
             file.outputStream().use { outputStream ->
                 outputStream.write(byteArray)
             }
@@ -358,29 +407,55 @@ class FilesManager(
                 mimeType = mimeType
             )
             trackUploadLeaseIfNeeded(FileFolders.UPLOAD, "${FileFolders.UPLOAD}/${file.name}")
-            newUris.add(newUri)
+            savedFiles.add(file)
         }
-        return newUris
+        return savedFiles
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
     suspend fun convertBase64ImagePartToLocalFile(message: UIMessage): UIMessage =
+        convertBase64ImagePartToLocalFile(message, ::transcodeNonStandardImageBytes)
+
+    @OptIn(ExperimentalEncodingApi::class)
+    internal suspend fun convertBase64ImagePartToLocalFile(
+        message: UIMessage,
+        fallbackTranscoder: (ByteArray) -> Triple<ByteArray, String, String>?,
+    ): UIMessage =
         withContext(Dispatchers.IO) {
             message.copy(
                 parts = message.parts.map { part ->
                     when (part) {
                         is UIMessagePart.Image -> {
                             if (part.url.startsWith("data:image")) {
-                                val sourceByteArray = Base64.decode(part.url.substringAfter("base64,").toByteArray())
-                                val bitmap = BitmapFactory.decodeByteArray(sourceByteArray, 0, sourceByteArray.size)
-                                val byteArray = FileUtils.compressBitmapToPng(bitmap)
-                                val urls = createChatFilesByByteArrays(listOf(byteArray))
+                                val encoded = part.url.substringAfter("base64,", missingDelimiterValue = "")
+                                if (encoded.isEmpty()) return@map part
+                                val sourceByteArray = runCatching {
+                                    Base64.Mime.decode(encoded.toByteArray())
+                                }.getOrElse { e ->
+                                    Log.w(TAG, "convertBase64ImagePartToLocalFile: invalid base64 payload", e)
+                                    return@map part
+                                }
+                                val sniffed = FileUtils.sniffImageFormat(sourceByteArray)
+                                val (bytesToWrite, mime, ext) = if (sniffed != null) {
+                                    Triple(sourceByteArray, sniffed.first, sniffed.second)
+                                } else {
+                                    fallbackTranscoder(sourceByteArray) ?: run {
+                                        Log.w(TAG, "convertBase64ImagePartToLocalFile: failed to decode image bytes")
+                                        return@map part
+                                    }
+                                }
+                                val savedFile = writeChatFilesByByteArrays(
+                                    byteArrays = listOf(bytesToWrite),
+                                    displayName = "image.$ext",
+                                    mimeType = mime,
+                                ).first()
+                                val urlString = runCatching { savedFile.toUri().toString() }
+                                    .getOrElse { savedFile.toPath().toUri().toString() }
                                 Log.i(
                                     TAG,
-                                    "convertBase64ImagePartToLocalFile: convert base64 img to ${urls.joinToString(", ")}"
+                                    "convertBase64ImagePartToLocalFile: convert base64 img to $urlString"
                                 )
                                 part.copy(
-                                    url = urls.first().toString(),
+                                    url = urlString,
                                 )
                             } else {
                                 part
@@ -392,6 +467,19 @@ class FilesManager(
                 }
             )
         }
+
+    private fun transcodeNonStandardImageBytes(sourceByteArray: ByteArray): Triple<ByteArray, String, String>? {
+        val bitmap = BitmapFactory.decodeByteArray(sourceByteArray, 0, sourceByteArray.size) ?: return null
+        return try {
+            if (!bitmap.hasAlpha()) {
+                Triple(FileUtils.compressBitmapLossyWebp(bitmap, quality = 90), "image/webp", "webp")
+            } else {
+                Triple(FileUtils.compressBitmapToPng(bitmap), "image/png", "png")
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
 
     /**
      * Releases attachments that a caller stopped referencing. Managed upload files are
@@ -490,7 +578,7 @@ class FilesManager(
             base64Data
         }
 
-        val byteArray = Base64.decode(data.toByteArray())
+        val byteArray = Base64.Mime.decode(data.toByteArray())
         val file = File(filePath)
         file.parentFile?.mkdirs()
         file.writeBytes(byteArray)
@@ -510,7 +598,7 @@ class FilesManager(
         val activity = requireNotNull(activityContext.getActivity()) { "Activity not found" }
         when {
             image.startsWith("data:image") -> {
-                val byteArray = Base64.decode(image.substringAfter("base64,").toByteArray())
+                val byteArray = Base64.Mime.decode(image.substringAfter("base64,").toByteArray())
                 val bitmap = BitmapFactory.decodeByteArray(byteArray, 0, byteArray.size)
                 activityContext.exportImage(activity, bitmap)
             }
@@ -555,18 +643,20 @@ class FilesManager(
             emptyList()
         }
 
-        // 磁盘 -> 数据库：补录尚未登记的文件
-        var inserted = 0
-        val diskRelativePaths = HashSet<String>()
-        diskFiles.forEach { file ->
-            val relativePath = "${folder}/${file.name}"
+        val existingEntities = repository.getAllByFolder(folder)
+        val existingByPath = existingEntities.associateBy { it.relativePath }
+
+        // 磁盘 -> 数据库：批量补录尚未登记的文件（IGNORE 冲突，保护并发新上传文件的 displayName 与主键 id）
+        val diskRelativePaths = HashSet<String>(diskFiles.size * 2)
+        val toInsert = mutableListOf<ManagedFileEntity>()
+        val now = System.currentTimeMillis()
+        for (file in diskFiles) {
+            val relativePath = "$folder/${file.name}"
             diskRelativePaths.add(relativePath)
-            val existing = repository.getByPath(relativePath)
-            if (existing == null) {
-                val now = System.currentTimeMillis()
+            if (!existingByPath.containsKey(relativePath)) {
                 val displayName = file.name
                 val mimeType = guessMimeType(file, displayName)
-                repository.insert(
+                toInsert.add(
                     ManagedFileEntity(
                         folder = folder,
                         relativePath = relativePath,
@@ -577,16 +667,20 @@ class FilesManager(
                         updatedAt = now,
                     )
                 )
-                inserted += 1
             }
         }
+        var inserted = 0
+        toInsert.chunked(SYNC_SQL_CHUNK_SIZE).forEach { chunk ->
+            inserted += repository.insertAll(chunk).count { it != -1L }
+        }
 
-        // 数据库 -> 磁盘：清理文件已不存在的孤儿记录
+        // 数据库 -> 磁盘：批量清理文件已不存在的孤儿记录
+        val orphanIds = existingEntities
+            .filter { entity -> entity.relativePath !in diskRelativePaths && !getFile(entity).isFile }
+            .map { it.id }
         var removed = 0
-        repository.listByFolder(folder).first().forEach { entity ->
-            if (entity.relativePath !in diskRelativePaths && !getFile(entity).isFile) {
-                removed += repository.deleteByPath(entity.relativePath)
-            }
+        orphanIds.chunked(SYNC_SQL_CHUNK_SIZE).forEach { chunk ->
+            removed += repository.deleteByIds(chunk)
         }
 
         SyncResult(inserted = inserted, removed = removed)

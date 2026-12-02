@@ -20,7 +20,7 @@ import me.rerere.tavern.worldinfo.isJsTruthy
  * `convertCharacterBook` 和 `ST:src/endpoints/characters.js` 的 `convertWorldInfoToCharacterBook`。
  *
  * 转进来：每条卡内条目变成一条酒馆条目，卡内 `extensions` 里能对上的键（`position`、`depth`、`probability` ...）落到酒馆字段，
- * `extensions` 整体也保留在条目的 `extra` 里，原书整体放进书的 `extra["originalData"]`。
+ * `extensions` 整体也保留在条目的 `extra` 里，原书除 `entries` 外的书级元数据放进书的 `extra["originalData"]`。
  */
 object CharacterBooks {
     /** 卡内世界书 → 世界书文件；条目按 `id`（缺省取下标）升序。 */
@@ -38,7 +38,7 @@ object CharacterBooks {
             entries = entries,
             name = name,
             description = description,
-            extra = JsonObject(mapOf("originalData" to characterBook)),
+            extra = JsonObject(mapOf("originalData" to JsonObject(characterBook - "entries"))),
         )
     }
 

@@ -35,9 +35,11 @@ import me.rerere.workspace.WorkspaceArchiveResult
 import me.rerere.workspace.WorkspaceCommandResult
 import me.rerere.workspace.WorkspaceDeleteResult
 import me.rerere.workspace.WorkspaceFileEntry
+import me.rerere.workspace.WorkspaceFileOperationException
 import me.rerere.workspace.WorkspaceImportNode
 import me.rerere.workspace.WorkspaceImportResult
 import me.rerere.rikkihub.data.book.history.BookHistory
+import me.rerere.rikkihub.data.book.history.HistorySource
 import me.rerere.workspace.WorkspaceBackend
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.WorkspaceMountSelection
@@ -53,6 +55,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.Files
 import kotlin.uuid.Uuid
 
 class WorkspaceRepository(
@@ -64,6 +67,7 @@ class WorkspaceRepository(
     private val deviceDirectoryService: WorkspaceDeviceDirectoryService? = null,
     /** Version history of book-mode workspaces: PRoot commands, shells and CLI turns are scanned around. */
     private val bookHistory: BookHistory? = null,
+    private val prepareBuiltinSkillsMount: () -> Unit = {},
     /** Drops data kept for a workspace outside its directory; runs after its sessions are closed and its row is gone. */
     private val onDeleted: suspend (workspaceId: String) -> Unit = {},
 ) {
@@ -566,6 +570,54 @@ class WorkspaceRepository(
         }
     }
 
+    internal suspend fun listNoteDestinations(id: String, directory: String): List<WorkspaceFileEntry> =
+        withContext(Dispatchers.IO) {
+            val workspace = requireWorkspace(id)
+            val root = manager.filesDir(workspace.root).canonicalFile
+            if (directory.isNotEmpty()) requireNoteDestination(root, directory)
+            manager.listFiles(workspace.root, directory, WorkspaceStorageArea.FILES).filter { entry ->
+                !entry.name.equals(".book", ignoreCase = true) && !Files.isSymbolicLink(File(root, entry.path).toPath())
+            }
+        }
+
+    /** A note can only target a regular FILES path outside the book's private metadata. */
+    suspend fun appendNoteToFile(id: String, path: String, content: String, create: Boolean): WorkspaceFileEntry =
+        runtimeGate.withOperation(
+            workspaceId = id,
+            kind = WorkspaceOperationKind.FILE_OPERATION,
+            handleClass = WorkspaceHandleClass.FILE_OPERATION,
+            waitIfSealed = true,
+            validate = { dao.getById(id) != null },
+        ) {
+            withContext(Dispatchers.IO + BookHistory.sourceElement(HistorySource.Manual)) {
+                val workspace = requireWorkspace(id)
+                val root = manager.filesDir(workspace.root).canonicalFile
+                requireNoteDestination(root, path)
+
+                fun write(): WorkspaceFileEntry {
+                    if (create) return manager.createFile(workspace.root, path, content)
+                    val snapshot = manager.readTextSnapshot(workspace.root, path, WorkspaceStorageArea.FILES)
+                    val separator = if (snapshot.content.isEmpty() || snapshot.content.endsWith('\n')) "" else "\n"
+                    return manager.writeTextWithRevision(
+                        workspace.root, path, snapshot.content + separator + content, snapshot.revision,
+                    ).entry
+                }
+
+                if (workspace.bookMode) bookHistory?.ensureBookRegistered(id, root)
+                write()
+            }
+        }
+
+    private fun requireNoteDestination(root: File, path: String) {
+        val target = File(root, path)
+        if (path != path.trim() || '\\' in path || '\u0000' in path ||
+            path.split('/').any { it.isEmpty() || it == "." || it == ".." || it.equals(".book", ignoreCase = true) } ||
+            target.canonicalFile != target
+        ) {
+            throw WorkspaceFileOperationException(WorkspaceFileOperationException.INVALID_PATH, "Invalid note destination")
+        }
+    }
+
     /** Manual FILES creation: user resource access, never a model tool invocation. */
     suspend fun createFile(
         id: String,
@@ -752,6 +804,51 @@ class WorkspaceRepository(
     ) = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
         manager.exportRootfsFile(workspace.root, path, outputStream, agentMounts(workspace, filesScope))
+    }
+
+    internal suspend fun readRootfsBytesBounded(
+        id: String,
+        path: String,
+        maxBytes: Long,
+        filesScope: String?,
+    ): ByteArray = readRootfsBounded(id, path, maxBytes, filesScope) { it.readBytes() }
+
+    internal suspend fun readRootfsTextWindow(
+        id: String,
+        path: String,
+        maxBytes: Long,
+        offset: Int,
+        maxWindowChars: Int,
+        filesScope: String?,
+    ): WorkspaceTextWindow = readRootfsBounded(id, path, maxBytes, filesScope) { input ->
+        val reader = input.bufferedReader(Charsets.UTF_8)
+        // Keep one character on either side to align both ends of the page to code points.
+        val startOffset = (offset - 1).coerceAtLeast(0)
+        val windowLimit = maxWindowChars + 2
+        val window = StringBuilder()
+        val buffer = CharArray(4096)
+        var totalChars = 0
+        while (true) {
+            val count = reader.read(buffer)
+            if (count < 0) break
+            if (window.length < windowLimit) {
+                val first = (startOffset - totalChars).coerceIn(0, count)
+                window.append(buffer, first, minOf(count - first, windowLimit - window.length))
+            }
+            totalChars += count
+        }
+        WorkspaceTextWindow(startOffset.coerceAtMost(totalChars), window.toString(), totalChars)
+    }
+
+    private suspend fun <T> readRootfsBounded(
+        id: String,
+        path: String,
+        maxBytes: Long,
+        filesScope: String?,
+        read: (InputStream) -> T,
+    ): T = withContext(Dispatchers.IO) {
+        val workspace = requireWorkspace(id)
+        manager.openRootfsFileBounded(workspace.root, path, maxBytes, agentMounts(workspace, filesScope)).use(read)
     }
 
     suspend fun statRootfs(id: String, path: String, filesScope: String? = null): WorkspacePathInfo = withContext(Dispatchers.IO) {
@@ -975,9 +1072,13 @@ class WorkspaceRepository(
                 filesScope = filesScope,
             )
         }
+        val exposed = workspace.exposedMountTargets()
+        if ("/skills" in exposed) {
+            withContext(Dispatchers.IO) { prepareBuiltinSkillsMount() }
+        }
         val devices = deviceDirectoryService?.resolveMountSet(workspace.id)
         return WorkspaceMountSelection(
-            exposedTargets = workspace.exposedMountTargets(),
+            exposedTargets = exposed,
             deviceMounts = devices?.available.orEmpty().map {
                 WorkspaceDeviceMountSpec(it.id, it.alias, it.source.absolutePath)
             },
@@ -1089,5 +1190,7 @@ class WorkspaceRepository(
 }
 
 /** 移动/复制的源或目标工作区不存在（已被删除）。 */
+internal data class WorkspaceTextWindow(val startOffset: Int, val text: String, val totalChars: Int)
+
 class WorkspaceTransferWorkspaceNotFoundException(val workspaceId: String) :
     IllegalArgumentException("Workspace not found: $workspaceId")

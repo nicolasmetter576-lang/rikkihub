@@ -39,6 +39,15 @@ class BackupSerializationContractTest {
     @get:Rule
     val temporary = TemporaryFolder()
 
+    @Test
+    fun `legacy backup stats default to zero notes`() {
+        val old = JsonInstant.decodeFromString<BackupManifestStats>("""{"conversationCount":3}""")
+        assertEquals(3, old.conversationCount)
+        assertEquals(0, old.noteCount)
+        val current = old.copy(noteCount = 7)
+        assertEquals(current, JsonInstant.decodeFromString<BackupManifestStats>(JsonInstant.encodeToString(current)))
+    }
+
     // ---------- settings.json artifact ----------
 
     @Test

@@ -1,6 +1,9 @@
 package me.rerere.ai.provider.providers.claude
 
 import me.rerere.ai.util.httpFailure
+import me.rerere.ai.util.releaseOnFirstChunk
+import me.rerere.ai.util.streamingJsonObjectBody
+import okhttp3.RequestBody
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
@@ -335,9 +338,7 @@ class ClaudeProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): TextGenerationResult {
-        val requestBody = buildMessageRequest(providerSetting, messages, params)
-        val encodedBody = json.encodeToString(requestBody)
-        Log.i(TAG, "generateText: $encodedBody")
+        val requestBody = json.streamingJsonObjectBody(buildMessageRequest(providerSetting, messages, params))
 
         return credentialPool.executeWithFailover(
             providerId = providerSetting.id.toString(),
@@ -348,7 +349,7 @@ class ClaudeProvider(
             val request = Request.Builder()
                 .url("${providerSetting.baseUrl}/messages")
                 .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
-                .post(encodedBody.toRequestBody("application/json".toMediaType()))
+                .post(requestBody)
                 .addHeader("x-api-key", cred.value)
                 .addHeader("anthropic-version", ANTHROPIC_VERSION)
                 .apply {
@@ -405,12 +406,9 @@ class ClaudeProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): Flow<StreamChunk> {
-        val requestBody = buildMessageRequest(providerSetting, messages, params, stream = true)
-        val encodedBody = json.encodeToString(requestBody)
-        Log.i(TAG, "streamText: $encodedBody")
-        (requestBody["messages"] as? JsonArray)?.forEach {
-            Log.i(TAG, "streamText: $it")
-        }
+        val requestBody = json.streamingJsonObjectBody(
+            buildMessageRequest(providerSetting, messages, params, stream = true)
+        )
 
         return credentialPool.streamWithFailover(
             providerId = providerSetting.id.toString(),
@@ -418,21 +416,21 @@ class ClaudeProvider(
             candidates = providerSetting.apiKeyCandidates(),
             strategy = providerSetting.rotationStrategyOrDefault(),
         ) { cred ->
-            streamSinglePass(providerSetting, params, encodedBody, cred.value, cred.displayLabel)
-        }
+            streamSinglePass(providerSetting, params, requestBody, cred.value, cred.displayLabel)
+        }.releaseOnFirstChunk(requestBody)
     }
 
     private fun streamSinglePass(
         providerSetting: ProviderSetting.Claude,
         params: TextGenerationParams,
-        encodedBody: String,
+        requestBody: RequestBody,
         apiKey: String,
         credentialLabel: String,
     ): Flow<StreamChunk> = callbackFlow {
         val request = Request.Builder()
             .url("${providerSetting.baseUrl}/messages")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
-            .post(encodedBody.toRequestBody("application/json".toMediaType()))
+            .post(requestBody)
             .addHeader("x-api-key", apiKey)
             .addHeader("anthropic-version", ANTHROPIC_VERSION)
             .apply {

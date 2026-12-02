@@ -15,7 +15,9 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.utils.JsonInstant
+import java.security.MessageDigest
 import java.time.Instant
 
 data class MessageSearchResult(
@@ -75,23 +77,30 @@ internal fun createMessageFtsTables(db: SupportSQLiteDatabase) {
 
 private class IndexedMessage(val rowid: Long, val nodeId: String, val text: String)
 
+internal class PersistedFtsEntry(
+    val rowid: Long,
+    val textSha256: ByteArray,
+)
+
+internal fun sha256FtsText(text: String): ByteArray =
+    MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+
 class MessageFtsManager(private val database: AppDatabase) {
 
     private val db get() = database.openHelper.writableDatabase
 
     suspend fun indexConversation(conversation: Conversation) = database.withTransaction {
         indexConversationSync(conversation)
+        Unit
     }
 
     /**
-     * 增量更新会话的索引：只重写新增或内容变了的消息，删掉已不存在的消息。
-     * 每次保存会话都会调用，长会话里大部分消息没变，不必整份删掉重新分词。
+     * 全量对账更新会话索引：只重写新增或内容变了的消息，删掉已不存在的消息，并返回当前 FTS 摘要基线。
      *
      * 在已持有的 Room withTransaction 内调用：必须跑在事务线程上，
-     * 才能并入外层事务，避免每行自动提交。不要在事务外直接调用，
-     * 除非调用方已在 Dispatchers.IO 上。
+     * 才能并入外层事务，避免每行自动提交。
      */
-    internal fun indexConversationSync(conversation: Conversation) {
+    internal fun indexConversationSync(conversation: Conversation): Map<String, Map<String, PersistedFtsEntry>> {
         val conversationId = conversation.id.toString()
         val indexed = HashMap<String, IndexedMessage>()
         val stale = mutableListOf<Long>()
@@ -108,30 +117,232 @@ class MessageFtsManager(private val database: AppDatabase) {
                 if (indexed.putIfAbsent(it.getString(2), row) != null) stale.add(row.rowid)
             }
         }
+
+        val nextFtsByNode = HashMap<String, Map<String, PersistedFtsEntry>>(conversation.messageNodes.size * 2)
+        val pendingInserts = mutableListOf<PendingFtsInsert>()
+
         conversation.messageNodes.forEach { node ->
             val nodeId = node.id.toString()
+            val nodeEntries = HashMap<String, PersistedFtsEntry>(node.messages.size * 2)
             node.messages.forEach { message ->
+                val messageId = message.id.toString()
                 val text = message.extractFtsText()
-                val existing = indexed.remove(message.id.toString())
-                if (existing != null && existing.nodeId == nodeId && existing.text == text) return@forEach
+                val existing = indexed.remove(messageId)
+                if (existing != null && existing.nodeId == nodeId && existing.text == text) {
+                    if (text.isNotBlank()) {
+                        nodeEntries.put(messageId, PersistedFtsEntry(existing.rowid, sha256FtsText(text)))
+                            ?.let { stale.add(it.rowid) }
+                    } else {
+                        stale.add(existing.rowid)
+                    }
+                    return@forEach
+                }
                 existing?.let { stale.add(it.rowid) }
                 if (text.isNotBlank()) {
-                    db.execSQL(
-                        "INSERT INTO message_fts(text, node_id, message_id, conversation_id) VALUES (?, ?, ?, ?)",
-                        arrayOf(text, nodeId, message.id.toString(), conversationId)
-                    )
-                    db.execSQL(
-                        "INSERT OR REPLACE INTO message_fts_rowid(fts_rowid, conversation_id) " +
-                            "VALUES (last_insert_rowid(), ?)",
-                        arrayOf(conversationId)
+                    pendingInserts.add(PendingFtsInsert(nodeId, messageId, text, sha256FtsText(text), nodeEntries))
+                }
+            }
+            if (nodeEntries.isNotEmpty()) {
+                nextFtsByNode[nodeId] = nodeEntries
+            }
+        }
+
+        if (pendingInserts.isNotEmpty()) {
+            executeBatchInserts(conversationId, pendingInserts, nextFtsByNode, stale)
+        }
+
+        indexed.values.forEach { stale.add(it.rowid) }
+        deleteStaleRowIds(stale)
+        return nextFtsByNode
+    }
+
+    /**
+     * 全新会话首次插入索引：无需 SELECT 对账，直接批量写入非空文本并返回 FTS 摘要基线。
+     */
+    internal fun insertNewConversationSync(conversation: Conversation): Map<String, Map<String, PersistedFtsEntry>> {
+        val conversationId = conversation.id.toString()
+        val nextFtsByNode = HashMap<String, Map<String, PersistedFtsEntry>>(conversation.messageNodes.size * 2)
+        val pendingInserts = mutableListOf<PendingFtsInsert>()
+        val stale = mutableListOf<Long>()
+
+        conversation.messageNodes.forEach { node ->
+            val nodeId = node.id.toString()
+            val nodeEntries = HashMap<String, PersistedFtsEntry>(node.messages.size * 2)
+            node.messages.forEach { message ->
+                val text = message.extractFtsText()
+                if (text.isNotBlank()) {
+                    pendingInserts.add(
+                        PendingFtsInsert(
+                            nodeId = nodeId,
+                            messageId = message.id.toString(),
+                            text = text,
+                            textSha256 = sha256FtsText(text),
+                            targetNodeMap = nodeEntries,
+                        )
                     )
                 }
             }
         }
-        indexed.values.forEach { stale.add(it.rowid) }
-        stale.forEach { rowid ->
-            db.execSQL("DELETE FROM message_fts WHERE rowid = ?", arrayOf(rowid))
-            db.execSQL("DELETE FROM message_fts_rowid WHERE fts_rowid = ?", arrayOf(rowid))
+
+        if (pendingInserts.isNotEmpty()) {
+            executeBatchInserts(conversationId, pendingInserts, nextFtsByNode, stale)
+        }
+        deleteStaleRowIds(stale)
+        return nextFtsByNode
+    }
+
+    /**
+     * 定向增量更新会话索引：仅处理内容变化的节点与被删除的节点。
+     * - 当无节点增删或内容变化时，O(1) 原样返回，零 SQL 执行；
+     * - 若 [currentFtsByNode] 为 null（冷启动仅加载节点、尚未建 FTS 基线），先单次查询构建摘要映射，随后仅对变化集增量写回；
+     * - 若 [currentFtsByNode] 非空，零 SELECT 查询，仅按 SHA-256 比对变化节点并按 rowid 精准增删。
+     */
+    internal fun indexConversationDeltaSync(
+        conversationId: String,
+        changedNodes: List<MessageNode>,
+        removedNodeIds: Collection<String>,
+        currentFtsByNode: Map<String, Map<String, PersistedFtsEntry>>?,
+        validNodeIds: Set<String>? = null,
+    ): Map<String, Map<String, PersistedFtsEntry>>? {
+        if (changedNodes.isEmpty() && removedNodeIds.isEmpty()) {
+            return currentFtsByNode
+        }
+
+        val stale = mutableListOf<Long>()
+        val workingByNode: HashMap<String, Map<String, PersistedFtsEntry>> = if (currentFtsByNode != null) {
+            HashMap(currentFtsByNode)
+        } else {
+            loadFtsBaselineFromDb(conversationId, validNodeIds, stale)
+        }
+
+        for (removedNodeId in removedNodeIds) {
+            workingByNode.remove(removedNodeId)?.values?.forEach { stale.add(it.rowid) }
+        }
+
+        val pendingInserts = mutableListOf<PendingFtsInsert>()
+        for (node in changedNodes) {
+            val nodeId = node.id.toString()
+            val prevNodeEntries = workingByNode[nodeId]?.let { HashMap(it) } ?: HashMap()
+            val nextNodeEntries = HashMap<String, PersistedFtsEntry>(node.messages.size * 2)
+
+            for (message in node.messages) {
+                val messageId = message.id.toString()
+                val prevEntry = prevNodeEntries.remove(messageId)
+                val text = message.extractFtsText()
+                if (text.isBlank()) {
+                    prevEntry?.let { stale.add(it.rowid) }
+                    continue
+                }
+                val hash = sha256FtsText(text)
+                if (prevEntry != null && prevEntry.textSha256.contentEquals(hash)) {
+                    nextNodeEntries.put(messageId, prevEntry)?.let { stale.add(it.rowid) }
+                } else {
+                    prevEntry?.let { stale.add(it.rowid) }
+                    pendingInserts.add(PendingFtsInsert(nodeId, messageId, text, hash, nextNodeEntries))
+                }
+            }
+
+            prevNodeEntries.values.forEach { stale.add(it.rowid) }
+            if (nextNodeEntries.isEmpty()) {
+                workingByNode.remove(nodeId)
+            } else {
+                workingByNode[nodeId] = nextNodeEntries
+            }
+        }
+
+        if (pendingInserts.isNotEmpty()) {
+            executeBatchInserts(conversationId, pendingInserts, workingByNode, stale)
+        }
+        deleteStaleRowIds(stale)
+        return workingByNode
+    }
+
+    private fun loadFtsBaselineFromDb(
+        conversationId: String,
+        validNodeIds: Set<String>?,
+        stale: MutableList<Long>,
+    ): HashMap<String, Map<String, PersistedFtsEntry>> {
+        val mutableByNode = HashMap<String, HashMap<String, PersistedFtsEntry>>()
+        val seenMessageIds = HashSet<String>()
+        db.query(
+            """
+            SELECT f.rowid, f.node_id, f.message_id, f.text
+            FROM message_fts_rowid AS r JOIN message_fts AS f ON f.rowid = r.fts_rowid
+            WHERE r.conversation_id = ?
+            """.trimIndent(),
+            arrayOf(conversationId)
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val rowid = cursor.getLong(0)
+                val nodeId = cursor.getString(1)
+                val messageId = cursor.getString(2)
+                val text = cursor.getString(3)
+                if (validNodeIds != null && nodeId !in validNodeIds) {
+                    stale.add(rowid)
+                    continue
+                }
+                if (!seenMessageIds.add(messageId) || text.isBlank()) {
+                    stale.add(rowid)
+                    continue
+                }
+                val nodeMap = mutableByNode.getOrPut(nodeId) { HashMap() }
+                nodeMap.put(messageId, PersistedFtsEntry(rowid, sha256FtsText(text)))
+                    ?.let { stale.add(it.rowid) }
+            }
+        }
+        val result = HashMap<String, Map<String, PersistedFtsEntry>>(mutableByNode.size * 2)
+        result.putAll(mutableByNode)
+        return result
+    }
+
+    private class PendingFtsInsert(
+        val nodeId: String,
+        val messageId: String,
+        val text: String,
+        val textSha256: ByteArray,
+        val targetNodeMap: HashMap<String, PersistedFtsEntry>,
+    )
+
+    private fun executeBatchInserts(
+        conversationId: String,
+        pendingInserts: List<PendingFtsInsert>,
+        targetByNode: MutableMap<String, Map<String, PersistedFtsEntry>>,
+        stale: MutableList<Long>,
+    ) {
+        db.compileStatement(
+            "INSERT INTO message_fts(text, node_id, message_id, conversation_id) VALUES (?, ?, ?, ?)"
+        ).use { insertFts ->
+            db.compileStatement(
+                "INSERT OR REPLACE INTO message_fts_rowid(fts_rowid, conversation_id) VALUES (?, ?)"
+            ).use { insertRowId ->
+                for (item in pendingInserts) {
+                    insertFts.bindString(1, item.text)
+                    insertFts.bindString(2, item.nodeId)
+                    insertFts.bindString(3, item.messageId)
+                    insertFts.bindString(4, conversationId)
+                    val rowId = insertFts.executeInsert()
+                    insertRowId.bindLong(1, rowId)
+                    insertRowId.bindString(2, conversationId)
+                    insertRowId.executeInsert()
+                    item.targetNodeMap.put(item.messageId, PersistedFtsEntry(rowId, item.textSha256))
+                        ?.let { stale.add(it.rowid) }
+                    targetByNode[item.nodeId] = item.targetNodeMap
+                }
+            }
+        }
+    }
+
+    private fun deleteStaleRowIds(stale: List<Long>) {
+        if (stale.isEmpty()) return
+        db.compileStatement("DELETE FROM message_fts WHERE rowid = ?").use { deleteFts ->
+            db.compileStatement("DELETE FROM message_fts_rowid WHERE fts_rowid = ?").use { deleteRowId ->
+                for (rowid in stale) {
+                    deleteFts.bindLong(1, rowid)
+                    deleteFts.executeUpdateDelete()
+                    deleteRowId.bindLong(1, rowid)
+                    deleteRowId.executeUpdateDelete()
+                }
+            }
         }
     }
 
@@ -162,6 +373,7 @@ class MessageFtsManager(private val database: AppDatabase) {
         // simple 扩展的 jieba_query 遇到首尾空白会生成以 AND 开头的查询，fts5 直接报语法错误（App 搜索页输入「 ty」即崩溃）
         val query = keyword.trim()
         if (query.isEmpty() || assistantIds != null && assistantIds.isEmpty()) return@withContext results
+        SimpleDictManager.ensureExtractedForDatabase(database)
         val assistantFilter = if (assistantIds != null) {
             "AND conversation.assistant_id IN (${assistantIds.joinToString { "?" }})"
         } else {

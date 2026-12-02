@@ -23,6 +23,7 @@ data class BackupManifestStats(
     val messageNodeCount: Int = 0,
     val attachmentFileCount: Int = 0,
     val databaseBytes: Long = 0L,
+    val noteCount: Int = 0,
 )
 
 @Serializable

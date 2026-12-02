@@ -3,6 +3,7 @@ package me.rerere.rikkihub.ui.pages.extensions.workspace.book
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -10,6 +11,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.data.book.Book
@@ -19,8 +23,12 @@ import me.rerere.rikkihub.data.book.BookManifestException
 import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.book.BookVolume
 import me.rerere.rikkihub.data.book.ChapterStatus
+import me.rerere.rikkihub.data.book.history.BookBranchActions
 import me.rerere.rikkihub.data.book.history.BookHistory
 import me.rerere.rikkihub.data.book.history.BookHistoryActions
+import me.rerere.rikkihub.data.book.history.BranchSummaryDto
+import me.rerere.rikkihub.data.book.history.BranchTableBrokenException
+import me.rerere.rikkihub.data.book.history.BranchWriteOutcome
 import me.rerere.rikkihub.data.book.history.FileLocks
 import me.rerere.rikkihub.data.book.history.LockNotice
 import me.rerere.rikkihub.data.book.history.TurnRecord
@@ -47,6 +55,12 @@ data class BookTurnState(
     val titles: Map<String, String> = emptyMap(),
 )
 
+data class BookBranchState(
+    val branchesByChapter: Map<String, List<BranchSummaryDto>> = emptyMap(),
+    val orphanedBranches: List<BranchSummaryDto> = emptyList(),
+    val branchesBroken: Boolean = false,
+)
+
 /** 加锁、解锁之后的“撤销”：[previous] 是每个路径操作之前的锁。 */
 data class LockUndo(val locked: Boolean, val count: Int, val previous: Map<String, FileLocks?>)
 
@@ -55,6 +69,7 @@ class BookVM(
     private val store: BookStore,
     private val history: BookHistory,
     private val actions: BookHistoryActions,
+    private val branchActions: BookBranchActions,
     private val conversationTitle: suspend (String) -> String? = { null },
 ) : ViewModel() {
     private val _state = MutableStateFlow(BookUiState())
@@ -65,6 +80,9 @@ class BookVM(
     val locks = _locks.asStateFlow()
     private val _turns = MutableStateFlow(BookTurnState())
     val turns = _turns.asStateFlow()
+    private val _branches = MutableStateFlow(BookBranchState())
+    val branches = _branches.asStateFlow()
+    private val branchRefresh = Channel<Unit>(Channel.CONFLATED)
     private val _undo = MutableStateFlow<LockUndo?>(null)
     val undo = _undo.asStateFlow()
     /** 撤销时有锁已经对不上，没有恢复（界面提示）。 */
@@ -77,6 +95,21 @@ class BookVM(
     init {
         viewModelScope.launch { store.changes.filter { it == workspaceId }.collect { refresh() } }
         viewModelScope.launch { history.lockChanges.filter { it == workspaceId }.collect { refreshLocks() } }
+        viewModelScope.launch {
+            merge(history.branchChanges.filter { it == workspaceId }.map { Unit }, branchRefresh.receiveAsFlow())
+                .collectLatest {
+                    try {
+                        val list = branchActions.list(workspaceId)
+                        _branches.value = BookBranchState(list.branches.groupBy { it.chapterPath }, list.orphaned, list.broken)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: BranchTableBrokenException) {
+                        _branches.value = BookBranchState(branchesBroken = true)
+                    } catch (error: Exception) {
+                        _messages.tryEmit(error)
+                    }
+                }
+        }
         viewModelScope.launch {
             history.turnFlow(workspaceId).combine(history.mutedFlow(workspaceId)) { turns, muted -> turns to muted }
                 .collectLatest { (turns, _) -> refreshTurns(turns) }
@@ -100,9 +133,36 @@ class BookVM(
     }
 
     fun refresh() {
-        launch { store.open(workspaceId) }
+        launch(onDone = { branchRefresh.trySend(Unit) }) { store.open(workspaceId) }
         refreshLocks()
     }
+
+    fun retryBranches() = viewModelScope.launch {
+        history.reloadBranches(workspaceId)
+        branchRefresh.trySend(Unit)
+    }
+
+    suspend fun createBranch(chapterPath: String, name: String) =
+        branchActions.createFromCurrent(workspaceId, chapterPath, name)
+
+    suspend fun renameBranch(branchId: String, name: String) =
+        branchActions.rename(workspaceId, branchId, name)
+
+    suspend fun deleteBranch(branchId: String) = branchActions.delete(workspaceId, branchId)
+
+    suspend fun promoteOrphan(branchId: String) = branchActions.promoteOrphan(workspaceId, branchId).also { refresh() }
+
+    suspend fun previewReplace(branchId: String) = branchActions.previewReplace(workspaceId, branchId)
+
+    suspend fun replaceMain(branchId: String, chapterRev: String, branchRev: String) =
+        branchActions.replaceMain(workspaceId, branchId, chapterRev, branchRev).also {
+            if (it.outcome == BranchWriteOutcome.OK) refresh()
+        }
+
+    suspend fun undoBranchWrite(branchId: String, beforeSha: String, writtenRevision: String) =
+        branchActions.undoMainWrite(workspaceId, branchId, beforeSha, writtenRevision).also {
+            if (it.outcome == BranchWriteOutcome.OK) refresh()
+        }
 
     private fun refreshLocks() {
         viewModelScope.launch {

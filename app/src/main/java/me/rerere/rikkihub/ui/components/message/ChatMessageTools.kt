@@ -70,11 +70,14 @@ import kotlin.time.DurationUnit
 private const val ASK_USER_TOOL_NAME = BuiltinToolIds.ASK_USER
 
 @Composable
-fun ChainOfThoughtScope.ChatMessageServerToolStep(tool: UIMessagePart.ServerTool) {
-    val loading = !tool.isFinished
+fun ChainOfThoughtScope.ChatMessageServerToolStep(
+    tool: UIMessagePart.ServerTool,
+    loading: Boolean = false,
+) {
+    val isStepLoading = loading && !tool.isFinished
     ChainOfThoughtStep(
         icon = {
-            if (loading) {
+            if (isStepLoading) {
                 DotLoading(size = 10.dp)
             } else {
                 Icon(
@@ -90,7 +93,7 @@ fun ChainOfThoughtScope.ChatMessageServerToolStep(tool: UIMessagePart.ServerTool
                 text = stringResource(R.string.chat_message_tool_call_generic, tool.toolName),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.secondary,
-                modifier = Modifier.shimmer(isLoading = loading),
+                modifier = Modifier.shimmer(isLoading = isStepLoading),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )

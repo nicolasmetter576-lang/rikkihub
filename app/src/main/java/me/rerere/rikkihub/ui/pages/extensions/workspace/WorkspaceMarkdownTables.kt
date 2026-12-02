@@ -1,5 +1,72 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.ClickableText
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.OutputTransformation
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import me.rerere.rikkihub.R
+import kotlin.math.max
+
 internal enum class WorkspaceTableAlign { NONE, LEFT, CENTER, RIGHT }
 
 /** One GFM table: raw cell sources (escapes and inline markup kept) normalized to the header width. */
@@ -12,8 +79,8 @@ internal data class WorkspaceMarkdownTable(
 }
 
 /**
- * GFM pipe tables for the workspace editor/preview (Markor-style formatting, Obsidian-style grid).
- * Pure functions over source text; table boundaries for the preview come from the GFM parser
+ * GFM pipe tables for live Markdown rendering and direct in-cell editing.
+ * Pure functions over source text; table boundaries come from the GFM parser
  * (`WorkspaceMarkdownAnalysis.tables`), so fenced code never turns into a table.
  */
 internal object WorkspaceMarkdownTables {
@@ -101,7 +168,7 @@ internal object WorkspaceMarkdownTables {
             cp in 0x1F900..0x1F9FF || cp in 0x20000..0x3FFFD
 
     /** Re-renders [table] with every column padded to the same display width (Markor / Advanced Tables). */
-    fun format(table: WorkspaceMarkdownTable, newline: String = "\n"): String {
+    fun format(table: WorkspaceMarkdownTable, newline: String = "\n", indent: String = ""): String {
         val widths = IntArray(table.columnCount) { col ->
             maxOf(3, displayWidth(table.header[col]), table.rows.maxOfOrNull { displayWidth(it[col]) } ?: 0)
         }
@@ -113,8 +180,8 @@ internal object WorkspaceMarkdownTables {
                 else -> cell + " ".repeat(gap)
             }
         }
-        fun row(cells: List<String>) = cells.indices.joinToString(" | ", "| ", " |") { pad(cells[it], it) }
-        val delimiter = table.aligns.indices.joinToString(" | ", "| ", " |") { col ->
+        fun row(cells: List<String>) = indent + cells.indices.joinToString(" | ", "| ", " |") { pad(cells[it], it) }
+        val delimiter = indent + table.aligns.indices.joinToString(" | ", "| ", " |") { col ->
             val w = widths[col]
             when (table.aligns[col]) {
                 WorkspaceTableAlign.NONE -> "-".repeat(w)
@@ -124,6 +191,136 @@ internal object WorkspaceMarkdownTables {
             }
         }
         return (listOf(row(table.header), delimiter) + table.rows.map(::row)).joinToString(newline)
+    }
+
+    /** Unescapes `\|` outside backtick code spans for editing inside a table cell box. */
+    fun unescapeCell(raw: String): String {
+        val out = StringBuilder(raw.length)
+        var i = 0
+        var codeTicks = 0
+        while (i < raw.length) {
+            val c = raw[i]
+            when {
+                c == '`' -> {
+                    var run = 0
+                    while (i + run < raw.length && raw[i + run] == '`') run++
+                    codeTicks = if (codeTicks == 0) run else if (codeTicks == run) 0 else codeTicks
+                    out.append(raw, i, i + run)
+                    i += run
+                    continue
+                }
+                codeTicks == 0 && c == '\\' && i + 1 < raw.length && raw[i + 1] == '|' -> {
+                    out.append('|')
+                    i += 2
+                    continue
+                }
+                else -> out.append(c)
+            }
+            i++
+        }
+        return out.toString()
+    }
+
+    /** Normalizes line breaks to spaces and escapes bare `|` outside backticks back into GFM cell syntax. */
+    fun escapeCell(edited: String): String {
+        val singleLine = edited.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ')
+        val out = StringBuilder(singleLine.length + 4)
+        var i = 0
+        var codeTicks = 0
+        while (i < singleLine.length) {
+            val c = singleLine[i]
+            when {
+                c == '`' -> {
+                    var run = 0
+                    while (i + run < singleLine.length && singleLine[i + run] == '`') run++
+                    codeTicks = if (codeTicks == 0) run else if (codeTicks == run) 0 else codeTicks
+                    out.append(singleLine, i, i + run)
+                    i += run
+                    continue
+                }
+                codeTicks == 0 && c == '\\' && i + 1 < singleLine.length && singleLine[i + 1] == '|' -> {
+                    out.append("\\|")
+                    i += 2
+                    continue
+                }
+                codeTicks == 0 && c == '|' -> out.append("\\|")
+                else -> out.append(c)
+            }
+            i++
+        }
+        return out.toString()
+    }
+
+    fun cellRaw(table: WorkspaceMarkdownTable, row: Int, col: Int): String =
+        if (row < 0) table.header.getOrElse(col) { "" } else table.rows.getOrNull(row)?.getOrElse(col) { "" }.orEmpty()
+
+    fun updateCell(table: WorkspaceMarkdownTable, row: Int, col: Int, editedText: String): WorkspaceMarkdownTable {
+        val escaped = escapeCell(editedText).trim()
+        if (col !in 0 until table.columnCount) return table
+        return if (row < 0) {
+            table.copy(header = table.header.mapIndexed { idx, old -> if (idx == col) escaped else old })
+        } else if (row in table.rows.indices) {
+            table.copy(rows = table.rows.mapIndexed { r, cells ->
+                if (r == row) cells.mapIndexed { c, old -> if (c == col) escaped else old } else cells
+            })
+        } else table
+    }
+
+    fun insertRow(table: WorkspaceMarkdownTable, afterRow: Int): WorkspaceMarkdownTable {
+        val blank = List(table.columnCount) { "" }
+        val target = (afterRow + 1).coerceIn(0, table.rows.size)
+        return table.copy(rows = table.rows.toMutableList().apply { add(target, blank) })
+    }
+
+    fun deleteRow(table: WorkspaceMarkdownTable, row: Int): WorkspaceMarkdownTable {
+        if (table.rows.size <= 1 || row !in table.rows.indices) return table
+        return table.copy(rows = table.rows.filterIndexed { i, _ -> i != row })
+    }
+
+    fun insertColumn(table: WorkspaceMarkdownTable, afterCol: Int): WorkspaceMarkdownTable {
+        val target = (afterCol + 1).coerceIn(0, table.columnCount)
+        return table.copy(
+            header = table.header.toMutableList().apply { add(target, "") },
+            aligns = table.aligns.toMutableList().apply { add(target, WorkspaceTableAlign.NONE) },
+            rows = table.rows.map { it.toMutableList().apply { add(target, "") } },
+        )
+    }
+
+    fun deleteColumn(table: WorkspaceMarkdownTable, col: Int): WorkspaceMarkdownTable {
+        if (table.columnCount <= 1 || col !in 0 until table.columnCount) return table
+        return table.copy(
+            header = table.header.filterIndexed { i, _ -> i != col },
+            aligns = table.aligns.filterIndexed { i, _ -> i != col },
+            rows = table.rows.map { row -> row.filterIndexed { i, _ -> i != col } },
+        )
+    }
+
+    fun trimTableEnd(source: CharSequence, endExclusive: Int): Int {
+        var end = endExclusive.coerceIn(0, source.length)
+        while (end > 0 && (source[end - 1] == '\n' || source[end - 1] == '\r')) end--
+        return end
+    }
+
+    /**
+     * Resolves the column-0 line start and horizontal indent (`' '` / `'\t'`) for a GFM table
+     * starting at [rawStart]. Returns null if non-indent text precedes [rawStart] on that line.
+     */
+    fun extractLeadingLineIndent(source: CharSequence, rawStart: Int, endExclusive: Int): Pair<Int, String>? {
+        if (rawStart < 0 || endExclusive > source.length || rawStart >= endExclusive) return null
+        val lineStart = if (rawStart == 0) 0 else {
+            var p = rawStart - 1
+            while (p >= 0 && source[p] != '\n') p--
+            p + 1
+        }
+        for (i in lineStart until rawStart) {
+            val c = source[i]
+            if (c != ' ' && c != '\t') return null
+        }
+        var indentEnd = rawStart
+        while (indentEnd < endExclusive && (source[indentEnd] == ' ' || source[indentEnd] == '\t')) {
+            indentEnd++
+        }
+        return lineStart to source.subSequence(lineStart, indentEnd).toString()
     }
 
     /**
@@ -156,73 +353,59 @@ internal object WorkspaceMarkdownTables {
         "| -------- | -------- | -------- |",
         "|          |          |          |",
     ).joinToString(newline)
-}
 
-/** A table cell ready for display: markup characters removed, styles/links in display offsets. */
-internal data class WorkspaceCellText(
-    val text: String,
-    val spans: List<WorkspaceMarkdownSpan>,
-    val links: List<WorkspaceMarkdownLink>,
-)
-
-/** Preview blocks: untouched semantic-source ranges and rendered GFM tables. */
-internal sealed interface WorkspacePreviewBlock {
-    data class Source(val start: Int, val end: Int) : WorkspacePreviewBlock
-    data class Table(
-        val aligns: List<WorkspaceTableAlign>,
-        val header: List<WorkspaceCellText>,
-        val rows: List<List<WorkspaceCellText>>,
-    ) : WorkspacePreviewBlock
-}
-
-internal object WorkspaceMarkdownPreviewModel {
     private val cellStyles = setOf(
         WorkspaceMarkdownStyle.BOLD, WorkspaceMarkdownStyle.ITALIC, WorkspaceMarkdownStyle.STRIKE,
         WorkspaceMarkdownStyle.CODE, WorkspaceMarkdownStyle.LINK,
     )
 
-    /** Splits [analysis] into source blocks and parsed tables; blank lines around a table are dropped. */
-    fun blocks(analysis: WorkspaceMarkdownAnalysis, checkCancelled: () -> Unit = {}): List<WorkspacePreviewBlock> {
-        val source = analysis.source
-        val result = ArrayList<WorkspacePreviewBlock>()
-        var cursor = 0
-        var cells = 0
-        fun addSource(from: Int, to: Int) {
-            var a = from
-            var b = to
-            while (a < b && (source[a] == '\n' || source[a] == '\r')) a++
-            while (b > a && (source[b - 1] == '\n' || source[b - 1] == '\r')) b--
-            if (a < b) result += WorkspacePreviewBlock.Source(a, b)
+    private const val CELL_RENDER_CACHE_MAX = 512
+    private val cellRenderCacheLock = Any()
+    private val cellRenderCache = object : LinkedHashMap<String, WorkspaceCellText>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, WorkspaceCellText>): Boolean =
+            size > CELL_RENDER_CACHE_MAX
+    }
+
+    private fun isGuaranteedPlainCell(raw: String): Boolean {
+        if (raw.isEmpty()) return true
+        val first = raw[0]
+        if (first == '#' || first == '>' || first == '-' || first == '+' || first == ' ' || first == '\t') return false
+        var leadingDigits = first in '0'..'9'
+        var hasOrderedMarker = false
+        for (i in 0 until raw.length) {
+            when (raw[i]) {
+                '*', '_', '~', '`', '[', '\\', '<', '\n', '\r' -> return false
+                '.', ')' -> if (leadingDigits && (i + 1 == raw.length || raw[i + 1] == ' ' || raw[i + 1] == '\t')) {
+                    hasOrderedMarker = true
+                }
+            }
+            if (leadingDigits && raw[i] !in '0'..'9') leadingDigits = false
         }
-        for (range in analysis.tables) {
-            if (range.first < cursor || range.last >= source.length) continue
-            val table = WorkspaceMarkdownTables.parse(source.substring(range.first, range.last + 1))
-            cells += table?.let { (it.rows.size + 1) * it.columnCount } ?: 0
-            if (table == null || cells > WorkspaceMarkdownTables.MAX_CELLS) continue
-            addSource(cursor, range.first)
-            result += WorkspacePreviewBlock.Table(
-                aligns = table.aligns,
-                header = table.header.map { checkCancelled(); renderCell(it) },
-                rows = table.rows.map { row -> row.map { checkCancelled(); renderCell(it) } },
-            )
-            cursor = range.last + 1
-        }
-        addSource(cursor, source.length)
-        return result
+        return !hasOrderedMarker
     }
 
     /** Inline markdown of one cell with its markup hidden (`**b**` → bold "b", `[t](url)` → link "t", `\|` → "|"). */
     fun renderCell(raw: String): WorkspaceCellText {
+        if (isGuaranteedPlainCell(raw)) return WorkspaceCellText(raw, emptyList(), emptyList())
+        if (raw.length <= 2_000) {
+            synchronized(cellRenderCacheLock) { cellRenderCache[raw] }?.let { return it }
+        }
+        val computed = computeRenderedCell(raw)
+        if (raw.length <= 2_000) {
+            synchronized(cellRenderCacheLock) { cellRenderCache[raw] = computed }
+        }
+        return computed
+    }
+
+    private fun computeRenderedCell(raw: String): WorkspaceCellText {
         val analysis = WorkspaceMarkdownAnalyzer.analyze(raw)
         val hidden = BooleanArray(raw.length)
         val code = analysis.spans.filter { it.style == WorkspaceMarkdownStyle.CODE }
         fun inCode(i: Int) = code.any { i in it.start until it.end }
         if (!analysis.plainFallback) {
-            // Code span content is literal: inside it only the backtick fences are markup.
             analysis.spans.filter { it.style == WorkspaceMarkdownStyle.MARKER }.forEach { span ->
                 for (i in span.start until span.end) if (!inCode(i) || raw[i] == '`') hidden[i] = true
             }
-            // Link destinations are not shown, only the label.
             analysis.spans.filter { it.style == WorkspaceMarkdownStyle.LINK && raw.getOrNull(it.start) == '[' }.forEach { span ->
                 val close = raw.indexOf("](", span.start)
                 if (close in span.start until span.end) {
@@ -248,5 +431,481 @@ internal object WorkspaceMarkdownPreviewModel {
             .filter { it.start < it.end }
         val links = analysis.links.map { it.copy(start = map[it.start], end = map[it.end]) }.filter { it.start < it.end }
         return WorkspaceCellText(out.toString(), spans, links)
+    }
+}
+
+/** A table cell ready for display: markup characters removed, styles/links in display offsets. */
+internal data class WorkspaceCellText(
+    val text: String,
+    val spans: List<WorkspaceMarkdownSpan>,
+    val links: List<WorkspaceMarkdownLink>,
+)
+
+private const val TABLE_LINK_TAG = "workspace-safe-link"
+
+private fun buildCellAnnotatedString(cell: WorkspaceCellText, palette: WorkspaceMarkdownPalette): AnnotatedString {
+    val builder = AnnotatedString.Builder(cell.text)
+    cell.spans.forEach { builder.addStyle(workspaceMarkdownSpanStyle(it, palette, false, TextUnit.Unspecified), it.start, it.end) }
+    cell.links.forEach { builder.addStringAnnotation(TABLE_LINK_TAG, it.url, it.start, it.end) }
+    return builder.toAnnotatedString()
+}
+
+private data class CellIntrinsicKey(val raw: String, val header: Boolean)
+
+private class EditableGridMetrics {
+    var colWidths = IntArray(0)
+    var rowHeights = IntArray(0)
+    private var cachedStyle: TextStyle? = null
+    private var cachedMaxColPx: Int = -1
+    private val intrinsicCache = HashMap<CellIntrinsicKey, Int>()
+
+    private fun ensureValid(style: TextStyle, maxColPx: Int) {
+        if (cachedStyle != style || cachedMaxColPx != maxColPx) {
+            intrinsicCache.clear()
+            cachedStyle = style
+            cachedMaxColPx = maxColPx
+        } else if (intrinsicCache.size > 4_096) {
+            intrinsicCache.clear()
+        }
+    }
+
+    fun peekIntrinsicWidth(style: TextStyle, maxColPx: Int, raw: String, header: Boolean): Int? {
+        ensureValid(style, maxColPx)
+        return intrinsicCache[CellIntrinsicKey(raw, header)]
+    }
+
+    fun intrinsicWidth(
+        style: TextStyle,
+        maxColPx: Int,
+        raw: String,
+        header: Boolean,
+        compute: () -> Int,
+    ): Int {
+        ensureValid(style, maxColPx)
+        return intrinsicCache.getOrPut(CellIntrinsicKey(raw, header), compute)
+    }
+}
+
+@Composable
+internal fun WorkspaceEditableTable(
+    table: WorkspaceMarkdownTable,
+    palette: WorkspaceMarkdownPalette,
+    textStyle: TextStyle,
+    readOnly: Boolean,
+    focusedCell: Pair<Int, Int>?,
+    onFocusCell: (Pair<Int, Int>?) -> Unit,
+    onCellFocusAcquired: () -> Unit,
+    onEditCell: (row: Int, col: Int, editedText: String) -> Unit,
+    onAddRow: (afterRow: Int) -> Unit,
+    onRemoveRow: (row: Int) -> Unit,
+    onAddCol: (afterCol: Int) -> Unit,
+    onRemoveCol: (col: Int) -> Unit,
+    onSwitchToRaw: () -> Unit,
+    onLink: (String) -> Unit,
+    onFlush: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    fun boxAlign(column: Int) = when (table.aligns.getOrNull(column)) {
+        WorkspaceTableAlign.CENTER -> Alignment.Center
+        WorkspaceTableAlign.RIGHT -> Alignment.CenterEnd
+        else -> Alignment.CenterStart
+    }
+    fun textAlign(column: Int) = when (table.aligns.getOrNull(column)) {
+        WorkspaceTableAlign.CENTER -> TextAlign.Center
+        WorkspaceTableAlign.RIGHT -> TextAlign.End
+        else -> TextAlign.Start
+    }
+    val columns = table.columnCount
+    val rowCount = table.rows.size
+    val totalRows = rowCount + 1
+    val shape = MaterialTheme.shapes.small
+    val outlineColor = MaterialTheme.colorScheme.outlineVariant
+    val headerBg = MaterialTheme.colorScheme.secondaryContainer
+    val zebraBg = MaterialTheme.colorScheme.surfaceContainer
+    val focusStrokeColor = MaterialTheme.colorScheme.primary
+    val hScroll = rememberScrollState()
+    val metrics = remember { EditableGridMetrics() }
+    val textMeasurer = rememberTextMeasurer()
+    val headerMeasureStyle = remember(textStyle) { textStyle.copy(fontWeight = FontWeight.Bold) }
+
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (focusedCell != null && !readOnly) {
+            val (focusRow, focusCol) = focusedCell
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TableMiniAction(stringResource(R.string.workspace_table_add_row)) { onAddRow(focusRow) }
+                TableMiniAction(
+                    label = stringResource(R.string.workspace_table_remove_row),
+                    enabled = focusRow >= 0 && table.rows.size > 1,
+                ) { onRemoveRow(focusRow) }
+                TableMiniAction(stringResource(R.string.workspace_table_add_col)) { onAddCol(focusCol) }
+                TableMiniAction(
+                    label = stringResource(R.string.workspace_table_remove_col),
+                    enabled = table.columnCount > 1,
+                ) { onRemoveCol(focusCol) }
+                TableMiniAction(stringResource(R.string.workspace_editor_source), onClick = onSwitchToRaw)
+            }
+        }
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .border(1.dp, outlineColor, shape),
+        ) {
+            val viewportMaxWidth = constraints.maxWidth
+            Box(modifier = Modifier.horizontalScroll(hScroll)) {
+                Layout(
+                    content = {
+                        for (col in 0 until columns) {
+                            key(-1, col) {
+                                TableCellSlot(
+                                    raw = WorkspaceMarkdownTables.cellRaw(table, -1, col),
+                                    style = textStyle.copy(fontWeight = FontWeight.Bold, textAlign = textAlign(col)),
+                                    alignment = boxAlign(col),
+                                    palette = palette,
+                                    readOnly = readOnly,
+                                    focused = !readOnly && focusedCell == (-1 to col),
+                                    onRequestFocus = { onFocusCell(-1 to col) },
+                                    onFocusAcquired = onCellFocusAcquired,
+                                    onLostFocus = { if (focusedCell == (-1 to col)) onFocusCell(null) },
+                                    onEdit = { onEditCell(-1, col, it) },
+                                    onEnter = {
+                                        if (table.rows.isNotEmpty()) onFocusCell(0 to col) else onAddRow(-1)
+                                    },
+                                    onFlush = onFlush,
+                                    onLink = onLink,
+                                )
+                            }
+                        }
+                        for (row in 0 until rowCount) {
+                            for (col in 0 until columns) {
+                                key(row, col) {
+                                    TableCellSlot(
+                                        raw = WorkspaceMarkdownTables.cellRaw(table, row, col),
+                                        style = textStyle.copy(textAlign = textAlign(col)),
+                                        alignment = boxAlign(col),
+                                        palette = palette,
+                                        readOnly = readOnly,
+                                        focused = !readOnly && focusedCell == (row to col),
+                                        onRequestFocus = { onFocusCell(row to col) },
+                                        onFocusAcquired = onCellFocusAcquired,
+                                        onLostFocus = { if (focusedCell == (row to col)) onFocusCell(null) },
+                                        onEdit = { onEditCell(row, col, it) },
+                                        onEnter = {
+                                            if (row + 1 < table.rows.size) onFocusCell((row + 1) to col) else onAddRow(row)
+                                        },
+                                        onFlush = onFlush,
+                                        onLink = onLink,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.drawWithContent {
+                        val cw = metrics.colWidths
+                        val rh = metrics.rowHeights
+                        if (cw.isNotEmpty() && rh.isNotEmpty()) {
+                            val totalW = size.width
+                            val totalH = size.height
+                            drawRect(headerBg, Offset.Zero, Size(totalW, rh[0].toFloat()))
+                            var yAcc = rh[0].toFloat()
+                            for (r in 1 until rh.size) {
+                                val h = rh[r].toFloat()
+                                if (r % 2 == 0) {
+                                    drawRect(zebraBg, Offset(0f, yAcc), Size(totalW, h))
+                                }
+                                yAcc += h
+                            }
+                            val strokePx = 0.5.dp.toPx()
+                            var rowY = 0f
+                            for (r in 0 until rh.size - 1) {
+                                rowY += rh[r]
+                                drawLine(outlineColor, Offset(0f, rowY), Offset(totalW, rowY), strokeWidth = strokePx)
+                            }
+                            var colX = 0f
+                            for (c in 0 until cw.size - 1) {
+                                colX += cw[c]
+                                drawLine(outlineColor, Offset(colX, 0f), Offset(colX, totalH), strokeWidth = strokePx)
+                            }
+                        }
+                        drawContent()
+                        val fc = focusedCell
+                        if (fc != null && !readOnly) {
+                            val rIdx = fc.first + 1
+                            val cIdx = fc.second
+                            if (rIdx in rh.indices && cIdx in cw.indices) {
+                                val fx = (0 until cIdx).sumOf { cw[it] }.toFloat()
+                                val fy = (0 until rIdx).sumOf { rh[it] }.toFloat()
+                                val fw = cw[cIdx].toFloat()
+                                val fh = rh[rIdx].toFloat()
+                                val sPx = 1.5.dp.toPx()
+                                drawRect(
+                                    color = focusStrokeColor,
+                                    topLeft = Offset(fx + sPx / 2f, fy + sPx / 2f),
+                                    size = Size((fw - sPx).coerceAtLeast(0f), (fh - sPx).coerceAtLeast(0f)),
+                                    style = Stroke(width = sPx),
+                                )
+                            }
+                        }
+                    },
+                ) { measurables, _ ->
+                    if (columns == 0 || measurables.size < totalRows * columns) {
+                        metrics.colWidths = IntArray(0)
+                        metrics.rowHeights = IntArray(0)
+                        return@Layout layout(0, 0) {}
+                    }
+                    val minColPx = 64.dp.roundToPx()
+                    val maxColPx = 240.dp.roundToPx()
+                    val minRowPx = 34.dp.roundToPx()
+                    val cellHorizPadPx = 8.dp.roundToPx() * 2
+
+                    val colWidths = IntArray(columns) { minColPx }
+                    for (rIdx in 0 until totalRows) {
+                        val modelRow = rIdx - 1
+                        val isHeader = modelRow < 0
+                        for (c in 0 until columns) {
+                            if (colWidths[c] >= maxColPx) continue
+                            val m = measurables[rIdx * columns + c]
+                            val rawCell = WorkspaceMarkdownTables.cellRaw(table, modelRow, c)
+                            val isFocusedHere = !readOnly && focusedCell == (modelRow to c)
+                            val natural = if (isFocusedHere) {
+                                val liveText = WorkspaceMarkdownTables.unescapeCell(rawCell)
+                                val cachedUnfocused = metrics.peekIntrinsicWidth(textStyle, maxColPx, rawCell, isHeader)
+                                if (cachedUnfocused != null && liveText == WorkspaceMarkdownTables.renderCell(rawCell).text) {
+                                    cachedUnfocused
+                                } else {
+                                    val measuredLive = textMeasurer.measure(
+                                        text = AnnotatedString(liveText),
+                                        style = if (isHeader) headerMeasureStyle else textStyle,
+                                        softWrap = false,
+                                        maxLines = 1,
+                                    ).size.width + cellHorizPadPx
+                                    max(cachedUnfocused ?: 0, measuredLive)
+                                }
+                            } else {
+                                metrics.intrinsicWidth(textStyle, maxColPx, rawCell, isHeader) {
+                                    m.maxIntrinsicWidth(maxColPx)
+                                }
+                            }
+                            colWidths[c] = max(colWidths[c], natural.coerceAtMost(maxColPx))
+                        }
+                    }
+                    val naturalTotal = colWidths.sum()
+                    if (viewportMaxWidth != Constraints.Infinity && viewportMaxWidth > naturalTotal && naturalTotal > 0) {
+                        val extra = viewportMaxWidth - naturalTotal
+                        var distributed = 0
+                        for (c in 0 until columns) {
+                            val add = if (c == columns - 1) extra - distributed
+                            else ((extra.toLong() * colWidths[c]) / naturalTotal).toInt()
+                            colWidths[c] += add
+                            distributed += add
+                        }
+                    }
+
+                    val placeables = Array(totalRows * columns) { idx ->
+                        val c = idx % columns
+                        measurables[idx].measure(
+                            Constraints(
+                                minWidth = colWidths[c],
+                                maxWidth = colWidths[c],
+                                minHeight = minRowPx,
+                                maxHeight = Constraints.Infinity,
+                            ),
+                        )
+                    }
+                    val rowHeights = IntArray(totalRows) { rIdx ->
+                        var h = minRowPx
+                        for (c in 0 until columns) {
+                            h = max(h, placeables[rIdx * columns + c].height)
+                        }
+                        h
+                    }
+                    metrics.colWidths = colWidths
+                    metrics.rowHeights = rowHeights
+
+                    val totalWidth = colWidths.sum()
+                    val totalHeight = rowHeights.sum()
+                    layout(totalWidth, totalHeight) {
+                        var y = 0
+                        for (rIdx in 0 until totalRows) {
+                            val rh = rowHeights[rIdx]
+                            var x = 0
+                            for (c in 0 until columns) {
+                                val p = placeables[rIdx * columns + c]
+                                p.placeRelative(x, y + (rh - p.height) / 2)
+                                x += colWidths[c]
+                            }
+                            y += rh
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TableMiniAction(
+    label: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(6.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        )
+    }
+}
+
+@Composable
+private fun TableCellSlot(
+    raw: String,
+    style: TextStyle,
+    alignment: Alignment,
+    palette: WorkspaceMarkdownPalette,
+    readOnly: Boolean,
+    focused: Boolean,
+    onRequestFocus: () -> Unit,
+    onFocusAcquired: () -> Unit,
+    onLostFocus: () -> Unit,
+    onEdit: (String) -> Unit,
+    onEnter: () -> Unit,
+    onFlush: () -> Unit,
+    onLink: (String) -> Unit,
+) {
+    if (focused) {
+        val initial = remember { WorkspaceMarkdownTables.unescapeCell(raw) }
+        val cellState = remember { TextFieldState(initial, TextRange(initial.length)) }
+        val focusRequester = remember { FocusRequester() }
+        var hadFocus by remember { mutableStateOf(false) }
+        val latestFlush by rememberUpdatedState(onFlush)
+        val latestPalette by rememberUpdatedState(palette)
+        DisposableEffect(Unit) {
+            onDispose { latestFlush() }
+        }
+        LaunchedEffect(Unit) {
+            focusRequester.requestFocus()
+            delay(350)
+            onFocusAcquired()
+        }
+        LaunchedEffect(raw) {
+            if (WorkspaceMarkdownTables.escapeCell(cellState.text.toString()).trim() != raw.trim()) {
+                cellState.setTextAndPlaceCursorAtEnd(WorkspaceMarkdownTables.unescapeCell(raw))
+            }
+        }
+        LaunchedEffect(cellState) {
+            snapshotFlow { cellState.text }
+                .distinctUntilChanged { a, b -> a === b || (a.length == b.length && a.contentEquals(b)) }
+                .collect { onEdit(it.toString()) }
+        }
+        val noNewlineTransform = remember {
+            InputTransformation {
+                val text = asCharSequence()
+                if ('\n' in text || '\r' in text) {
+                    val cleaned = text.toString().replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ')
+                    replace(0, length, cleaned)
+                }
+            }
+        }
+        val cellOutputTransform = remember {
+            var lastText: String? = null
+            var lastSpans: List<WorkspaceMarkdownSpan> = emptyList()
+            OutputTransformation {
+                val seq = asCharSequence()
+                if (seq.length <= 2_000) {
+                    val spans = if (lastText != null && seq.length == lastText!!.length && seq.contentEquals(lastText!!)) {
+                        lastSpans
+                    } else {
+                        val current = seq.toString()
+                        WorkspaceMarkdownAnalyzer.analyze(current).spans.also {
+                            lastText = current
+                            lastSpans = it
+                        }
+                    }
+                    val currentPalette = latestPalette
+                    for (span in spans) {
+                        if (span.style != WorkspaceMarkdownStyle.HEADING && span.start < span.end && span.end <= length) {
+                            addStyle(workspaceMarkdownSpanStyle(span, currentPalette, false, TextUnit.Unspecified), span.start, span.end)
+                        }
+                    }
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .defaultMinSize(minHeight = 34.dp)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            contentAlignment = alignment,
+        ) {
+            BasicTextField(
+                state = cellState,
+                textStyle = style.copy(color = MaterialTheme.colorScheme.onSurface),
+                lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 6),
+                inputTransformation = noNewlineTransform,
+                outputTransformation = cellOutputTransform,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                onKeyboardAction = {
+                    latestFlush()
+                    onEnter()
+                },
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester)
+                    .onFocusChanged { focusState ->
+                        if (focusState.isFocused) {
+                            hadFocus = true
+                            onFocusAcquired()
+                        } else if (hadFocus) {
+                            latestFlush()
+                            onLostFocus()
+                        }
+                    }
+                    .onPreviewKeyEvent { event ->
+                        if (event.type == KeyEventType.KeyDown && (event.key == Key.Enter || event.key == Key.NumPadEnter)) {
+                            latestFlush()
+                            onEnter()
+                            true
+                        } else false
+                    },
+            )
+        }
+    } else {
+        val rendered = remember(raw, palette) {
+            buildCellAnnotatedString(WorkspaceMarkdownTables.renderCell(raw), palette)
+        }
+        val hasLinks = remember(rendered) {
+            rendered.getStringAnnotations(TABLE_LINK_TAG, 0, rendered.length).isNotEmpty()
+        }
+        Box(
+            modifier = Modifier
+                .defaultMinSize(minHeight = 34.dp)
+                .then(if (!readOnly) Modifier.clickable(onClick = onRequestFocus) else Modifier)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            contentAlignment = alignment,
+        ) {
+            if (readOnly && hasLinks) {
+                ClickableText(
+                    text = rendered,
+                    style = style,
+                    onClick = { offset ->
+                        rendered.getStringAnnotations(TABLE_LINK_TAG, offset, offset).firstOrNull()?.let { onLink(it.item) }
+                    },
+                )
+            } else {
+                Text(text = rendered, style = style)
+            }
+        }
     }
 }

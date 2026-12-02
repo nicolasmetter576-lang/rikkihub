@@ -1,5 +1,6 @@
 package me.rerere.highlight.core
 
+import java.util.concurrent.CancellationException
 import me.rerere.highlight.HighlightToken
 
 /**
@@ -38,13 +39,17 @@ internal class HighlightEngine(languages: List<Language>) {
     /**
      * Highlights [code], or returns `null` when [language] is not registered.
      *
-     * Synchronized because the compiled mode tree keeps per-run mutable state: each mode's
-     * [Mode.matcher] is a [ResumableMultiRegex] that cannot run two scans at once.
+     * Lock-free at runtime: all scan cursors and callback scratch maps live on per-run [Frame]s,
+     * while [compiledRootOf] serializes one-time grammar compilation.
      */
-    @Synchronized
-    fun highlight(code: String, language: String): List<HighlightToken>? {
+    fun highlight(
+        code: String,
+        language: String,
+        checkCancelled: (() -> Unit)? = null,
+    ): List<HighlightToken>? {
         val definition = languagesByAlias[language.trim().lowercase()] ?: return null
-        return Run(definition).highlight(code, ignoreIllegals = true, continuation = null).tokens
+        checkCancelled?.invoke()
+        return Run(definition, checkCancelled).highlight(code, ignoreIllegals = true, continuation = null).tokens
     }
 
     private fun compiledRootOf(language: Language): Mode = synchronized(compiledRoots) {
@@ -52,7 +57,12 @@ internal class HighlightEngine(languages: List<Language>) {
     }
 
     /** A mode on the highlighting stack, replacing the prototype-linked objects used upstream. */
-    private class Frame(val mode: Mode, val parent: Frame?)
+    private class Frame(
+        val mode: Mode,
+        val parent: Frame?,
+        val cursor: ScanCursor = ScanCursor(),
+        var data: MutableMap<String, Any?>? = null,
+    )
 
     private class Result(
         val tokens: List<HighlightToken>,
@@ -63,7 +73,10 @@ internal class HighlightEngine(languages: List<Language>) {
     private class IllegalLexemeException(message: String) : Exception(message)
 
     /** One highlighting pass over one string; holds the mutable parser state. */
-    private inner class Run(private val language: Language) {
+    private inner class Run(
+        private val language: Language,
+        private val checkCancelled: (() -> Unit)? = null,
+    ) {
         private val emitter = TokenEmitter()
         private val keywordHits = HashMap<String, Int>()
         private val continuations = HashMap<String, Frame>()
@@ -95,6 +108,8 @@ internal class HighlightEngine(languages: List<Language>) {
                 // Upstream reports illegal input as a zero relevance result rather than as a
                 // failure, even in debug mode: that is how auto detection rules a candidate out.
                 Result(plainTokens(code), 0.0, top)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: RuntimeException) {
                 // Upstream runs in "safe mode" by default: a broken grammar degrades to plain text
                 // rather than taking the whole page down.
@@ -107,19 +122,23 @@ internal class HighlightEngine(languages: List<Language>) {
             if (code.isEmpty()) emptyList() else listOf(HighlightToken.Plain(code))
 
         private fun scan() {
-            top.mode.matcher!!.considerAll()
+            top.cursor.considerAll()
 
             while (true) {
+                if ((iterations and 63) == 0) {
+                    checkCancelled?.invoke()
+                }
                 iterations++
-                val matcher = top.mode.matcher!!
+                val frame = top
+                val matcher = frame.mode.matcher!!
                 if (resumeScanAtSamePosition) {
                     resumeScanAtSamePosition = false
                 } else {
-                    matcher.considerAll()
+                    frame.cursor.considerAll()
                 }
-                matcher.lastIndex = index
+                frame.cursor.lastIndex = index
 
-                val match = matcher.exec(code) ?: break
+                val match = matcher.exec(code, frame.cursor) ?: break
                 val beforeMatch = code.substring(index, match.index)
                 index = match.index + processLexeme(beforeMatch, match)
             }
@@ -201,7 +220,7 @@ internal class HighlightEngine(languages: List<Language>) {
                     emitter.addText(buffer)
                     return
                 }
-                result = Run(definition).highlight(
+                result = Run(definition, checkCancelled).highlight(
                     code = buffer,
                     ignoreIllegals = true,
                     continuation = continuations[name],
@@ -227,9 +246,13 @@ internal class HighlightEngine(languages: List<Language>) {
          * text. Illegal input scores zero and can therefore never win.
          */
         private fun highlightAuto(code: String, subset: List<String>): Result {
+            checkCancelled?.invoke()
             val best = subset
                 .mapNotNull { languagesByAlias[it.lowercase()] }
-                .map { Run(it).highlight(code, ignoreIllegals = false, continuation = null) }
+                .map {
+                    checkCancelled?.invoke()
+                    Run(it, checkCancelled).highlight(code, ignoreIllegals = false, continuation = null)
+                }
                 .maxByOrNull { it.relevance }
 
             return if (best != null && best.relevance > 0.0) {
@@ -265,7 +288,11 @@ internal class HighlightEngine(languages: List<Language>) {
 
         // ---- mode transitions -----------------------------------------------------------------
 
-        private fun startNewMode(mode: Mode, match: MultiMatch) {
+        private fun startNewMode(
+            mode: Mode,
+            match: MultiMatch,
+            modeData: MutableMap<String, Any?>? = null,
+        ) {
             mode.scope?.let { emitter.startScope(aliasOf(it)) }
 
             mode.compiledBeginScope?.let { scope ->
@@ -277,7 +304,7 @@ internal class HighlightEngine(languages: List<Language>) {
                 modeBuffer = StringBuilder()
             }
 
-            top = Frame(mode, top)
+            top = Frame(mode = mode, parent = top, data = modeData)
         }
 
         /** Which mode, if any, is ended by this match? */
@@ -286,8 +313,9 @@ internal class HighlightEngine(languages: List<Language>) {
 
             if (matched) {
                 frame.mode.onEnd?.let { callback ->
-                    val response = CallbackResponse(frame.mode)
+                    val response = CallbackResponse(frame.data)
                     callback(match, response)
+                    frame.data = response.allocatedData
                     if (response.isMatchIgnored) matched = false
                 }
                 if (matched) {
@@ -305,7 +333,7 @@ internal class HighlightEngine(languages: List<Language>) {
         }
 
         private fun doIgnore(lexeme: String): Int {
-            return if (top.mode.matcher!!.regexIndex == 0) {
+            return if (top.cursor.regexIndex == 0) {
                 // Nothing else can match here, so step the cursor forward one character.
                 modeBuffer.append(lexeme.take(1))
                 1
@@ -320,7 +348,7 @@ internal class HighlightEngine(languages: List<Language>) {
             val lexeme = match.value
             val newMode = match.rule!!
 
-            val response = CallbackResponse(newMode)
+            val response = CallbackResponse()
             for (callback in listOfNotNull(newMode.beforeBegin, newMode.onBegin)) {
                 callback(match, response)
                 if (response.isMatchIgnored) return doIgnore(lexeme)
@@ -335,7 +363,7 @@ internal class HighlightEngine(languages: List<Language>) {
                     modeBuffer = StringBuilder(lexeme)
                 }
             }
-            startNewMode(newMode, match)
+            startNewMode(newMode, match, response.allocatedData)
             return if (newMode.returnBegin) 0 else lexeme.length
         }
 

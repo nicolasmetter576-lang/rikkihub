@@ -4,16 +4,29 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Lorebook
+import me.rerere.rikkihub.data.model.TavernSettings
 import me.rerere.rikkihub.data.mutation.MutationRuntime
+import me.rerere.tavern.core.PromptRole
+import me.rerere.tavern.prompt.PromptEntry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import kotlin.uuid.Uuid
 
 /**
  * 世界书体积大又很少变，而 `decodeSettings` 每次发射、每次 `mutate` 都整份解码所有键。
@@ -64,6 +77,83 @@ class SettingsLorebooksMemoTest {
             assertEquals(emptyList<Lorebook>(), store.settingsSnapshot().lorebooks)
             store.update { it.copy(titlePrompt = "x") }
             assertEquals(emptyList<Lorebook>(), store.settingsSnapshot().lorebooks)
+        }
+    }
+
+    @Test fun unrelatedScalarEditsPreserveIdentityAcrossAllHeavyMemosAndBuiltInMeta() = runBlocking<Unit> {
+        fixture { store ->
+            val customAssistant = Assistant(id = Uuid.random(), name = "Memo Assistant")
+            val customPrompt = PromptEntry(identifier = Uuid.random().toString(), name = "Entry", role = PromptRole.SYSTEM, content = "ctx")
+            val customTavern = TavernSettings(globalVariables = buildJsonObject { put("k", "v") })
+            val customModel = Model(modelId = "gpt-test")
+            store.update { current ->
+                current.copy(
+                    lorebooks = listOf(Lorebook(name = "Book1")),
+                    providers = current.providers.mapIndexed { idx, p ->
+                        if (idx == 0) p.addModel(customModel) else p
+                    },
+                    assistants = current.assistants + customAssistant,
+                    promptLibrary = listOf(customPrompt),
+                    tavern = customTavern,
+                )
+            }
+
+            val before = store.settingsSnapshot()
+            val siliconFlowDefault = DEFAULT_PROVIDERS.first { it.name == "硅基流动" }
+            val siliconFlowBefore = before.providers.first { it.id == siliconFlowDefault.id }
+            assertTrue(siliconFlowBefore.builtIn)
+            assertSame(siliconFlowDefault.description, siliconFlowBefore.description)
+
+            store.update { it.copy(titlePrompt = "scalar-only-change") }
+            val after = store.settingsSnapshot()
+            assertEquals("scalar-only-change", after.titlePrompt)
+            assertSame(before.lorebooks[0], after.lorebooks[0])
+            assertSame(before.providers[0], after.providers[0])
+            assertSame(siliconFlowBefore, after.providers.first { it.id == siliconFlowDefault.id })
+            assertSame(before.assistants.last(), after.assistants.last())
+            assertSame(before.promptLibrary[0], after.promptLibrary[0])
+            assertSame(before.tavern, after.tavern)
+        }
+    }
+
+    @Test fun concurrentReadersObserveIdenticalMemoizedReferences() = runBlocking<Unit> {
+        val root = Files.createTempDirectory("settings-memo-concurrent-").toFile()
+        val job2 = SupervisorJob()
+        val scope = CoroutineScope(job2 + Dispatchers.IO)
+        try {
+            val pbFile = File(root, "settings.preferences_pb")
+            val job1 = SupervisorJob()
+            val firstScope = CoroutineScope(job1 + Dispatchers.IO)
+            val ds1 = PreferenceDataStoreFactory.create(scope = firstScope, produceFile = { pbFile })
+            val rt1 = MutationRuntime(File(root, "runtime"), File(root, "restore.marker"))
+            val writerStore = SettingsStore.forTesting(ds1, rt1, firstScope)
+            writerStore.update { current ->
+                current.copy(
+                    lorebooks = listOf(Lorebook(name = "ConcurrentBook")),
+                    tavern = TavernSettings(globalVariables = buildJsonObject { put("shared", "1") }),
+                )
+            }
+            job1.cancelAndJoin()
+
+            // Fresh cold-start store: concurrent callers race on uncached RawJsonMemo decode.
+            val ds2 = PreferenceDataStoreFactory.create(scope = scope, produceFile = { pbFile })
+            val rt2 = MutationRuntime(File(root, "runtime"), File(root, "restore.marker"))
+            val coldStore = SettingsStore.forTesting(ds2, rt2, scope)
+            val snapshots = (1..16).map {
+                async(Dispatchers.Default) { coldStore.settingsSnapshot() }
+            }.awaitAll()
+
+            val first = snapshots.first()
+            for (snap in snapshots.drop(1)) {
+                assertSame(first.lorebooks[0], snap.lorebooks[0])
+                assertSame(first.providers[0], snap.providers[0])
+                assertSame(first.assistants[0], snap.assistants[0])
+                assertSame(first.promptLibrary[0], snap.promptLibrary[0])
+                assertSame(first.tavern, snap.tavern)
+            }
+        } finally {
+            job2.cancelAndJoin()
+            root.deleteRecursively()
         }
     }
 }

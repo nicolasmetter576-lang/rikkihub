@@ -424,4 +424,74 @@ class WorkspaceSubagentProgressTest {
         assertFalse(old.exists())
         assertTrue(fresh.exists())
     }
+
+    @Test
+    fun `running logs omit legacy transcript and crash recovery backfills transcript from messages`() {
+        val dir = tempFolder.newFolder("running_slim")
+        val request = SubagentArgs(prompt = "inspect", description = "check", context = null)
+        val transcript = listOf(
+            UIMessage.user("inspect"),
+            UIMessage(
+                role = me.rerere.ai.core.MessageRole.ASSISTANT,
+                parts = listOf(UIMessagePart.Reasoning("plan"), UIMessagePart.Text("working")),
+            ),
+        )
+        val runningResult = SubagentRunResult(
+            status = "running",
+            summary = "",
+            toolsUsed = emptyList(),
+            editedPaths = emptyList(),
+            truncated = false,
+            logPath = "/subagent_runs/live.json",
+            stepCount = 1,
+            title = "check",
+            startedAtEpochMs = 1_000L,
+        )
+        writeSubagentLogFile(dir, "live", request, transcript, runningResult)
+        val file = dir.resolve("live.json")
+        val runningJson = JsonInstant.parseToJsonElement(file.readText()).jsonObject
+        assertNotNull(runningJson["messages"])
+        assertNull(runningJson["transcript"])
+        assertFalse(file.readText().contains("\n  ")) // compact JSON
+
+        file.setLastModified(2_000L)
+        assertEquals(1, markStaleRunningSubagentLogs(dir, nowMillis = 3_000L))
+        val recoveredJson = JsonInstant.parseToJsonElement(file.readText()).jsonObject
+        assertEquals("interrupted", recoveredJson["status"]!!.jsonPrimitive.content)
+        val backfilled = recoveredJson["transcript"]!!.jsonArray
+        assertEquals(2, backfilled.size)
+        assertEquals(transcript[1].toText(), backfilled[1].jsonObject["text"]!!.jsonPrimitive.content)
+        assertEquals("plan", backfilled[1].jsonObject["reasoning"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `pruneStaleSubagentLogs enforces total byte cap while protecting active and current logs`() {
+        val dir = tempFolder.newFolder("lru_cap")
+        val now = 1_800_000_000_000L
+        val payload = "{\"status\":\"ok\",\"pad\":\"" + "a".repeat(400) + "\"}"
+        val oldest = dir.resolve("oldest.json").apply { writeText(payload); setLastModified(now - 30 * 60_000L) }
+        val middle = dir.resolve("middle.json").apply { writeText(payload); setLastModified(now - 20 * 60_000L) }
+        val protectedOld = dir.resolve("protected.json").apply { writeText(payload); setLastModified(now - 40 * 60_000L) }
+        val recentActive = dir.resolve("recent.json").apply { writeText(payload); setLastModified(now - 60_000L) }
+        val staleTmp = dir.resolve("orphan.json.tmp").apply { writeText("partial"); setLastModified(now - 10 * 60_000L) }
+        val inFlightTmp = dir.resolve("inflight.json.tmp").apply { writeText("writing"); setLastModified(now - 10_000L) }
+
+        // 只允许保留约 2 个文件的总大小：oldest 应先被淘汰，protectedOld、5 分钟内的 recentActive 及并发写入中的 .tmp 均受保护
+        pruneStaleSubagentLogs(
+            dir = dir,
+            nowMillis = now,
+            maxTotalBytes = payload.length * 2L + 20L,
+            protectFileName = "protected.json",
+        )
+        assertFalse(staleTmp.exists())
+        assertTrue(inFlightTmp.exists())
+        assertFalse(oldest.exists())
+        assertFalse(middle.exists())
+        assertTrue(protectedOld.exists())
+        assertTrue(recentActive.exists())
+
+        // 冷启动清扫（protectFileName == null）会清掉进程启动时刻之前的残留 .tmp
+        pruneStaleSubagentLogs(dir = dir, nowMillis = now)
+        assertFalse(inFlightTmp.exists())
+    }
 }

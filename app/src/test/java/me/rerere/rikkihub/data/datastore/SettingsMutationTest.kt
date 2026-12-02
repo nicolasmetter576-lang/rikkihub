@@ -2,20 +2,27 @@ package me.rerere.rikkihub.data.datastore
 
 import me.rerere.rikkihub.data.model.mainPromptText
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
+import me.rerere.rikkihub.data.model.Lorebook
 import me.rerere.rikkihub.data.model.QuickMessage
+import me.rerere.rikkihub.data.model.TavernSettings
 import me.rerere.rikkihub.data.mutation.ExpectedVersions
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.mutation.MutationOutcome
@@ -297,6 +304,128 @@ class SettingsMutationTest {
             // The store keeps working after the cancelled write.
             assertTrue(store.tryUpdate { it.copy(titlePrompt = "after") })
             assertEquals("after", store.settingsSnapshot().titlePrompt)
+        }
+    }
+
+    @Test fun secondColdStartAndLaunchCountIncrementDoNotRewritePreferencesFile() = runBlocking<Unit> {
+        val root = Files.createTempDirectory("settings-zero-cold-write-").toFile()
+        val pbFile = File(root, "settings.preferences_pb")
+        val launchFile = File(root, "launch_count.txt")
+        val runtime = MutationRuntime(File(root, "runtime"), File(root, "restore.marker"))
+        try {
+            // First cold start: initializes durable slots and ledger.
+            val job1 = SupervisorJob()
+            val scope1 = CoroutineScope(job1 + Dispatchers.IO)
+            val ds1 = PreferenceDataStoreFactory.create(scope = scope1, produceFile = { pbFile })
+            val store1 = SettingsStore.forTesting(ds1, runtime, scope1, launchCountFile = launchFile)
+            val initial = store1.settingsSnapshot()
+            assertFalse(initial.init)
+            assertTrue(initial.webServerMdnsEnabled)
+            store1.incrementLaunchCount()
+            assertEquals(1, store1.launchCountFlow.first())
+            job1.cancelAndJoin()
+
+            assertTrue(pbFile.isFile)
+            val fixedMtime = pbFile.lastModified() - 60_000L
+            assertTrue(pbFile.setLastModified(fixedMtime))
+            val expectedMtime = pbFile.lastModified()
+            val expectedBytes = pbFile.length()
+
+            // Second cold start: no business changes -> 0 writes to settings.preferences_pb.
+            val job2 = SupervisorJob()
+            val scope2 = CoroutineScope(job2 + Dispatchers.IO)
+            val ds2 = PreferenceDataStoreFactory.create(scope = scope2, produceFile = { pbFile })
+            val store2 = SettingsStore.forTesting(ds2, runtime, scope2, launchCountFile = launchFile)
+            val second = store2.settingsSnapshot()
+            store2.incrementLaunchCount()
+            assertEquals(2, store2.launchCountFlow.first())
+            assertEquals(initial.imageGenerationModelId, second.imageGenerationModelId)
+            assertEquals(initial.ocrModelId, second.ocrModelId)
+            assertEquals(expectedBytes, pbFile.length())
+            assertEquals(expectedMtime, pbFile.lastModified())
+            job2.cancelAndJoin()
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun legacyLaunchCountKeyMigratesLosslesslyAndIsRemovedFromPreferences() = runBlocking<Unit> {
+        val root = Files.createTempDirectory("settings-launch-migrate-").toFile()
+        val pbFile = File(root, "settings.preferences_pb")
+        val launchFile = File(root, "launch_count.txt")
+        val runtime = MutationRuntime(File(root, "runtime"), File(root, "restore.marker"))
+        try {
+            // Seed durable settings, then simulate pre-upgrade LAUNCH_COUNT inside settings.preferences_pb.
+            val job1 = SupervisorJob()
+            val scope1 = CoroutineScope(job1 + Dispatchers.IO)
+            val ds1 = PreferenceDataStoreFactory.create(scope = scope1, produceFile = { pbFile })
+            val bootstrapStore = SettingsStore.forTesting(ds1, runtime, scope1)
+            bootstrapStore.settingsSnapshot()
+            ds1.edit { prefs -> prefs[SettingsStore.LAUNCH_COUNT] = 17 }
+            job1.cancelAndJoin()
+            assertFalse(launchFile.exists())
+
+            // Upgrade cold start: migrates 17 to launch_count.txt and deletes LAUNCH_COUNT from pb.
+            val job2 = SupervisorJob()
+            val scope2 = CoroutineScope(job2 + Dispatchers.IO)
+            val ds2 = PreferenceDataStoreFactory.create(scope = scope2, produceFile = { pbFile })
+            val migratedStore = SettingsStore.forTesting(ds2, runtime, scope2, launchCountFile = launchFile)
+            assertEquals(17, migratedStore.launchCountFlow.first())
+            migratedStore.settingsSnapshot()
+            assertNull(ds2.data.first()[SettingsStore.LAUNCH_COUNT])
+            assertTrue(launchFile.isFile)
+            migratedStore.incrementLaunchCount()
+            assertEquals(18, migratedStore.launchCountFlow.first())
+            job2.cancelAndJoin()
+
+            // Subsequent cold start keeps 18 without touching settings.preferences_pb.
+            val pinnedMtime = pbFile.lastModified() - 30_000L
+            assertTrue(pbFile.setLastModified(pinnedMtime))
+            val expectedMtime = pbFile.lastModified()
+
+            val job3 = SupervisorJob()
+            val scope3 = CoroutineScope(job3 + Dispatchers.IO)
+            val ds3 = PreferenceDataStoreFactory.create(scope = scope3, produceFile = { pbFile })
+            val postMigrateStore = SettingsStore.forTesting(ds3, runtime, scope3, launchCountFile = launchFile)
+            assertEquals(18, postMigrateStore.launchCountFlow.first())
+            postMigrateStore.settingsSnapshot()
+            assertEquals(expectedMtime, pbFile.lastModified())
+            job3.cancelAndJoin()
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun fieldMergeFastAndSlowPathsPreserveUntouchedHeavyReferencesAndMdnsFlag() = runBlocking<Unit> {
+        fixture { store ->
+            store.update {
+                it.copy(
+                    lorebooks = listOf(Lorebook(name = "HeavyBook")),
+                    tavern = TavernSettings(globalVariables = buildJsonObject { put("world", "alpha") }),
+                )
+            }
+            val base = store.settingsSnapshot()
+            assertTrue(base.webServerMdnsEnabled)
+
+            // Fast path (base.readRevision == latest.readRevision): updates webServerMdnsEnabled without touching heavy fields.
+            store.update(base.copy(webServerMdnsEnabled = false))
+            val afterFast = store.settingsSnapshot()
+            assertFalse(afterFast.webServerMdnsEnabled)
+            assertSame(base.lorebooks[0], afterFast.lorebooks[0])
+            assertSame(base.tavern, afterFast.tavern)
+
+            // Slow path (base.readRevision != latest.readRevision): disjoint concurrent edits strip unchanged heavy fields and restore latest refs.
+            val staleBase = store.settingsSnapshot()
+            store.update { it.copy(titlePrompt = "concurrent-a") }
+            val latestBeforeMerge = store.settingsSnapshot()
+            store.update(staleBase.copy(suggestionPrompt = "concurrent-b"))
+            val merged = store.settingsSnapshot()
+            assertEquals("concurrent-a", merged.titlePrompt)
+            assertEquals("concurrent-b", merged.suggestionPrompt)
+            assertFalse(merged.webServerMdnsEnabled)
+            assertSame(latestBeforeMerge.lorebooks[0], merged.lorebooks[0])
+            assertSame(latestBeforeMerge.providers[0], merged.providers[0])
+            assertSame(latestBeforeMerge.tavern, merged.tavern)
         }
     }
 }

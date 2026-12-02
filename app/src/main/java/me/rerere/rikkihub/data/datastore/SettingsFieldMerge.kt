@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import me.rerere.rikkihub.data.model.TavernSettings
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.utils.JsonInstant
 
@@ -27,10 +28,38 @@ import me.rerere.rikkihub.utils.JsonInstant
  * land, while two edits of the same object/field never silently overwrite.
  */
 internal object SettingsFieldMerge {
+    private val EMPTY_TAVERN = TavernSettings()
+
     fun merge(base: Settings, next: Settings, latest: Settings): Settings {
-        val b = encode(base)
-        val n = encode(next)
-        val l = encode(latest)
+        if (base.readRevision >= 0 &&
+            base.readRevision == latest.readRevision &&
+            base.readEpoch == latest.readEpoch
+        ) {
+            return next.copy(readRevision = latest.readRevision, readEpoch = latest.readEpoch)
+        }
+
+        val sameLorebooks = base.lorebooks === next.lorebooks || base.lorebooks == next.lorebooks
+        val sameProviders = base.providers === next.providers || base.providers == next.providers
+        val sameAssistants = base.assistants === next.assistants || base.assistants == next.assistants
+        val samePromptLibrary = base.promptLibrary === next.promptLibrary || base.promptLibrary == next.promptLibrary
+        val sameTavern = base.tavern === next.tavern || base.tavern == next.tavern
+
+        fun stripUnchangedHeavyFields(s: Settings): Settings {
+            if (!sameLorebooks && !sameProviders && !sameAssistants && !samePromptLibrary && !sameTavern) {
+                return s
+            }
+            return s.copy(
+                lorebooks = if (sameLorebooks) emptyList() else s.lorebooks,
+                providers = if (sameProviders) emptyList() else s.providers,
+                assistants = if (sameAssistants) emptyList() else s.assistants,
+                promptLibrary = if (samePromptLibrary) emptyList() else s.promptLibrary,
+                tavern = if (sameTavern) EMPTY_TAVERN else s.tavern,
+            )
+        }
+
+        val b = encode(stripUnchangedHeavyFields(base))
+        val n = encode(stripUnchangedHeavyFields(next))
+        val l = encode(stripUnchangedHeavyFields(latest))
         val result = l.toMutableMap()
         for (key in b.keys + n.keys) {
             val bv = b[key] ?: JsonNull
@@ -44,8 +73,16 @@ internal object SettingsFieldMerge {
                 nv
             }
         }
-        return JsonInstant.decodeFromJsonElement(Settings.serializer(), JsonObject(result))
-            .copy(readRevision = latest.readRevision, readEpoch = latest.readEpoch)
+        val merged = JsonInstant.decodeFromJsonElement(Settings.serializer(), JsonObject(result))
+        return merged.copy(
+            lorebooks = if (sameLorebooks) latest.lorebooks else merged.lorebooks,
+            providers = if (sameProviders) latest.providers else merged.providers,
+            assistants = if (sameAssistants) latest.assistants else merged.assistants,
+            promptLibrary = if (samePromptLibrary) latest.promptLibrary else merged.promptLibrary,
+            tavern = if (sameTavern) latest.tavern else merged.tavern,
+            readRevision = latest.readRevision,
+            readEpoch = latest.readEpoch,
+        )
     }
 
     private fun encode(settings: Settings): JsonObject =

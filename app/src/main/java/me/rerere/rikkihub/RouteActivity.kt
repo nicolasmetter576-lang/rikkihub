@@ -1,5 +1,27 @@
 package me.rerere.rikkihub
 
+import androidx.annotation.StringRes
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.repository.NoteTitle
+import me.rerere.rikkihub.ui.hooks.ChatInputState
+import me.rerere.rikkihub.ui.pages.notes.NotePage
+import me.rerere.rikkihub.ui.pages.notes.NotePaste
+import me.rerere.rikkihub.utils.base64Encode
+import me.rerere.rikkihub.ui.floating.assistive.AssistiveActivityBridge
+import me.rerere.rikkihub.ui.floating.assistive.AssistiveBallWindowController
+import me.rerere.rikkihub.ui.floating.assistive.PendingAssistiveChatCommand
+import me.rerere.rikkihub.ui.floating.assistive.AssistiveRouteRequest
+import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
+import me.rerere.rikkihub.ui.components.ui.toast.ToasterState
+import me.rerere.rikkihub.ui.pages.setting.SettingAssistiveBallPage
+import me.rerere.rikkihub.ui.pages.setting.SettingRootPrivilegePage
+import me.rerere.rikkihub.utils.navigateToChatPage
+import kotlinx.coroutines.CancellationException
+import me.rerere.rikkihub.data.files.FilesManager
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
@@ -119,6 +141,7 @@ import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspacePage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceDetailPage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookImportPage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookOutlinePage
+import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookBranchMergePage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookHistoryPage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookReplacePage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookTrashPage
@@ -184,6 +207,7 @@ import me.rerere.rikkihub.ui.pages.setting.SettingMediaPage
 import me.rerere.rikkihub.ui.pages.setting.SettingMediaProviderDetailPage
 import me.rerere.rikkihub.ui.pages.mediacreation.MediaCreationSessionsPage
 import me.rerere.rikkihub.ui.pages.mediacreation.MediaCreationPage
+import me.rerere.rikkihub.service.AssistiveKeepAliveCoordinator
 import me.rerere.rikkihub.service.MediaCreationForegroundService
 import me.rerere.rikkihub.data.repository.MediaCreationRepository
 
@@ -213,6 +237,184 @@ class RouteActivity : ComponentActivity() {
     private var navStack: MutableList<NavKey>? = null
     private val pendingIntents = ArrayDeque<Intent>()
 
+    private val assistiveBalls by inject<AssistiveBallWindowController>()
+    private val assistiveKeepAlive by inject<AssistiveKeepAliveCoordinator>()
+    private val assistiveBridge by inject<AssistiveActivityBridge>()
+    private var readyForAssistiveRequests = false
+    private val assistiveTokens = ArrayDeque<String>()
+    internal val assistiveCommands = MutableStateFlow<PendingAssistiveChatCommand?>(null)
+    private val noteDraftFiles by inject<FilesManager>()
+    private val appScope by inject<AppScope>()
+    private val noteInputs = mutableMapOf<Uuid, ChatInputState>()
+    private val pendingNotePastes = mutableMapOf<Uuid, MutableList<NoteDraftInsertion>>()
+
+    private data class NoteDraftInsertion(
+        val text: String? = null,
+        val files: List<FilesManager.LocalAttachment> = emptyList(),
+    ) {
+        fun insert(input: ChatInputState) {
+            if (text != null) input.insertTextAtSelection(text)
+            else input.addFiles(files.map { it.part as UIMessagePart.Document })
+        }
+    }
+
+    private var assistiveToaster: ToasterState? = null
+    internal var assistiveScreen: Screen? = null
+        private set
+    internal var assistiveDeviceEditing = false
+        private set
+    private var chatInputTop: Pair<Uuid, Int>? = null
+    private var lastReportedImeTop: Int? = null
+
+    internal fun reportAssistiveDeviceEditing(editing: Boolean) {
+        if (assistiveDeviceEditing == editing) return
+        assistiveDeviceEditing = editing
+        assistiveBalls.activityLayoutChanged(this)
+    }
+
+    internal fun reportAssistiveInputTop(id: Uuid, screenY: Int) {
+        if (assistiveScreen is Screen.Chat && (assistiveScreen as Screen.Chat).id == id.toString() &&
+            chatInputTop != (id to screenY)
+        ) {
+            chatInputTop = id to screenY
+            syncAssistiveImeTop()
+        }
+    }
+
+    private fun syncAssistiveImeTop() {
+        val decor = window.decorView
+        val insets = ViewCompat.getRootWindowInsets(decor)
+        val next = if (insets != null && insets.isVisible(WindowInsetsCompat.Type.ime())) assistiveImeTop() else null
+        if (next != lastReportedImeTop) {
+            lastReportedImeTop = next
+            assistiveBalls.activityLayoutChanged(this)
+        }
+    }
+
+    internal fun assistiveImeTop(): Int? {
+        val decor = window.decorView
+        val insets = ViewCompat.getRootWindowInsets(decor) ?: return null
+        val ime = WindowInsetsCompat.Type.ime()
+        if (!insets.isVisible(ime)) return null
+        val origin = IntArray(2).also(decor::getLocationOnScreen)
+        val imeTop = if (Build.VERSION.SDK_INT >= 30) {
+            windowManager.currentWindowMetrics.bounds.bottom - insets.getInsets(ime).bottom
+        } else {
+            android.graphics.Rect().also(decor::getWindowVisibleDisplayFrame).bottom
+        }
+        if (imeTop <= origin[1]) return null
+        val chatId = (assistiveScreen as? Screen.Chat)?.id
+        return chatInputTop?.takeIf { it.first.toString() == chatId && it.second in origin[1]..imeTop }
+            ?.second ?: imeTop
+    }
+
+    internal fun acceptAssistiveRequest(request: AssistiveRouteRequest): Boolean {
+        if (!readyForAssistiveRequests) return false
+        val stack = navStack ?: return false
+        val navigator = Navigator(stack)
+        when (request) {
+            is AssistiveRouteRequest.Open -> navigator.navigate(request.screen) { launchSingleTop = true }
+            is AssistiveRouteRequest.Chat -> {
+                assistiveCommands.value = request.command?.let { PendingAssistiveChatCommand(request.conversationId, it) }
+                if ((stack.lastOrNull() as? Screen.Chat)?.id != request.conversationId.toString()) {
+                    navigateToChatPage(navigator, request.conversationId, initText = request.initialText?.base64Encode())
+                }
+            }
+            AssistiveRouteRequest.NewMedia -> openNewMediaCreation(stack)
+        }
+        return true
+    }
+
+    internal fun bindNoteInput(id: Uuid, input: ChatInputState) {
+        noteInputs[id] = input
+        deliverNotePastes(id)
+    }
+
+    internal fun unbindNoteInput(id: Uuid, input: ChatInputState) {
+        noteInputs.remove(id, input)
+    }
+
+    internal fun pasteNotes(id: Uuid, paste: NotePaste) {
+        lifecycleScope.launch {
+            try {
+                val insertion = when (paste) {
+                    is NotePaste.Text -> NoteDraftInsertion(text = paste.text)
+                    is NotePaste.Files -> {
+                        val contents = paste.notes.map { it.content }
+                        val names = NoteTitle.attachmentNames(contents)
+                        NoteDraftInsertion(files = noteDraftFiles.createChatMarkdownAttachments(names.zip(contents)))
+                    }
+                }
+                pendingNotePastes.getOrPut(id) { mutableListOf() }.add(insertion)
+                deliverNotePastes(id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                showAssistiveMessage(R.string.note_paste_failed)
+            }
+        }
+    }
+
+    private fun deliverNotePastes(id: Uuid) {
+        if ((navStack?.lastOrNull() as? Screen.Chat)?.id != id.toString()) return
+        val input = noteInputs[id] ?: return
+        pendingNotePastes.remove(id)?.forEach { it.insert(input) }
+    }
+
+    override fun onDestroy() {
+        val unused = pendingNotePastes.values.flatten().flatMap { it.files }
+        pendingNotePastes.clear()
+        if (unused.isNotEmpty()) appScope.launch {
+            for (file in unused) noteDraftFiles.deleteManagedUpload(file.file.id)
+        }
+        super.onDestroy()
+    }
+
+    internal fun takeAssistiveCommand(request: PendingAssistiveChatCommand): Boolean {
+        if ((navStack?.lastOrNull() as? Screen.Chat)?.id != request.conversationId.toString() ||
+            !readyForAssistiveRequests
+        ) return false
+        return assistiveCommands.compareAndSet(request, null) && android.os.SystemClock.elapsedRealtime() < request.expiresAt
+    }
+
+    internal fun showAssistiveMessage(@StringRes message: Int) {
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    internal fun showAssistiveCapture(uri: android.net.Uri, album: Boolean, conversationId: Uuid?) {
+        val target = conversationId ?: Uuid.random()
+        assistiveToaster?.show(
+            message = getString(if (album) R.string.assistive_capture_saved else R.string.assistive_capture_cached),
+            action = ToastAction(getString(R.string.assistive_capture_attach)) {
+                val stack = navStack ?: return@ToastAction
+                if ((stack.lastOrNull() as? Screen.Chat)?.id == target.toString()) {
+                    assistiveCaptureAttachment.value = target to uri
+                } else {
+                    navigateToChatPage(Navigator(stack), target, initFiles = listOf(uri))
+                }
+            },
+        )
+    }
+
+    internal val assistiveCaptureAttachment = MutableStateFlow<Pair<Uuid, android.net.Uri>?>(null)
+
+    private fun consumeAssistiveTokens() {
+        if (!readyForAssistiveRequests || navStack == null) return
+        while (assistiveTokens.isNotEmpty()) assistiveBridge.routeActivityReady(this, assistiveTokens.removeFirst())
+    }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        assistiveKeepAlive.activityResumed()
+        readyForAssistiveRequests = true
+        consumeAssistiveTokens()
+    }
+
+    override fun onPause() {
+        readyForAssistiveRequests = false
+        super.onPause()
+    }
+
     // Volume key listener registry — last registered handler wins
     internal val volumeKeyListeners = mutableListOf<(isVolumeUp: Boolean) -> Boolean>()
 
@@ -238,30 +440,12 @@ class RouteActivity : ComponentActivity() {
             finish()
             return
         }
-        if (savedInstanceState == null) {
+        if (savedInstanceState == null || intent.hasExtra(AssistiveActivityBridge.EXTRA_ASSISTIVE_TOKEN)) {
             handleIntent(intent)
         }
+        window.decorView.viewTreeObserver.addOnGlobalLayoutListener(::syncAssistiveImeTop)
         setContent {
             RikkihubTheme {
-                setSingletonImageLoaderFactory { context ->
-                    ImageLoader.Builder(context)
-                        .crossfade(true)
-                        .components {
-                            add(
-                                OkHttpNetworkFetcherFactory(
-                                    callFactory = { okHttpClient },
-                                    cacheStrategy = { CacheControlCacheStrategy() },
-                                )
-                            )
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                                add(AnimatedImageDecoder.Factory())
-                            } else {
-                                add(GifDecoder.Factory())
-                            }
-                            add(SvgDecoder.Factory(scaleToDensity = true))
-                        }
-                        .build()
-                }
                 AppRoutes()
             }
         }
@@ -280,6 +464,13 @@ class RouteActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent) {
+        if (intent.hasExtra(AssistiveActivityBridge.EXTRA_ASSISTIVE_TOKEN)) {
+            val token = intent.getStringExtra(AssistiveActivityBridge.EXTRA_ASSISTIVE_TOKEN)
+            intent.removeExtra(AssistiveActivityBridge.EXTRA_ASSISTIVE_TOKEN)
+            if (token != null) assistiveTokens.addLast(token)
+            consumeAssistiveTokens()
+            return
+        }
         val backStack = navStack ?: run {
             // Compose 尚未创建导航栈，待就绪后处理。
             pendingIntents.addLast(intent)
@@ -419,8 +610,20 @@ class RouteActivity : ComponentActivity() {
         val backStack = rememberNavBackStack(startScreen)
         SideEffect {
             navStack = backStack
+            assistiveToaster = toastState
+            consumeAssistiveTokens()
             while (pendingIntents.isNotEmpty()) {
                 handleIntent(pendingIntents.removeFirst())
+            }
+        }
+
+        LaunchedEffect(backStack) {
+            snapshotFlow { backStack.lastOrNull() as? Screen }.collect { screen ->
+                if (screen != assistiveScreen) chatInputTop = null
+                assistiveScreen = screen
+                if (screen is Screen.Chat) deliverNotePastes(Uuid.parse(screen.id))
+                if (screen !is Screen.WorkspaceDeviceDirectory) assistiveDeviceEditing = false
+                assistiveBalls.activityLayoutChanged(this@RouteActivity)
             }
         }
 
@@ -476,6 +679,8 @@ class RouteActivity : ComponentActivity() {
                                     characterId = key.characterId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
                                 )
                             }
+
+                            entry<Screen.Notes> { NotePage() }
 
                             entry<Screen.ShareHandler> { key ->
                                 ShareHandlerPage(
@@ -575,6 +780,14 @@ class RouteActivity : ComponentActivity() {
 
                             entry<Screen.SettingPreferencesTheme> {
                                 SettingPreferencesThemePage()
+                            }
+
+                            entry<Screen.SettingAssistiveBall> {
+                                SettingAssistiveBallPage()
+                            }
+
+                            entry<Screen.SettingRootPrivilege> {
+                                SettingRootPrivilegePage()
                             }
 
                             entry<Screen.SettingPreferencesNotification> {
@@ -762,6 +975,9 @@ class RouteActivity : ComponentActivity() {
                             entry<Screen.BookHistory> { key ->
                                 BookHistoryPage(key.workspaceId, key.path, key.noticeId)
                             }
+                            entry<Screen.BookBranchMerge> { key ->
+                                BookBranchMergePage(key.workspaceId, key.branchId)
+                            }
                             entry<Screen.BookTurnReview> { key ->
                                 me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookTurnReviewPage(key.workspaceId, key.conversationId, key.messageId)
                             }
@@ -798,7 +1014,7 @@ class RouteActivity : ComponentActivity() {
                             }
 
                             entry<Screen.WorkspaceDeviceDirectory> { key ->
-                                WorkspaceDeviceDirectoryPage(key.id)
+                                WorkspaceDeviceDirectoryPage(key.id, onEditingChanged = ::reportAssistiveDeviceEditing)
                             }
 
                             entry<Screen.SkillDetail> { key ->
@@ -919,6 +1135,9 @@ sealed interface Screen : NavKey {
     data object History : Screen
 
     @Serializable
+    data object Notes : Screen
+
+    @Serializable
     data object Favorite : Screen
 
     @Serializable
@@ -981,6 +1200,12 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingPreferencesTheme : Screen
+
+    @Serializable
+    data object SettingAssistiveBall : Screen
+
+    @Serializable
+    data object SettingRootPrivilege : Screen
 
     @Serializable
     data object SettingPreferencesNotification : Screen
@@ -1119,6 +1344,9 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data class BookHistory(val workspaceId: String, val path: String, val noticeId: String? = null) : Screen
+
+    @Serializable
+    data class BookBranchMerge(val workspaceId: String, val branchId: String) : Screen
 
     @Serializable
     data class BookTurnReview(val workspaceId: String, val conversationId: String, val messageId: String) : Screen

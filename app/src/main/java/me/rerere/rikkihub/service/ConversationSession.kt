@@ -14,11 +14,18 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.ai.claudelife.CacheWarmer
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.rikkihub.data.ai.GenerationAttemptProtocolException
 import me.rerere.rikkihub.data.ai.restoreProtocolFailedAttempt
+import me.rerere.rikkihub.data.ai.tavern.PreparedTurn
+import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.assistive.AssistivePostAction
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.data.model.pendingToolCalls
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.uuid.Uuid
@@ -37,6 +44,7 @@ class ConversationSession(
      * 参数为任务结束回调（用于恢复空闲回收）；null 表示不启用（测试/无 Koin 场景）。
      */
     cacheWarmerFactory: ((onTaskEnded: () -> Unit) -> CacheWarmer)? = null,
+    private val onPendingApprovalChanged: (ConversationSession, Boolean) -> Unit = { _, _ -> },
 ) {
     // 会话状态
     val state = MutableStateFlow(initial)
@@ -44,7 +52,24 @@ class ConversationSession(
     private val persistenceMutex = Mutex()
     @Volatile
     private var initialized = false
+    private var cleanedUp = false
+    private var lastPendingApproval: Boolean = initial.hasPendingApproval
     val messageQueue = MessageQueue()
+
+    init {
+        if (lastPendingApproval) {
+            onPendingApprovalChanged(this, true)
+        }
+    }
+
+    private fun syncPendingApprovalLocked() {
+        if (cleanedUp) return
+        val currentPending = this.state.value.hasPendingApproval
+        if (currentPending != lastPendingApproval) {
+            lastPendingApproval = currentPending
+            onPendingApprovalChanged(this, currentPending)
+        }
+    }
 
     /** Load once. A delayed DB read may not replace state edited while it was suspended. */
     suspend fun initialize(load: suspend () -> Conversation) {
@@ -55,9 +80,13 @@ class ConversationSession(
             require(loaded.id == id)
             synchronized(this) {
                 if (!initialized && state.value === before && getJob() == null) {
+                    modelOverrideId = loaded.messageNodes.asReversed().firstNotNullOfOrNull { node ->
+                        node.currentMessage.chatModelOverrideId
+                    }
                     state.value = loaded
                 }
                 initialized = true
+                syncPendingApprovalLocked()
             }
         }
     }
@@ -86,6 +115,7 @@ class ConversationSession(
         onReplace(updated, current)
         state.value = updated
         initialized = true
+        syncPendingApprovalLocked()
         return updated
     }
 
@@ -98,6 +128,7 @@ class ConversationSession(
         require(updated.id == id)
         state.value = updated
         initialized = true
+        syncPendingApprovalLocked()
         return updated
     }
 
@@ -119,10 +150,23 @@ class ConversationSession(
         withContext(NonCancellable) {
             withPersistence {
                 val finished = updateState { current ->
+                    var anyNodeChanged = false
+                    val updatedNodes = current.messageNodes.map { node ->
+                        var nodeChanged = false
+                        val updatedMessages = node.messages.map { message ->
+                            val closed = message.finishReasoning()
+                            if (closed !== message) nodeChanged = true
+                            closed
+                        }
+                        if (nodeChanged) {
+                            anyNodeChanged = true
+                            node.copy(messages = updatedMessages)
+                        } else {
+                            node
+                        }
+                    }
                     current.copy(
-                        messageNodes = current.messageNodes.map { node ->
-                            node.copy(messages = node.messages.map { it.finishReasoning() })
-                        },
+                        messageNodes = if (anyNodeChanged) updatedNodes else current.messageNodes,
                         updateAt = Instant.now(),
                     )
                 }
@@ -136,6 +180,57 @@ class ConversationSession(
     var submittingMessage: QueuedMessage? = null
         internal set
 
+    @Volatile
+    internal var modelOverrideId: Uuid? = null
+        private set
+
+    internal data class MessageRun(
+        val runId: Uuid,
+        val modelOverrideId: Uuid?,
+        val literalInput: Boolean,
+        val postAction: AssistivePostAction,
+    )
+
+    @Volatile
+    internal var activeMessageRun: MessageRun? = null
+        private set
+
+    internal fun generationModelOverrideId(): Uuid? {
+        val run = activeMessageRun ?: return modelOverrideId
+        return run.modelOverrideId
+    }
+
+    @Synchronized
+    internal fun bindModel(modelId: Uuid?) {
+        modelOverrideId = modelId
+    }
+
+    @Synchronized
+    internal fun beginMessageRun(message: QueuedMessage) {
+        activeMessageRun = MessageRun(message.runId, message.modelOverrideId, message.literalInput, message.postAction)
+    }
+
+    @Synchronized
+    internal fun discardMessageRun(runId: Uuid? = activeMessageRun?.runId) {
+        if (activeMessageRun?.runId == runId) activeMessageRun = null
+    }
+
+    @Synchronized
+    internal fun finishMessageRun(
+        runId: Uuid,
+        conversation: Conversation,
+        reply: UIMessage?,
+    ): Pair<AssistivePostAction, String>? {
+        val run = activeMessageRun?.takeIf { it.runId == runId } ?: return null
+        if (conversation.pendingToolCalls.isNotEmpty()) return null
+        activeMessageRun = null
+        if (run.postAction == AssistivePostAction.NONE || reply?.role != MessageRole.ASSISTANT ||
+            reply.stopReason != null || reply.getTools().any { !it.isExecuted }
+        ) return null
+        val text = reply.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+        return if (text.isBlank()) null else run.postAction to text
+    }
+
     // 原子引用计数
     private val refCount = AtomicInteger(0)
 
@@ -148,6 +243,7 @@ class ConversationSession(
 
     // 最近一次生成任务开始的时间，用来认出这一轮报的错。在任务启动前同步记下，任务里报的错不会早于它
     val generationStartedAt = MutableStateFlow<Long?>(null)
+    val assistiveReplyStartedAt = MutableStateFlow<Long?>(null)
 
     // 生成任务（内聚在 session 中）
     private val _generationJob = MutableStateFlow<Job?>(null)
@@ -168,7 +264,8 @@ class ConversationSession(
     val isInUse: Boolean
         get() = refCount.get() > 0 || _generationJob.value != null ||
                 messageQueue.state.value.messages.isNotEmpty() ||
-                cacheWarmer?.isActive == true || isCompressing
+                cacheWarmer?.isActive == true || isCompressing ||
+                hasPendingToolApprovals()
 
     /** Background compression; the last terminal state stays until the next start. */
     val compressState = MutableStateFlow<CompressState?>(null)
@@ -177,7 +274,35 @@ class ConversationSession(
     @Volatile
     internal var compressJob: Job? = null
 
-    val isCompressing: Boolean get() = compressJob?.isActive == true
+    val isCompressing: Boolean get() = compressJob != null
+
+    // Guarded by the session monitor.
+    internal var lastOverflowFailure: OverflowFailureContext? = null
+    internal var autoOverflowAnchorId: Uuid? = null
+    internal var autoOverflowHistoryUsed = false
+    internal var autoOverflowInTurnUsed = false
+
+    internal fun resetOverflowRetry() {
+        lastOverflowFailure = null
+        autoOverflowAnchorId = null
+        autoOverflowHistoryUsed = false
+        autoOverflowInTurnUsed = false
+    }
+
+    internal fun automaticOverflowRetryPlan(failure: OverflowFailureContext, chatBudget: Int?): OverflowRetryPlan.Ready? {
+        if (autoOverflowInTurnUsed) return null
+        return planOverflowRetry(state.value, failure, chatBudget, forceInTurn = autoOverflowHistoryUsed)
+            as? OverflowRetryPlan.Ready
+    }
+
+    internal fun recordAutomaticOverflowRetry(plan: OverflowRetryPlan.Ready) {
+        // Branch changes can replace the selected user message without dispatching a new turn.
+        if (autoOverflowAnchorId == null) autoOverflowAnchorId = plan.anchorUserMessageId
+        when (plan.stage) {
+            OverflowRetryStage.HISTORY_BEFORE_TURN -> autoOverflowHistoryUsed = true
+            OverflowRetryStage.IN_TURN_CONTINUATION -> autoOverflowInTurnUsed = true
+        }
+    }
 
     /** 「先看再采用」时等用户决定：采用（可能改过的摘要）或丢弃（null）。只在压缩任务内读写。 */
     @Volatile
@@ -264,11 +389,38 @@ class ConversationSession(
 
     @Synchronized
     fun cleanup() {
+        cleanedUp = true
+        if (lastPendingApproval) {
+            lastPendingApproval = false
+            onPendingApprovalChanged(this, false)
+        }
         _generationJob.value = null
         cancelJobs()
         idleCheckJob?.cancel()
         idleCheckJob = null
         cacheWarmer?.close()
+    }
+}
+
+internal data class OverflowFailureContext(
+    val anchorUserMessageId: Uuid,
+    val requestEndNodeId: Uuid,
+    val requestEndMessageId: Uuid,
+    val isHistoricalRegenerate: Boolean,
+    val midTurnAfterToolExecution: Boolean,
+    val frozenTurn: PreparedTurn?,
+    val historicalTail: Pair<Uuid, Uuid>? = null,
+    val canReuseFrozenTurn: ((Conversation, Settings) -> Boolean)? = null,
+) {
+    fun matches(nodes: List<MessageNode>): Boolean {
+        val tail = nodes.lastOrNull() ?: return false
+        val actualTail = tail.id to tail.currentMessage.id
+        if (!isHistoricalRegenerate || historicalTail == null) {
+            return actualTail == (requestEndNodeId to requestEndMessageId)
+        }
+        return actualTail == historicalTail && nodes.any {
+            it.id == requestEndNodeId && it.currentMessage.id == requestEndMessageId
+        }
     }
 }
 
@@ -342,3 +494,4 @@ internal suspend fun afterPreviousGeneration(previous: Job?, block: suspend () -
         throw e
     }
 }
+

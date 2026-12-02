@@ -30,6 +30,8 @@ class TransformerContext(
     val turn: me.rerere.rikkihub.data.ai.tavern.PreparedTurn? = null,
     /** 这一步之前的会话消息；只有 [OutputMessageTransformer.onGenerationFinish] 能拿到。 */
     val history: List<UIMessage> = emptyList(),
+    /** 是否处于流式增量预览阶段；步末与中断结算时为 false。 */
+    val isStreamingPreview: Boolean = false,
 )
 
 interface MessageTransformer {
@@ -117,8 +119,16 @@ suspend fun List<UIMessage>.visualTransforms(
     assistant: Assistant,
     settings: Settings,
     turn: me.rerere.rikkihub.data.ai.tavern.PreparedTurn? = null,
+    isStreamingPreview: Boolean = false,
 ): List<UIMessage> {
-    val ctx = TransformerContext(context, model, assistant, settings, turn = turn)
+    val ctx = TransformerContext(
+        context = context,
+        model = model,
+        assistant = assistant,
+        settings = settings,
+        turn = turn,
+        isStreamingPreview = isStreamingPreview,
+    )
     return transformers.fold(this) { acc, transformer ->
         if (transformer is OutputMessageTransformer) {
             transformer.visualTransform(ctx, acc)

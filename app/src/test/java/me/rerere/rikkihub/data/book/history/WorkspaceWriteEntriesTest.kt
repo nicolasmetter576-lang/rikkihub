@@ -14,13 +14,14 @@ class WorkspaceWriteEntriesTest {
     )
 
     private val reviewed = mapOf(
-        "app/src/main/java/me/rerere/rikkihub/data/book/BookReplacer.kt" to 4, // 撤销记录，在 noBackupFilesDir
+        "app/src/main/java/me/rerere/rikkihub/data/book/BookReplacer.kt" to 6, // 撤销记录（.txt.gz 流式压缩与截断标记），在 noBackupFilesDir
         "app/src/main/java/me/rerere/rikkihub/data/book/BookStore.kt" to 3, // 导出的临时文件、索引缓存
-        "app/src/main/java/me/rerere/rikkihub/data/book/history/BookHistoryStore.kt" to 14, // 历史自己；回收站放回只新建、不覆盖；锁定文件进回收站与回滚
+        "app/src/main/java/me/rerere/rikkihub/data/book/history/BookBranchTable.kt" to 2, // history/branches.json 与备份
+        "app/src/main/java/me/rerere/rikkihub/data/book/history/BookHistoryStore.kt" to 19, // 历史与回收站、手写索引脏标记；清理未完成的平行稿文件和空目录
         "app/src/main/java/me/rerere/rikkihub/data/book/history/BookLockTable.kt" to 2, // history/locks.json 与备份
         "app/src/main/java/me/rerere/rikkihub/data/book/history/BookTurnTable.kt" to 5, // history/turns/ 审阅记录
         "app/src/main/java/me/rerere/rikkihub/data/book/transfer/BookImportSource.kt" to 2, // 导入的临时文件
-        "app/src/main/java/me/rerere/rikkihub/data/book/transfer/BookImporter.kt" to 4, // 只新建，同名报错
+        "app/src/main/java/me/rerere/rikkihub/data/book/transfer/BookImporter.kt" to 5, // 流式写 staging 临时目录；只新建，同名报错
         "app/src/main/java/me/rerere/rikkihub/data/files/FileManagerService.kt" to 4, // 导出 zip 到外部
         "workspace/src/main/java/me/rerere/workspace/LocalWorkspaceBackend.kt" to 1, // 设备目录占位说明
         "workspace/src/main/java/me/rerere/workspace/RootfsInstaller.kt" to 10, // linux/

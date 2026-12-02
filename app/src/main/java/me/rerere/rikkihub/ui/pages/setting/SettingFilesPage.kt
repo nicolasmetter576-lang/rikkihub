@@ -49,6 +49,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.layout.ContentScale
@@ -56,31 +57,74 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
+import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.data.repository.ConversationRepository
+import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.fileSizeToString
+import me.rerere.rikkihub.web.routes.StorageDeleteOutcome
+import me.rerere.rikkihub.web.routes.StorageDeleter
+import me.rerere.rikkihub.web.routes.StorageProtectionEvaluator
+import me.rerere.rikkihub.web.routes.StorageProtectionReason
+import me.rerere.rikkihub.web.routes.cleanStorageFilesProtected
+import me.rerere.rikkihub.web.routes.collectSettingsFileRefs
 import org.koin.compose.koinInject
 import java.io.File
-import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingFilesPage(
     filesManager: FilesManager = koinInject(),
+    conversationRepo: ConversationRepository = koinInject(),
+    settingsStore: SettingsStore = koinInject(),
+    chatService: ChatService = koinInject(),
 ) {
+    val context = LocalContext.current
     val gridState = rememberLazyStaggeredGridState()
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val folders = remember { listOf(FileFolders.UPLOAD) }
 
+    val evaluator = remember(conversationRepo, settingsStore, chatService) {
+        StorageProtectionEvaluator(
+            dbHasReference = { url, relativePath ->
+                conversationRepo.hasStorageFileReference(url, relativePath)
+            },
+            sessionRefUrls = { chatService.referencedFileUrlsSnapshot() },
+            settingsRefUrls = {
+                collectSettingsFileRefs(
+                    settingsStore.settingsFlow.value.takeUnless { it.init } ?: error("settings not loaded")
+                )
+            },
+            isRetained = { relativePath -> conversationRepo.isRetained(relativePath) },
+            dbCollectReferencedUploadPaths = { candidates ->
+                conversationRepo.collectReferencedUploadPaths(candidates)
+            },
+            activeRetainedPaths = { now ->
+                conversationRepo.getActiveRetainedPaths(now)
+            },
+            restoreGeneration = { conversationRepo.getRestoreGenerationStamp() },
+        )
+    }
+    val deleter = remember(evaluator, filesManager) {
+        StorageDeleter(
+            evaluator = evaluator,
+            registry = filesManager.attachmentLeases,
+            resolveUpload = { id -> filesManager.resolveUploadEntity(id) },
+            deleteRow = { id -> filesManager.deleteManagedRow(id) },
+        )
+    }
+
     // 预先获取字符串资源
     val deletedToast = stringResource(R.string.setting_files_page_deleted_toast)
     val deleteFailedToast = stringResource(R.string.setting_files_page_delete_failed_toast)
+    val deleteProtectedToast = stringResource(R.string.setting_files_page_delete_protected_toast)
     val cleanedToast = stringResource(R.string.setting_files_page_cleaned_toast)
     val cleanFailedToast = stringResource(R.string.setting_files_page_clean_failed_toast)
 
@@ -100,11 +144,24 @@ fun SettingFilesPage(
                 TextButton(
                     onClick = {
                         scope.launch {
-                            val ok = filesManager.delete(target.id, deleteFromDisk = true)
-                            if (ok) {
-                                toaster.show(deletedToast)
-                            } else {
-                                toaster.show(deleteFailedToast)
+                            if (settingsStore.settingsFlow.value.init) {
+                                runCatching { settingsStore.settingsSnapshot() }
+                            }
+                            when (val resolved = deleter.resolve(target.id)) {
+                                is StorageDeleter.Resolve.NotFound -> toaster.show(deleteFailedToast)
+                                is StorageDeleter.Resolve.Found -> {
+                                    when (val outcome = deleter.deleteResolved(resolved.entity, resolved.file)) {
+                                        is StorageDeleteOutcome.Deleted -> toaster.show(deletedToast)
+                                        is StorageDeleteOutcome.Protected -> {
+                                            val onlyCheckFailed =
+                                                outcome.reasons == listOf(StorageProtectionReason.CHECK_FAILED.wireName)
+                                            toaster.show(
+                                                if (onlyCheckFailed) deleteFailedToast else deleteProtectedToast
+                                            )
+                                        }
+                                        is StorageDeleteOutcome.Failed -> toaster.show(deleteFailedToast)
+                                    }
+                                }
                             }
                             pendingDelete = null
                         }
@@ -136,13 +193,28 @@ fun SettingFilesPage(
                 onClean = {
                     showCleanSheet = false
                     scope.launch {
-                        val ok = selectedCleanRange.days?.let { days ->
-                            filesManager.deleteOlderThan(
-                                folder = selectedFolder,
-                                cutoffMillis = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(days.toLong()),
+                        if (settingsStore.settingsFlow.value.init) {
+                            runCatching { settingsStore.settingsSnapshot() }
+                        }
+                        val summary = cleanStorageFilesProtected(
+                            entities = filesManager.list(selectedFolder),
+                            olderThanDays = selectedCleanRange.days,
+                            nowMillis = System.currentTimeMillis(),
+                            evaluator = evaluator,
+                            deleter = deleter,
+                            resolveFile = { entity -> filesManager.resolveUploadFile(entity) },
+                        )
+                        when {
+                            summary.failedCount > 0 -> toaster.show(cleanFailedToast)
+                            summary.skippedProtectedCount > 0 -> toaster.show(
+                                context.getString(
+                                    R.string.setting_files_page_cleaned_with_protected_toast,
+                                    summary.deletedCount,
+                                    summary.skippedProtectedCount,
+                                )
                             )
-                        } ?: filesManager.deleteAll(selectedFolder)
-                        toaster.show(if (ok) cleanedToast else cleanFailedToast)
+                            else -> toaster.show(cleanedToast)
+                        }
                     }
                 },
             )

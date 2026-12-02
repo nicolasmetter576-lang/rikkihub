@@ -8,6 +8,7 @@ import kotlinx.coroutines.runBlocking
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.AppDatabaseFactory
+import me.rerere.rikkihub.data.db.entity.NoteEntity
 import me.rerere.rikkihub.utils.JsonInstant
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -116,6 +117,33 @@ class BackupManagerTest {
         assertEquals(0L, usage.totalTokens)
         assertEquals(0L, usage.incompleteRequests)
         assertEquals(.8, restored.getLatestSnapshot("codex:offline", "primary")!!.remaining, 0.0)
+    }
+
+    @Test fun notesAloneCountAsLiveDataAndSurviveSnapshotRestore() = runBlocking {
+        assertFalse(manager.hasLiveData())
+        val note = NoteEntity("only-note", "# Draft", pinned = true, createdAt = 10, updatedAt = 20)
+        liveDatabase.noteDao().insert(note)
+        assertTrue(manager.hasLiveData())
+
+        val snapshot = manager.createSnapshotArchive()
+        assertEquals(0, snapshot.conversationCount)
+        assertEquals(0, snapshot.messageNodeCount)
+        assertEquals(1, snapshot.noteCount)
+        ZipFile(snapshot.file).use { zip ->
+            val manifest = zip.getInputStream(zip.getEntry(BackupManifest.ENTRY_NAME)).bufferedReader().use {
+                JsonInstant.decodeFromString<BackupManifest>(it.readText())
+            }
+            assertEquals(1, manifest.stats.noteCount)
+            assertEquals(49, manifest.databaseSchemaVersion)
+        }
+
+        liveDatabase.noteDao().deleteById(note.id)
+        assertFalse(manager.hasLiveData())
+        manager.stageRestore(snapshot.file, includeDatabase = true, includeFiles = false)
+        liveDatabase.close()
+        assertTrue(BackupManager.applyPendingRestore(context, JsonInstant))
+        liveDatabase = AppDatabaseFactory.create(context)
+        assertEquals(note, liveDatabase.noteDao().getById(note.id))
     }
 
     @Test fun unsupportedSchemaIsRejectedBeforePublishing() = runBlocking {

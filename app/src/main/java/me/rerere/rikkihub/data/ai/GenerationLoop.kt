@@ -3,8 +3,10 @@ package me.rerere.rikkihub.data.ai
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
@@ -46,12 +48,15 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.defaultTextSessionId
+import me.rerere.ai.provider.providers.google.StreamedArgumentsFallbackException
 import me.rerere.ai.provider.stream.ToolStreamProtocolException
 import me.rerere.ai.util.CredentialSwitchObserver
 import me.rerere.ai.util.isContextLengthError
 import me.rerere.rikkihub.service.ChunkCompressionPlanner
 import me.rerere.rikkihub.service.prepareChunkingInputs
 import me.rerere.ai.ui.ModelSnapshot
+import me.rerere.ai.ui.MessageStopReason
+import me.rerere.ai.ui.classifyProviderFinishReason
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.ToolApprovalState
@@ -86,6 +91,7 @@ import me.rerere.rikkihub.data.workspace.WorkspaceRequestCapabilities
 import me.rerere.rikkihub.data.workspace.isToolOutputTruncationExempt
 import me.rerere.rikkihub.data.workspace.planToolOutputTruncation
 import me.rerere.rikkihub.data.workspace.renderNotice
+import me.rerere.rikkihub.data.workspace.upstreamCaptureTruncation
 import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.ai.prompts.buildMemoryPrompt
@@ -94,11 +100,17 @@ import me.rerere.rikkihub.data.ai.tavern.PreparedTurn
 import me.rerere.rikkihub.data.ai.transformers.PreAssemblyTransformer
 import me.rerere.rikkihub.data.model.legacyMainPrompt
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.nio.file.AccessDeniedException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.time.TimeMark
@@ -108,6 +120,7 @@ import kotlin.uuid.Uuid
 private const val TAG = "GenerationLoop"
 private const val MAX_TOOL_OUTPUT_CHARS = 32 * 1024
 private const val TOOL_OUTPUT_PREVIEW_CHARS = 4 * 1024
+private const val TOOL_OUTPUTS_DIRECTORY_UNAVAILABLE = "tool outputs directory is unavailable"
 private const val MAX_PROVIDER_NETWORK_RETRIES = 3
 private const val INITIAL_PROVIDER_RETRY_DELAY_MS = 1_000L
 private const val MAX_TOOL_ERROR_CHARS = 1_536
@@ -115,6 +128,8 @@ private const val MAX_TOOL_ERROR_CHARS = 1_536
 internal const val EMPTY_TOOL_OUTPUT = "(no output)"
 /** 多个工具调用同时在跑时，进度更新合并后的最短发送间隔。 */
 internal const val TOOL_PROGRESS_COALESCE_MS = 200L
+/** 流式增量预览合并后的最短发送间隔（首帧与结构性事件零延迟直通）。 */
+internal const val STREAM_PREVIEW_COALESCE_MS = 20L
 
 /**
  * 开启并行且本轮至少两个工具可并行时追加到工具系统提示的固定文案（内容不随状态变化，
@@ -344,6 +359,13 @@ class GenerationLoop(
     // Production backoff; tests shorten the waits.
     internal var rateLimitRetryPolicy: RateLimitRetryPolicy = RateLimitRetryPolicy()
 
+    internal var toolOutputWriter: suspend (File, String) -> Unit = { file, text ->
+        FileOutputStream(file).use { stream ->
+            stream.write(text.toByteArray(Charsets.UTF_8))
+            stream.fd.sync()
+        }
+    }
+
     fun generateText(
         settings: Settings,
         model: Model,
@@ -507,7 +529,7 @@ class GenerationLoop(
             transform: suspend (List<UIMessage>) -> List<UIMessage>,
         ): List<UIMessage> {
             val last = lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT } ?: return this
-            return dropLast(1) + last.transformNewParts(newPartsFrom, transform)
+            return replaceLast(last.transformNewParts(newPartsFrom, transform))
         }
 
         var endReason: GenerationChunk.GenerationEnd.Reason? = null
@@ -607,7 +629,7 @@ class GenerationLoop(
                         messages = updated
                         // 伪工具读写：write 还在传的参数先显示成回复文字
                         val shown = attemptSnapshot.pseudoIoFor(model)?.let { names ->
-                            updated.dropLast(1) + PseudoIo.preview(updated.last(), newPartsFrom, names)
+                            updated.replaceLast(PseudoIo.preview(updated.last(), newPartsFrom, names))
                         } ?: updated
                         send(GenerationChunk.Messages(shown.withTransformedStep(newPartsFrom) {
                             it.visualTransforms(
@@ -617,6 +639,7 @@ class GenerationLoop(
                                 assistant = assistant,
                                 settings = settings,
                                 turn = turn,
+                                isStreamingPreview = true,
                             )
                         }))
                     },
@@ -639,7 +662,7 @@ class GenerationLoop(
                         val settled = updated.last()
                             .settleInterruptedAttempt(newPartsFrom, attemptSnapshot.pseudoIoFor(model), json)
                             ?: return@generateInternal false
-                        val transformed = (updated.dropLast(1) + settled).withTransformedStep(newPartsFrom) {
+                        val transformed = updated.replaceLast(settled).withTransformedStep(newPartsFrom) {
                             it.transforms(
                                 transformers = outputTransformers,
                                 context = context,
@@ -656,8 +679,10 @@ class GenerationLoop(
                                 turn = turn,
                             )
                         }
-                        val finalized = transformed.dropLast(1) + transformed.last().finishReasoning().copy(
-                            finishedAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
+                        val finalized = transformed.replaceLast(
+                            transformed.last().finishReasoning().copy(
+                                finishedAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
+                            )
                         )
                         messages = finalized
                         send(GenerationChunk.Messages(finalized))
@@ -674,7 +699,7 @@ class GenerationLoop(
                     issuedSnapshot.pseudoIoFor(model)?.let { PseudoIo.settle(last, newPartsFrom, it) }
                         ?: PseudoIo.Settled(last, retry = false)
                 }
-                messages = (stepOutcome.messages.dropLast(1) + settled.message).withTransformedStep(newPartsFrom) {
+                messages = stepOutcome.messages.replaceLast(settled.message).withTransformedStep(newPartsFrom) {
                     it.transforms(
                         transformers = outputTransformers,
                         context = context,
@@ -699,9 +724,11 @@ class GenerationLoop(
                         history = stepOutcome.messages.dropLast(1),
                     )
                 }
-                messages = messages.slice(0 until messages.lastIndex) + messages.last().copy(
-                    finishedAt = Clock.System.now()
-                        .toLocalDateTime(TimeZone.currentSystemDefault())
+                messages = messages.replaceLast(
+                    messages.last().copy(
+                        finishedAt = Clock.System.now()
+                            .toLocalDateTime(TimeZone.currentSystemDefault())
+                    )
                 )
                 // 拼接参数（{A}{B}）拆回独立调用：须在审批判定前，让每个调用按
                 // 自己的参数审批/执行/回写。诊断日志只记身份与计数，不记参数正文。
@@ -820,151 +847,118 @@ class GenerationLoop(
 
                     else -> {
                         // Auto or Approved - execute the tool
-                        // 真正开始执行的时刻；校验阶段就失败的调用（找不到工具、参数非法）保持为空，不计时
-                        var startedAt: Instant? = null
-                        try {
-                            // 最新策略快照（provider 模式每调用点取一次；固定 caller 即
-                            // 入参包装）。守卫在 execute 内仍会按最新 DB 复核。取不到
-                            // 最新快照时明确受限写 unavailable：绝不回落旧快照执行
-                            // （禁用后沿用旧表会复活已关能力），也不产出泛化 error。
-                            val executionSnapshot = runCatching { currentExecutionSnapshot() }
-                                .getOrElse { failure ->
-                                    if (failure is CancellationException) throw failure
-                                    Log.w(
-                                        TAG,
-                                        "generateText: tool snapshot refresh failed before " +
-                                            "execution (callId=${tool.toolCallId})",
-                                        failure,
-                                    )
-                                    executedTools += ref.copy(
-                                        tool = tool.copy(
-                                            output = unavailableToolParts(
-                                                json,
-                                                "SNAPSHOT_REFRESH_FAILED",
-                                                tool.toolName,
-                                            )
-                                        )
-                                    )
-                                    return
-                                }
-                            val toolDef = executionSnapshot.bindings[tool.toolName]
-                            if (toolDef == null) {
+                        // 最新策略快照（provider 模式每调用点取一次；固定 caller 即
+                        // 入参包装）。守卫在 execute 内仍会按最新 DB 复核。取不到
+                        // 最新快照时明确受限写 unavailable：绝不回落旧快照执行
+                        // （禁用后沿用旧表会复活已关能力），也不产出泛化 error。
+                        val executionSnapshot = runCatching { currentExecutionSnapshot() }
+                            .getOrElse { failure ->
+                                if (failure is CancellationException) throw failure
                                 Log.w(
                                     TAG,
-                                    "generateText: tool not found (tool=${tool.toolName}, " +
-                                        "callId=${tool.toolCallId}, " +
-                                        "provider=${provider::class.simpleName}, model=${model.modelId})",
+                                    "generateText: tool snapshot refresh failed before " +
+                                        "execution (callId=${tool.toolCallId})",
+                                    failure,
                                 )
                                 executedTools += ref.copy(
                                     tool = tool.copy(
-                                        output = toolNotFoundParts(
+                                        output = unavailableToolParts(
                                             json,
+                                            "SNAPSHOT_REFRESH_FAILED",
                                             tool.toolName,
-                                            executionSnapshot.bindings.keys,
                                         )
                                     )
                                 )
                                 return
                             }
-                            // 非法参数（含无法严格切分的拼接参数）：回灌可操作的错误，
-                            // 不附堆栈；日志不记参数正文。
-                            val args = runCatching {
-                                json.parseToJsonElement(tool.input.ifBlank { "{}" })
-                            }.getOrElse { parseFailure ->
-                                Log.w(
-                                    TAG,
-                                    "generateText: invalid tool arguments JSON " +
-                                        "(tool=${tool.toolName}, callId=${tool.toolCallId}, " +
-                                        "inputLength=${tool.input.length}, " +
-                                        "provider=${provider::class.simpleName}, model=${model.modelId})",
-                                )
-                                executedTools += ref.copy(
-                                    tool = tool.copy(
-                                        output = invalidToolArgumentsParts(json, tool.toolName, parseFailure)
-                                    )
-                                )
-                                return
-                            }
-                            // 不记录 args 正文（避免泄露敏感参数/撑爆日志）；只留调用
-                            // 标识。注意这是「请求执行」而非「已开始 body」——守卫准入
-                            // 在 execute 包装内先行，日志不误称已执行。
-                            Log.i(
+                        val toolDef = executionSnapshot.bindings[tool.toolName]
+                        if (toolDef == null) {
+                            Log.w(
                                 TAG,
-                                "generateText: dispatching tool ${toolDef.name} " +
-                                    "(callId=${tool.toolCallId}, partIndex=${ref.partIndex}, " +
-                                    "stableId=${toolDef.workspaceIdentity?.stableId ?: "-"})",
+                                "generateText: tool not found (tool=${tool.toolName}, " +
+                                    "callId=${tool.toolCallId}, " +
+                                    "provider=${provider::class.simpleName}, model=${model.modelId})",
                             )
-                            // 实时 metadata 发布通道（如 subagent 进度）。回调在调用方
-                            //（工具所在）协程内挂起执行：gate 会把工具体放进独立
-                            // SupervisorJob/OpElement 上下文，channelFlow 的 send 只走
-                            // 通道不受 SafeCollector context 检查影响，天然合法。并行
-                            // 调用的发布经 publishProgress 加锁（并合流限频）。定位按选取
-                            // 时记录的下标, 不按 toolCallId: 空 id / 重复 id / 同 id 复用
-                            // 已执行 call 时, 进度只写进本次调用自己的 part。
-                            val toolExecutionContext = ToolExecutionContext(
-                                toolCallId = tool.toolCallId,
-                            ) { metadata ->
-                                publishProgress { current ->
-                                    updateToolPartMetadataAt(
-                                        messages = current,
-                                        messageIndex = ref.messageIndex,
-                                        partIndex = ref.partIndex,
-                                        expectedToolCallId = ref.tool.toolCallId,
-                                        metadata = metadata,
+                            executedTools += ref.copy(
+                                tool = tool.copy(
+                                    output = toolNotFoundParts(
+                                        json,
+                                        tool.toolName,
+                                        executionSnapshot.bindings.keys,
                                     )
-                                }
-                            }
-                            // 先把开始时间写进消息，界面才能在执行期间实时显示耗时
-                            val startedNow = Clock.System.now()
-                            startedAt = startedNow
+                                )
+                            )
+                            return
+                        }
+                        // 非法参数（含无法严格切分的拼接参数）：回灌可操作的错误，
+                        // 不附堆栈；日志不记参数正文。
+                        val args = runCatching {
+                            json.parseToJsonElement(tool.input.ifBlank { "{}" })
+                        }.getOrElse { parseFailure ->
+                            Log.w(
+                                TAG,
+                                "generateText: invalid tool arguments JSON " +
+                                    "(tool=${tool.toolName}, callId=${tool.toolCallId}, " +
+                                    "inputLength=${tool.input.length}, " +
+                                    "provider=${provider::class.simpleName}, model=${model.modelId})",
+                            )
+                            executedTools += ref.copy(
+                                tool = tool.copy(
+                                    output = invalidToolArgumentsParts(json, tool.toolName, parseFailure)
+                                )
+                            )
+                            return
+                        }
+                        // 不记录 args 正文（避免泄露敏感参数/撑爆日志）；只留调用
+                        // 标识。注意这是「请求执行」而非「已开始 body」——守卫准入
+                        // 在 execute 包装内先行，日志不误称已执行。
+                        Log.i(
+                            TAG,
+                            "generateText: dispatching tool ${toolDef.name} " +
+                                "(callId=${tool.toolCallId}, partIndex=${ref.partIndex}, " +
+                                "stableId=${toolDef.workspaceIdentity?.stableId ?: "-"})",
+                        )
+                        // 实时 metadata 发布通道（如 subagent 进度）。回调在调用方
+                        //（工具所在）协程内挂起执行：gate 会把工具体放进独立
+                        // SupervisorJob/OpElement 上下文，channelFlow 的 send 只走
+                        // 通道不受 SafeCollector context 检查影响，天然合法。并行
+                        // 调用的发布经 publishProgress 加锁（并合流限频）。定位按选取
+                        // 时记录的下标, 不按 toolCallId: 空 id / 重复 id / 同 id 复用
+                        // 已执行 call 时, 进度只写进本次调用自己的 part。
+                        val toolExecutionContext = ToolExecutionContext(
+                            toolCallId = tool.toolCallId,
+                        ) { metadata ->
                             publishProgress { current ->
-                                markToolStartedAt(
+                                updateToolPartMetadataAt(
                                     messages = current,
                                     messageIndex = ref.messageIndex,
                                     partIndex = ref.partIndex,
-                                    expectedToolCallId = tool.toolCallId,
-                                    startedAt = startedNow,
+                                    expectedToolCallId = ref.tool.toolCallId,
+                                    metadata = metadata,
                                 )
                             }
-                            runningTools.incrementAndGet()
-                            // 作品版本史按“轮”归属：子代理沿用父消息已标好的来源
-                            val historySource = conversationId
-                                ?.takeIf { BookHistory.currentSource() == null }
-                                ?.let { HistorySource.Ai(it.toString(), messages[ref.messageIndex].id.toString(), tool.toolCallId) }
-                            val result = try {
-                                withContext(historySource?.let(BookHistory::sourceElement) ?: EmptyCoroutineContext) {
-                                    toolDef.executeWithContext?.invoke(args, toolExecutionContext)
-                                        ?: toolDef.execute(args)
-                                }
-                            } finally {
-                                runningTools.decrementAndGet()
-                            }
-                            // 旧 hasShellAccess 口径仅作 capabilities==null（固定 caller）
-                            // 的 fallback；快照 caller 由 planToolOutputTruncation 按
-                            // 真实能力判定，不再用 Override 反查。截断提示渲染前再取一次
-                            // 最新能力：工具执行/返回期间 readback 可能被禁用，不能继续
-                            // 指引去读已不可回读的落盘文件；取不到时回退执行快照（仅影响
-                            // 提示文案，不影响已完成的执行判定）。
-                            val outputSnapshot = runCatching { currentExecutionSnapshot() }
-                                .onFailure { if (it is CancellationException) throw it }
-                                .getOrNull() ?: executionSnapshot
-                            val fallbackCanSave = outputSnapshot.tools.any {
-                                it.workspaceIdentity?.stableId == BuiltinToolIds.WORKSPACE_SHELL ||
-                                    it.name == BuiltinToolIds.WORKSPACE_SHELL ||
-                                    resolveBuiltinToolId(it.name, settings.toolOverrides) ==
-                                    BuiltinToolIds.WORKSPACE_SHELL
-                            }
-                            executedTools += ref.copy(
-                                tool = tool.timedSince(startedAt).copy(
-                                    output = maybeTruncateToolOutput(
-                                        toolCallId = tool.toolCallId,
-                                        exempt = isToolOutputTruncationExempt(tool.toolName, settings.toolOverrides),
-                                        output = result,
-                                        capabilities = outputSnapshot.workspaceCapabilities,
-                                        fallbackCanSave = fallbackCanSave,
-                                    ).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
-                                )
+                        }
+                        // 先把开始时间写进消息，界面才能在执行期间实时显示耗时
+                        val startedAt = Clock.System.now()
+                        publishProgress { current ->
+                            markToolStartedAt(
+                                messages = current,
+                                messageIndex = ref.messageIndex,
+                                partIndex = ref.partIndex,
+                                expectedToolCallId = tool.toolCallId,
+                                startedAt = startedAt,
                             )
+                        }
+                        // 作品版本史按“轮”归属：子代理沿用父消息已标好的来源
+                        val historySource = conversationId
+                            ?.takeIf { BookHistory.currentSource() == null }
+                            ?.let { HistorySource.Ai(it.toString(), messages[ref.messageIndex].id.toString(), tool.toolCallId) }
+                        runningTools.incrementAndGet()
+                        val result = try {
+                            withContext(historySource?.let(BookHistory::sourceElement) ?: EmptyCoroutineContext) {
+                                toolDef.executeWithContext?.invoke(args, toolExecutionContext)
+                                    ?: toolDef.execute(args)
+                            }
                         } catch (policyCancelled: WorkspacePolicyCancellationException) {
                             // gate/范围策略取消（typed CE，主 job 仍 active）→ 记
                             // outcome_unknown 结果继续处理其余工具，不取消整次生成。
@@ -986,6 +980,7 @@ class GenerationLoop(
                                     )
                                 )
                             )
+                            return
                         } catch (cancelled: CancellationException) {
                             // 其余取消一律向上传播（用户停止/外部 CE），不吞为工具结果。
                             // 并行段里 awaitAll 会把它重抛给段，段内其余调用随之取消。
@@ -996,24 +991,54 @@ class GenerationLoop(
                             failure.printStackTrace()
                             executedTools += ref.copy(
                                 tool = tool.timedSince(startedAt).copy(
-                                output = listOf(
-                                    UIMessagePart.Text(
-                                        json.encodeToString(
-                                            buildJsonObject {
-                                                put(
-                                                    "error",
-                                                    JsonPrimitive(buildString {
-                                                        append("[${failure.javaClass.name}] ${failure.message}")
-                                                        append("\n${failure.stackTraceToString().take(MAX_TOOL_ERROR_CHARS)}")
-                                                    })
-                                                )
-                                            }
+                                    output = listOf(
+                                        UIMessagePart.Text(
+                                            json.encodeToString(
+                                                buildJsonObject {
+                                                    put(
+                                                        "error",
+                                                        JsonPrimitive(buildString {
+                                                            append("[${failure.javaClass.name}] ${failure.message}")
+                                                            append("\n${failure.stackTraceToString().take(MAX_TOOL_ERROR_CHARS)}")
+                                                        })
+                                                    )
+                                                }
+                                            )
                                         )
                                     )
                                 )
                             )
-                            )
+                            return
+                        } finally {
+                            runningTools.decrementAndGet()
                         }
+                        val timedTool = tool.timedSince(startedAt)
+                        // 旧 hasShellAccess 口径仅作 capabilities==null（固定 caller）
+                        // 的 fallback；快照 caller 由 planToolOutputTruncation 按
+                        // 真实能力判定，不再用 Override 反查。截断提示渲染前再取一次
+                        // 最新能力：工具执行/返回期间 readback 可能被禁用，不能继续
+                        // 指引去读已不可回读的落盘文件；取不到时回退执行快照（仅影响
+                        // 提示文案，不影响已完成的执行判定）。
+                        val outputSnapshot = runCatching { currentExecutionSnapshot() }
+                            .onFailure { if (it is CancellationException) throw it }
+                            .getOrNull() ?: executionSnapshot
+                        val fallbackCanSave = outputSnapshot.tools.any {
+                            it.workspaceIdentity?.stableId == BuiltinToolIds.WORKSPACE_SHELL ||
+                                it.name == BuiltinToolIds.WORKSPACE_SHELL ||
+                                resolveBuiltinToolId(it.name, settings.toolOverrides) ==
+                                BuiltinToolIds.WORKSPACE_SHELL
+                        }
+                        executedTools += ref.copy(
+                            tool = timedTool.copy(
+                                output = maybeTruncateToolOutput(
+                                    toolCallId = tool.toolCallId,
+                                    exempt = isToolOutputTruncationExempt(tool.toolName, settings.toolOverrides),
+                                    output = result,
+                                    capabilities = outputSnapshot.workspaceCapabilities,
+                                    fallbackCanSave = fallbackCanSave,
+                                ).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
+                            )
+                        )
                     }
                 }
             }
@@ -1173,7 +1198,6 @@ class GenerationLoop(
             harnessMinimalWorkspace = harnessMinimalWorkspace,
             exposeUpload = exposeUpload,
         )
-        var callUsage: TokenUsage? = null
         val reply = executeProviderRequestWithRetry(
             processingStatus = inputs.processingStatus,
             network = settings.networkSetting,
@@ -1196,14 +1220,14 @@ class GenerationLoop(
             }.also {
                 if (switched) inputs.processingStatus.value = null
             }
-            callUsage = result.usage
             // 伪工具读写开着时历史全是 write 调用，模型照样用 write 交摘要：落定成文字，read 不算工具调用
             attempt.snapshot.pseudoIoFor(model)?.let { names ->
-                PseudoIo.settle(result.message, newPartsFrom = 0, names).message
-                    .let { settled -> settled.copy(parts = settled.parts.filterNot(PseudoIo::isRead)) }
-            } ?: result.message
+                val settled = PseudoIo.settle(result.message, newPartsFrom = 0, names).message
+                result.copy(message = settled.copy(parts = settled.parts.filterNot(PseudoIo::isRead)))
+            } ?: result
         }
-        val summary = reply.compressionSummaryOrNull() ?: throw CompressionToolCallException()
+        val summary = reply.message.compressionSummaryOrNull() ?: throw CompressionToolCallException()
+        validateCompressionFinishReason(reply.finishReason)
         val text = summary.ifBlank { error("The model returned an empty summary") }
         return CompressionRunResult(
             summary = text,
@@ -1211,7 +1235,7 @@ class GenerationLoop(
             completedChunks = 1,
             totalChunks = 1,
             chunked = false,
-            totalUsage = callUsage,
+            totalUsage = reply.usage,
         )
     }
 
@@ -1302,6 +1326,7 @@ class GenerationLoop(
                 }
                 totalUsage = totalUsage.sum(result.usage)
                 val summary = result.message.compressionSummaryOrNull() ?: throw CompressionToolCallException()
+                validateCompressionFinishReason(result.finishReason)
                 if (summary.isBlank()) error("The model returned an empty summary")
                 runningSummary = summary
                 index = segment.nextIndex
@@ -1313,7 +1338,9 @@ class GenerationLoop(
                     completedChunks + if (pendingPreviousOnly || index < preparedMaterials.size) 1 else 0,
                 )
             } catch (error: Throwable) {
-                if (error is CancellationException || !error.isContextLengthError()) throw error
+                if (error is CancellationException || error is CompressionSummaryTruncatedException ||
+                    !error.isContextLengthError()
+                ) throw error
                 val currentSeg = segmentCap ?: segment.segmentTokens
                 val nextSegCap = if (currentSeg > 12) minOf(currentSeg - 1, (currentSeg * 65) / 100) else 0
                 if (nextSegCap >= 12) {
@@ -1413,7 +1440,8 @@ class GenerationLoop(
             harnessMinimalWorkspace = harnessMinimalWorkspace,
             exposeUpload = exposeUpload,
         )
-        suspend fun buildCurrentAttempt(): ProviderAttemptRequest = buildCurrentProviderRequest(requestInputs, messages)
+        suspend fun buildCurrentAttempt(allowStreamedToolArguments: Boolean = true): ProviderAttemptRequest =
+            buildCurrentProviderRequest(requestInputs, messages, allowStreamedToolArguments)
 
         // 本次成功 attempt 的观测结果。重试时在 attempt 开始时重置, 失败 attempt 的
         // 统计被丢弃, 保证“一次成功的 provider 请求恰一次 StepFinished”的口径。
@@ -1446,21 +1474,26 @@ class GenerationLoop(
                     firstChunk: TimeMark?,
                     hasCompleteUsage: Boolean,
                     stepFinished: Boolean = false,
-                ): List<UIMessage> = dropLast(1) + last().withStepStats(
-                    stepBase = stepBase,
-                    stepTimeMillis = firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L,
-                    hasCompleteUsage = hasCompleteUsage,
-                    stepFinished = stepFinished,
-                ).withModelSnapshot(model)
+                ): List<UIMessage> = replaceLast(
+                    last().withStepStats(
+                        stepBase = stepBase,
+                        stepTimeMillis = firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L,
+                        hasCompleteUsage = hasCompleteUsage,
+                        stepFinished = stepFinished,
+                    ).withModelSnapshot(model)
+                )
                 var retryCount = 0
                 var rateLimitRetries = 0
                 var credentialSwitched = false
+                var disableStreamedToolArgumentsForStep = false
 
                 while (true) {
                     // 每个 attempt（含重试）重新取完整快照 + 重建 prompt/params；
                     // 失败不落盘，成功 attempt 的快照即本 step 的签发冻结表。
                     // 构建后复查快照时效（见 buildCurrentAttempt）。
-                    val attempt = buildCurrentAttempt()
+                    val attempt = buildCurrentAttempt(
+                        allowStreamedToolArguments = !disableStreamedToolArgumentsForStep,
+                    )
                     val attemptSnapshot = attempt.snapshot
                     val internalMessages = attempt.internalMessages
                     val params = attempt.params
@@ -1469,6 +1502,27 @@ class GenerationLoop(
                     var attemptFinishReason: String? = null
                     // TPS 只算模型实际生成的时间：从首个 chunk 到响应结束
                     var firstChunk: TimeMark? = null
+                    val flushMutex = Mutex()
+                    val previewScopeJob = SupervisorJob(currentCoroutineContext()[Job])
+                    val previewScope = CoroutineScope(currentCoroutineContext() + previewScopeJob)
+                    var hasIngested = false
+                    var dirty = false
+                    var hasFlushedVisibleDelta = false
+                    var lastFlushMark: TimeMark? = null
+                    var trailingFlushJob: Job? = null
+                    var handlingError: Throwable? = null
+
+                    suspend fun flushPreviewLocked() {
+                        if (!dirty) return
+                        dirty = false
+                        attemptMessages = streamChunkHandler.snapshot()
+                        lastFlushMark = generationTimeSource.markNow()
+                        onUpdateMessages(
+                            attemptMessages.withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage),
+                            attemptSnapshot,
+                        )
+                    }
+
                     try {
                         notifyRequestObserver(requestObserver, provider, internalMessages, params, messages)
                         withCredentialSwitchObserver(
@@ -1481,17 +1535,47 @@ class GenerationLoop(
                                 params = params
                             ).collect { chunk ->
                                 try {
-                                    if (firstChunk == null) firstChunk = generationTimeSource.markNow()
-                                    if (retryCount > 0 || rateLimitRetries > 0 || credentialSwitched) {
-                                        processingStatus.value = null
-                                        credentialSwitched = false
+                                    flushMutex.withLock {
+                                        handlingError?.let { throw it }
+                                        if (firstChunk == null) firstChunk = generationTimeSource.markNow()
+                                        if (retryCount > 0 || rateLimitRetries > 0 || credentialSwitched) {
+                                            processingStatus.value = null
+                                            credentialSwitched = false
+                                        }
+                                        if (chunk is StreamChunk.Finish) attemptFinishReason = chunk.finishReason
+                                        streamChunkHandler.ingest(attemptMessages, chunk)
+                                        hasIngested = true
+                                        dirty = true
+
+                                        val isVisibleDelta = chunk.hasNonEmptyDelta()
+                                        val shouldFlushNow = lastFlushMark == null ||
+                                            (!hasFlushedVisibleDelta && isVisibleDelta) ||
+                                            chunk.isImmediatePreviewBarrier() ||
+                                            lastFlushMark!!.elapsedNow().inWholeMilliseconds >= STREAM_PREVIEW_COALESCE_MS
+
+                                        if (shouldFlushNow) {
+                                            trailingFlushJob?.cancel()
+                                            trailingFlushJob = null
+                                            if (isVisibleDelta) hasFlushedVisibleDelta = true
+                                            flushPreviewLocked()
+                                        } else if (trailingFlushJob?.isActive != true) {
+                                            val elapsedMs = lastFlushMark!!.elapsedNow().inWholeMilliseconds
+                                            val waitMs = (STREAM_PREVIEW_COALESCE_MS - elapsedMs).coerceAtLeast(1L)
+                                            trailingFlushJob = previewScope.launch {
+                                                delay(waitMs)
+                                                flushMutex.withLock {
+                                                    if (!dirty || handlingError != null) return@withLock
+                                                    try {
+                                                        flushPreviewLocked()
+                                                    } catch (cancel: CancellationException) {
+                                                        throw cancel
+                                                    } catch (err: Throwable) {
+                                                        handlingError = err
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
-                                    if (chunk is StreamChunk.Finish) attemptFinishReason = chunk.finishReason
-                                    attemptMessages = streamChunkHandler.handle(attemptMessages, chunk)
-                                    onUpdateMessages(
-                                        attemptMessages.withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage),
-                                        attemptSnapshot,
-                                    )
                                 } catch (error: CancellationException) {
                                     throw error
                                 } catch (error: Throwable) {
@@ -1499,6 +1583,16 @@ class GenerationLoop(
                                     throw StreamChunkHandlingException(error)
                                 }
                             }
+                        }
+                        trailingFlushJob?.cancel()
+                        previewScopeJob.cancel()
+                        trailingFlushJob?.join()
+                        flushMutex.withLock {
+                            handlingError?.let { throw StreamChunkHandlingException(it) }
+                            if (hasIngested) {
+                                attemptMessages = streamChunkHandler.snapshot()
+                            }
+                            dirty = false
                         }
                         messages = attemptMessages.withStepStats(
                             firstChunk, streamChunkHandler.hasCompleteUsage, stepFinished = true,
@@ -1508,7 +1602,15 @@ class GenerationLoop(
                         stepSnapshot = attemptSnapshot
                         break
                     } catch (error: Throwable) {
+                        trailingFlushJob?.cancel()
+                        previewScopeJob.cancel()
                         if (error is CancellationException) throw error
+                        trailingFlushJob?.join()
+                        val effectiveError = if (error !is StreamChunkHandlingException && handlingError != null) {
+                            StreamChunkHandlingException(handlingError!!)
+                        } else {
+                            error
+                        }
                         // 协议错误 (decoder 直接上抛, 或 handler/onUpdateMessages
                         // 抛出的 ToolStreamProtocolException 被 collect 回调包装成
                         // StreamChunkHandlingException): 先 unwrap 再分类。
@@ -1517,7 +1619,7 @@ class GenerationLoop(
                         // baseMessage (flowOn 的在途事件可能已丢, 不能靠 emit 恢复)。
                         // 有界 cause 链遍历: StreamChunkHandlingException 只包装一层,
                         // 但不排除未来回调再套壳, 按链分类避免漏识别。
-                        val protocolError = generateSequence<Throwable>(error) { it.cause }
+                        val protocolError = generateSequence<Throwable>(effectiveError) { it.cause }
                             .take(8)
                             .filterIsInstance<ToolStreamProtocolException>()
                             .firstOrNull()
@@ -1539,12 +1641,18 @@ class GenerationLoop(
                                 baseMessage = baseMessage,
                             )
                         }
-                        if (error is StreamChunkHandlingException) {
-                            throw error.cause ?: error
+                        if (effectiveError is StreamChunkHandlingException) {
+                            throw effectiveError.cause ?: effectiveError
+                        }
+                        if (effectiveError is StreamedArgumentsFallbackException) {
+                            disableStreamedToolArgumentsForStep = true
+                        }
+                        if (hasIngested) {
+                            attemptMessages = streamChunkHandler.snapshot()
                         }
                         if (
                             awaitRateLimitRetry(
-                                error = error,
+                                error = effectiveError,
                                 retries = rateLimitRetries,
                                 enabled = settings.networkSetting.enableRateLimitRetry,
                                 processingStatus = processingStatus,
@@ -1552,13 +1660,30 @@ class GenerationLoop(
                         ) {
                             rateLimitRetries++
                         } else {
-                            retryCount = awaitNetworkRetryOrThrow(
-                                error = error,
-                                retryCount = retryCount,
-                                processingStatus = processingStatus,
-                                enabled = settings.networkSetting.enableAutoRetry,
-                            )
+                            try {
+                                retryCount = awaitNetworkRetryOrThrow(
+                                    error = effectiveError,
+                                    retryCount = retryCount,
+                                    processingStatus = processingStatus,
+                                    enabled = settings.networkSetting.enableAutoRetry,
+                                )
+                            } catch (nonRetryable: Throwable) {
+                                if (nonRetryable !is CancellationException && dirty) {
+                                    dirty = false
+                                    runCatching {
+                                        onUpdateMessages(
+                                            attemptMessages.withStepStats(
+                                                firstChunk,
+                                                streamChunkHandler.hasCompleteUsage,
+                                            ),
+                                            attemptSnapshot,
+                                        )
+                                    }
+                                }
+                                throw nonRetryable
+                            }
                         }
+                        dirty = false
                         // 确定要重试了：这次尝试已经显示出来的内容结算成「已中断」留在前一个分支，
                         // 重试写进一条新 id 的助手消息，Conversation.updateCurrentMessages 让它成为当前分支。
                         currentCoroutineContext().ensureActive()
@@ -1575,10 +1700,11 @@ class GenerationLoop(
                             stepBase?.let { currentBase ->
                                 val freshBase = currentBase.copy(id = freshId)
                                 stepBase = freshBase
-                                messages = messages.dropLast(1) + freshBase
+                                messages = messages.replaceLast(freshBase)
                             }
-                            responseBaseMessages = responseBaseMessages.dropLast(1) +
+                            responseBaseMessages = responseBaseMessages.replaceLast(
                                 responseBaseMessages.last().copy(id = freshId)
+                            )
                         }
                     }
                 }
@@ -1658,6 +1784,7 @@ class GenerationLoop(
     private suspend fun buildProviderRequest(
         inputs: ProviderRequestInputs,
         messages: List<UIMessage>,
+        allowStreamedToolArguments: Boolean,
     ): ProviderAttemptRequest = with(inputs) {
         // 按 provider 要求重映射 wire 工具名（如 Devin 的保留名 bash）。
         // 改名在快照消费点发生：tools/bindings/capabilities/reminder 同源
@@ -1706,6 +1833,12 @@ class GenerationLoop(
             val system = assistant.legacyMainPrompt(conversationSystemPrompt) + ownSection
             if (system.isBlank()) chat else listOf(UIMessage.system(prompt = system).copy(isSynthetic = true)) + chat
         }
+        if (turn != null) {
+            val checkpoint = chat.lastOrNull()?.takeIf { it.isContextCheckpoint && !it.isClearContextCheckpoint }
+            check(checkpoint == null || assembled.any { it.id == checkpoint.id }) {
+                "Tavern prompt assembly dropped the context checkpoint. Check the chat history entry and context budget."
+            }
+        }
         val internalMessages = PseudoIo.toWire(assembled.runTransformers(postTransformers), snapshot.pseudoIoFor(model))
         val params = TextGenerationParams(
             model = model,
@@ -1733,6 +1866,7 @@ class GenerationLoop(
             sessionId = requestSessionId,
             workspaceToolPolicy = snapshot.wirePolicy,
             toolWireRenames = snapshot.wireRenames,
+            allowStreamedToolArguments = allowStreamedToolArguments,
         )
         ProviderAttemptRequest(snapshot, internalMessages, params)
     }
@@ -1745,8 +1879,9 @@ class GenerationLoop(
     private suspend fun buildCurrentProviderRequest(
         inputs: ProviderRequestInputs,
         messages: List<UIMessage>,
+        allowStreamedToolArguments: Boolean = true,
     ): ProviderAttemptRequest {
-        var attempt = buildProviderRequest(inputs, messages)
+        var attempt = buildProviderRequest(inputs, messages, allowStreamedToolArguments)
         var rebuilds = 0
         while (!attempt.snapshot.isCurrent()) {
             rebuilds++
@@ -1760,7 +1895,7 @@ class GenerationLoop(
                 "tool snapshot went stale during request build; " +
                     "rebuilding attempt ($rebuilds/$MAX_STALE_SNAPSHOT_REBUILDS)",
             )
-            attempt = buildProviderRequest(inputs, messages)
+            attempt = buildProviderRequest(inputs, messages, allowStreamedToolArguments)
         }
         return attempt
     }
@@ -1891,13 +2026,13 @@ class GenerationLoop(
     /**
      * 工具输出截断。判定委托 [planToolOutputTruncation]：
      * - [capabilities] 非 null（快照 caller）：按真实能力——有可回读工具且
-     *   `/tool_outputs` 已挂载才保存全文并给回读指引；否则明确截断、不保存、
+     *   `/tool_outputs` 已挂载才保存已采集的结果并给回读指引；否则明确截断、不保存、
      *   不假称可回读（与是否有 shell 无关，大输出也截断）。
      * - [capabilities] 为 null（固定 tools 旧 caller）：沿用旧口径——
      *   [fallbackCanSave]（原 hasShellAccess）为 true 才保存，否则原样返回。
      * - [exempt]（[isToolOutputTruncationExempt]）为 true 时一律原样返回。
      */
-    private fun maybeTruncateToolOutput(
+    internal suspend fun maybeTruncateToolOutput(
         toolCallId: String,
         exempt: Boolean,
         output: List<UIMessagePart>,
@@ -1909,35 +2044,85 @@ class GenerationLoop(
         val textParts = output.filterIsInstance<UIMessagePart.Text>()
         val nonTextParts = output.filter { it !is UIMessagePart.Text }
         val totalChars = textParts.sumOf { it.text.length }
+        val capture = textParts.firstNotNullOfOrNull { part ->
+            part.upstreamCaptureTruncation()?.let { it to part.metadata }
+        }
 
         val plan = planToolOutputTruncation(
             totalChars = totalChars,
             maxOutputChars = MAX_TOOL_OUTPUT_CHARS,
             capabilities = capabilities,
             fallbackCanSave = fallbackCanSave,
+            upstreamCaptureTruncation = capture?.first,
         ) ?: return output
 
+        val metadata = capture?.second ?: textParts.firstNotNullOfOrNull { it.metadata }
         val fullText = textParts.joinToString("\n") { it.text }
         val preview = fullText.take(TOOL_OUTPUT_PREVIEW_CHARS)
 
         var fileName: String? = null
+        var persistError: String? = null
         if (plan.persistFullOutput) {
             Log.i(TAG, "maybeTruncateToolOutput: persisting tool $toolCallId output ($totalChars chars)")
-            // toolCallId 由 provider 产生，落盘前过滤掉路径分隔符等非法字符
-            fileName = toolOutputFileName(toolCallId)
-            val outputDir = File(context.filesDir, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
-            pruneStaleToolOutputs(outputDir)
-            File(outputDir, fileName).writeText(fullText)
+            var tempFile: File? = null
+            try {
+                val canonicalFilesDir = context.filesDir.canonicalFile
+                val outputDir = File(canonicalFilesDir, FileFolders.TOOL_OUTPUTS)
+                if (Files.isSymbolicLink(outputDir.toPath())) {
+                    throw IOException(TOOL_OUTPUTS_DIRECTORY_UNAVAILABLE)
+                }
+                outputDir.mkdirs()
+                if (!Files.isDirectory(outputDir.toPath(), LinkOption.NOFOLLOW_LINKS) ||
+                    outputDir.canonicalFile != outputDir.absoluteFile
+                ) {
+                    throw IOException(TOOL_OUTPUTS_DIRECTORY_UNAVAILABLE)
+                }
+                pruneStaleToolOutputs(outputDir)
+                val temp = File.createTempFile(".tmp-", ".part", outputDir)
+                tempFile = temp
+                val target = File(outputDir, toolOutputFileName(toolCallId))
+                toolOutputWriter(temp, fullText)
+                currentCoroutineContext().ensureActive()
+                try {
+                    Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(temp.toPath(), target.toPath())
+                }
+                fileName = target.name
+            } catch (failure: IOException) {
+                currentCoroutineContext().ensureActive()
+                persistError = toolOutputPersistError(failure)
+            } catch (failure: SecurityException) {
+                currentCoroutineContext().ensureActive()
+                persistError = toolOutputPersistError(failure)
+            } finally {
+                tempFile?.let { temp -> runCatching { Files.deleteIfExists(temp.toPath()) } }
+            }
         } else {
             Log.i(TAG, "maybeTruncateToolOutput: truncating tool $toolCallId output ($totalChars chars, no readback)")
         }
 
         return listOf(
             UIMessagePart.Text(
-                plan.renderNotice(fileName, preview),
-                metadata = textParts.firstNotNullOfOrNull { it.metadata },
+                plan.renderNotice(fileName, preview, persistError),
+                metadata = metadata,
             )
         ) + nonTextParts
+    }
+
+    private fun toolOutputPersistError(failure: Exception): String {
+        val causes = generateSequence<Throwable>(failure) { it.cause }.take(8).toList()
+        val messages = causes.mapNotNull { it.message?.lowercase() }
+        val reason = when {
+            failure.message == TOOL_OUTPUTS_DIRECTORY_UNAVAILABLE -> TOOL_OUTPUTS_DIRECTORY_UNAVAILABLE
+            messages.any { "enospc" in it || "no space" in it || "disk full" in it } -> "insufficient storage space"
+            messages.any { "erofs" in it || "read-only" in it } -> "storage is read-only"
+            causes.any { it is AccessDeniedException || it is SecurityException } ||
+                messages.any { "eacces" in it || "eperm" in it || "permission denied" in it } -> "permission denied"
+            else -> "storage I/O error"
+        }
+        Log.w(TAG, "Tool output persistence failed: $reason (${failure.javaClass.simpleName})")
+        return reason
     }
 
     // 截断输出与消息无强引用，按 mtime 做 LRU 兜底清理，避免目录无限增长。
@@ -1945,11 +2130,18 @@ class GenerationLoop(
         val cutoff = System.currentTimeMillis() - TOOL_OUTPUT_TTL_MILLIS
         runCatching {
             dir.listFiles()?.forEach { file ->
-                if (file.isFile && file.lastModified() < cutoff && !file.delete()) {
-                    Log.w(TAG, "pruneStaleToolOutputs: failed to delete ${file.name}")
+                val isOutput = file.extension == "txt"
+                val isTemp = file.name.startsWith(".tmp-") && file.extension == "part"
+                if ((isOutput || isTemp) &&
+                    Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                    file.lastModified() < cutoff && !file.delete()
+                ) {
+                    Log.w(TAG, "pruneStaleToolOutputs: failed to delete a stale file")
                 }
             }
-        }.onFailure { Log.w(TAG, "pruneStaleToolOutputs failed", it) }
+        }.onFailure {
+            Log.w(TAG, "pruneStaleToolOutputs failed (${it.javaClass.simpleName})")
+        }
     }
 
 }
@@ -1999,8 +2191,42 @@ internal suspend fun UIMessage.transformNewParts(
     transform: suspend (List<UIMessage>) -> List<UIMessage>,
 ): UIMessage {
     val keep = newPartsFrom.coerceIn(0, parts.size)
+    if (keep == 0) {
+        return transform(listOf(this)).single()
+    }
     val transformed = transform(listOf(copy(parts = parts.drop(keep)))).single()
     return transformed.copy(parts = parts.take(keep) + transformed.parts)
+}
+
+private fun List<UIMessage>.replaceLast(newLast: UIMessage): List<UIMessage> {
+    if (isEmpty()) return listOf(newLast)
+    if (last() === newLast) return this
+    val out = ArrayList<UIMessage>(size)
+    for (i in 0 until lastIndex) out.add(this[i])
+    out.add(newLast)
+    return out
+}
+
+private fun StreamChunk.hasNonEmptyDelta(): Boolean = when (this) {
+    is StreamChunk.TextDelta -> text.isNotEmpty()
+    is StreamChunk.ReasoningDelta -> text.isNotEmpty()
+    is StreamChunk.ToolCallDelta -> toolNameDelta.isNotEmpty() || inputDelta.isNotEmpty()
+    is StreamChunk.ImageDelta -> data.isNotEmpty()
+    else -> false
+}
+
+private fun StreamChunk.isImmediatePreviewBarrier(): Boolean = when (this) {
+    is StreamChunk.ReasoningEnd,
+    is StreamChunk.ToolCallIdAssigned,
+    is StreamChunk.ToolCallEnd,
+    is StreamChunk.ToolCallOutput,
+    is StreamChunk.ServerToolStart,
+    is StreamChunk.ServerToolInputEnd,
+    is StreamChunk.ServerToolEnd,
+    is StreamChunk.ImageSnapshot,
+    is StreamChunk.ImageEnd -> true
+
+    else -> false
 }
 
 /** 不支持工具的模型收不到这两个工具，按普通对话处理。 */
@@ -2044,6 +2270,21 @@ internal fun UIMessage.withStepStartMarked(newPartsFrom: Int): UIMessage {
 
 /** 压缩请求的回复里有工具调用而没有摘要。 */
 class CompressionToolCallException : IllegalStateException("The model called a tool instead of writing the summary")
+
+class CompressionSummaryTruncatedException(
+    val stopReason: MessageStopReason,
+    val rawFinishReason: String?,
+) : IllegalStateException("The provider did not complete the compression summary ($rawFinishReason)")
+
+private val NON_SUCCESS_COMPRESSION_FINISH_REASONS =
+    setOf("failed", "cancelled", "aborted", "in_progress", "queued", "requires_action")
+
+internal fun validateCompressionFinishReason(finishReason: String?) {
+    val stopReason = classifyProviderFinishReason(finishReason) ?: MessageStopReason.INCOMPLETE.takeIf {
+        finishReason?.trim()?.lowercase()?.let { it in NON_SUCCESS_COMPRESSION_FINISH_REASONS } == true
+    }
+    if (stopReason != null) throw CompressionSummaryTruncatedException(stopReason, finishReason)
+}
 
 /** 单次压缩请求超过用户设定的超时秒数。 */
 class CompressionTimeoutException(val timeoutSeconds: Int) :

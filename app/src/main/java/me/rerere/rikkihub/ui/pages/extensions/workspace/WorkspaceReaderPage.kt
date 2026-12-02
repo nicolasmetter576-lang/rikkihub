@@ -69,7 +69,6 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
@@ -80,9 +79,17 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.times
 import kotlin.math.ceil
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowLeft01
@@ -103,11 +110,40 @@ import org.koin.compose.koinInject
 private data class ReaderChapter(val path: String, val fromEnd: Boolean = false)
 
 /** Styled reading text together with per-line character slices in [text]. */
-internal data class ReaderDocument(
+internal class ReaderDocument(
     val text: AnnotatedString,
     val lineRanges: List<IntRange>,
+    val lineStarts: IntArray = IntArray(lineRanges.size) { lineRanges[it].first },
+    val lineEnds: IntArray = IntArray(lineRanges.size) { lineRanges[it].last + 1 },
 ) {
-    fun line(index: Int): AnnotatedString = lineRanges[index].let { text.subSequence(it.first, it.last + 1) }
+    fun line(index: Int): AnnotatedString = text.subSequence(lineStarts[index], lineEnds[index])
+}
+
+private class ChapterLinesCache {
+    var lines: List<ReaderLine>? = null
+}
+
+private class ReaderChapterPageCache {
+    var text: AnnotatedString? = null
+    var style: TextStyle? = null
+    var width: Int = -1
+    var height: Int = -1
+    var ranges: List<IntRange>? = null
+
+    fun get(text: AnnotatedString, style: TextStyle, width: Int, height: Int): List<IntRange>? {
+        if (this.text == text && this.style == style && this.width == width && this.height == height) {
+            return ranges
+        }
+        return null
+    }
+
+    fun put(text: AnnotatedString, style: TextStyle, width: Int, height: Int, ranges: List<IntRange>) {
+        this.text = text
+        this.style = style
+        this.width = width
+        this.height = height
+        this.ranges = ranges
+    }
 }
 
 /** Minimal viewport geometry of one visible LazyColumn item for pure scroll-progress calculation. */
@@ -193,10 +229,30 @@ fun WorkspaceReaderPage(id: String, area: WorkspaceStorageArea, path: String) {
             var anchorCharOffset by rememberSaveable(chapter) {
                 mutableIntStateOf(if (chapter.fromEnd) Int.MAX_VALUE else 0)
             }
-            val content by produceState<Result<String>?>(null) {
-                value = runCatching { repository.readTextSnapshotForPreview(id, area, chapter.path).content }
+            val linesCache = remember { ChapterLinesCache() }
+            val pageCache = remember { ReaderChapterPageCache() }
+            val markdown = isWorkspaceMarkdownFile(chapter.path)
+            val docResult by produceState<Result<ReaderDocument>?>(null, id, area, chapter.path, markdown, style, quotedColor) {
+                try {
+                    val parsedLines = linesCache.lines ?: run {
+                        val rawContent = repository.readTextSnapshotForPreview(id, area, chapter.path).content
+                        withContext(Dispatchers.Default) {
+                            currentCoroutineContext().ensureActive()
+                            readingLines(rawContent, markdown)
+                        }.also { linesCache.lines = it }
+                    }
+                    val built = withContext(Dispatchers.Default) {
+                        val ctx = currentCoroutineContext()
+                        buildReaderDocument(parsedLines, style, quotedColor) { ctx.ensureActive() }
+                    }
+                    value = Result.success(built)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    value = Result.failure(error)
+                }
             }
-            val loaded = content
+            val loaded = docResult
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when {
                     loaded == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -206,10 +262,7 @@ fun WorkspaceReaderPage(id: String, area: WorkspaceStorageArea, path: String) {
                         Text(stringResource(R.string.workspace_editor_unavailable), color = MaterialTheme.colorScheme.error)
                     }
                     else -> {
-                        val markdown = chapter.path.substringAfterLast('.').lowercase().let { it == "md" || it == "markdown" }
-                        val document = remember(loaded, markdown, style, quotedColor) {
-                            buildReaderDocument(loaded.getOrThrow(), markdown, style, quotedColor)
-                        }
+                        val document = loaded.getOrThrow()
                         if (verticalScroll) {
                             ReaderScrollContent(
                                 chapter = chapter,
@@ -231,7 +284,8 @@ fun WorkspaceReaderPage(id: String, area: WorkspaceStorageArea, path: String) {
                         } else {
                             ReaderPagedContent(
                                 chapter = chapter,
-                                text = document.text,
+                                document = document,
+                                pageCache = pageCache,
                                 style = style,
                                 measurer = measurer,
                                 initialCharOffset = anchorCharOffset,
@@ -364,7 +418,8 @@ private fun ColumnScope.ReaderFooterText(text: String, style: TextStyle, hidden:
 @Composable
 private fun ReaderPagedContent(
     chapter: ReaderChapter,
-    text: AnnotatedString,
+    document: ReaderDocument,
+    pageCache: ReaderChapterPageCache,
     style: TextStyle,
     measurer: TextMeasurer,
     initialCharOffset: Int,
@@ -380,6 +435,7 @@ private fun ReaderPagedContent(
     onJumpPrevious: () -> Unit,
     onJumpNext: () -> Unit,
 ) {
+    val text = document.text
     val footerStyle = MaterialTheme.typography.labelSmall
     val latestAnchorOffset by rememberUpdatedState(initialCharOffset)
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -389,12 +445,25 @@ private fun ReaderPagedContent(
         val footerHeight = with(density) { (footerStyle.lineHeight.takeIf { it.isSpecified } ?: 16.sp).toPx() } + with(density) { 12.dp.toPx() }
         val width = (constraints.maxWidth - horizontalPaddingPx).toInt().coerceAtLeast(1)
         val height = (constraints.maxHeight - topPaddingPx - footerHeight).toInt().coerceAtLeast(1)
-        val pages by produceState<Pair<String, List<IntRange>>?>(null, text, style, width, height) {
-            value = text.text to withContext(Dispatchers.Default) { paginate(measurer, text, style, width, height) }
+        val exactCached = pageCache.get(text, style, width, height)
+        val pages by produceState<Pair<String, List<IntRange>>?>(
+            initialValue = exactCached?.let { text.text to it }
+                ?: pageCache.ranges?.takeIf { pageCache.text?.text == text.text }?.let { text.text to it },
+            document, style, width, height,
+        ) {
+            pageCache.get(text, style, width, height)?.let {
+                value = text.text to it
+                return@produceState
+            }
+            val computed = withContext(Dispatchers.Default) {
+                paginateDocument(measurer, document, style, width, height)
+            }
+            pageCache.put(text, style, width, height, computed)
+            value = text.text to computed
         }
         // produceState keeps its last value until the new pagination arrives: ranges of another text
         // could reach past this one's end. A new style keeps the text, so its old ranges stay usable meanwhile.
-        val ranges = pages?.takeIf { it.first == text.text }?.second
+        val ranges = exactCached ?: pages?.takeIf { it.first == text.text }?.second
         if (ranges == null) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             return@BoxWithConstraints
@@ -518,9 +587,15 @@ private fun ReaderScrollContent(
     val footerStyle = MaterialTheme.typography.labelSmall
     val latestAnchorOffset by rememberUpdatedState(initialCharOffset)
     val lineRanges = document.lineRanges
-    val lineWeights = remember(lineRanges) { lineRanges.map { (it.last - it.first + 1).coerceAtLeast(1) } }
+    val lineStarts = document.lineStarts
+    val lineEnds = document.lineEnds
+    val lineWeights = remember(document) {
+        IntArray(lineStarts.size) { i -> (lineEnds[i] - lineStarts[i]).coerceAtLeast(1) }
+    }
     val cumStarts = remember(lineWeights) { cumulativeWeights(lineWeights) }
-    val totalWeight = remember(lineWeights, cumStarts) { (cumStarts.lastOrNull() ?: 0) + (lineWeights.lastOrNull() ?: 0) }
+    val totalWeight = remember(lineWeights, cumStarts) {
+        if (lineWeights.isEmpty()) 0 else cumStarts[cumStarts.lastIndex] + lineWeights[lineWeights.lastIndex]
+    }
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = lineIndexForCharOffset(lineRanges, initialCharOffset),
     )
@@ -532,12 +607,8 @@ private fun ReaderScrollContent(
 
     val currentFraction by remember(listState, lineWeights, cumStarts, totalWeight) {
         derivedStateOf {
-            val info = listState.layoutInfo
-            val visible = info.visibleItemsInfo.map { VisibleReaderItem(it.index, it.offset, it.size) }
             verticalScrollFraction(
-                visibleItems = visible,
-                viewportStartPx = info.viewportStartOffset,
-                viewportEndPx = info.viewportEndOffset,
+                layoutInfo = listState.layoutInfo,
                 lineWeights = lineWeights,
                 cumStarts = cumStarts,
                 totalWeight = totalWeight,
@@ -885,52 +956,178 @@ private fun ChapterTurn(title: String) {
 }
 
 /** Reading text with Markdown headings bold and a little larger, quoted text in [quoted] (when specified); everything else in the body style. */
-internal fun buildReaderDocument(content: String, markdown: Boolean, style: TextStyle, quoted: Color): ReaderDocument {
-    val lines = readingLines(content, markdown)
-    val code = mutableListOf<WorkspaceMarkdownSpan>()
-    val lineRanges = ArrayList<IntRange>(lines.size)
-    val text = buildAnnotatedString {
-        lines.forEachIndexed { index, line ->
-            val start = length
-            line.code.forEach { code += WorkspaceMarkdownSpan(length + it.first, length + it.last + 1, WorkspaceMarkdownStyle.CODE) }
-            if (line.heading > 0) {
-                val scale = if (line.heading <= 2) 1.3f else 1.15f
-                pushStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = if (style.fontSize.isSpecified) scale * style.fontSize else 18.sp))
-                append(line.text)
-                pop()
-            } else {
-                append(line.text)
-            }
-            lineRanges += start until length
-            if (index < lines.lastIndex) append('\n')
+internal fun buildReaderDocument(content: String, markdown: Boolean, style: TextStyle, quoted: Color): ReaderDocument =
+    buildReaderDocument(readingLines(content, markdown), style, quoted)
+
+internal fun buildReaderDocument(
+    lines: List<ReaderLine>,
+    style: TextStyle,
+    quoted: Color,
+    checkCancelled: () -> Unit = {},
+): ReaderDocument {
+    val lineCount = lines.size
+    var totalChars = (lineCount - 1).coerceAtLeast(0)
+    for (i in 0 until lineCount) totalChars += lines[i].text.length
+    val sb = StringBuilder(totalChars)
+    val lineStarts = IntArray(lineCount)
+    val lineEnds = IntArray(lineCount)
+    val lineRanges = ArrayList<IntRange>(lineCount)
+    val code = ArrayList<WorkspaceMarkdownSpan>()
+    val spanStyles = ArrayList<AnnotatedString.Range<SpanStyle>>()
+    val h12Style = SpanStyle(
+        fontWeight = FontWeight.Bold,
+        fontSize = if (style.fontSize.isSpecified) 1.3f * style.fontSize else 18.sp,
+    )
+    val hOtherStyle = SpanStyle(
+        fontWeight = FontWeight.Bold,
+        fontSize = if (style.fontSize.isSpecified) 1.15f * style.fontSize else 18.sp,
+    )
+    for (index in 0 until lineCount) {
+        if (index and 255 == 0) checkCancelled()
+        val line = lines[index]
+        val start = sb.length
+        val lineCode = line.code
+        for (cIdx in lineCode.indices) {
+            val r = lineCode[cIdx]
+            code.add(WorkspaceMarkdownSpan(start + r.first, start + r.last + 1, WorkspaceMarkdownStyle.CODE))
         }
-        if (quoted.isSpecified) {
-            val quotedStyle = SpanStyle(color = quoted)
-            workspaceQuotedSpans(toAnnotatedString().text, code).forEach { addStyle(quotedStyle, it.start, it.end) }
+        sb.append(line.text)
+        val end = sb.length
+        if (line.heading > 0) {
+            spanStyles.add(AnnotatedString.Range(if (line.heading <= 2) h12Style else hOtherStyle, start, end))
+        }
+        lineStarts[index] = start
+        lineEnds[index] = end
+        lineRanges.add(start until end)
+        if (index < lineCount - 1) sb.append('\n')
+    }
+    val fullText = sb.toString()
+    if (quoted.isSpecified) {
+        checkCancelled()
+        val quotedStyle = SpanStyle(color = quoted)
+        val quotedSpans = workspaceQuotedSpans(fullText, code)
+        spanStyles.ensureCapacity(spanStyles.size + quotedSpans.size)
+        for (q in quotedSpans) {
+            spanStyles.add(AnnotatedString.Range(quotedStyle, q.start, q.end))
         }
     }
-    return ReaderDocument(text = text, lineRanges = lineRanges)
+    return ReaderDocument(
+        text = AnnotatedString(text = fullText, spanStyles = spanStyles),
+        lineRanges = lineRanges,
+        lineStarts = lineStarts,
+        lineEnds = lineEnds,
+    )
+}
+
+internal const val READER_CHUNK_PAGINATION_THRESHOLD = 12_288
+internal const val READER_TARGET_CHUNK_CHARS = 8_192
+
+internal fun buildReaderParagraphChunks(
+    lineStarts: IntArray,
+    lineEnds: IntArray,
+    targetChunkChars: Int = READER_TARGET_CHUNK_CHARS,
+): List<IntRange> {
+    if (lineStarts.isEmpty()) return emptyList()
+    val chunks = ArrayList<IntRange>()
+    var pStart = 0
+    for (p in lineStarts.indices) {
+        val spanChars = lineEnds[p] - lineStarts[pStart]
+        if (spanChars >= targetChunkChars || p == lineStarts.lastIndex) {
+            chunks.add(pStart..p)
+            pStart = p + 1
+        }
+    }
+    if (pStart <= lineStarts.lastIndex) {
+        chunks.add(pStart..lineStarts.lastIndex)
+    }
+    return chunks
+}
+
+internal fun packMeasuredLinesIntoPages(
+    lineStarts: IntArray,
+    lineHeights: FloatArray,
+    textLength: Int,
+    pageHeightPx: Int,
+): List<IntRange> {
+    if (textLength <= 0 || lineStarts.isEmpty()) return listOf(0 until 0)
+    val pageStarts = ArrayList<Int>()
+    pageStarts.add(0)
+    var lastPageStart = 0
+    var accHeight = 0f
+    for (line in lineStarts.indices) {
+        val start = lineStarts[line]
+        val h = lineHeights[line]
+        if (accHeight + h > pageHeightPx && start > lastPageStart) {
+            pageStarts.add(start)
+            lastPageStart = start
+            accHeight = h
+        } else {
+            accHeight += h
+        }
+    }
+    return List(pageStarts.size) { index ->
+        pageStarts[index] until (pageStarts.getOrNull(index + 1) ?: textLength)
+    }
 }
 
 /**
- * Page ranges (character offsets, inclusive) of [text] laid out at [width] × [height] px: each
+ * Page ranges (character offsets, inclusive) of [document] laid out at [width] × [height] px: each
  * page starts on a line start and holds the lines that fit, so a page re-laid out alone wraps the
- * same. An empty text is one empty page.
+ * same. Chapters above [READER_CHUNK_PAGINATION_THRESHOLD] measure paragraph-aligned half-open
+ * slices `[lineStarts[pStart], lineEnds[pEnd])` in parallel (`Semaphore(4)`).
  */
-private fun paginate(measurer: TextMeasurer, text: AnnotatedString, style: TextStyle, width: Int, height: Int): List<IntRange> {
+private suspend fun paginateDocument(
+    measurer: TextMeasurer,
+    document: ReaderDocument,
+    style: TextStyle,
+    width: Int,
+    height: Int,
+): List<IntRange> {
+    val text = document.text
     if (text.isEmpty()) return listOf(0 until 0)
-    val layout = measurer.measure(text, style, constraints = Constraints(maxWidth = width), skipCache = true)
-    val starts = mutableListOf(0)
-    var pageTop = 0f
-    for (line in 0 until layout.lineCount) {
-        if (layout.getLineBottom(line) - pageTop > height && layout.getLineStart(line) > starts.last()) {
-            starts += layout.getLineStart(line)
-            pageTop = layout.getLineTop(line)
-        }
+    if (text.length <= READER_CHUNK_PAGINATION_THRESHOLD || document.lineStarts.size <= 1) {
+        currentCoroutineContext().ensureActive()
+        val layout = measurer.measure(text, style, constraints = Constraints(maxWidth = width), skipCache = true)
+        val lineCount = layout.lineCount
+        val starts = IntArray(lineCount) { layout.getLineStart(it) }
+        val heights = FloatArray(lineCount) { layout.getLineBottom(it) - layout.getLineTop(it) }
+        return packMeasuredLinesIntoPages(starts, heights, text.length, height)
     }
-    return starts.mapIndexed { index, start ->
-        start until (starts.getOrNull(index + 1) ?: text.length)
+    val chunks = buildReaderParagraphChunks(document.lineStarts, document.lineEnds)
+    val semaphore = Semaphore(permits = 4)
+    val measuredChunks = coroutineScope {
+        chunks.map { pRange ->
+            async(Dispatchers.Default) {
+                semaphore.withPermit {
+                    ensureActive()
+                    val chunkStart = document.lineStarts[pRange.first]
+                    val chunkEnd = document.lineEnds[pRange.last]
+                    val slice = text.subSequence(chunkStart, chunkEnd)
+                    val layout = measurer.measure(
+                        text = slice,
+                        style = style,
+                        constraints = Constraints(maxWidth = width),
+                        skipCache = true,
+                    )
+                    ensureActive()
+                    val count = layout.lineCount
+                    val starts = IntArray(count) { chunkStart + layout.getLineStart(it) }
+                    val heights = FloatArray(count) { layout.getLineBottom(it) - layout.getLineTop(it) }
+                    starts to heights
+                }
+            }
+        }.awaitAll()
     }
+    val totalLines = measuredChunks.sumOf { it.first.size }
+    val allStarts = IntArray(totalLines)
+    val allHeights = FloatArray(totalLines)
+    var cursor = 0
+    for ((starts, heights) in measuredChunks) {
+        starts.copyInto(allStarts, cursor)
+        heights.copyInto(allHeights, cursor)
+        cursor += starts.size
+    }
+    return packMeasuredLinesIntoPages(allStarts, allHeights, text.length, height)
 }
 
 internal fun sliderValueToPage(value: Float, pageCount: Int): Int {
@@ -959,21 +1156,30 @@ internal fun lineIndexForCharOffset(lineRanges: List<IntRange>, charOffset: Int)
     return lineRanges.indexOfLast { it.first <= charOffset }.coerceIn(0, lineRanges.lastIndex)
 }
 
-internal fun cumulativeWeights(weights: List<Int>): List<Int> {
-    val result = ArrayList<Int>(weights.size)
+internal fun cumulativeWeights(weights: IntArray): IntArray {
+    val result = IntArray(weights.size)
     var sum = 0
-    for (w in weights) {
-        result += sum
-        sum += w
+    for (i in weights.indices) {
+        result[i] = sum
+        sum += weights[i]
     }
     return result
 }
 
-private fun estimateVisibleWeight(layoutInfo: LazyListLayoutInfo, lineWeights: List<Int>): Float {
-    val content = layoutInfo.visibleItemsInfo.filter { it.index in lineWeights.indices }
-    if (content.isEmpty()) return 0f
-    val first = content.first()
-    val last = content.last()
+private fun estimateVisibleWeight(layoutInfo: LazyListLayoutInfo, lineWeights: IntArray): Float {
+    val visible = layoutInfo.visibleItemsInfo
+    var firstIdx = -1
+    var lastIdx = -1
+    for (i in visible.indices) {
+        val item = visible[i]
+        if (item.index in lineWeights.indices) {
+            if (firstIdx < 0) firstIdx = i
+            lastIdx = i
+        }
+    }
+    if (firstIdx < 0) return 0f
+    val first = visible[firstIdx]
+    val last = visible[lastIdx]
     val firstTopClip = (layoutInfo.viewportStartOffset - first.offset).coerceIn(0, first.size)
     val firstRatio = if (first.size > 0) 1f - firstTopClip.toFloat() / first.size else 1f
     val lastVisiblePx = (layoutInfo.viewportEndOffset - last.offset).coerceIn(0, last.size)
@@ -986,6 +1192,44 @@ private fun estimateVisibleWeight(layoutInfo: LazyListLayoutInfo, lineWeights: L
     return firstRatio * lineWeights[first.index] + mid + lastRatio * lineWeights[last.index]
 }
 
+private fun verticalScrollFraction(
+    layoutInfo: LazyListLayoutInfo,
+    lineWeights: IntArray,
+    cumStarts: IntArray,
+    totalWeight: Int,
+): Float {
+    if (lineWeights.isEmpty() || totalWeight <= 0) return 1f
+    val visible = layoutInfo.visibleItemsInfo
+    var firstIdx = -1
+    var lastIdx = -1
+    var hasTrailingFooter = false
+    for (i in visible.indices) {
+        val idx = visible[i].index
+        if (idx in lineWeights.indices) {
+            if (firstIdx < 0) firstIdx = i
+            lastIdx = i
+        } else if (idx >= lineWeights.size) {
+            hasTrailingFooter = true
+        }
+    }
+    if (firstIdx < 0) return if (hasTrailingFooter) 1f else 0f
+    val first = visible[firstIdx]
+    val last = visible[lastIdx]
+    return computeScrollFractionFromBounds(
+        firstIndex = first.index,
+        firstOffsetPx = first.offset,
+        firstSizePx = first.size,
+        lastIndex = last.index,
+        lastOffsetPx = last.offset,
+        lastSizePx = last.size,
+        viewportStartPx = layoutInfo.viewportStartOffset,
+        viewportEndPx = layoutInfo.viewportEndOffset,
+        lineWeights = lineWeights,
+        cumStarts = cumStarts,
+        totalWeight = totalWeight,
+    )
+}
+
 /**
  * Monotonic 0f..1f scroll progress through [lineWeights]: `before / (before + after)`, returning `1f`
  * when the whole chapter fits inside one viewport. Non-content items (index outside [lineWeights])
@@ -995,24 +1239,59 @@ internal fun verticalScrollFraction(
     visibleItems: List<VisibleReaderItem>,
     viewportStartPx: Int,
     viewportEndPx: Int,
-    lineWeights: List<Int>,
-    cumStarts: List<Int>,
+    lineWeights: IntArray,
+    cumStarts: IntArray,
     totalWeight: Int,
 ): Float {
     if (lineWeights.isEmpty() || totalWeight <= 0) return 1f
-    val content = visibleItems.filter { it.index in lineWeights.indices }
-    if (content.isEmpty()) {
-        return if (visibleItems.any { it.index >= lineWeights.size }) 1f else 0f
+    var first: VisibleReaderItem? = null
+    var last: VisibleReaderItem? = null
+    var hasTrailingFooter = false
+    for (i in visibleItems.indices) {
+        val item = visibleItems[i]
+        if (item.index in lineWeights.indices) {
+            if (first == null) first = item
+            last = item
+        } else if (item.index >= lineWeights.size) {
+            hasTrailingFooter = true
+        }
     }
-    val first = content.first()
-    val last = content.last()
-    val topClipPx = (viewportStartPx - first.offsetPx).coerceIn(0, first.sizePx)
-    val topRatio = if (first.sizePx > 0) topClipPx.toFloat() / first.sizePx else 0f
-    val before = (cumStarts[first.index] + topRatio * lineWeights[first.index]).coerceIn(0f, totalWeight.toFloat())
+    if (first == null || last == null) return if (hasTrailingFooter) 1f else 0f
+    return computeScrollFractionFromBounds(
+        firstIndex = first.index,
+        firstOffsetPx = first.offsetPx,
+        firstSizePx = first.sizePx,
+        lastIndex = last.index,
+        lastOffsetPx = last.offsetPx,
+        lastSizePx = last.sizePx,
+        viewportStartPx = viewportStartPx,
+        viewportEndPx = viewportEndPx,
+        lineWeights = lineWeights,
+        cumStarts = cumStarts,
+        totalWeight = totalWeight,
+    )
+}
 
-    val bottomVisiblePx = (viewportEndPx - last.offsetPx).coerceIn(0, last.sizePx)
-    val bottomRatio = if (last.sizePx > 0) bottomVisiblePx.toFloat() / last.sizePx else 1f
-    val bottomWeight = (cumStarts[last.index] + bottomRatio * lineWeights[last.index]).coerceIn(before, totalWeight.toFloat())
+private fun computeScrollFractionFromBounds(
+    firstIndex: Int,
+    firstOffsetPx: Int,
+    firstSizePx: Int,
+    lastIndex: Int,
+    lastOffsetPx: Int,
+    lastSizePx: Int,
+    viewportStartPx: Int,
+    viewportEndPx: Int,
+    lineWeights: IntArray,
+    cumStarts: IntArray,
+    totalWeight: Int,
+): Float {
+    val topClipPx = (viewportStartPx - firstOffsetPx).coerceIn(0, firstSizePx)
+    val topRatio = if (firstSizePx > 0) topClipPx.toFloat() / firstSizePx else 0f
+    val before = (cumStarts[firstIndex] + topRatio * lineWeights[firstIndex]).coerceIn(0f, totalWeight.toFloat())
+
+    val bottomVisiblePx = (viewportEndPx - lastOffsetPx).coerceIn(0, lastSizePx)
+    val bottomRatio = if (lastSizePx > 0) bottomVisiblePx.toFloat() / lastSizePx else 1f
+    val bottomWeight = (cumStarts[lastIndex] + bottomRatio * lineWeights[lastIndex]).coerceIn(before, totalWeight.toFloat())
     val after = (totalWeight - bottomWeight).coerceAtLeast(0f)
 
     val denom = before + after
@@ -1021,8 +1300,8 @@ internal fun verticalScrollFraction(
 
 internal fun verticalScrollTarget(
     fraction: Float,
-    lineWeights: List<Int>,
-    cumStarts: List<Int>,
+    lineWeights: IntArray,
+    cumStarts: IntArray,
     totalWeight: Int,
     visibleWeightSpan: Float,
 ): Pair<Int, Float> {
@@ -1030,7 +1309,7 @@ internal fun verticalScrollTarget(
     if (fraction >= 1f) return lineWeights.lastIndex to 1f
     val maxStart = (totalWeight - visibleWeightSpan.coerceAtLeast(0f)).coerceAtLeast(0f)
     val targetWeight = fraction.coerceIn(0f, 1f) * maxStart
-    var idx = cumStarts.binarySearch { it.compareTo(targetWeight.toInt()) }
+    var idx = cumStarts.binarySearch(targetWeight.toInt())
     if (idx < 0) idx = (-idx - 2).coerceIn(0, lineWeights.lastIndex)
     // Adjust if binarySearch landed past or before decimal fractional weight.
     while (idx < lineWeights.lastIndex && cumStarts[idx + 1] <= targetWeight) idx++

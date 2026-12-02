@@ -356,6 +356,13 @@ export function WorkspaceChatPanel({
     await panes[target].open(entry);
   };
 
+  const saveBeforeBranchAction = async () => {
+    for (const { session } of panes) {
+      if ((session.dirty || session.status === "saving") && !await session.save()) return false;
+    }
+    return panes.every(({ session }) => !session.dirty && session.status !== "saving");
+  };
+
   const openEntry = (entry: WorkspaceFileEntry) => {
     if (entry.isDirectory) {
       goToPath(entry.path);
@@ -826,6 +833,8 @@ export function WorkspaceChatPanel({
             workspaceId={workspaceId}
             centered={focus}
             onBackToList={() => pane.close(() => { if (split) setPicking(index); })}
+            onOpenFile={file => void openInto(index, { path: file, name: file.slice(file.lastIndexOf("/") + 1) })}
+            beforeBranchAction={saveBeforeBranchAction}
           />
           {!focus && listPane === index ? inPaneList(index) : null}
           {focus && !pane.openFile ? (

@@ -6,6 +6,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
@@ -45,6 +46,7 @@ import kotlin.math.roundToInt
 internal const val PERSISTENT_BASH_TIMEOUT_MS = 300_000L
 // 设备挂载失效复查间隔 (轻量 File 检查, 无 DB 读)
 private const val DEVICE_MOUNT_RECHECK_MS = 30_000L
+internal const val PERSISTENT_BASH_IDLE_TIMEOUT_MS = 10 * 60_000L
 internal const val PERSISTENT_BASH_MAX_OUTPUT_CHARS = 16_000
 internal const val PERSISTENT_BASH_READ_BUFFER_BYTES = 8_192
 internal const val PERSISTENT_BASH_INIT_SETTLE_MS = 150L
@@ -221,6 +223,10 @@ class WorkspacePersistentBashSessionManager(
     // 已请求 close、唯一 waiter 尚未证明退出的会话：closeWorkspaceAndAwait 的 join 对象来源
     private val pendingCloses = WorkspacePendingCloses<LiveSession>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val reaperLock = Any()
+    private var reaperJob: Job? = null
+    private val deferredMountRecheckIds = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var appInBackground: Boolean = false
 
     init {
         // closer 是 publish 对账路径：suspend 直到 PTY 真退出才返回；超时/失败抛出让
@@ -236,14 +242,86 @@ class WorkspacePersistentBashSessionManager(
                 synchronized(lifecycleLocks.getOrPut(change.workspaceId) { Any() }) {
                     lifecycleRevisions.getOrPut(change.workspaceId) { AtomicLong() }.incrementAndGet()
                 }
+                deferredMountRecheckIds.remove(change.workspaceId)
             }
         }
-        // 设备目录授权失效 (source 被删/权限回收) 不走 runtime gate publish:
-        // 轻量定时复查每个在册会话的挂载指纹, 失效即按该 workspace 关闭 shell。
-        scope.launch {
-            while (isActive) {
-                delay(DEVICE_MOUNT_RECHECK_MS)
+    }
+
+    fun onAppBackgroundChanged(inBackground: Boolean) {
+        appInBackground = inBackground
+        if (!inBackground && deferredMountRecheckIds.isNotEmpty()) {
+            scope.launch { recheckDeferredDeviceMounts() }
+            ensureReaperRunning()
+        }
+    }
+
+    private fun ensureReaperRunning() {
+        synchronized(reaperLock) {
+            if (reaperJob == null && (sessions.isNotEmpty() || pendingCloses.pending().isNotEmpty())) {
+                reaperJob = scope.launch { runReaperLoop() }
+            }
+        }
+    }
+
+    private suspend fun runReaperLoop() {
+        while (true) {
+            delay(DEVICE_MOUNT_RECHECK_MS)
+            retireIdle(PERSISTENT_BASH_IDLE_TIMEOUT_MS)
+            if (!appInBackground) {
                 recheckDeviceMounts()
+            } else {
+                sessions.values.forEach { deferredMountRecheckIds.add(it.workspaceId) }
+            }
+            val stop = synchronized(reaperLock) {
+                if (sessions.isEmpty() && pendingCloses.pending().isEmpty()) {
+                    reaperJob = null
+                    true
+                } else false
+            }
+            if (stop) return
+        }
+    }
+
+    private suspend fun recheckDeferredDeviceMounts() {
+        val ids = deferredMountRecheckIds.toList()
+        for (workspaceId in ids) {
+            deferredMountRecheckIds.remove(workspaceId)
+            runCatching { workspaceRepository.executionMounts(workspaceId) }
+                .onFailure {
+                    runCatching { closeWorkspaceAndAwait(workspaceId) }
+                        .onFailure { error -> Log.w(TAG, "close await failed for $workspaceId", error) }
+                }
+        }
+    }
+
+    suspend fun retireIdle(minIdleMs: Long = PERSISTENT_BASH_IDLE_TIMEOUT_MS) {
+        val now = monotonicMs()
+        for ((key, candidate) in sessions.entries.toList()) {
+            val deadOrIdle = candidate.isEof || candidate.pty.exitCode != null ||
+                (now - candidate.lastUsedAtMs >= minIdleMs)
+            if (!deadOrIdle) continue
+            val mutex = sessionMutexes[key] ?: continue
+            if (!mutex.tryLock()) continue
+            var removed: LiveSession? = null
+            try {
+                val current = sessions[key]
+                if (current === candidate && (current.isEof || current.pty.exitCode != null ||
+                        monotonicMs() - current.lastUsedAtMs >= minIdleMs)
+                ) {
+                    synchronized(lifecycleLocks.getOrPut(current.workspaceId) { Any() }) {
+                        if (sessions.remove(key, current)) {
+                            pendingCloses.record(current)
+                            removed = current
+                        }
+                    }
+                }
+            } finally {
+                mutex.unlock()
+            }
+            if (removed != null) {
+                removed.close()
+                drainPendingClose(removed)
+                ensureReaperRunning()
             }
         }
     }
@@ -251,6 +329,7 @@ class WorkspacePersistentBashSessionManager(
     private suspend fun recheckDeviceMounts() {
         val workspaceIds = (sessions.values.map { it.workspaceId } + pendingCloses.pending().map { it.workspaceId })
             .distinct()
+        deferredMountRecheckIds.removeAll(workspaceIds.toSet())
         for (workspaceId in workspaceIds) {
             runCatching { workspaceRepository.executionMounts(workspaceId) }
                 .onFailure {
@@ -286,6 +365,13 @@ class WorkspacePersistentBashSessionManager(
             filesScope,
         )
         return sessionMutexes.getOrPut(key) { Mutex() }.withLock {
+            if (deferredMountRecheckIds.remove(workspaceId)) {
+                runCatching { workspaceRepository.executionMounts(workspaceId) }
+                    .onFailure { error ->
+                        sessions[key]?.let(::dropSession)
+                        throw error
+                    }
+            }
             // 已死/被 gate 退役/封禁期不新鲜的 session 不复用，重建一条在新配置下登记的
             sessions[key]?.let { existing ->
                 val stale = existing.isEof || existing.pty.exitCode != null ||
@@ -303,10 +389,12 @@ class WorkspacePersistentBashSessionManager(
      * [closeWorkspaceAndAwait]（publish 对账）仍然等得到它的真实退出。
      */
     fun closeWorkspace(workspaceId: String) {
+        deferredMountRecheckIds.remove(workspaceId)
         val old = synchronized(lifecycleLocks.getOrPut(workspaceId) { Any() }) {
             lifecycleRevisions.getOrPut(workspaceId) { AtomicLong() }.incrementAndGet()
             removeWorkspaceSessionsLocked(workspaceId).onEach { pendingCloses.record(it) }
         }
+        if (old.isNotEmpty()) ensureReaperRunning()
         old.forEach { session ->
             session.close()
             drainPendingClose(session)
@@ -400,11 +488,14 @@ class WorkspacePersistentBashSessionManager(
 
     /** 从活跃表摘除 + 记录 pendingCloses + 请求关闭 + 后台 drain（不等待退出）。 */
     private fun dropSession(session: LiveSession) {
+        var recorded = false
         synchronized(lifecycleLocks.getOrPut(session.workspaceId) { Any() }) {
             if (sessions.remove(session.key, session)) {
                 pendingCloses.record(session)
+                recorded = true
             }
         }
+        if (recorded) ensureReaperRunning()
         session.close()
         drainPendingClose(session)
     }
@@ -464,6 +555,7 @@ class WorkspacePersistentBashSessionManager(
                 ) throw WorkspacePolicyCancellationException(workspaceId)
                 sessions[key] = session
             }
+            ensureReaperRunning()
             return session
         } catch (error: Throwable) {
             // 孤儿收尾也要有界等待真退出（releaseHandle 内部串行门幂等），失败 suppressed
@@ -480,6 +572,7 @@ class WorkspacePersistentBashSessionManager(
         timeoutMs: Long,
         maxOutputChars: Int,
     ): String {
+        session.lastUsedAtMs = monotonicMs()
         val marker = persistentBashMarkers()
         val wrapped = wrapPersistentBashCommand(command, marker)
         session.clearScrollback()
@@ -537,6 +630,7 @@ class WorkspacePersistentBashSessionManager(
             runCatching { reset(session) }.onFailure { cancelled.addSuppressed(it) }
             throw cancelled
         } finally {
+            session.lastUsedAtMs = monotonicMs()
             session.endCapture()
         }
     }
@@ -544,6 +638,8 @@ class WorkspacePersistentBashSessionManager(
     private fun reset(session: LiveSession) {
         dropSession(session)
     }
+
+    private fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
 
     private class CaptureRequest(
         val endMarker: String,
@@ -559,6 +655,7 @@ class WorkspacePersistentBashSessionManager(
         /** gate 登记的 handle token：victim 清理/releaseHandle 共用这个身份，
          *  正常关闭路径统一走 releaseHandle（close+awaitClosed 串行门）。 */
         var gateToken: WorkspaceHandleToken? = null
+        @Volatile var lastUsedAtMs: Long = System.nanoTime() / 1_000_000L
         private val lock = Any()
         private val closed = AtomicBoolean(false)
         private val scrollback = StringBuilder()

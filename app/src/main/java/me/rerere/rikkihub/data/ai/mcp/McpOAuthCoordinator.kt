@@ -3,6 +3,7 @@ package me.rerere.rikkihub.data.ai.mcp
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -13,7 +14,6 @@ import kotlinx.coroutines.withContext
 import me.rerere.oauth.OAuthAuthorizationLauncher
 import me.rerere.oauth.OAuthHttpClient
 import me.rerere.oauth.OAuthLoopbackCallbackServer
-import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.minutes
@@ -36,7 +36,7 @@ private val OAUTH_CALLBACK_TIMEOUT = 5.minutes
  */
 internal class McpOAuthCoordinator(
     private val settingsStore: SettingsStore,
-    private val appScope: AppScope,
+    private val appScope: CoroutineScope,
     private val oauthClient: OAuthHttpClient,
     private val discoveryClient: McpOAuthDiscoveryClient,
     private val callbackServer: OAuthLoopbackCallbackServer,
@@ -46,21 +46,30 @@ internal class McpOAuthCoordinator(
     private val authorizationJobs = ConcurrentHashMap<Uuid, Job>()
     private val refreshLocks = ConcurrentHashMap<Uuid, Mutex>()
 
-    fun startAuthorization(config: McpServerConfig, context: Context) {
-        authorizationJobs.remove(config.id)?.cancel()
+    fun hasPendingAuthorization(): Boolean = authorizationJobs.values.any { it.isActive }
+
+    internal fun trackAuthorizationJob(configId: Uuid, label: String, block: suspend () -> Unit): Job {
+        authorizationJobs.remove(configId)?.cancel()
         val job = appScope.launch {
-            updateStatus(config.id, McpStatus.Authorizing)
+            updateStatus(configId, McpStatus.Authorizing)
             try {
-                authorize(config, context.applicationContext)
+                block()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "OAuth authorization failed for ${config.commonOptions.name}", e)
-                updateStatus(config.id, McpStatus.Error.from(e, fallbackMessage = "OAuth authorization failed"))
+                Log.e(TAG, "OAuth authorization failed for $label", e)
+                updateStatus(configId, McpStatus.Error.from(e, fallbackMessage = "OAuth authorization failed"))
             }
         }
-        authorizationJobs[config.id] = job
-        job.invokeOnCompletion { authorizationJobs.remove(config.id, job) }
+        authorizationJobs[configId] = job
+        job.invokeOnCompletion { authorizationJobs.remove(configId, job) }
+        return job
+    }
+
+    fun startAuthorization(config: McpServerConfig, context: Context) {
+        trackAuthorizationJob(config.id, config.commonOptions.name) {
+            authorize(config, context.applicationContext)
+        }
     }
 
     fun cancelAuthorization(configId: Uuid) {
@@ -85,8 +94,19 @@ internal class McpOAuthCoordinator(
     suspend fun ensureFreshToken(configInput: McpServerConfig): McpServerConfig {
         val lock = refreshLocks.computeIfAbsent(configInput.id) { Mutex() }
         return lock.withLock {
-            val config = settingsStore.settingsFlow.value.mcpServers.find { it.id == configInput.id }
-                ?: configInput
+            val stored = settingsStore.settingsFlow.value.mcpServers.find { it.id == configInput.id }
+            val storedOauth = stored?.commonOptions?.oauth
+            val inputOauth = configInput.commonOptions.oauth
+            val config = if (
+                stored != null &&
+                storedOauth?.enabled == true &&
+                inputOauth?.enabled == true &&
+                inputOauth.expiresAt > storedOauth.expiresAt
+            ) {
+                stored.clone(commonOptions = stored.commonOptions.copy(oauth = inputOauth))
+            } else {
+                stored ?: configInput
+            }
             val oauth = config.commonOptions.oauth ?: return@withLock config
             if (!oauth.enabled || oauth.refreshToken.isNullOrBlank()) return@withLock config
 

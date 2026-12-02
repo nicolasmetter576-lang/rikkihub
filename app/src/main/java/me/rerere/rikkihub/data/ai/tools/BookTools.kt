@@ -24,6 +24,7 @@ import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.book.BookVolume
 import me.rerere.rikkihub.data.book.ChapterStatus
 import me.rerere.rikkihub.data.book.history.BookHistory
+import me.rerere.rikkihub.data.book.history.BranchRecord
 import me.rerere.rikkihub.data.book.history.FileLocks
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.workspace.WorkspaceManager
@@ -65,11 +66,18 @@ internal fun createBookTools(
             },
             emptyList(),
         ) { args ->
+            val branches = history?.activeBranches(workspace.id).orEmpty().groupBy { it.chapterKey }
             bookContentsText(
                 store.open(workspace.id), args.int("from"), args.int("to"),
                 synopses = args["synopses"]?.jsonPrimitive?.booleanOrNull ?: true,
                 locks = locks(),
-            )
+            ) { path ->
+                if (history != null && branches.isNotEmpty()) {
+                    history.keyOf(workspace.id, path)?.let(branches::get).orEmpty()
+                } else {
+                    emptyList()
+                }
+            }
         },
         tool(
             BuiltinToolIds.BOOK_READ,
@@ -162,7 +170,14 @@ internal fun lockedRemoval(book: Book, operations: List<JsonObject>, locks: Map<
     return null
 }
 
-internal fun bookContentsText(book: Book, from: Int?, to: Int?, synopses: Boolean, locks: Map<String, FileLocks> = emptyMap()): String = buildString {
+internal inline fun bookContentsText(
+    book: Book,
+    from: Int?,
+    to: Int?,
+    synopses: Boolean,
+    locks: Map<String, FileLocks> = emptyMap(),
+    branchesFor: (String) -> List<BranchRecord> = { emptyList() },
+): String = buildString {
     val manifest = book.manifest
     append(manifest.title.ifBlank { "(untitled)" })
     if (manifest.author.isNotBlank()) append(" — ").append(manifest.author)
@@ -185,6 +200,10 @@ internal fun bookContentsText(book: Book, from: Int?, to: Int?, synopses: Boolea
         if (entry.chapter.targetWords > 0) append(" of ${entry.chapter.targetWords}")
         appendLine(", ${entry.chapter.status.id}${BookLockPrompts.contentsMark(locks[entry.path])}, ${guestPath(entry.path)}")
         if (synopses && entry.chapter.synopsis.isNotBlank()) appendLine("   ${entry.chapter.synopsis.replace('\n', ' ')}")
+        val branches = branchesFor(entry.path)
+        if (branches.isNotEmpty()) {
+            appendLine(branches.joinToString(prefix = "   branches: ") { "${it.name} (${guestPath(it.path)})" })
+        }
     }
     if (shown.size < book.entries.size) appendLine("(chapters $first-$last of ${book.entries.size}; use from/to for others)")
     if (book.unlisted.isNotEmpty()) {

@@ -1,5 +1,7 @@
 import { workspaceEditorErrorKey } from "@overlay/lib/workspace-editor-errors";
 import { useWorkspaceEditorSession } from "@overlay/components/workspace/use-workspace-editor-session";
+import { useBranchFileRefresh } from "@overlay/components/workspace/workspace-book-branches";
+import { isBranchPath } from "@overlay/lib/book";
 import * as React from "react";
 
 import {
@@ -86,14 +88,16 @@ export function WorkspaceFileBrowser({
 }) {
   const { t } = useTranslation("workspace");
   const [area, setArea] = React.useState<WorkspaceStorageArea>("FILES");
-  const [path, setPath] = React.useState(() => (initialFile?.includes("/") ? initialFile.slice(0, initialFile.lastIndexOf("/")) : ""));
+  const [path, setPath] = React.useState(() => (initialFile && !isBranchPath(initialFile) ? parentWorkspacePath(initialFile) : ""));
   const [entries, setEntries] = React.useState<WorkspaceFileEntry[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
   const [editor, setEditor] = React.useState<WorkspaceFileContent | null>(null);
+  const editingBranch = editor?.area === "FILES" && isBranchPath(editor.path);
   const { session, requestLeave, notice, guard } = useWorkspaceEditorSession((path, source, revision) => workspaceApi.writeFile(workspaceId, path, source, revision));
   const editorDraft = session.source;
+  useBranchFileRefresh(workspaceId, editor?.area === "FILES" ? editor.path : undefined, session);
   const setEditorDraft = (value: string) => session.change(value);
   const initialOpened = React.useRef(false);
   const [saving, setSaving] = React.useState(false);
@@ -115,6 +119,21 @@ export function WorkspaceFileBrowser({
     // selection.setSelected 是稳定引用
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [area, path, t, workspaceId]);
+
+  const saveBeforeBranchAction = () => session.dirty || session.status === "saving" ? session.save() : Promise.resolve(true);
+  const openEditorFile = async (path: string) => {
+    if (session.path === path) return;
+    if ((session.dirty || session.status === "saving") && !await saveBeforeBranchAction()) {
+      requestLeave(() => void openEditorFile(path));
+      return;
+    }
+    try {
+      const content = await workspaceApi.readFile(workspaceId, "FILES", path);
+      if (session.load(content)) setEditor(content);
+    } catch (error) {
+      toast.error(t(workspaceEditorErrorKey(error, "files.load_failed")));
+    }
+  };
 
   React.useEffect(() => {
     void load();
@@ -468,7 +487,9 @@ export function WorkspaceFileBrowser({
           if (!open) requestLeave(() => { session.discard(); setEditor(null); });
         }}
       >
-        <DialogContent className="max-h-[85svh] sm:max-w-3xl">
+        <DialogContent className="max-h-[85svh] sm:max-w-3xl" onInteractOutside={editingBranch ? event => {
+          if (event.target instanceof Element && event.target.closest("[data-sonner-toast]")) event.preventDefault();
+        } : undefined}>
           <DialogHeader>
             <DialogTitle>{editor?.path}</DialogTitle>
           </DialogHeader>
@@ -484,6 +505,8 @@ export function WorkspaceFileBrowser({
             readOnly={!session.editable || !session.revision}
             fileName={editor?.path}
             tuiqiaoKey={`${workspaceId}:${editor?.area}:${editor?.path}`}
+            onOpenFile={file => void openEditorFile(file)}
+            beforeBranchAction={saveBeforeBranchAction}
             className="h-[55svh]"
             previewContext={
               editor

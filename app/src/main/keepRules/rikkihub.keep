@@ -26,14 +26,8 @@
 # re2j has optional references that are unavailable on Android.
 -dontwarn com.google.re2j.**
 
-# Jackson TypeReference reads its anonymous subclass's generic superclass at runtime.
+# Netty / Ktor-Netty read generic signatures reflectively (see proguard-rules.pro).
 -keepattributes Signature,InnerClasses,EnclosingMethod
--keep,allowobfuscation class * extends com.fasterxml.jackson.core.type.TypeReference
-
-# The embedded Ktor server signs and verifies JWTs through Auth0/Jackson at runtime.
-# Keep their implementation intact because R8 optimization can break JWT payload parsing.
--keep class com.fasterxml.jackson.** { *; }
--keep class com.auth0.jwt.** { *; }
 
 # Keep JlatexMath
 -keep class org.scilab.forge.jlatexmath.** { *; }

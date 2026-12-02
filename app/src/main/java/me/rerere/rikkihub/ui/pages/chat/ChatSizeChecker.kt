@@ -39,20 +39,23 @@ private val DefaultSizeInfo = ConversationSizeInfo(
 fun rememberConversationSizeInfo(conversation: Conversation): ConversationSizeInfo {
     return remember(conversation.messageNodes) {
         val nodeCount = conversation.messageNodes.size
-        // 最后一次请求的输入；压缩（插入检查点）之后、下一次回复之前按 0 算
-        val lastAssistantInputTokens = conversation.lastContextTokens()?.let {
-            conversation.currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
-                ?.lastRequestUsage()?.promptTokens
-        } ?: 0
-        val exceedNodeCountThreshold = nodeCount > MESSAGE_NODE_WARNING_THRESHOLD
-        val exceedInputTokenThreshold = lastAssistantInputTokens > LAST_ASSISTANT_INPUT_TOKEN_WARNING_THRESHOLD
-        ConversationSizeInfo(
-            nodeCount = nodeCount,
-            lastAssistantInputTokens = lastAssistantInputTokens,
-            exceedNodeCountThreshold = exceedNodeCountThreshold,
-            exceedInputTokenThreshold = exceedInputTokenThreshold,
-            showWarning = exceedNodeCountThreshold && exceedInputTokenThreshold
-        )
+        if (nodeCount <= MESSAGE_NODE_WARNING_THRESHOLD) {
+            DefaultSizeInfo
+        } else {
+            // 最后一次请求的输入；压缩（插入检查点）之后、下一次回复之前按 0 算
+            val lastAssistantInputTokens = conversation.lastContextTokens()?.let {
+                conversation.currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
+                    ?.lastRequestUsage()?.promptTokens
+            } ?: 0
+            val exceedInputTokenThreshold = lastAssistantInputTokens > LAST_ASSISTANT_INPUT_TOKEN_WARNING_THRESHOLD
+            ConversationSizeInfo(
+                nodeCount = nodeCount,
+                lastAssistantInputTokens = lastAssistantInputTokens,
+                exceedNodeCountThreshold = true,
+                exceedInputTokenThreshold = exceedInputTokenThreshold,
+                showWarning = exceedInputTokenThreshold
+            )
+        }
     }
 }
 

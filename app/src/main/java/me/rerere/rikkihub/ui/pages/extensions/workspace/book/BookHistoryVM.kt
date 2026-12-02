@@ -3,18 +3,24 @@ package me.rerere.rikkihub.ui.pages.extensions.workspace.book
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.book.history.BookBranchActions
 import me.rerere.rikkihub.data.book.history.BookHistory
 import me.rerere.rikkihub.data.book.history.BookHistoryActions
 import me.rerere.rikkihub.data.book.history.BookLockedException
+import me.rerere.rikkihub.data.book.history.BranchTableBrokenException
 import me.rerere.rikkihub.data.book.history.HistoryEntry
 import me.rerere.rikkihub.data.book.history.HistorySource
 import me.rerere.rikkihub.data.book.history.LockNotice
+import me.rerere.rikkihub.data.book.history.LockRefusedException
 import me.rerere.rikkihub.data.book.history.TrashedFile
 import me.rerere.workspace.WorkspaceFileRevisionConflictException
 
@@ -25,13 +31,14 @@ sealed interface BookHistoryNotice {
     data object Conflict : BookHistoryNotice
     data object Missing : BookHistoryNotice
     data object Cleared : BookHistoryNotice
-    data class PutBack(val path: String, val locked: Boolean = false) : BookHistoryNotice
+    data class PutBack(val path: String, val locked: Boolean, val isBranch: Boolean) : BookHistoryNotice
     /** 整章锁定，还原、取回被拒：页面问要不要解锁并还原。 */
     data object Locked : BookHistoryNotice
     /** 提醒处理了（放回、重新锁定）。 */
     data object NoticeHandled : BookHistoryNotice
     /** 放回没成（锁定内容认不出了）。 */
     data object PutBackFailed : BookHistoryNotice
+    data class BranchFailure(val message: Int) : BookHistoryNotice
     data class Failed(val message: String) : BookHistoryNotice
 }
 
@@ -52,6 +59,9 @@ data class BookHistoryUiState(
     val inUse: Set<String> = emptySet(),
     /** 从“改了锁定内容”的提醒进来时，那条还没处理的提醒（比较页顶部给“放回 / 重新锁定”）。 */
     val notice: LockNotice? = null,
+    val branchPinned: Set<String> = emptySet(),
+    val isBranch: Boolean = false,
+    val branchesBroken: Boolean = false,
 ) {
     /** 只看 AI 改之前：紧接着下一版（或现在的稿子）是 AI 写的那些。 */
     fun shown(currentWriter: HistorySource?): List<HistoryEntry> {
@@ -71,9 +81,10 @@ class BookHistoryVM(
     private val noticeId: String?,
     private val history: BookHistory,
     private val actions: BookHistoryActions,
+    private val branchActions: BookBranchActions,
     private val conversationTitle: suspend (String) -> String?,
 ) : ViewModel() {
-    private val _state = MutableStateFlow(BookHistoryUiState())
+    private val _state = MutableStateFlow(BookHistoryUiState(isBranch = history.isBranchPath(path)))
     val state = _state.asStateFlow()
     private val _notices = Channel<BookHistoryNotice>(Channel.BUFFERED)
     val notices = _notices.receiveAsFlow()
@@ -87,6 +98,11 @@ class BookHistoryVM(
     }
 
     fun reload() = work {}
+
+    fun retryBranches() = work { history.reloadBranches(workspaceId) }
+
+    suspend fun createBranch(versionSha: String, name: String) =
+        branchActions.createFromVersion(workspaceId, path, versionSha, name).also { reload() }
 
     /** 比较页顶部的“放回”：带着比较时看到的稿子，稿子变了就提示重新比较。 */
     fun putBackNotice() {
@@ -131,8 +147,13 @@ class BookHistoryVM(
     fun deleteSelected() {
         val version = _state.value.selected ?: return
         work {
-            history.deleteVersion(workspaceId, path, version)
-            _state.update { it.copy(selected = null, comparison = null) }
+            try {
+                history.deleteVersion(workspaceId, path, version)
+                _state.update { it.copy(selected = null, comparison = null) }
+            } catch (error: LockRefusedException) {
+                if (error.reason != LockRefusedException.Reason.BRANCH_IN_USE) throw error
+                _notices.send(BookHistoryNotice.BranchFailure(R.string.book_branch_version_in_use))
+            }
         }
     }
 
@@ -165,6 +186,9 @@ class BookHistoryVM(
             _notices.send(BookHistoryNotice.Missing)
         } catch (_: BookLockedException) {
             _notices.send(BookHistoryNotice.Locked)
+        } catch (_: BranchTableBrokenException) {
+            _state.update { it.copy(branchesBroken = true) }
+            _notices.send(BookHistoryNotice.BranchFailure(R.string.book_branch_broken))
         } catch (e: Exception) {
             _notices.send(BookHistoryNotice.Failed(e.message ?: e.javaClass.simpleName))
         }
@@ -182,9 +206,13 @@ class BookHistoryVM(
         // 第一次加载：直接比较提醒里 AI 改之前那一版
         val first = _state.value.loading && _state.value.selected == null
         val before = notice?.beforeSha?.takeIf { first }?.let { sha -> entries.firstOrNull { it is HistoryEntry.Version && it.sha == sha } as HistoryEntry.Version? }
+        val branchPinned = history.branchShas(workspaceId)
+        val branchesBroken = withContext(Dispatchers.IO) { history.branchesBroken(workspaceId) }
+        val pinned = history.pinned(workspaceId)
         _state.update {
             it.copy(entries = entries, paused = history.paused(workspaceId), conversations = titles, comparison = null,
-                pinned = history.pinned(workspaceId), inUse = inUse, notice = notice, selected = before ?: it.selected)
+                pinned = pinned, inUse = inUse, notice = notice, selected = before ?: it.selected,
+                branchPinned = branchPinned, branchesBroken = branchesBroken)
         }
         val selected = _state.value.selected ?: return
         val comparison = actions.compare(workspaceId, path, selected.sha)
@@ -201,6 +229,7 @@ data class BookTrashUiState(
     val items: List<TrashedFile> = emptyList(),
     val usageBytes: Long = 0,
     val paused: Boolean = false,
+    val branchesBroken: Boolean = false,
 )
 
 /** 一本书的回收站：放回、彻底删除、清空；清空版本历史也在这里（只在 App 里）。 */
@@ -218,10 +247,14 @@ class BookTrashVM(
         work {}
     }
 
+    fun retryBranches() = work { history.reloadBranches(workspaceId) }
+
+    fun isBranch(path: String) = history.isBranchPath(path)
+
     fun putBack(item: TrashedFile) = work {
         val path = actions.restoreTrashed(workspaceId, item.key, item.name, item.path)
         val locked = path != null && history.locksOf(workspaceId, path)?.isEmpty == false
-        _notices.send(if (path != null) BookHistoryNotice.PutBack(path, locked) else BookHistoryNotice.Missing)
+        _notices.send(if (path != null) BookHistoryNotice.PutBack(path, locked, isBranch(path)) else BookHistoryNotice.Missing)
     }
 
     fun delete(item: TrashedFile) = work { history.deleteTrashed(workspaceId, item.key, item.name) }
@@ -241,9 +274,12 @@ class BookTrashVM(
                 block()
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: BranchTableBrokenException) {
+                _notices.send(BookHistoryNotice.BranchFailure(R.string.book_branch_broken))
             } catch (e: Exception) {
                 _notices.send(BookHistoryNotice.Failed(e.message ?: e.javaClass.simpleName))
             }
+            val branchesBroken = withContext(Dispatchers.IO) { history.branchesBroken(workspaceId) }
             _state.update {
                 it.copy(
                     loading = false,
@@ -251,6 +287,7 @@ class BookTrashVM(
                     items = history.trashed(workspaceId),
                     usageBytes = history.usage(workspaceId),
                     paused = history.paused(workspaceId),
+                    branchesBroken = branchesBroken,
                 )
             }
         }

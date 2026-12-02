@@ -125,7 +125,6 @@ import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceEditorDocument
-import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceWebResources
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceEditorPaneRole
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceExtractDialog
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceFileEditorPane
@@ -1020,10 +1019,6 @@ fun FileManagerEditorPage(root: FileManagerRoot, path: String) {
                 kotlinx.coroutines.withContext(BookHistory.sourceElement(me.rerere.rikkihub.data.book.history.HistorySource.Manual)) {
                     service.writeText(root, path, text, revision)
                 }
-            },
-            // Relative URLs of an HTML page resolve inside the same root (the file layer refuses `..` and escaping links).
-            webResources = WorkspaceWebResources("/$path") { urlPath ->
-                runCatching { service.file(root, urlPath.removePrefix("/")) }.getOrNull()?.takeIf { it.isFile }
             },
             keepVersion = { text -> history.checkpoint(service.file(root, path), text) },
             lockTarget = runCatching { history.bookFileOf(service.file(root, path)) }.getOrNull(),

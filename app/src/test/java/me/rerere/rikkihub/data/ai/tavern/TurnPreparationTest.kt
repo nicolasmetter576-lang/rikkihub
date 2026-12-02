@@ -340,6 +340,18 @@ class TurnPreparationTest {
         assertEquals("secret three", messages.last().toText())
     }
 
+    @Test fun literalUserInputAlsoBypassesPromptOnlyUserRegex() {
+        val script = RegexScript(
+            id = "r", findRegex = "/secret/g", replaceString = "[x]",
+            placement = listOf(RegexPlacement.USER_INPUT), promptOnly = true,
+        )
+        val assistant = assistantWith("P") { copy(promptPreset = promptPreset.withRegexScripts(listOf(script))) }
+        val text = "secret {{setglobalvar::g::9}}"
+        val messages = listOf(user(text).copy(literalInput = true), assistant("ok"), user("secret"))
+        val out = build(assistant, messages).filter { it.role == MessageRole.USER }
+        assertEquals(listOf(text, "[x]"), out.map { it.toText() })
+    }
+
     @Test fun regexScriptsAreInTheGlobalThenAssistantOrder() = runBlocking {
         val global = RegexScript(id = "g", findRegex = "/a/g", replaceString = "b", placement = listOf(RegexPlacement.USER_INPUT), promptOnly = true)
         val local = RegexScript(id = "l", findRegex = "/b/g", replaceString = "c", placement = listOf(RegexPlacement.USER_INPUT), promptOnly = true)
@@ -348,6 +360,20 @@ class TurnPreparationTest {
         val messages = listOf(user("a"))
         // 全局先跑（a→b），助手的后跑（b→c）
         assertEquals("user:c", texts(preparation.prepare(request(assistant, messages, settings)).build(messages, "")).single())
+    }
+
+    @Test fun userInputRegexSkipsContextCheckpoints() = runBlocking {
+        val script = RegexScript(
+            id = "rewrite", findRegex = "/Continue/g", replaceString = "Discard",
+            placement = listOf(RegexPlacement.USER_INPUT), promptOnly = true,
+        )
+        val assistant = assistantWith("P") { copy(promptPreset = promptPreset.withRegexScripts(listOf(script))) }
+        val prompt = user("Continue with the current task")
+        val checkpoint = user("Continue from the tool results").copy(isContextCheckpoint = true)
+        val messages = listOf(prompt, assistant("working"), checkpoint)
+        val out = preparation.prepare(request(assistant, messages)).build(messages, "")
+        assertEquals("Discard with the current task", out.first { it.id == prompt.id }.toText())
+        assertEquals(checkpoint, out.first { it.id == checkpoint.id })
     }
 
     // ------------------------------------------------------------ 生成类型与稳定性

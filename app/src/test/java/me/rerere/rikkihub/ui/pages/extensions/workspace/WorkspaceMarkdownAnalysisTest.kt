@@ -176,4 +176,62 @@ class WorkspaceMarkdownAnalysisTest {
         assertEquals(emptyList<String>(), quoted("\n\n"))
         assertEquals(listOf("“a”"), quoted("“a”\n"))
     }
+
+    @Test fun `horizontal rules exclude setext headings table delimiters and code fences`() {
+        val source = "Setext\n---\n\n---\n\n| a | b |\n|---|---|\n\n```\n---\n```\n\n***\n"
+        val result = analyze(source)
+        val ruleSlices = result.rules.map { source.substring(it.first, it.last + 1).trim() }
+        assertEquals(listOf("---", "***"), ruleSlices)
+    }
+
+    @Test fun `rebasedRanges shifts and trims ranges across edits`() {
+        val ranges = listOf(0 until 3, 5 until 9)
+        assertEquals(listOf(0 until 3, 9 until 13), ranges.rebasedRanges("abc\n\n|12|", "abc\nXYZ\n\n|12|"))
+        assertEquals(emptyList<IntRange>(), listOf(3 until 6).rebasedRanges("012345678", "012678"))
+    }
+
+    @Test fun `typing at document end returns identical span list instance via maxSpanEnd shortcut`() {
+        val source = "# 标题\n\n前文 **粗体** 与 “引语” 段落。\n\n末尾普通正文"
+        val result = analyze(source)
+        assertTrue(result.maxSpanEnd > 0 && result.maxSpanEnd < source.length)
+        val appended = source + "继续输入的新句子"
+        assertSame(result.spans, result.spans.rebased(result.source, appended, result.maxSpanEnd))
+        assertSame(result.spans, result.spans.rebased(result.source, appended))
+    }
+
+    @Test fun `middle edit reuses unchanged prefix span instances without copying`() {
+        val first = bold(0, 2)
+        val second = bold(6, 8)
+        val spans = listOf(first, second)
+        val rebased = spans.rebased("ab cd ef", "ab XYZcd ef")
+        assertSame(first, rebased[0])
+        assertEquals(bold(9, 11), rebased[1])
+    }
+
+    @Test fun `rebaseMemo avoids recomputation on matching source and repeated snapshots`() {
+        val memo = RebaseMemo<WorkspaceMarkdownSpan>()
+        val spans = listOf(bold(0, 2), bold(6, 8))
+        var calls = 0
+        val compute: (String, CharSequence, List<WorkspaceMarkdownSpan>) -> List<WorkspaceMarkdownSpan> = { old, new, items ->
+            calls++
+            items.rebased(old, new)
+        }
+        assertSame(spans, memo.get("ab cd ef", spans, StringBuilder("ab cd ef"), compute))
+        assertEquals(0, calls)
+
+        val firstEdit = memo.get("ab cd ef", spans, StringBuilder("ab Xcd ef"), compute)
+        assertEquals(1, calls)
+        assertEquals(listOf(bold(0, 2), bold(7, 9)), firstEdit)
+
+        // Pure cursor movement creates a new CharSequence with identical characters: 0 extra rebases.
+        val cursorMove = memo.get("ab cd ef", spans, StringBuilder("ab Xcd ef"), compute)
+        assertSame(firstEdit, cursorMove)
+        assertEquals(1, calls)
+    }
+
+    @Test fun `rebaseHalfOpenRange shifts before edit keeps after edit and drops deleted table`() {
+        assertEquals(14 until 24, rebaseHalfOpenRange(10, 20, "0123456789|table123|", "0123XXXX456789|table123|"))
+        assertEquals(0 until 10, rebaseHalfOpenRange(0, 10, "|table123|\nafter", "|table123|\nafter more"))
+        assertNull(rebaseHalfOpenRange(4, 10, "0123|tabl|abc", "0123abc"))
+    }
 }

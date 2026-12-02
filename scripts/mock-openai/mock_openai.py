@@ -150,6 +150,12 @@ SCRIPTS = {
         {"tool": "workspace_shell", "args": {"timeout": 30, "command": "sed -i 's/雨停了。/雨早就停了。/' /workspace/第2章.md && rm /workspace/笔记.md && echo TURN_SHELL"}},
         {"text": "turn shell done"},
     ],
+    "book_branch_edit": [
+        {"tool": "book_contents", "args": {}},
+        {"tool": "workspace_write_file", "book_branch_path": True,
+         "args": {"overwrite": True, "text": "# AI 改写的平行稿\n\n山谷里响起了第三声钟。\n"}},
+        {"text": "平行稿改写完成。"},
+    ],
     # plot points of a chapter: one quote from the text, one the text does not have; then a comparison with a plan
     "book_outline": [
         {"text": '{"synopsis":"She waits."}\n{"text":"She waits for the boat","quote":"She waited at the pier"}\n{"text":"A letter comes","quote":"no such words here"}\n'},
@@ -653,6 +659,19 @@ def resolve_refs(step, messages):
     """In step args: "{{provider:NAME}}" -> id of the first PROVIDER whose title starts with NAME in an earlier
     creator_list_objects result; "{{proposal:TEXT}}" -> id of the first APPLIED proposal whose summary contains
     TEXT in an earlier creator_get_change_status list."""
+    if step.get("book_branch_path"):
+        for message in reversed(messages):
+            if message.get("role") == "user":
+                break
+            if message.get("role") == "tool":
+                match = re.search(
+                    r"(?m)^[ \t]*branches:.*? \((/workspace/\.book/branches/[^\r\n]+?\.(?:md|txt))\)(?=, |$)",
+                    _message_text(message),
+                )
+                if match:
+                    return {**step, "args": {**step["args"], "path": match[1]}}
+        return {"text": "book_contents 没有返回平行稿路径。"}
+
     def results():
         for m in messages:
             if m.get("role") != "tool":

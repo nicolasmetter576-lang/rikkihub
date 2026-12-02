@@ -5,9 +5,12 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -39,6 +42,16 @@ internal class MemoryDictAssets(
  */
 class SimpleDictManagerTest {
     @get:Rule val tmp = TemporaryFolder()
+
+    @Before
+    fun setUp() {
+        SimpleDictManager.resetCacheForTesting()
+    }
+
+    @After
+    fun tearDown() {
+        SimpleDictManager.resetCacheForTesting()
+    }
 
     private fun assets(
         openDelayMillis: Long = 0L,
@@ -151,5 +164,64 @@ class SimpleDictManagerTest {
         // 旧目录在解压完成前不能被删掉（区别于旧实现先 deleteRecursively）
         assertEquals("中文字典内容", dest.resolve("dict.txt").readText())
         assertFalse(files.resolve(".simple_dict.tmp").exists())
+    }
+
+    @Test
+    fun `upgrade from v1 to CURRENT_VERSION wipes legacy pos_dict and oversized idf`() {
+        assertEquals(2, SimpleDictManager.CURRENT_VERSION)
+        val files = tmp.newFolder("files")
+        val legacyV1 = assets(
+            files = mapOf(
+                "simple_dict/jieba.dict.utf8" to "词典 v1".toByteArray(),
+                "simple_dict/idf.utf8" to "旧大词典\n".repeat(1000).toByteArray(),
+                "simple_dict/pos_dict/prob_emit.utf8" to "dead".toByteArray(),
+                "simple_dict/pos_dict/prob_trans.utf8" to "dead".toByteArray(),
+            )
+        )
+        val v1Dir = SimpleDictManager.extractTo(files, "simple_dict", 1, legacyV1)
+        assertTrue(v1Dir.resolve("pos_dict/prob_emit.utf8").isFile)
+        assertEquals("1", v1Dir.resolve("version.txt").readText())
+
+        val slimV2 = assets(
+            files = mapOf(
+                "simple_dict/jieba.dict.utf8" to "词典 v2".toByteArray(),
+                "simple_dict/idf.utf8" to "劳动防护 13.900677652\n".toByteArray(),
+            )
+        )
+        val v2Dir = SimpleDictManager.ensureExtractedTo(files, assets = slimV2)
+        assertFalse("legacy pos_dict must be wiped on v2 upgrade", v2Dir.resolve("pos_dict").exists())
+        assertEquals("2", v2Dir.resolve("version.txt").readText())
+        assertEquals("劳动防护 13.900677652\n", v2Dir.resolve("idf.utf8").readText())
+
+        // Subsequent ensureExtractedTo hits @Volatile fast-path with zero asset or version.txt reads
+        val forbiddenAssets = object : DictAssetSource {
+            override fun children(path: String): List<String> = error("should not touch assets on fast path")
+            override fun open(path: String): ByteArrayInputStream = error("should not open assets on fast path")
+        }
+        assertEquals(v2Dir, SimpleDictManager.ensureExtractedTo(files, assets = forbiddenAssets))
+    }
+
+    @Test
+    fun `packaged simple_dict assets remove pos_dict and keep valid non-empty single-line idf`() {
+        val assetRoot = File("src/main/assets/simple_dict")
+            .takeIf { it.isDirectory }
+            ?: File("app/src/main/assets/simple_dict")
+        assertTrue("simple_dict asset directory must exist", assetRoot.isDirectory)
+        assertFalse("dead pos_dict must be removed", File(assetRoot, "pos_dict").exists())
+
+        val idfFile = File(assetRoot, "idf.utf8")
+        assertTrue("idf.utf8 must exist and never be 0-byte", idfFile.isFile && idfFile.length() > 0L)
+        assertTrue("idf.utf8 should be slimmed stub (< 256B)", idfFile.length() < 256L)
+        val nonBlankLines = idfFile.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
+        assertEquals(1, nonBlankLines.size)
+        val parts = nonBlankLines.single().split(' ')
+        assertEquals(2, parts.size)
+        assertTrue(parts[0].isNotBlank())
+        assertNotNull(parts[1].toDoubleOrNull())
+
+        listOf("jieba.dict.utf8", "hmm_model.utf8", "user.dict.utf8", "stop_words.utf8").forEach { required ->
+            val f = File(assetRoot, required)
+            assertTrue("required dict $required must remain non-empty", f.isFile && f.length() > 0L)
+        }
     }
 }

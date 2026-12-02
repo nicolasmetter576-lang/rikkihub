@@ -186,6 +186,30 @@ test("every error code has a message in both languages", () => {
   );
 });
 
+test("an uncompressible turn has a distinct translation in both locales", () => {
+  assert.equal(compressErrorKey("TURN_NOT_COMPRESSIBLE"), "conversations.compress.error_turn_not_compressible");
+  assert.match(en.conversations.compress.error_turn_not_compressible, /tool results/);
+  assert.match(zh.conversations.compress.error_turn_not_compressible, /工具结果/);
+});
+
+test("a truncated summary explains the output limit in both locales", () => {
+  assert.equal(compressErrorKey("SUMMARY_TRUNCATED"), "conversations.compress.error_summary_truncated");
+  assert.match(en.conversations.compress.error_summary_truncated, /output limit/);
+  assert.match(zh.conversations.compress.error_summary_truncated, /输出上限/);
+});
+
+test("a blocked summary identifies the content filter in both locales", () => {
+  assert.equal(compressErrorKey("SUMMARY_BLOCKED"), "conversations.compress.error_summary_blocked");
+  assert.match(en.conversations.compress.error_summary_blocked, /content filter/);
+  assert.match(zh.conversations.compress.error_summary_blocked, /内容安全过滤/);
+});
+
+test("an incomplete summary asks the user to retry in both locales", () => {
+  assert.equal(compressErrorKey("SUMMARY_INCOMPLETE"), "conversations.compress.error_summary_incomplete");
+  assert.match(en.conversations.compress.error_summary_incomplete, /retry/);
+  assert.match(zh.conversations.compress.error_summary_incomplete, /重试/);
+});
+
 const state = (
   status: CompressStateDto["status"],
   extra: Partial<CompressStateDto> = {},

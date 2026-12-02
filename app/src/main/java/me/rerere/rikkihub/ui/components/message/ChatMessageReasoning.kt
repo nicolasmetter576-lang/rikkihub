@@ -27,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Size
@@ -37,6 +38,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import me.rerere.ai.provider.Model
 import me.rerere.ai.core.MessageRole
@@ -78,25 +80,46 @@ private class ReasoningState(
     }
 }
 
+internal fun isReasoningStepLoading(
+    reasoning: UIMessagePart.Reasoning,
+    parentLoading: Boolean,
+): Boolean = parentLoading && reasoning.finishedAt == null
+
+internal fun resolveReasoningDuration(
+    reasoning: UIMessagePart.Reasoning,
+    loading: Boolean,
+    now: kotlin.time.Instant = Clock.System.now(),
+): Duration = reasoning.finishedAt?.let { it - reasoning.createdAt }
+    ?: if (loading) (now - reasoning.createdAt) else Duration.ZERO
+
 @Composable
-private fun rememberReasoningState(reasoning: UIMessagePart.Reasoning): Pair<ReasoningState, Boolean> {
+private fun rememberReasoningState(
+    reasoning: UIMessagePart.Reasoning,
+    parentLoading: Boolean,
+): Pair<ReasoningState, Boolean> {
     val settings = LocalSettings.current
-    val loading = reasoning.finishedAt == null
+    val loading = isReasoningStepLoading(reasoning, parentLoading)
     val scrollState = rememberScrollState()
 
     val state = remember(reasoning.createdAt) {
         ReasoningState(
             scrollState = scrollState,
-            initialDuration = reasoning.finishedAt?.let { it - reasoning.createdAt }
-                ?: (Clock.System.now() - reasoning.createdAt)
+            initialDuration = resolveReasoningDuration(reasoning, loading),
         )
     }
 
-    LaunchedEffect(reasoning.reasoning, loading) {
+    LaunchedEffect(loading) {
         if (loading) {
-            if (!state.expandState.expanded && settings.displaySetting.showThinkingContent)
+            if (!state.expandState.expanded && settings.displaySetting.showThinkingContent) {
                 state.expandState = ReasoningCardState.Preview
-            scrollState.animateScrollTo(scrollState.maxValue)
+            }
+            snapshotFlow { scrollState.maxValue }
+                .distinctUntilChanged()
+                .collect { max ->
+                    if (state.expandState == ReasoningCardState.Preview && !scrollState.isScrollInProgress) {
+                        scrollState.scrollTo(max)
+                    }
+                }
         } else {
             if (state.expandState.expanded) {
                 state.expandState = if (settings.displaySetting.autoCloseThinking)
@@ -107,12 +130,14 @@ private fun rememberReasoningState(reasoning: UIMessagePart.Reasoning): Pair<Rea
         }
     }
 
-    LaunchedEffect(loading) {
+    LaunchedEffect(loading, reasoning.finishedAt) {
         if (loading) {
             while (isActive) {
                 state.duration = (reasoning.finishedAt ?: Clock.System.now()) - reasoning.createdAt
-                delay(50)
+                delay(100)
             }
+        } else {
+            state.duration = reasoning.finishedAt?.let { it - reasoning.createdAt } ?: Duration.ZERO
         }
     }
 
@@ -180,6 +205,7 @@ private fun ReasoningContent(
                 },
                 style = reasoningTextStyle,
                 modifier = Modifier.fillMaxSize(),
+                isStreaming = loading,
             )
         }
         // 流式生成期间不启用 SelectionContainer，避免 selectable 列表并发修改导致的
@@ -202,8 +228,9 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
     fadeHeight: Float = 64f,
     collapsedAdaptiveWidth: Boolean = false,
     isCliSession: Boolean = LocalIsCliSession.current,
+    parentLoading: Boolean = false,
 ) {
-    val (state, loading) = rememberReasoningState(reasoning)
+    val (state, loading) = rememberReasoningState(reasoning, parentLoading)
     val thinkingTitle = reasoning.reasoning.extractThinkingTitle()
     val showThinkingTitle = loading && thinkingTitle != null
     val chatFontFamily = LocalTextStyle.current.fontFamily

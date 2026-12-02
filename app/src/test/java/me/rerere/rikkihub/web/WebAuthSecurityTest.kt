@@ -45,7 +45,7 @@ class WebAuthSecurityTest {
     @Test
     fun `session verifies while config unchanged and dies on credential change`() {
         val security = newSecurity()
-        val jwt = com.auth0.jwt.JWT.decode(security.issueSession(active).first)
+        val jwt = security.verify(security.issueSession(active).first)!!
         assertTrue(security.validateSessionJwt(jwt, active))
 
         // Password rotation → epoch flip → same token invalid.
@@ -58,9 +58,9 @@ class WebAuthSecurityTest {
     @Test
     fun `revoked session jti fails closed`() {
         val security = newSecurity()
-        val jwt = com.auth0.jwt.JWT.decode(security.issueSession(active).first)
+        val jwt = security.verify(security.issueSession(active).first)!!
         assertTrue(security.validateSessionJwt(jwt, active))
-        security.revokeSession(jwt.id)
+        security.revokeSession(jwt.id!!)
         assertFalse(security.validateSessionJwt(jwt, active))
     }
 
@@ -76,10 +76,10 @@ class WebAuthSecurityTest {
     @Test
     fun `ticket is bound to scope target session and consumed once`() {
         val security = newSecurity()
-        val session = com.auth0.jwt.JWT.decode(security.issueSession(active).first)
+        val session = security.verify(security.issueSession(active).first)!!
         val (ticket, _) = security.issueTicket(
             config = active,
-            sessionJti = session.id,
+            sessionJti = session.id!!,
             scope = WebTicketScope.WS,
             target = "/api/workspaces/w1/terminal/sessions/s1",
         )
@@ -101,13 +101,13 @@ class WebAuthSecurityTest {
     @Test
     fun `ticket dies when the parent session is revoked or epoch flips`() {
         val security = newSecurity()
-        val session = com.auth0.jwt.JWT.decode(security.issueSession(active).first)
+        val session = security.verify(security.issueSession(active).first)!!
         val target = "/api/workspaces/w/terminal/sessions/s"
-        val (ticket1, _) = security.issueTicket(active, session.id, WebTicketScope.WS, target)
-        security.revokeSession(session.id)
+        val (ticket1, _) = security.issueTicket(active, session.id!!, WebTicketScope.WS, target)
+        security.revokeSession(session.id!!)
         assertFalse(security.consumeTicket(ticket1, active, WebTicketScope.WS, target))
 
-        val (ticket2, _) = security.issueTicket(active, session.id, WebTicketScope.WS, target)
+        val (ticket2, _) = security.issueTicket(active, session.id!!, WebTicketScope.WS, target)
         val rotated = active.copy(accessPassword = "rotated")
         assertFalse(security.consumeTicket(ticket2, rotated, WebTicketScope.WS, target))
     }
@@ -116,7 +116,7 @@ class WebAuthSecurityTest {
     fun `sessions survive an app restart but not a password change`() {
         val dir = tmp.newFolder("restart-auth")
         val before = WebAuthSecurity(dir)
-        val jwt = com.auth0.jwt.JWT.decode(before.issueSession(active).first)
+        val jwt = before.verify(before.issueSession(active).first)!!
         assertTrue(before.validateSessionJwt(jwt, active))
         val restarted = WebAuthSecurity(dir)
         assertTrue(restarted.validateSessionJwt(jwt, active))
@@ -127,9 +127,9 @@ class WebAuthSecurityTest {
     fun `ticket cannot outlive its parent session`() {
         val now = AtomicLong(1_000_000L)
         val security = newSecurity(now)
-        val session = com.auth0.jwt.JWT.decode(security.issueSession(active).first)
+        val session = security.verify(security.issueSession(active).first)!!
         val (ticket, expiry) = security.issueTicket(
-            active, session.id, WebTicketScope.WS, "/api/terminal",
+            active, session.id!!, WebTicketScope.WS, "/api/terminal",
             sessionExpiresAtMillis = now.get() + 1_000,
         )
         assertEquals(now.get() + 1_000, expiry)

@@ -117,4 +117,22 @@ class QubaguAnnotateTest {
         assertTrue(annotate("他推开门。", config(throat)).isEmpty())
         assertTrue(annotate("  ", config(throat)).isEmpty())
     }
+
+    @Test
+    fun literalRulesMatchEscapedRegexAnnotationsOnEmojiOverlapsAndCompetingSpans() {
+        val literalCfg = config(
+            QubaguRule.Replace(id = "laugh", find = "哈哈", replacements = listOf("轻笑", "失笑"), keepFirst = true),
+            QubaguRule.Replace(id = "emoji_hit", find = "🔥心头一震", replacements = listOf("🔥怔住$1", "🔥愣神")),
+            QubaguRule.Replace(id = "rx_tail", find = "心头(.)震", regex = true, replacements = listOf("心下$1惊")),
+        )
+        val regexCfg = literalCfg.copy(
+            packs = literalCfg.packs.map { p ->
+                p.copy(rules = p.rules.map { r ->
+                    if (r is QubaguRule.Replace && !r.regex) r.copy(find = Qubagu.escape(r.find), regex = true) else r
+                })
+            }
+        )
+        val text = "“哈哈”哈哈哈，他哈哈一笑。🧪🔥心头一震，随后心头微震。"
+        assertEquals(annotate(text, regexCfg), annotate(text, literalCfg))
+    }
 }

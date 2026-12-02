@@ -32,6 +32,9 @@ interface CharacterDAO {
     @Query("SELECT * FROM characters WHERE id IN (:ids)")
     suspend fun getMany(ids: List<String>): List<CharacterEntity>
 
+    @Query("SELECT local_settings FROM characters WHERE id != :excludedId")
+    suspend fun getOtherLocalSettings(excludedId: String): List<String>
+
     @Query("SELECT COUNT(*) FROM characters")
     suspend fun count(): Int
 

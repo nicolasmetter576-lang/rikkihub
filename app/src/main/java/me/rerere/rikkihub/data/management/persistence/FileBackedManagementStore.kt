@@ -106,15 +106,23 @@ class FileBackedManagementStore(
 
     // ---------- ManagementAuditLog ----------
 
+    // 受 auditCapacityMutex 保护的内存条数缓存，消除每次 append 全文件读取与全量 JSON 解析
+    private var cachedAuditCount: Int = -1
+
     override suspend fun append(event: AuditEvent) = auditCapacityMutex.withLock {
         // 容量上限：拒绝新写并提示，不默默删除恢复依据
-        val size = auditLedger.readAll().size
+        val size = if (cachedAuditCount >= 0) {
+            cachedAuditCount
+        } else {
+            auditLedger.countNonBlankLines().also { cachedAuditCount = it }
+        }
         if (size >= ManagementRetentionPolicy.AUDIT_MAX_ENTRIES) {
             throw AuditCapacityError(
                 "audit log capacity ${ManagementRetentionPolicy.AUDIT_MAX_ENTRIES} reached"
             )
         }
         auditLedger.appendEntry(event)
+        cachedAuditCount = size + 1
     }
 
     override suspend fun list(proposalId: String?, limit: Int): List<AuditEvent> =
@@ -127,15 +135,17 @@ class FileBackedManagementStore(
 
     override suspend fun allAuditEntries(): List<AuditEvent> = auditLedger.readAll()
 
-    override suspend fun pruneBefore(cutoffMillis: Long, protectedProposalIds: Set<String>): Int {
-        var removed = 0
-        auditLedger.rewrite { e ->
-            val keep = e.atMillis >= cutoffMillis || e.proposalId in protectedProposalIds
-            if (!keep) removed++
-            keep
+    override suspend fun pruneBefore(cutoffMillis: Long, protectedProposalIds: Set<String>): Int =
+        auditCapacityMutex.withLock {
+            var removed = 0
+            val keptCount = auditLedger.rewrite { e ->
+                val keep = e.atMillis >= cutoffMillis || e.proposalId in protectedProposalIds
+                if (!keep) removed++
+                keep
+            }
+            cachedAuditCount = keptCount
+            removed
         }
-        return removed
-    }
 
     // ---------- ParticipationStore ----------
 
@@ -276,5 +286,73 @@ class FileBackedManagementStore(
             recycleMetaFile(proposalId).delete()
             recycleBodyFile(proposalId).delete()
         }
+    }
+
+    /**
+     * 清扫到期且不在 [protectedProposalIds] 保护集内的回收载荷，以及超过 24h 的孤儿 `.bin`/`.tmp`。
+     */
+    suspend fun pruneExpiredRecyclePayloads(
+        nowMillis: Long = this.nowMillis(),
+        protectedProposalIds: Set<String> = emptySet(),
+    ): Int = recycleMutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (!recycleDir.isDirectory) return@withContext 0
+            val initialFiles = recycleDir.listFiles().orEmpty()
+            var removed = 0
+            val retainedPrefixes = HashSet<String>()
+            val orphanCutoff = nowMillis - ORPHAN_RECYCLE_GRACE_MILLIS
+
+            for (file in initialFiles) {
+                if (!file.isFile || !file.name.endsWith(".meta.json")) continue
+                val fileProposalId = file.name.removeSuffix(".meta.json")
+                if (fileProposalId in protectedProposalIds) {
+                    retainedPrefixes += fileProposalId
+                    continue
+                }
+                val meta = runCatching {
+                    io.readJson(file, RecyclePayloadMeta.serializer())
+                }.getOrNull()
+                if (meta == null) {
+                    if (file.lastModified() < orphanCutoff) {
+                        val metaDeleted = file.delete()
+                        val bodyDeleted = File(recycleDir, "$fileProposalId.bin").delete()
+                        if (metaDeleted || bodyDeleted) removed++
+                    } else {
+                        retainedPrefixes += fileProposalId
+                    }
+                    continue
+                }
+                if (meta.proposalId in protectedProposalIds || meta.expiresAtMillis > nowMillis) {
+                    retainedPrefixes += fileProposalId
+                    retainedPrefixes += meta.proposalId
+                    continue
+                }
+                val bodyDeleted = File(recycleDir, "${meta.proposalId}.bin").delete()
+                val metaDeleted = file.delete()
+                if (metaDeleted || bodyDeleted) removed++
+            }
+
+            for (file in recycleDir.listFiles().orEmpty()) {
+                if (!file.isFile) continue
+                val name = file.name
+                if (name.endsWith(".meta.json")) continue
+                val prefix = when {
+                    ".meta.json.tmp-" in name -> name.substringBefore(".meta.json.tmp-")
+                    ".bin.tmp-" in name -> name.substringBefore(".bin.tmp-")
+                    name.endsWith(".bin") -> name.removeSuffix(".bin")
+                    name.contains(".tmp") -> name.substringBefore(".tmp")
+                    else -> continue
+                }
+                if (prefix in protectedProposalIds || prefix in retainedPrefixes) continue
+                if (file.lastModified() < orphanCutoff && file.delete()) {
+                    removed++
+                }
+            }
+            removed
+        }
+    }
+
+    private companion object {
+        const val ORPHAN_RECYCLE_GRACE_MILLIS = 24L * 60 * 60 * 1000L
     }
 }

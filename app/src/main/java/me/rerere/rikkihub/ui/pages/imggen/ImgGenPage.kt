@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.pages.imggen
 
+import android.content.Context
+import android.net.Uri
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import androidx.activity.compose.BackHandler
@@ -371,15 +373,7 @@ private fun InputBar(
                 scope.launch {
                     val paths = selectedUris.mapNotNull { uri ->
                         withContext(Dispatchers.IO) {
-                            runCatching {
-                                val bitmap = ImageUtils.loadOptimizedBitmap(context, uri, maxSize = 2048)
-                                    ?: error("Failed to decode image")
-                                val pngBytes = FileUtils.compressBitmapToPng(bitmap)
-                                bitmap.recycle()
-                                val file = File(context.appTempFolder, "imggen_ref_${Uuid.random()}.png")
-                                file.writeBytes(pngBytes)
-                                file.absolutePath
-                            }.getOrNull()
+                            uriToTempFile(context, uri)
                         }
                     }
                     vm.addReferenceImages(paths)
@@ -887,3 +881,20 @@ private fun SettingsBottomSheet(
         }
     }
 }
+
+private fun uriToTempFile(context: Context, uri: Uri): String? = runCatching {
+    val bitmap = ImageUtils.loadOptimizedBitmap(context, uri, maxSize = 2048)
+        ?: error("Failed to decode image")
+    val (bytes, ext) = try {
+        if (!bitmap.hasAlpha()) {
+            FileUtils.compressBitmapToJpeg(bitmap, quality = 90) to "jpg"
+        } else {
+            FileUtils.compressBitmapToPng(bitmap) to "png"
+        }
+    } finally {
+        bitmap.recycle()
+    }
+    val file = File(context.appTempFolder, "imggen_ref_${Uuid.random()}.$ext")
+    file.writeBytes(bytes)
+    file.absolutePath
+}.getOrNull()

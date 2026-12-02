@@ -8,6 +8,7 @@ import org.jsoup.nodes.TextNode
 import org.jsoup.parser.Parser
 import java.io.File
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.URLDecoder
 import java.util.zip.ZipFile
 
@@ -89,6 +90,27 @@ class EpubReader(private val file: File) : AutoCloseable {
 
     /** 图片内容，供导入写文件。 */
     fun image(path: String): ByteArray? = bytes(path)
+
+    /** 流式写出图片内容，不存在返回 false，超过限额抛 [EpubException]。 */
+    fun copyImage(path: String, out: OutputStream): Boolean {
+        val entry = entry(path) ?: return false
+        val limit = minOf(MAX_ENTRY, budget)
+        var written = 0L
+        zip.getInputStream(entry).use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                written += n
+                if (written > limit) throw EpubException(EpubException.Reason.TOO_LARGE)
+                out.write(buffer, 0, n)
+            }
+        }
+        budget -= written
+        return true
+    }
+
+    internal fun hasImageEntry(path: String): Boolean = entry(path) != null
 
     override fun close() = zip.close()
 

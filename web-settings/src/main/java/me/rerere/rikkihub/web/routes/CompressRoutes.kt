@@ -772,7 +772,9 @@ fun Route.compressRoutes(chatService: ChatService, conversationRepo: Conversatio
                 chatService.compressAndRetry(id, CompressOrigin.WEB)
             } catch (e: CompressRejectedException) {
                 val status = when (e.code) {
-                    CompressErrorCodes.NOTHING_TO_COMPRESS, CompressErrorCodes.NOT_ENOUGH_MESSAGES -> HttpStatusCode.BadRequest
+                    CompressErrorCodes.NOTHING_TO_COMPRESS,
+                    CompressErrorCodes.NOT_ENOUGH_MESSAGES,
+                    CompressErrorCodes.TURN_NOT_COMPRESSIBLE -> HttpStatusCode.BadRequest
                     else -> HttpStatusCode.Conflict
                 }
                 throw CodedApiException(status, e.code, e.message ?: e.code)

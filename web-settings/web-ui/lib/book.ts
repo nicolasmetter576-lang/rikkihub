@@ -1,4 +1,4 @@
-import api from "~/services/api";
+import api, { ApiError } from "~/services/api";
 
 export type ChapterStatus = "draft" | "revising" | "final";
 
@@ -299,9 +299,182 @@ export interface BookHistory {
   currentWriter?: HistorySource | null;
   paused: boolean;
   conversations: Record<string, string>;
+  pinned?: string[];
+  branchPinned?: string[];
 }
 
 export type DiffSpan = { text: string; kind: "same" | "removed" | "added" };
+
+export interface BranchSummary {
+  id: string;
+  chapterKey: string;
+  path: string;
+  name: string;
+  chapterPath: string;
+  chapterTitle: string;
+  baseMissing: boolean;
+  baseAt: number;
+  forkedFromHistoryAt?: number | null;
+  createdAt: number;
+  words: number;
+  modifiedAt: number;
+  orphaned: boolean;
+}
+
+export interface BranchList {
+  branches: BranchSummary[];
+  orphaned: BranchSummary[];
+  broken: boolean;
+}
+
+interface BranchRevisions {
+  chapterRevision: string;
+  branchRevision: string;
+}
+
+export interface BranchReplacePreview extends BranchRevisions {
+  branchId: string;
+  chapterPath: string;
+  chapterLocked: boolean;
+  passageLockCount: number;
+  baseMissing: boolean;
+  chapterChangesSinceFork?: number | null;
+}
+
+export interface BranchWriteResult {
+  outcome: "ok" | "conflict" | "locked" | "failed" | "missing";
+  beforeSha?: string | null;
+  writtenRevision?: string | null;
+  applied?: number;
+}
+
+export interface BranchPendingReplace {
+  id: string;
+  time: number;
+  summary: string;
+  partial: boolean;
+  pairsMissing: boolean;
+  hits: Array<BookReplaceHit & { length: number }>;
+}
+
+export type BranchMergeChoice = "ours" | "theirs" | "both_ours_first" | "both_theirs_first" | "neither" | "move_merged";
+export type BranchChoices = Partial<Record<number, BranchMergeChoice>>;
+
+export interface BranchMergeBlock {
+  index: number;
+  kind: "only_theirs" | "conflict";
+  base: string[];
+  ours: string[];
+  theirs: string[];
+  spans?: DiffSpan[][] | null;
+  oursSpans?: DiffSpan[][] | null;
+  theirsSpans?: DiffSpan[][] | null;
+  locked: boolean;
+  nearOursEdit: boolean;
+  nearOursPreview?: string | null;
+  moveGroupId?: number | null;
+  sameTextLink: boolean;
+  allowNeither: boolean;
+  allowMoveMerged: boolean;
+  defaultChoice?: BranchMergeChoice | null;
+}
+
+export interface BranchMerge extends BranchRevisions {
+  branchId: string;
+  branchName: string;
+  branchPath: string;
+  chapterPath: string;
+  chapterTitle: string;
+  baseSha?: string | null;
+  chapterLocked: boolean;
+  baseMissing: boolean;
+  noChange: boolean;
+  alreadySame: boolean;
+  layoutOnly: boolean;
+  layoutDiff: boolean;
+  wholeOnly: boolean;
+  blocks: BranchMergeBlock[];
+  pendingReplaces: BranchPendingReplace[];
+  canApplyAllReplaces: boolean;
+  replaceHistoryTruncated: boolean;
+}
+
+interface BranchMergeRequest extends BranchRevisions {
+  baseSha?: string | null;
+  choices: BranchChoices;
+}
+
+type BranchApplyReplaceRequest = { branchRevision: string } & (
+  | { replaceId: string; starts?: number[] }
+  | { all: true }
+);
+
+export const bookBranchesQueryKey = (id: string) => [...bookQueryKey(id), "branches"] as const;
+
+export function isBranchPath(path: string): boolean {
+  return path.startsWith(".book/branches/");
+}
+
+export function branchDisplayName(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1).replace(/\.[^.]+$/, "");
+}
+
+export function branchBlockChoice(block: BranchMergeBlock, choices: BranchChoices): BranchMergeChoice | null {
+  return choices[block.index] ?? block.defaultChoice ?? null;
+}
+
+export function applyLinkedBranchChoice(
+  blocks: readonly BranchMergeBlock[],
+  choices: BranchChoices,
+  block: BranchMergeBlock,
+  choice: BranchMergeChoice,
+): BranchChoices {
+  if (block.moveGroupId == null) return { ...choices, [block.index]: choice };
+  const next = { ...choices };
+  for (const member of blocks) {
+    if (member.moveGroupId === block.moveGroupId) next[member.index] = choice;
+  }
+  return next;
+}
+
+export function unresolvedBranchConflicts(blocks: readonly BranchMergeBlock[], choices: BranchChoices): BranchMergeBlock[] {
+  return blocks.filter(block => block.kind === "conflict" && branchBlockChoice(block, choices) === null);
+}
+
+export function branchRemovesLockedPassage(blocks: readonly BranchMergeBlock[], choices: BranchChoices): boolean {
+  return blocks.some(block => block.locked && branchBlockChoice(block, choices) === "neither");
+}
+
+export function canSubmitBranchMerge(merge: BranchMerge, choices: BranchChoices): boolean {
+  return !merge.chapterLocked && !merge.baseMissing && !merge.wholeOnly && !merge.noChange &&
+    !merge.alreadySame && !merge.layoutOnly && merge.blocks.length > 0 &&
+    unresolvedBranchConflicts(merge.blocks, choices).length === 0;
+}
+
+const branchErrorKeys: Record<string, string> = {
+  BRANCH_TABLE_BROKEN: "book.branch.broken",
+  BRANCH_NOT_TRACKED: "book.branch.not_tracked",
+  BRANCH_FROM_BRANCH: "book.branch.from_branch",
+  BRANCH_TOO_LARGE: "book.branch.too_large",
+  BRANCH_INVALID_NAME: "book.branch.invalid_name",
+  BRANCH_DUPLICATE_NAME: "book.branch.duplicate_name",
+  BRANCH_CHAPTER_LIMIT: "book.branch.chapter_limit",
+  BRANCH_BOOK_LIMIT: "book.branch.book_limit",
+  BRANCH_VERSION_MISSING: "book.branch.version_missing",
+  BRANCH_NOT_FOUND: "book.branch.missing",
+  FILE_NOT_FOUND: "book.branch.missing",
+  FILE_LOCKED: "book.branch.locked",
+  FILE_REVISION_CONFLICT: "book.branch.conflict",
+};
+
+export function branchApiErrorKey(error: unknown): string {
+  return (error instanceof ApiError && error.errorCode && branchErrorKeys[error.errorCode]) || "book.branch.failed";
+}
+
+function branchesPath(id: string, branchId?: string): string {
+  const root = `workspaces/${id}/book/branches`;
+  return branchId === undefined ? root : `${root}/${encodeURIComponent(branchId)}`;
+}
 
 export type DiffBlock =
   | { type: "same"; lines: string[] }
@@ -555,6 +728,46 @@ export const dismissedNotices = {
 };
 
 export const bookApi = {
+  branches(id: string, chapterKey?: string) {
+    const query = chapterKey === undefined ? "" : `?chapterKey=${encodeURIComponent(chapterKey)}`;
+    return api.get<BranchList>(branchesPath(id) + query);
+  },
+  reloadBranches(id: string) {
+    return api.post<BranchList>(`${branchesPath(id)}/reload`, {}, { retry: 0 });
+  },
+  createBranch(id: string, request: { path: string; name: string; versionSha?: string }) {
+    return api.post<BranchSummary>(branchesPath(id), request, { retry: 0 });
+  },
+  renameBranch(id: string, branchId: string, name: string) {
+    return api.post<BranchSummary>(`${branchesPath(id, branchId)}/rename`, { name }, { retry: 0 });
+  },
+  deleteBranch(id: string, branchId: string) {
+    return api.post<void>(`${branchesPath(id, branchId)}/delete`, {}, { retry: 0 });
+  },
+  promoteBranch(id: string, branchId: string, name?: string) {
+    return api.post<{ path: string }>(`${branchesPath(id, branchId)}/promote`, name === undefined ? {} : { name }, { retry: 0 });
+  },
+  branchReplacePreview(id: string, branchId: string) {
+    return api.get<BranchReplacePreview>(`${branchesPath(id, branchId)}/replace-preview`);
+  },
+  replaceMainWithBranch(id: string, branchId: string, request: BranchRevisions) {
+    return api.post<BranchWriteResult>(`${branchesPath(id, branchId)}/replace-main`, request, { retry: 0 });
+  },
+  branchMerge(id: string, branchId: string) {
+    return api.get<BranchMerge>(`${branchesPath(id, branchId)}/merge`);
+  },
+  applyBranchReplace(id: string, branchId: string, request: BranchApplyReplaceRequest) {
+    return api.post<BranchMerge>(`${branchesPath(id, branchId)}/apply-replace`, request, { retry: 0 });
+  },
+  dismissBranchReplaces(id: string, branchId: string, replaceIds: string[]) {
+    return api.post<BranchMerge>(`${branchesPath(id, branchId)}/dismiss-replace`, { replaceIds }, { retry: 0 });
+  },
+  mergeBranch(id: string, branchId: string, request: BranchMergeRequest) {
+    return api.post<BranchWriteResult>(`${branchesPath(id, branchId)}/merge`, request, { retry: 0 });
+  },
+  undoBranchWrite(id: string, branchId: string, beforeSha: string, writtenRevision: string) {
+    return api.post<BranchWriteResult>(`${branchesPath(id, branchId)}/undo`, { beforeSha, writtenRevision }, { retry: 0 });
+  },
   locks(id: string) {
     return api.get<BookLocks>(`workspaces/${id}/book/locks`);
   },

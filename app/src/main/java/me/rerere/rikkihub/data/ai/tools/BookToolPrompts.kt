@@ -76,7 +76,7 @@ object BookToolPrompts {
             BuiltinToolIds.BOOK_READ -> "按章号读正文，可以只读开头或结尾。"
             BuiltinToolIds.BOOK_SEARCH -> "在全书正文里找词句，返回章号和上下文。"
             BuiltinToolIds.BOOK_UPDATE -> "改作品结构：把新文件编入目录、调顺序、分卷、写梗概、标状态。不改正文。"
-            BuiltinToolIds.WORKSPACE_READ_FILE -> "读任意文件（设定、大纲、笔记、图片）。"
+            BuiltinToolIds.WORKSPACE_READ_FILE -> "读文件（设定、大纲、笔记、图片）。文本可用 `offset` 和 `max_chars` 分段读。"
             BuiltinToolIds.WORKSPACE_WRITE_FILE -> "写新文件，或整篇重写。"
             BuiltinToolIds.WORKSPACE_EDIT_FILE -> "改文件里的一处或几处文字。修稿优先用它。"
             BuiltinToolIds.WORKSPACE_SHELL -> "在 Linux 里跑命令，适合批量处理、统计、格式转换。"
@@ -87,7 +87,7 @@ object BookToolPrompts {
             BuiltinToolIds.BOOK_READ -> "read prose by chapter number, whole or only its start or end."
             BuiltinToolIds.BOOK_SEARCH -> "find words or phrases across the whole manuscript, with chapter numbers and context."
             BuiltinToolIds.BOOK_UPDATE -> "change the structure: add a file to the contents, reorder, volumes, synopses, status. Never touches prose."
-            BuiltinToolIds.WORKSPACE_READ_FILE -> "read any file (setting notes, outlines, images)."
+            BuiltinToolIds.WORKSPACE_READ_FILE -> "read files (setting notes, outlines, images). Page through text with `offset` and `max_chars`."
             BuiltinToolIds.WORKSPACE_WRITE_FILE -> "create a file, or rewrite one completely."
             BuiltinToolIds.WORKSPACE_EDIT_FILE -> "change one or several passages of a file. Preferred for revising."
             BuiltinToolIds.WORKSPACE_SHELL -> "run Linux commands: batch processing, statistics, conversion."
@@ -115,7 +115,7 @@ object BookToolPrompts {
             appendLine("- 用户上传的文件在 `/upload`，只读；要改就先复制到 `/workspace`。")
         }
         if (WorkspaceRequestCapabilities.TOOL_OUTPUTS_GUEST_PATH in exposedTargets && canReadFiles) {
-            appendLine("- 过长的工具结果会被截断，全文存在 `/tool_outputs`，结果里写了路径时可以去读。")
+            appendLine("- 过长的工具结果会被截断；如果结果里给出了 `/tool_outputs` 路径，可按结果中的说明去读取。")
         }
     }
 
@@ -132,7 +132,7 @@ object BookToolPrompts {
         <workspace>
         你在作品工作区「{{workspace_name}}」里工作：这里的文件就是一本书（通常是小说）的书稿。
         - 书稿文件夹挂载在 `/workspace`，传给文件工具的路径都要写绝对路径（如 `/workspace/第1章.md`）。
-        - 章节的顺序、标题、状态、梗概记在作品结构里，不由文件名决定；要了解全书先看目录，不要猜。`/workspace/.book/` 由应用维护，不要直接改。
+        - 章节的顺序、标题、状态、梗概记在作品结构里，不由文件名决定；要了解全书先看目录，不要猜。`/workspace/.book/` 由应用维护，不要直接改（`book_contents` 列出的 `/workspace/.book/branches/` 下的平行稿除外）。
         {{available_tools}}
         写作时：
         - 动笔前先读上一章结尾和相关设定，人物称谓、事实、人称、时态、文风与前文一致；不确定就查，查不到再问。
@@ -148,7 +148,7 @@ object BookToolPrompts {
         <workspace>
         You are working in the book workspace "{{workspace_name}}": its files are the manuscript of one book, usually a novel.
         - The book's folder is mounted at `/workspace`. Paths passed to file tools must be absolute (for example `/workspace/Chapter 1.md`).
-        - Chapter order, titles, status and synopses are kept in the book structure, not in file names. Look at the contents first instead of guessing. `/workspace/.book/` is maintained by the app; never edit it directly.
+        - Chapter order, titles, status and synopses are kept in the book structure, not in file names. Look at the contents first instead of guessing. `/workspace/.book/` is maintained by the app; never edit it directly (except parallel branch files under `/workspace/.book/branches/` listed by `book_contents`).
         {{available_tools}}
         When writing:
         - Before drafting, read the end of the previous chapter and the relevant setting notes. Keep names, facts, person, tense and style consistent. If unsure, look it up; ask only when it cannot be found.
@@ -275,6 +275,7 @@ object BookToolPrompts {
             """
                 读一个文件：设定、大纲、笔记、正文都可以，也能看图片（png、jpg、jpeg、gif、webp、bmp、svg、heic、heif、avif、ico）。文本须是 UTF-8。
                 路径写绝对路径，书稿在 /workspace 下。读章节正文用按章读的工具更方便。
+                文本可用 offset（从 0 起算的 UTF-16 偏移量）和 max_chars 分段读取。把返回的 nextOffset 作为下一页的 offset。跨页无损拼接要求文件在读取期间保持不变。读图片时省略这两个参数。
             """,
         ),
         chinese(
@@ -322,6 +323,8 @@ object BookToolPrompts {
             """
                 Read a file: setting notes, outlines, drafts, prose, or an image (png, jpg, jpeg, gif, webp, bmp, svg, heic, heif, avif, ico). Text must be UTF-8.
                 Use absolute paths; the manuscript is under /workspace. For the prose of a chapter, reading by chapter number is easier.
+                To page through text, use offset (zero-based UTF-16) and optionally max_chars. Pass each returned nextOffset as offset.
+                Pages reconstruct the file exactly if it remains unchanged between reads. Omit both parameters for images.
             """,
         ),
         english(
@@ -360,7 +363,11 @@ object BookToolPrompts {
     )
 
     private val ZH_PARAMETERS: Map<String, Map<String, String>> = mapOf(
-        BuiltinToolIds.WORKSPACE_READ_FILE to mapOf("path" to "绝对路径，书稿在 /workspace 下"),
+        BuiltinToolIds.WORKSPACE_READ_FILE to mapOf(
+            "path" to "绝对路径，书稿在 /workspace 下",
+            "offset" to "仅限文本，从 0 起算的 UTF-16 偏移量，默认 0，续读时使用上一页的 nextOffset",
+            "max_chars" to "仅限文本，每页的 UTF-16 字符数，须为正整数，默认 24000",
+        ),
         BuiltinToolIds.WORKSPACE_WRITE_FILE to mapOf(
             "path" to "绝对路径，书稿在 /workspace 下",
             "text" to "要写入的全部内容（UTF-8）",
@@ -416,7 +423,11 @@ object BookToolPrompts {
     )
 
     private val EN_PARAMETERS: Map<String, Map<String, String>> = mapOf(
-        BuiltinToolIds.WORKSPACE_READ_FILE to mapOf("path" to "Absolute path; the manuscript is under /workspace"),
+        BuiltinToolIds.WORKSPACE_READ_FILE to mapOf(
+            "path" to "Absolute path; the manuscript is under /workspace",
+            "offset" to "Text only. Zero-based UTF-16 offset (default 0). Continue at the returned nextOffset.",
+            "max_chars" to "Text only. Positive page size in UTF-16 characters (default 24000).",
+        ),
         BuiltinToolIds.WORKSPACE_WRITE_FILE to mapOf(
             "path" to "Absolute path; the manuscript is under /workspace",
             "text" to "The complete content to write (UTF-8)",

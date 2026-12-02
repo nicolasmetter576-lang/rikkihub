@@ -40,6 +40,7 @@ class WebServerService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var stateObserverJob: Job? = null
+    private var lastNotifiedUrl: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -89,6 +90,7 @@ class WebServerService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        lastNotifiedUrl = null
         serviceScope.cancel()
     }
 
@@ -104,6 +106,7 @@ class WebServerService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, buildStartingNotification())
             }
+            lastNotifiedUrl = null
             true
         } catch (e: Exception) {
             // 部分 OEM ROM (如 realme UI/ColorOS) 会在系统侧拒绝 FGS 类型权限，
@@ -115,15 +118,31 @@ class WebServerService : Service() {
     }
 
     private fun startObservingState() {
-        if (stateObserverJob != null) return
+        if (stateObserverJob != null) {
+            val current = webServerManager.state.value
+            if (current.isRunning) {
+                val url = current.notificationUrl()
+                if (url != lastNotifiedUrl) {
+                    lastNotifiedUrl = url
+                    updateNotification(buildRunningNotification(url))
+                }
+            }
+            return
+        }
         stateObserverJob = serviceScope.launch {
             val lifecycle = WebServerServiceLifecycle()
             webServerManager.state.collect { state ->
                 when (lifecycle.onState(state)) {
-                    WebServerServiceLifecycle.Action.SHOW_RUNNING ->
-                        updateNotification(buildRunningNotification(state.notificationUrl()))
+                    WebServerServiceLifecycle.Action.SHOW_RUNNING -> {
+                        val url = state.notificationUrl()
+                        if (url != lastNotifiedUrl) {
+                            lastNotifiedUrl = url
+                            updateNotification(buildRunningNotification(url))
+                        }
+                    }
 
                     WebServerServiceLifecycle.Action.STOP -> {
+                        lastNotifiedUrl = null
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                     }

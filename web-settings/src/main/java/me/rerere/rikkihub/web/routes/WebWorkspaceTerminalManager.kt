@@ -50,6 +50,8 @@ class WebWorkspaceTerminalManager(
     // 已请求 close、唯一 waiter 尚未证明退出的会话：suspend closer 的 join 对象来源，
     // 同步 close 从 sessions 移除后绝不能丢掉它们
     private val pendingCloses = WorkspacePendingCloses<LiveSession>()
+    private val reaperLock = Any()
+    private var reaperJob: Job? = null
 
     init {
         // publish 前对账的 suspend closer：真实 close + 等待退出；失败抛出 => publish
@@ -57,14 +59,25 @@ class WebWorkspaceTerminalManager(
         workspaceRepository.sessionInvalidation.register("web-terminal") { id, _ ->
             closeWorkspaceAndAwait(id)
         }
-        // 定期回收: 进程已退出但没人 close 的死会话 (WS 断开但 handler 异常等),
-        // 同时复查在册会话的设备挂载授权 (executionBindMounts 失败 = source 失效,
-        // 主动关掉而不是让 shell 在已断开的 /device 上继续跑)
-        scope.launch {
-            while (isActive) {
-                delay(REAPER_INTERVAL_MS)
-                reapDeadSessions()
-                recheckDeviceMounts()
+    }
+
+    private fun ensureReaperRunning() {
+        synchronized(reaperLock) {
+            if (reaperJob == null && (sessions.isNotEmpty() || pendingCloses.pending().isNotEmpty())) {
+                reaperJob = scope.launch {
+                    while (true) {
+                        delay(REAPER_INTERVAL_MS)
+                        reapDeadSessions()
+                        recheckDeviceMounts()
+                        val stop = synchronized(reaperLock) {
+                            if (sessions.isEmpty() && pendingCloses.pending().isEmpty()) {
+                                reaperJob = null
+                                true
+                            } else false
+                        }
+                        if (stop) return@launch
+                    }
+                }
             }
         }
     }
@@ -150,6 +163,7 @@ class WebWorkspaceTerminalManager(
                     ) throw BadRequestException("Workspace terminal creation became stale")
                     sessions[sessionId] = live
                 }
+                ensureReaperRunning()
                 live
             } catch (failure: Throwable) {
                 live.attachTimeoutJob?.cancel()
@@ -190,6 +204,7 @@ class WebWorkspaceTerminalManager(
         val session = synchronized(lifecycleLocks.getOrPut(peek.workspaceId) { Any() }) {
             sessions.remove(sessionId)?.also { pendingCloses.record(it) }
         } ?: return
+        ensureReaperRunning()
         session.attachTimeoutJob?.cancel()
         session.pty.close()
         scope.launch {

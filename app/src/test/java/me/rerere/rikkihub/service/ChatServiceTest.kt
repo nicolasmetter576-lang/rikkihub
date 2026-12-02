@@ -1,16 +1,28 @@
 package me.rerere.rikkihub.service
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.CustomBody
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.MessageStopReason
+import me.rerere.ai.ui.ToolApprovalState
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.GenerationChunk
 import me.rerere.rikkihub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.data.model.toMessageNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -146,5 +158,109 @@ class ChatServiceTest {
         assertNull(classifyCliStopReason("end_turn"))
         assertNull(classifyCliStopReason("cancelled"))
         assertNull(classifyCliStopReason(null))
+    }
+
+    @Test
+    fun `assistiveActivity tracks pending approvals across state writes branch switches and ABA session replacement`() = runBlocking {
+        val scope = CoroutineScope(Job())
+        val activeReplyJobs = MutableStateFlow<Map<Uuid, Uuid>>(emptyMap())
+        val pendingSessions = MutableStateFlow<Set<ConversationSession>>(emptySet())
+        val activityFlow = buildAssistiveActivityFlow(activeReplyJobs, pendingSessions)
+
+        fun registerCallback(session: ConversationSession, pending: Boolean) {
+            pendingSessions.update { if (pending) it + session else it - session }
+        }
+
+        val pendingTool = UIMessagePart.Tool(
+            toolCallId = "call-1",
+            toolName = "bash",
+            input = "{}",
+            approvalState = ToolApprovalState.Pending,
+        )
+        val approvedTool = pendingTool.copy(
+            approvalState = ToolApprovalState.Approved,
+            output = listOf(UIMessagePart.Text("done")),
+        )
+        val pendingAssistant = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(pendingTool))
+        val settledAssistant = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(approvedTool))
+
+        // 1. Initial conversation already carrying a pending approval notifies immediately.
+        val conv1Id = Uuid.random()
+        val initialWithPending = Conversation.ofId(
+            id = conv1Id,
+            messages = listOf(UIMessage.user("run").toMessageNode(), pendingAssistant.toMessageNode()),
+        )
+        val session1 = ConversationSession(
+            id = conv1Id,
+            initial = initialWithPending,
+            scope = scope,
+            onIdle = {},
+            onPendingApprovalChanged = ::registerCallback,
+        )
+        assertEquals(setOf(conv1Id), activityFlow.first().awaitingApproval)
+
+        // 2. Switching branch to a non-pending sibling clears conv1Id; switching back restores it.
+        val dualBranchNode = MessageNode(
+            messages = listOf(pendingAssistant, settledAssistant),
+            selectIndex = 1,
+        )
+        session1.updateState { it.copy(messageNodes = listOf(it.messageNodes[0], dualBranchNode)) }
+        assertEquals(emptySet<Uuid>(), activityFlow.first().awaitingApproval)
+
+        session1.updateState {
+            it.copy(messageNodes = listOf(it.messageNodes[0], dualBranchNode.copy(selectIndex = 0)))
+        }
+        assertEquals(setOf(conv1Id), activityFlow.first().awaitingApproval)
+
+        // 3. Discarded initialize() load does not overwrite in-memory state's pending flag.
+        val conv2Id = Uuid.random()
+        val session2 = ConversationSession(
+            id = conv2Id,
+            initial = Conversation.ofId(id = conv2Id),
+            scope = scope,
+            onIdle = {},
+            onPendingApprovalChanged = ::registerCallback,
+        )
+        session2.initialize {
+            // Mutate in-memory state before DB load returns so `loaded` is discarded.
+            session2.replaceConversation(
+                Conversation.ofId(
+                    id = conv2Id,
+                    messages = listOf(settledAssistant.toMessageNode()),
+                )
+            )
+            Conversation.ofId(
+                id = conv2Id,
+                messages = listOf(pendingAssistant.toMessageNode()),
+            )
+        }
+        assertFalse(conv2Id in activityFlow.first().awaitingApproval)
+
+        // 4. Same-Uuid ABA replacement: removing oldSession does not erase newSession's pending approval.
+        val sharedId = Uuid.random()
+        val oldSession = ConversationSession(
+            id = sharedId,
+            initial = Conversation.ofId(id = sharedId, messages = listOf(pendingAssistant.toMessageNode())),
+            scope = scope,
+            onIdle = {},
+            onPendingApprovalChanged = ::registerCallback,
+        )
+        val newSession = ConversationSession(
+            id = sharedId,
+            initial = Conversation.ofId(id = sharedId, messages = listOf(pendingAssistant.toMessageNode())),
+            scope = scope,
+            onIdle = {},
+            onPendingApprovalChanged = ::registerCallback,
+        )
+        assertEquals(setOf(conv1Id, sharedId), activityFlow.first().awaitingApproval)
+
+        oldSession.cleanup()
+        pendingSessions.update { it - oldSession }
+        assertTrue(sharedId in activityFlow.first().awaitingApproval)
+
+        newSession.cleanup()
+        session1.cleanup()
+        session2.cleanup()
+        assertEquals(emptySet<Uuid>(), activityFlow.first().awaitingApproval)
     }
 }

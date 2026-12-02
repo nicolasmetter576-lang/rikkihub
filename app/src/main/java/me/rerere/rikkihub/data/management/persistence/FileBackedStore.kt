@@ -85,19 +85,60 @@ internal class AtomicFileIO(private val json: Json = JsonInstant) {
         (if (text.endsWith('\n')) lines else lines.dropLast(1)).filter { it.isNotBlank() }
     }
 
-    /** 把文件截断到最后一个完整行边界（'\n' 之后）。 */
-    private fun repairTruncatedTail(file: File) {
-        val bytes = file.readBytes()
-        if (bytes.isEmpty() || bytes.last() == '\n'.code.toByte()) return
-        var lastNl = -1
-        for (i in bytes.indices.reversed()) {
-            if (bytes[i] == '\n'.code.toByte()) {
-                lastNl = i
-                break
+    /** 流式统计已落盘的非空白完整行数（仅计以 '\n' 结尾的非空白行，免 JSON 反序列化）。 */
+    suspend fun countNonBlankLines(file: File): Int = withContext(Dispatchers.IO) {
+        if (!file.isFile) return@withContext 0
+        java.io.FileInputStream(file).use { input ->
+            val buf = ByteArray(8192)
+            var count = 0
+            var hasNonWhitespace = false
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                for (i in 0 until read) {
+                    when (buf[i]) {
+                        '\n'.code.toByte() -> {
+                            if (hasNonWhitespace) count++
+                            hasNonWhitespace = false
+                        }
+                        ' '.code.toByte(), '\t'.code.toByte(), '\r'.code.toByte() -> Unit
+                        else -> hasNonWhitespace = true
+                    }
+                }
             }
+            count
         }
-        val keep = if (lastNl < 0) 0 else lastNl + 1
-        java.io.RandomAccessFile(file, "rw").use { it.setLength(keep.toLong()) }
+    }
+
+    /** 把文件截断到最后一个完整行边界（'\n' 之后）；正常以 '\n' 结尾时仅读尾字节 O(1) 返回。 */
+    internal fun repairTruncatedTail(file: File) {
+        if (!file.isFile) return
+        java.io.RandomAccessFile(file, "rw").use { raf ->
+            val len = raf.length()
+            if (len == 0L) return
+            raf.seek(len - 1L)
+            if (raf.read() == '\n'.code) return
+
+            val bufSize = 4096
+            val buf = ByteArray(bufSize)
+            var pos = len - 1L
+            var keep = 0L
+            outer@ while (pos > 0L) {
+                val readStart = (pos - bufSize).coerceAtLeast(0L)
+                val toRead = (pos - readStart).toInt()
+                raf.seek(readStart)
+                raf.readFully(buf, 0, toRead)
+                for (i in (toRead - 1) downTo 0) {
+                    if (buf[i] == '\n'.code.toByte()) {
+                        keep = readStart + i + 1L
+                        break@outer
+                    }
+                }
+                pos = readStart
+            }
+            raf.setLength(keep)
+            raf.fd.sync()
+        }
     }
 }
 
@@ -118,20 +159,23 @@ internal class NdjsonLedger<T : Any>(
         }
     }
 
+    suspend fun countNonBlankLines(): Int = mutex.withLock {
+        io.countNonBlankLines(file)
+    }
+
     suspend fun readAll(): List<T> = mutex.withLock {
         io.readLines(file).map { line -> JsonInstant.decodeFromString(serializer, line) }
     }
 
     suspend fun readTail(limit: Int): List<T> = readAll().takeLast(limit)
 
-    /** 整账重写（保留裁剪用）：先整体读，原子写回保留部分。 */
-    suspend fun rewrite(keep: (T) -> Boolean) {
-        mutex.withLock {
-            val kept = io.readLines(file).map { line ->
-                JsonInstant.decodeFromString(serializer, line)
-            }.filter(keep)
-            val text = kept.joinToString("") { JsonInstant.encodeToString(serializer, it) + "\n" }
-            io.writeAtomicText(file, text)
-        }
+    /** 整账重写（保留裁剪用）：先整体读，原子写回保留部分，返回保留条数。 */
+    suspend fun rewrite(keep: (T) -> Boolean): Int = mutex.withLock {
+        val kept = io.readLines(file).map { line ->
+            JsonInstant.decodeFromString(serializer, line)
+        }.filter(keep)
+        val text = kept.joinToString("") { JsonInstant.encodeToString(serializer, it) + "\n" }
+        io.writeAtomicText(file, text)
+        kept.size
     }
 }

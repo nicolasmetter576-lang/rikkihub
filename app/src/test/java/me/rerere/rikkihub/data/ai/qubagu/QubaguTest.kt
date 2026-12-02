@@ -498,4 +498,59 @@ class QubaguTest {
         assertEquals(setOf("tavernActivations"), cleared.metadata!!.keys)
         assertFalse(QubaguRecord.KEY in cleared.metadata!!)
     }
+
+    private fun asEscapedRegexConfig(config: QubaguConfig): QubaguConfig = config.copy(
+        packs = config.packs.map { pack ->
+            pack.copy(rules = pack.rules.map { r ->
+                if (r is QubaguRule.Replace && !r.regex && r.find.isNotEmpty()) {
+                    r.copy(find = Qubagu.escape(r.find), regex = true)
+                } else {
+                    r
+                }
+            })
+        }
+    )
+
+    @Test
+    fun literalFastPathMatchesRegexEngineOnOverlapsKeepFirstDialogueEmojiAndEndings() {
+        val mixedConfig = QubaguConfig(
+            packs = listOf(
+                QubaguRulePack(
+                    id = "mix",
+                    rules = listOf(
+                        rule("哈哈", "呵呵", keepFirst = true),
+                        rule("😀喉结滚动", "😐顿了顿$1"),
+                        rule("心头([一微])震", "微微$1怔", regex = true),
+                        rule("眼眸", "双眼"),
+                        QubaguRule.Quota(id = "q_qing", words = listOf("轻轻"), max = 1),
+                        rule("再见。", atEnd = true),
+                        rule("^$", regex = true, atEnd = true),
+                    ),
+                )
+            )
+        )
+        val regexOracleConfig = asEscapedRegexConfig(mixedConfig)
+
+        val samples = listOf(
+            // Overlapping triple characters with keepFirst = true: skipping 0..2 must step to 2, not match 1..3.
+            "哈哈哈，哈哈哈。",
+            // First overlapping pair inside protected dialogue must advance non-overlappingly like JS matchAll.
+            "他说：“哈哈”哈哈哈，然后哈哈一笑。",
+            // Surrogate-pair emoji offsets + $1 stripping in literal template + interleaved regex & quota rules.
+            "😀😀喉结滚动，他轻轻抬头，心头一震，深邃的眼眸轻轻垂下。再见。再见。\n<details>尾注</details>",
+            // Only dialogue and protected blocks: atEndScope is null so neither literal nor /^$/ atEnd rules match.
+            "“再见。”<details>再见。</details>",
+        )
+
+        for (sampleText in samples) {
+            val actual = record(sampleText, mixedConfig, recent = "沉默")
+            val expected = record(sampleText, regexOracleConfig, recent = "沉默")
+            assertEquals("sample: $sampleText", expected, actual)
+            assertEquals("render: $sampleText", expected.render(sampleText), actual.render(sampleText))
+        }
+
+        // Verify concrete expected output on overlapping + keepFirst case
+        assertEquals("哈哈哈，呵呵哈。", clean("哈哈哈，哈哈哈。", bare.with(rule("哈哈", "呵呵", keepFirst = true))))
+        assertEquals("“再见。”<details>再见。</details>", clean("“再见。”<details>再见。</details>", mixedConfig))
+    }
 }

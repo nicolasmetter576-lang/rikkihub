@@ -72,6 +72,6 @@ class DeepSeekSearchServiceTest {
         val encoded = SearchService.json.encodeToString(SearchServiceOptions.serializer(), options)
         assertEquals(true, encoded.contains("\"type\":\"deepseek\""))
         assertEquals(options, SearchService.json.decodeFromString(SearchServiceOptions.serializer(), encoded))
-        assertEquals("DeepSeek", SearchServiceOptions.TYPES[SearchServiceOptions.DeepSeekOptions::class])
+        assertEquals("DeepSeek", SearchServiceOptions.TYPES.getValue(SearchServiceOptions.DeepSeekOptions::class).displayName)
     }
 }

@@ -75,12 +75,16 @@ fun Process.readResult(timeoutMillis: Long, stdin: ByteArray? = null): Workspace
         stdinWriter?.join(1_000)
         stdout.join(1_000)
         stderr.join(1_000)
+        val stdoutSnapshot = stdout.snapshot()
+        val stderrSnapshot = stderr.snapshot()
         return WorkspaceCommandResult(
             exitCode = if (finished) exitValue() else -1,
-            stdout = stdout.text(),
-            stderr = stderr.text(),
+            stdout = stdoutSnapshot.text,
+            stderr = stderrSnapshot.text,
             timedOut = !finished,
-            truncated = stdout.truncated || stderr.truncated,
+            truncated = stdoutSnapshot.truncated || stderrSnapshot.truncated,
+            stdoutTruncated = stdoutSnapshot.truncated,
+            stderrTruncated = stderrSnapshot.truncated,
         )
     } catch (e: InterruptedException) {
         // 调用方线程被中断（如协程取消时的 runInterruptible），杀掉进程避免命令继续执行
@@ -126,15 +130,15 @@ private class StreamWriter(
     fun join(millis: Long) = thread.join(millis)
 }
 
-private class StreamCollector(
+internal data class StreamSnapshot(val text: String, val truncated: Boolean)
+
+internal class StreamCollector(
     stream: InputStream,
     private val maxChars: Int = MAX_OUTPUT_CHARS,
 ) {
     private val builder = StringBuilder()
 
-    @Volatile
-    var truncated = false
-        private set
+    private var truncated = false
 
     private val thread = Thread {
         try {
@@ -167,5 +171,12 @@ private class StreamCollector(
 
     fun join(millis: Long) = thread.join(millis)
 
-    fun text(): String = synchronized(builder) { builder.toString() }
+    fun snapshot(): StreamSnapshot = synchronized(builder) {
+        val text = if (truncated && builder.lastOrNull()?.isHighSurrogate() == true) {
+            builder.substring(0, builder.length - 1)
+        } else {
+            builder.toString()
+        }
+        StreamSnapshot(text, truncated)
+    }
 }

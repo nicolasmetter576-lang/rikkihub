@@ -1,7 +1,9 @@
 package me.rerere.rikkihub.web
 
+import io.ktor.http.CacheControl
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.content.CachingOptions
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
 import io.ktor.server.netty.Netty
@@ -18,11 +20,54 @@ import io.ktor.server.plugins.compression.excludeContentType
 import io.ktor.server.plugins.conditionalheaders.ConditionalHeaders
 import io.ktor.server.plugins.cors.routing.CORS
 import io.ktor.server.plugins.defaultheaders.DefaultHeaders
+import io.ktor.server.request.path
 import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
 import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.pingPeriod
+import io.netty.buffer.PooledByteBufAllocator
+import io.netty.channel.ChannelOption
 import kotlin.time.Duration.Companion.seconds
+
+private val WEB_BYTE_BUF_ALLOCATOR = PooledByteBufAllocator(
+    /* preferDirect = */ true,
+    /* nHeapArena = */ 1,
+    /* nDirectArena = */ 1,
+    /* pageSize = */ 8192,
+    /* maxOrder = */ 7,
+    /* smallCacheSize = */ 64,
+    /* normalCacheSize = */ 16,
+    /* useCacheForAllThreads = */ false,
+    /* directMemoryCacheAlignment = */ 0,
+)
+
+private val IMMUTABLE_ASSET_CACHE_CONTROL = object : CacheControl(Visibility.Public) {
+    override fun toString(): String = "public, max-age=31536000, immutable"
+}
+
+fun Application.installWebCompression() {
+    install(Compression) {
+        // SSE streams must not be buffered by the compression encoder.
+        excludeContentType(ContentType.Text.EventStream)
+    }
+}
+
+fun Application.installWebCachingHeaders() {
+    install(CachingHeaders) {
+        options { call, outgoingContent ->
+            val contentType = outgoingContent.contentType?.withoutParameters()
+            if (
+                call.request.path().startsWith("/assets/") &&
+                contentType != null &&
+                contentType != ContentType.Text.Html
+            ) {
+                CachingOptions(IMMUTABLE_ASSET_CACHE_CONTROL)
+            } else {
+                null
+            }
+        }
+    }
+}
 
 /**
  * CORS for the embedded web server: same-origin only.
@@ -60,6 +105,10 @@ fun startWebServer(
         connectionGroupSize = 1
         workerGroupSize = 2
         callGroupSize = 2
+        configureBootstrap = {
+            option(ChannelOption.ALLOCATOR, WEB_BYTE_BUF_ALLOCATOR)
+            childOption(ChannelOption.ALLOCATOR, WEB_BYTE_BUF_ALLOCATOR)
+        }
         // Preserve the prior HTTP/1.1 Host/Origin contract. Netty otherwise
         // enables HTTP/2 implicitly and strips Host into :authority; admitting
         // that new protocol before its authority policy is audited is unsafe.
@@ -73,12 +122,9 @@ fun startWebServer(
             connector { this.port = port; this.host = host }
         }
     }, module = {
-        install(Compression) {
-            // SSE streams must not be buffered by the compression encoder.
-            excludeContentType(ContentType.Text.EventStream)
-        }
+        installWebCompression()
         install(ConditionalHeaders)
-        install(CachingHeaders)
+        installWebCachingHeaders()
         installWebSameOriginCors()
         install(SSE)
         install(WebSockets) {

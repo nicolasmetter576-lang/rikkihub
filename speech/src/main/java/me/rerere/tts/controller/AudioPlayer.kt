@@ -31,8 +31,12 @@ import me.rerere.tts.model.TTSResponse
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+import kotlinx.coroutines.cancel
+
 class AudioPlayer(context: Context) {
-    private val player = ExoPlayer.Builder(context).build()
+    private val appContext = context.applicationContext
+    private var player: ExoPlayer? = null
+    private var currentSpeed: Float = 1.0f
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val _playbackState = MutableStateFlow(PlaybackState())
@@ -40,19 +44,36 @@ class AudioPlayer(context: Context) {
 
     private var positionJob: Job? = null
 
-    fun pause() = player.pause()
-    fun resume() = player.play()
-    fun stop() = player.stop()
-    fun clear() = player.clearMediaItems()
-    fun release() = player.release()
-    fun seekBy(ms: Long) = player.seekTo(player.currentPosition + ms)
+    private fun ensurePlayer(): ExoPlayer =
+        player ?: ExoPlayer.Builder(appContext).build().also {
+            if (currentSpeed != 1.0f) {
+                it.playbackParameters = PlaybackParameters(currentSpeed)
+            }
+            player = it
+        }
+
+    fun pause() { player?.pause() }
+    fun resume() { player?.play() }
+    fun stop() { player?.stop() }
+    fun clear() { player?.clearMediaItems() }
+    fun release() {
+        stopPositionUpdates()
+        scope.cancel()
+        player?.release()
+        player = null
+    }
+    fun seekBy(ms: Long) {
+        player?.let { it.seekTo(it.currentPosition + ms) }
+    }
     fun setSpeed(speed: Float) {
-        player.playbackParameters = PlaybackParameters(speed)
+        currentSpeed = speed
+        player?.playbackParameters = PlaybackParameters(speed)
         _playbackState.update { it.copy(speed = speed) }
     }
 
     @OptIn(UnstableApi::class)
     suspend fun play(response: TTSResponse) = suspendCancellableCoroutine<Unit> { cont ->
+        val exo = ensurePlayer()
         val bytes = if (response.format == AudioFormat.PCM) {
             pcmToWav(response.audioData, response.sampleRate ?: 24000)
         } else response.audioData
@@ -61,9 +82,9 @@ class AudioPlayer(context: Context) {
         val mediaSource = ProgressiveMediaSource.Factory(dataSourceFactory)
             .createMediaSource(MediaItem.fromUri(Uri.EMPTY))
 
-        player.setMediaSource(mediaSource)
-        player.prepare()
-        player.play()
+        exo.setMediaSource(mediaSource)
+        exo.prepare()
+        exo.play()
 
         _playbackState.update {
             it.copy(
@@ -81,13 +102,13 @@ class AudioPlayer(context: Context) {
                         stopPositionUpdates()
                     }
                     Player.STATE_READY -> {
-                        val isPlaying = player.isPlaying
-                        val duration = if (player.duration > 0) player.duration else playbackState.value.durationMs
+                        val isPlaying = exo.isPlaying
+                        val duration = if (exo.duration > 0) exo.duration else playbackState.value.durationMs
                         _playbackState.update {
                             it.copy(
                                 status = if (isPlaying) PlaybackStatus.Playing else PlaybackStatus.Paused,
                                 durationMs = duration,
-                                positionMs = player.currentPosition
+                                positionMs = exo.currentPosition
                             )
                         }
                         if (isPlaying) startPositionUpdates() else stopPositionUpdates()
@@ -97,11 +118,11 @@ class AudioPlayer(context: Context) {
                         _playbackState.update {
                             it.copy(
                                 status = PlaybackStatus.Ended,
-                                positionMs = player.duration.coerceAtLeast(it.positionMs),
-                                durationMs = if (player.duration > 0) player.duration else it.durationMs
+                                positionMs = exo.duration.coerceAtLeast(it.positionMs),
+                                durationMs = if (exo.duration > 0) exo.duration else it.durationMs
                             )
                         }
-                        player.removeListener(this)
+                        exo.removeListener(this)
                         if (cont.isActive) cont.resume(Unit)
                     }
                     Player.STATE_IDLE -> {
@@ -112,7 +133,7 @@ class AudioPlayer(context: Context) {
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                player.removeListener(this)
+                exo.removeListener(this)
                 stopPositionUpdates()
                 _playbackState.update { it.copy(status = PlaybackStatus.Error, errorMessage = error.message) }
                 if (cont.isActive) cont.resumeWithException(error)
@@ -124,10 +145,12 @@ class AudioPlayer(context: Context) {
                 if (isPlaying) startPositionUpdates() else stopPositionUpdates()
             }
         }
-        player.addListener(listener)
+        exo.addListener(listener)
         cont.invokeOnCancellation {
-            player.removeListener(listener)
-            player.stop()
+            exo.removeListener(listener)
+            if (this@AudioPlayer.player === exo) {
+                exo.stop()
+            }
             stopPositionUpdates()
         }
     }
@@ -136,10 +159,11 @@ class AudioPlayer(context: Context) {
         if (positionJob?.isActive == true) return
         positionJob = scope.launch(Dispatchers.Main.immediate) {
             while (true) {
+                val exo = player ?: break
                 _playbackState.update {
                     it.copy(
-                        positionMs = player.currentPosition,
-                        durationMs = if (player.duration > 0) player.duration else it.durationMs
+                        positionMs = exo.currentPosition,
+                        durationMs = if (exo.duration > 0) exo.duration else it.durationMs
                     )
                 }
                 delay(100)

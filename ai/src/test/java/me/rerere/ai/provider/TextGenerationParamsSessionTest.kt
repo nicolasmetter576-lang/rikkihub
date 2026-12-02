@@ -4,6 +4,7 @@ import me.rerere.ai.util.configureSessionHeaders
 import okhttp3.Request
 import org.junit.Test
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -101,6 +102,23 @@ class TextGenerationParamsSessionTest {
         val codec = Json { encodeDefaults = true }
         val restored = codec.decodeFromString<TextGenerationParams>(codec.encodeToString(params))
         assertEquals("saved-session", restored.sessionId)
+    }
+
+    @Test
+    fun `streamed tool arguments override survives copy but is transient in JSON`() {
+        val params = TextGenerationParams(
+            model(), sessionId = "saved-session", allowStreamedToolArguments = false,
+        )
+        val copied = params.copy(maxTokens = 1)
+        assertFalse(copied.allowStreamedToolArguments)
+        assertEquals(params.sessionId, copied.sessionId)
+
+        val codec = Json { encodeDefaults = true }
+        val encoded = codec.encodeToString(copied)
+        assertFalse(encoded.contains("\"allowStreamedToolArguments\""))
+        val restored = codec.decodeFromString<TextGenerationParams>(encoded)
+        assertTrue(restored.allowStreamedToolArguments)
+        assertEquals(params.sessionId, restored.sessionId)
     }
 
     @Test

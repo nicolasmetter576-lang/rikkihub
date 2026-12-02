@@ -211,14 +211,14 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
 
                 if (entry.key.isEmpty()) continue
 
-                // Cache the text to scan before the loop, it won't change its content
-                val textToScan = buffer.get(entry, scanState)
+                // Cache the text slice to scan before the loop, it won't change its content
+                val sliceToScan = buffer.getSlice(entry, scanState)
 
                 // PRIMARY KEYWORDS
                 var primaryKeyMatch: String? = null
                 for (key in entry.key) {
                     val substituted = host.substitute(key)
-                    if (substituted.isNotEmpty() && buffer.matchKeys(textToScan, jsTrim(substituted), entry)) {
+                    if (substituted.isNotEmpty() && buffer.matchKeys(sliceToScan, jsTrim(substituted), entry)) {
                         primaryKeyMatch = key
                         break
                     }
@@ -233,7 +233,7 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
                 }
 
                 // SECONDARY KEYWORDS
-                if (matchSecondaryKeys(entry, textToScan, buffer)) activatedNow.add(scan)
+                if (matchSecondaryKeys(entry, sliceToScan, buffer)) activatedNow.add(scan)
             }
 
             // Sort the entries for the probability and the budget limit checks
@@ -400,14 +400,14 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
      * AND_ANY / NOT_ALL 在循环里提前返回；NOT_ANY / AND_ALL 要看完全部次要关键词。
      * 每个次要关键词都会调用一次 substitute（按顺序，提前返回后不再继续）。
      */
-    private suspend fun matchSecondaryKeys(entry: WorldInfoEntry, textToScan: String, buffer: WorldInfoBuffer): Boolean {
+    private suspend fun matchSecondaryKeys(entry: WorldInfoEntry, sliceToScan: ScanSlice, buffer: WorldInfoBuffer): Boolean {
         val selectiveLogic = entry.selectiveLogic
         var hasAnyMatch = false
         var hasAllMatch = true
         for (keysecondary in entry.keysecondary) {
             val secondarySubstituted = host.substitute(keysecondary)
             val hasSecondaryMatch =
-                secondarySubstituted.isNotEmpty() && buffer.matchKeys(textToScan, jsTrim(secondarySubstituted), entry)
+                secondarySubstituted.isNotEmpty() && buffer.matchKeys(sliceToScan, jsTrim(secondarySubstituted), entry)
 
             if (hasSecondaryMatch) hasAnyMatch = true
             if (!hasSecondaryMatch) hasAllMatch = false

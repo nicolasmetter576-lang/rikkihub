@@ -237,6 +237,7 @@ class MemoryConsolidatorCliFilterTest {
         override fun mediaCreationDao(): MediaCreationDAO = unusedProxy()
         override fun characterDao(): CharacterDAO = unusedProxy()
         override fun usageRecordDao(): UsageRecordDAO = unusedProxy()
+        override fun noteDao(): me.rerere.rikkihub.data.db.dao.NoteDAO = unusedProxy()
     }
 
     private inner class Harness(

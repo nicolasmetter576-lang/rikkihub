@@ -12,6 +12,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
@@ -192,7 +193,7 @@ class MemoryConsolidationSchedulerTest {
     }
 
     @Test
-    fun `hiding the app consolidates pending turns without waiting`() = runTest {
+    fun `hiding the app consolidates pending turns after short debounce and cancels on quick return`() = runTest {
         val scheduler = scheduler()
 
         scheduler.onAppHidden()
@@ -200,11 +201,33 @@ class MemoryConsolidationSchedulerTest {
         runCurrent()
         assertTrue(worker.calls.isEmpty())
 
+        // Transient background switch (< 5s) followed by returning to foreground does not trigger run
         scheduler.onAppHidden()
-        runCurrent()
+        advanceTimeBy(3.seconds)
+        scheduler.onAppShown()
+        advanceTimeBy(5.seconds)
+        assertTrue(worker.calls.isEmpty())
+
+        // Sustained background switch (>= 5s) consolidates within Android 12+ FGS grace window
+        scheduler.onAppHidden()
+        advanceTimeBy(5.seconds + 100.milliseconds)
 
         assertEquals(1, worker.calls.size)
         assertEquals(0, activeHolds)
+    }
+
+    @Test
+    fun `manual-only assistant turn in background does not acquire keepAlive hold`() = runTest {
+        val scheduler = scheduler()
+        appVisible = false
+        worker.manual += chat.id
+
+        worker.pending[chat.id] = 1
+        scheduler.onTurnFinished(chat, allowAutoHold = false)
+        runCurrent()
+
+        assertEquals(0, totalHolds)
+        assertEquals(1, scheduler.statusOf(memoryId).first().pendingTurns)
     }
 
     @Test
@@ -300,7 +323,7 @@ class MemoryConsolidationSchedulerTest {
         // 切走应用、离开对话也不会再试
         scheduler.onAppHidden()
         scheduler.onConversationLeft(chat.id)
-        runCurrent()
+        advanceTimeBy(6.seconds)
         assertEquals(1, worker.calls.size)
 
         // 下一轮对话结束时连同之前的一起重试
@@ -585,11 +608,11 @@ class MemoryConsolidationSchedulerTest {
         runCurrent()
         scheduler.onConversationLeft(chat.id)
         scheduler.onAppHidden()
-        runCurrent()
+        advanceTimeBy(6.seconds)
         assertTrue(worker.calls.isEmpty())
 
         // 空闲计时照常
-        advanceTimeBy(2.minutes + 1.seconds)
+        advanceTimeBy(2.minutes)
         assertEquals(1, worker.calls.size)
     }
 

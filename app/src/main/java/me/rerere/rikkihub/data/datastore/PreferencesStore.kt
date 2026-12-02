@@ -63,6 +63,8 @@ import kotlinx.serialization.builtins.ListSerializer
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV5Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV6Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV7Migration
+import me.rerere.rikkihub.data.assistive.AssistiveBallConfig
+import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV9Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV8Migration
 import me.rerere.rikkihub.data.model.AssistantPresets
 import me.rerere.rikkihub.data.model.LibraryEntryMeta
@@ -148,6 +150,7 @@ private val Context.settingsStore by preferencesDataStore(
             PreferenceStoreV6Migration(),
             PreferenceStoreV7Migration(context),
             PreferenceStoreV8Migration(),
+            PreferenceStoreV9Migration(),
         )
     }
 )
@@ -199,9 +202,15 @@ class SettingsStore private constructor(
     private val dataStore: DataStore<Preferences>,
     private val mutationRuntime: MutationRuntime,
     scope: CoroutineScope,
+    private val launchCounter: LaunchCounterStore = LaunchCounterStore(),
     private val templateInvalidator: (() -> Unit)? = null,
 ) : KoinComponent {
-    constructor(context: Context, scope: AppScope) : this(context.settingsStore, MutationRuntime.forContext(context), scope)
+    constructor(context: Context, scope: AppScope) : this(
+        dataStore = context.settingsStore,
+        mutationRuntime = MutationRuntime.forContext(context),
+        scope = scope,
+        launchCounter = LaunchCounterStore(LaunchCounterStore.defaultFile(context)),
+    )
     companion object {
         // 版本号
         val VERSION = intPreferencesKey("data_version")
@@ -210,6 +219,7 @@ class SettingsStore private constructor(
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val THEME_ID = stringPreferencesKey("theme_id")
         val CUSTOM_THEMES = stringPreferencesKey("custom_themes")
+        val ASSISTIVE_BALL_CONFIG = stringPreferencesKey("assistive_ball_config")
         val DISPLAY_SETTING = stringPreferencesKey("display_setting")
         val NETWORK_SETTING = stringPreferencesKey("network_setting")
         val DEVELOPER_MODE = booleanPreferencesKey("developer_mode")
@@ -244,8 +254,18 @@ class SettingsStore private constructor(
         val ASSISTANTS = stringPreferencesKey("assistants")
         val DELETED_ASSISTANT_IDS = stringPreferencesKey("deleted_assistant_ids")
 
-        internal fun forTesting(dataStore: DataStore<Preferences>, runtime: MutationRuntime, scope: CoroutineScope) =
-            SettingsStore(dataStore, runtime, scope, {})
+        internal fun forTesting(
+            dataStore: DataStore<Preferences>,
+            runtime: MutationRuntime,
+            scope: CoroutineScope,
+            launchCountFile: java.io.File? = null,
+        ) = SettingsStore(
+            dataStore = dataStore,
+            mutationRuntime = runtime,
+            scope = scope,
+            launchCounter = LaunchCounterStore(launchCountFile),
+            templateInvalidator = {},
+        )
         private val SETTINGS_MUTATION_LEDGER = stringPreferencesKey("settings_mutation_ledger")
         private const val RECEIPT_RETENTION_MILLIS = 30L * 24 * 60 * 60 * 1000
         private const val MAX_RETAINED_RECEIPTS = 4096
@@ -284,6 +304,7 @@ class SettingsStore private constructor(
         val WEB_SERVER_JWT_ENABLED = booleanPreferencesKey("web_server_jwt_enabled")
         val WEB_SERVER_ACCESS_PASSWORD = stringPreferencesKey("web_server_access_password")
         val WEB_SERVER_LOCALHOST_ONLY = booleanPreferencesKey("web_server_localhost_only")
+        val WEB_SERVER_MDNS_ENABLED = booleanPreferencesKey("web_server_mdns_enabled")
         val WEB_SERVER_HTTPS_ENABLED = booleanPreferencesKey("web_server_https_enabled")
 
         // 提示词注入
@@ -349,6 +370,8 @@ class SettingsStore private constructor(
                     preferences[CUSTOM_THEMES] = JsonInstant.encodeToString(settings.customThemes)
                 if (old == null || old.developerMode != settings.developerMode)
                     preferences[DEVELOPER_MODE] = settings.developerMode
+                if (old == null || old.assistiveBall != settings.assistiveBall)
+                    preferences[ASSISTIVE_BALL_CONFIG] = JsonInstant.encodeToString(settings.assistiveBall.withDefaultNoteSlots().normalized())
                 if (old == null || old.displaySetting != settings.displaySetting)
                     preferences[DISPLAY_SETTING] = JsonInstant.encodeToString(settings.displaySetting)
                 if (old == null || old.networkSetting != settings.networkSetting)
@@ -389,6 +412,7 @@ class SettingsStore private constructor(
                 // 压缩改为复用会话的聊天模型和固定的结构化指令，旧版的压缩模型 / 压缩提示词不再保存
                 preferences.remove(COMPRESS_MODEL)
                 preferences.remove(COMPRESS_PROMPT)
+                preferences.remove(LAUNCH_COUNT)
                 if (old == null || old.toolOverrides != settings.toolOverrides)
                     preferences[TOOL_OVERRIDES] = JsonInstant.encodeToString(settings.toolOverrides)
 
@@ -461,6 +485,8 @@ class SettingsStore private constructor(
                     preferences[WEB_SERVER_ACCESS_PASSWORD] = settings.webServerAccessPassword
                 if (old == null || old.webServerLocalhostOnly != settings.webServerLocalhostOnly)
                     preferences[WEB_SERVER_LOCALHOST_ONLY] = settings.webServerLocalhostOnly
+                if (old == null || old.webServerMdnsEnabled != settings.webServerMdnsEnabled)
+                    preferences[WEB_SERVER_MDNS_ENABLED] = settings.webServerMdnsEnabled
                 if (old == null || old.webServerHttpsEnabled != settings.webServerHttpsEnabled)
                     preferences[WEB_SERVER_HTTPS_ENABLED] = settings.webServerHttpsEnabled
                 if (old == null || old.backupReminderConfig != settings.backupReminderConfig)
@@ -499,24 +525,36 @@ class SettingsStore private constructor(
     private val updateMutex = Mutex()
     private val initializeMutex = Mutex()
     @Volatile private var initialized = false
+    @Volatile private var lastCommitted: Pair<Preferences, Settings>? = null
+
+    // 大集合与设置账本在原始 JSON 未变时直接复用上次解码出的不可变实例（见 RawJsonMemo）。
+    // 全部 6 个 Memo 必须声明在 init 之前：init 启动的后台协程会立即调用 decodeSettings / readLedger。
+    private val lorebooksMemo = RawJsonMemo<List<Lorebook>> { JsonInstant.decodeFromString(it) }
+    private val providersMemo = RawJsonMemo<List<ProviderSetting>> { raw ->
+        JsonInstant.decodeFromString<List<ProviderSetting>>(raw).map(::backfillBuiltInProviderMeta)
+    }
+    private val assistantsMemo = RawJsonMemo<List<Assistant>> { JsonInstant.decodeFromString(it) }
+    private val promptLibraryMemo = RawJsonMemo<List<PromptEntry>> {
+        JsonInstant.decodeFromString(ListSerializer(PromptEntrySerializer), it)
+    }
+    private val tavernSettingsMemo = RawJsonMemo<TavernSettings> { JsonInstant.decodeFromString(it) }
+    private val ledgerMemo = RawJsonMemo<SettingsLedger> { JsonInstant.decodeFromString(it) }
 
     // No consumer observes an unnormalized/unversioned legacy snapshot.
     val settingsFlowRaw = flow {
         ensureInitialized()
         emitAll(
             dataStore.data.withSettingsReadRetry()
-                // 启动次数不属于 Settings，只有它变化时不重新解码整份设置
-                .distinctUntilChanged { old, new ->
-                    old.asMap() - LAUNCH_COUNT == new.asMap() - LAUNCH_COUNT
-                }
+                .distinctUntilChanged()
                 .map { stamped(it) }
         )
     }.flowOn(Dispatchers.Default)
 
-    // 启动次数每次启动都变，单独成流：放在 Settings 里会让刚启动时所有读设置的界面整页重组一遍
-    val launchCountFlow: Flow<Int> = dataStore.data
-        .map { preferences -> preferences[LAUNCH_COUNT] ?: 0 }
-        .distinctUntilChanged()
+    // 启动次数独立存储在 noBackupFilesDir/launch_count.txt，不改写 settings.preferences_pb
+    val launchCountFlow: Flow<Int> = flow {
+        ensureLaunchCountSeeded()
+        emitAll(launchCounter.flow)
+    }.distinctUntilChanged()
 
     val settingsFlow = kotlinx.coroutines.flow.MutableStateFlow(Settings.dummy())
 
@@ -539,10 +577,6 @@ class SettingsStore private constructor(
 
     /** Fire-and-forget UI writes report conflicts/fences here instead of crashing the caller. */
     val writeFailures = kotlinx.coroutines.flow.MutableSharedFlow<SettingsWriteFailure>(extraBufferCapacity = 16)
-
-    // 世界书体积大又很少变：键没变就复用上次解码出的实例（见 RawJsonMemo）。
-    // 必须声明在 init 之前：init 里的协程在别的线程上会走到 decodeSettings，属性初始化是按书写顺序的。
-    private val lorebooksMemo = RawJsonMemo<List<Lorebook>> { JsonInstant.decodeFromString(it) }
 
     init {
         // 整份设置的比较（StateFlow 判等）和模板缓存的失效判断都不放在主线程
@@ -574,38 +608,82 @@ class SettingsStore private constructor(
         }
     }
 
+    private suspend fun ensureLaunchCountSeeded() {
+        if (launchCounter.isSeeded) return
+        launchCounter.ensureSeeded {
+            dataStore.data.withSettingsReadRetry().first()[LAUNCH_COUNT]
+        }
+    }
+
+    private fun needsBootstrapWrite(prefs: Preferences): Boolean {
+        if (IMAGE_GENERATION_MODEL !in prefs ||
+            OCR_MODEL !in prefs ||
+            PROVIDERS !in prefs ||
+            ASSISTANTS !in prefs ||
+            SETTINGS_MUTATION_LEDGER !in prefs
+        ) {
+            return true
+        }
+        if (COMPRESS_MODEL in prefs || COMPRESS_PROMPT in prefs || LAUNCH_COUNT in prefs) {
+            return true
+        }
+        val raw = prefs.decodeSettings()
+        val normalized = raw.withDefaultBackfill().normalizedForPersistence()
+        if (raw != normalized) return true
+        val ledger = readLedger(prefs)
+        return ledger.seed(normalized) != ledger
+    }
+
     /** Normalization and legacy baseline publication happen before any consumer. */
     private suspend fun ensureInitialized() {
         if (initialized) { mutationRuntime.ensureReady(); return }
         initializeMutex.withLock {
             if (initialized) return@withLock
             mutationRuntime.ensureReady()
-            dataStore.edit { preferences ->
-                // A corruption handler may have created a restore marker during this read.
-                mutationRuntime.ensureReady()
-                val raw = preferences.decodeSettings()
-                val normalized = raw.withDefaultBackfill().normalizedForPersistence()
-                val ledger = readLedger(preferences).seed(raw)
-                val next = if (raw != normalized) ledger.changed(raw, normalized) else ledger
-                // Full write once: decode defaults for absent keys include random
-                // model-slot UUIDs, which must become durable so every later read of
-                // the same revision is identical (field CAS compares exact snapshots).
-                persistSettingsIn(preferences, normalized, null)
-                preferences[SETTINGS_MUTATION_LEDGER] = JsonInstant.encodeToString(next.seed(normalized))
+            val prefs = dataStore.data.withSettingsReadRetry().first()
+            launchCounter.ensureSeeded { prefs[LAUNCH_COUNT] }
+            if (needsBootstrapWrite(prefs)) {
+                updateMutex.withLock {
+                    dataStore.edit { preferences ->
+                        // A corruption handler may have created a restore marker during this read.
+                        mutationRuntime.ensureReady()
+                        launchCounter.ensureSeeded { preferences[LAUNCH_COUNT] }
+                        val raw = preferences.decodeSettings()
+                        val normalized = raw.withDefaultBackfill().normalizedForPersistence()
+                        val ledger = readLedger(preferences).seed(raw)
+                        val next = if (raw != normalized) ledger.changed(raw, normalized) else ledger
+                        // Full write once: decode defaults for absent keys include random
+                        // model-slot UUIDs, which must become durable so every later read of
+                        // the same revision is identical (field CAS compares exact snapshots).
+                        persistSettingsIn(preferences, normalized, null)
+                        preferences[SETTINGS_MUTATION_LEDGER] = JsonInstant.encodeToString(next.seed(normalized))
+                    }
+                }
             }
             initialized = true
         }
     }
 
     private fun readLedger(preferences: Preferences): SettingsLedger =
-        preferences[SETTINGS_MUTATION_LEDGER]?.let { JsonInstant.decodeFromString<SettingsLedger>(it) }
+        preferences[SETTINGS_MUTATION_LEDGER]?.let { ledgerMemo.get(it) }
             ?: SettingsLedger()
 
-    private suspend fun stamped(preferences: Preferences): Settings = preferences.decodeSettings()
-        .withDefaultBackfill().normalizedForPersistence().copy(
-            readRevision = readLedger(preferences).commitRevision,
-            readEpoch = mutationRuntime.epochs.epoch(MutationDomain.SETTINGS),
-        )
+    private suspend fun stamped(preferences: Preferences): Settings {
+        val currentEpoch = mutationRuntime.epochs.epoch(MutationDomain.SETTINGS)
+        val cached = lastCommitted
+        if (cached != null && cached.first === preferences && cached.second.readEpoch == currentEpoch) {
+            return cached.second
+        }
+        val decoded = preferences.decodeSettings()
+            .withDefaultBackfill()
+            .normalizedForPersistence()
+            .copy(
+                readRevision = readLedger(preferences).commitRevision,
+                readEpoch = currentEpoch,
+            )
+        lastCommitted = preferences to decoded
+        return decoded
+    }
 
     suspend fun settingsSnapshot(): Settings {
         ensureInitialized()
@@ -641,7 +719,8 @@ class SettingsStore private constructor(
         var outcome = MutationOutcome.APPLIED
         updateMutex.withLock {
             var publication: Settings? = null
-            dataStore.edit { preferences ->
+            var cleanBaseRef: Settings? = null
+            val savedPrefs = dataStore.edit { preferences ->
                 mutationRuntime.ensureReady()
                 val epoch = mutationRuntime.epochs.epoch(MutationDomain.SETTINGS)
                 val ledger = readLedger(preferences)
@@ -666,20 +745,21 @@ class SettingsStore private constructor(
                 val next = proposed.copy(deletedAssistantIds = deleted - CreatorAssistantDefinition.ID)
                     .withCreatorAssistant().normalizedForPersistence().copy(readRevision = -1, readEpoch = -1)
                 val cleanBase = base.copy(readRevision = -1, readEpoch = -1)
-                // 两张表各算一次：每个键都重新生成一遍整张表是键数的平方，上千条世界书条目时一次写入要几秒
+                cleanBaseRef = cleanBase
+                // 两张表在 cleanBase 与 next 上各只算一次，传给 ledger.changed 复用避免二次构建对象图
                 val objectsBefore = settingsObjects(cleanBase)
                 val objectsAfter = settingsObjects(next)
                 val changedKeys = (objectsBefore.keys + objectsAfter.keys)
-                    .filter { objectsBefore[it] != objectsAfter[it] }.toSet()
+                    .filter { val b = objectsBefore[it]; val a = objectsAfter[it]; b !== a && b != a }.toSet()
                 mutationRuntime.checkWriteAdmission(MutationDomain.SETTINGS, changedKeys, operationId, actor)
-                val nextLedger = ledger.changed(cleanBase, next)
+                val oldCollections = settingsCollections(cleanBase)
+                val newCollections = settingsCollections(next)
+                val nextLedger = ledger.changed(objectsBefore, objectsAfter, oldCollections, newCollections)
                 val afterTokens = changedKeys.mapNotNull { key ->
                     nextLedger.token(key, epoch)?.let { key to it.encode() }
                 }.toMap()
-                val oldCollections = settingsCollections(cleanBase)
-                val newCollections = settingsCollections(next)
                 val changedCollections = newCollections.keys.filter { key ->
-                    oldCollections[key] != newCollections[key]
+                    val oc = oldCollections[key]; val nc = newCollections[key]; oc !== nc && oc != nc
                 }.associateWith { nextLedger.collections[it] ?: 0L }
                 val committed = SettingsOperationReceipt(operationId, requestFingerprint,
                     System.currentTimeMillis(), epoch, afterTokens, changedCollections)
@@ -690,7 +770,37 @@ class SettingsStore private constructor(
             }
             // Publish before releasing the writer lock. No older writer can
             // overtake a newer commit and install its obsolete snapshot.
-            publication?.let { settingsFlow.value = remember(it) }
+            publication?.let { rawPub ->
+                val prev = cleanBaseRef
+                val canonicalPub = if (prev == null) {
+                    rawPub
+                } else {
+                    var aligned = rawPub
+                    if (prev.lorebooks != rawPub.lorebooks) {
+                        aligned = aligned.copy(lorebooks = savedPrefs[LOREBOOKS]?.let(lorebooksMemo::get) ?: emptyList())
+                    }
+                    if (prev.providers != rawPub.providers) {
+                        aligned = aligned.copy(providers = savedPrefs[PROVIDERS]?.let(providersMemo::get) ?: emptyList())
+                    }
+                    if (prev.assistants != rawPub.assistants) {
+                        aligned = aligned.copy(assistants = savedPrefs[ASSISTANTS]?.let(assistantsMemo::get) ?: emptyList())
+                    }
+                    if (prev.promptLibrary != rawPub.promptLibrary) {
+                        aligned = aligned.copy(
+                            promptLibrary = savedPrefs[PROMPT_LIBRARY]?.let(promptLibraryMemo::get) ?: DEFAULT_PROMPT_LIBRARY
+                        )
+                    }
+                    if (prev.tavern != rawPub.tavern) {
+                        aligned = aligned.copy(
+                            tavern = savedPrefs[TAVERN_SETTINGS]?.let(tavernSettingsMemo::get) ?: TavernSettings()
+                        )
+                    }
+                    savedPrefs[SETTINGS_MUTATION_LEDGER]?.let(ledgerMemo::get)
+                    aligned
+                }
+                lastCommitted = savedPrefs to canonicalPub
+                settingsFlow.value = remember(canonicalPub)
+            }
         }
         return outcome
     }
@@ -819,14 +929,17 @@ class SettingsStore private constructor(
                 assistantTags = preferences[ASSISTANT_TAGS]?.let {
                     JsonInstant.decodeFromString(it)
                 } ?: emptyList(),
-                providers = JsonInstant.decodeFromString(preferences[PROVIDERS] ?: "[]"),
-                assistants = JsonInstant.decodeFromString(preferences[ASSISTANTS] ?: "[]"),
+                providers = preferences[PROVIDERS]?.let { providersMemo.get(it) } ?: emptyList(),
+                assistants = preferences[ASSISTANTS]?.let { assistantsMemo.get(it) } ?: emptyList(),
                 dynamicColor = preferences[DYNAMIC_COLOR] != false,
                 themeId = preferences[THEME_ID] ?: PresetThemes[0].id,
                 customThemes = preferences[CUSTOM_THEMES]?.let {
                     JsonInstant.decodeFromString(it)
                 } ?: emptyList(),
                 developerMode = preferences[DEVELOPER_MODE] == true,
+                assistiveBall = preferences[ASSISTIVE_BALL_CONFIG]?.let {
+                    runCatching { JsonInstant.decodeFromString<AssistiveBallConfig>(it).withDefaultNoteSlots().normalized() }.getOrNull()
+                } ?: AssistiveBallConfig(),
                 displaySetting = JsonInstant.decodeFromString(preferences[DISPLAY_SETTING] ?: "{}"),
                 networkSetting = JsonInstant.decodeFromString(preferences[NETWORK_SETTING] ?: "{}"),
                 searchServices = preferences[SEARCH_SERVICES]?.let {
@@ -862,10 +975,9 @@ class SettingsStore private constructor(
                 } ?: emptyList(),
                 selectedASRProviderId = preferences[SELECTED_ASR_PROVIDER]?.let { Uuid.parse(it) },
                 // 新安装时键还不存在：退回内置默认（Learning Mode），不是空列表
-                promptLibrary = preferences[PROMPT_LIBRARY]?.let {
-                    JsonInstant.decodeFromString(ListSerializer(PromptEntrySerializer), it)
-                } ?: DEFAULT_PROMPT_LIBRARY,
-                tavern = preferences[TAVERN_SETTINGS]?.let { JsonInstant.decodeFromString<TavernSettings>(it) } ?: TavernSettings(),
+                promptLibrary = preferences[PROMPT_LIBRARY]?.let { promptLibraryMemo.get(it) }
+                    ?: DEFAULT_PROMPT_LIBRARY,
+                tavern = preferences[TAVERN_SETTINGS]?.let { tavernSettingsMemo.get(it) } ?: TavernSettings(),
                 lorebooks = preferences[LOREBOOKS]?.let { lorebooksMemo.get(it) } ?: emptyList(),
                 quickMessages = preferences[QUICK_MESSAGES]?.let {
                     JsonInstant.decodeFromString(it)
@@ -875,6 +987,7 @@ class SettingsStore private constructor(
                 webServerJwtEnabled = preferences[WEB_SERVER_JWT_ENABLED] == true,
                 webServerAccessPassword = preferences[WEB_SERVER_ACCESS_PASSWORD] ?: "",
                 webServerLocalhostOnly = preferences[WEB_SERVER_LOCALHOST_ONLY] == true,
+                webServerMdnsEnabled = preferences[WEB_SERVER_MDNS_ENABLED] ?: true,
                 webServerHttpsEnabled = preferences[WEB_SERVER_HTTPS_ENABLED] == true,
                 backupReminderConfig = preferences[BACKUP_REMINDER_CONFIG]?.let {
                     JsonInstant.decodeFromString(it)
@@ -924,39 +1037,45 @@ class SettingsStore private constructor(
 
     private fun Settings.withDefaultBackfill(): Settings {
         val it = this
-            var providers = it.providers.ifEmpty { DEFAULT_PROVIDERS }.toMutableList()
-            DEFAULT_PROVIDERS.forEach { defaultProvider ->
-                if (providers.none { it.id == defaultProvider.id }) {
-                    providers.add(defaultProvider.copyProvider())
-                }
-            }
-            providers = providers.map { provider ->
-                val defaultProvider = DEFAULT_PROVIDERS.find { it.id == provider.id }
-                if (defaultProvider != null) {
-                    provider.copyProvider(
-                        builtIn = defaultProvider.builtIn,
-                        description = defaultProvider.description,
-                        shortDescription = defaultProvider.shortDescription,
-                    )
-                } else provider
-            }.toMutableList()
-            val assistants = it.assistants.toMutableList()
-            DEFAULT_ASSISTANTS.filterNot { default -> default.id in this.deletedAssistantIds }.forEach { defaultAssistant ->
-                if (assistants.none { it.id == defaultAssistant.id }) {
-                    assistants.add(defaultAssistant.copy())
-                }
-            }
-            val ttsProviders = it.ttsProviders.ifEmpty { DEFAULT_TTS_PROVIDERS }.toMutableList()
-            DEFAULT_TTS_PROVIDERS.forEach { defaultTTSProvider ->
-                if (ttsProviders.none { provider -> provider.id == defaultTTSProvider.id }) {
-                    ttsProviders.add(defaultTTSProvider.copyProvider())
-                }
-            }
-            return it.copy(
+        val baseProviders = it.providers.ifEmpty { DEFAULT_PROVIDERS }
+        val missingProviders = DEFAULT_PROVIDERS.filter { defaultProvider ->
+            baseProviders.none { existing -> existing.id == defaultProvider.id }
+        }
+        val combinedProviders = if (missingProviders.isEmpty()) {
+            baseProviders
+        } else {
+            baseProviders + missingProviders.map { d -> d.copyProvider() }
+        }
+        val providers = combinedProviders.mapPreservingIdentity(::backfillBuiltInProviderMeta)
+
+        val missingAssistants = DEFAULT_ASSISTANTS.filterNot { default -> default.id in this.deletedAssistantIds }
+            .filter { defaultAssistant -> it.assistants.none { existing -> existing.id == defaultAssistant.id } }
+        val assistants = if (missingAssistants.isEmpty()) {
+            it.assistants
+        } else {
+            it.assistants + missingAssistants.map { d -> d.copy() }
+        }
+
+        val baseTtsProviders = it.ttsProviders.ifEmpty { DEFAULT_TTS_PROVIDERS }
+        val missingTtsProviders = DEFAULT_TTS_PROVIDERS.filter { defaultTTSProvider ->
+            baseTtsProviders.none { provider -> provider.id == defaultTTSProvider.id }
+        }
+        val ttsProviders = if (missingTtsProviders.isEmpty()) {
+            baseTtsProviders
+        } else {
+            baseTtsProviders + missingTtsProviders.map { d -> d.copyProvider() }
+        }
+
+        val backfilled = if (providers === it.providers && assistants === it.assistants && ttsProviders === it.ttsProviders) {
+            it
+        } else {
+            it.copy(
                 providers = providers,
                 assistants = assistants,
                 ttsProviders = ttsProviders,
-            ).withCreatorAssistant()
+            )
+        }
+        return backfilled.withCreatorAssistant()
     }
 
     /**
@@ -965,99 +1084,163 @@ class SettingsStore private constructor(
      */
     private fun Settings.withCreatorAssistant(): Settings =
         if (assistants.any { CreatorAssistantDefinition.isCreator(it.id) }) {
-            val upgraded = assistants.map { assistant ->
+            val upgraded = assistants.mapPreservingIdentity { assistant ->
                 // 只有还是单个 main 条目（用户没拆开排版过）才按旧默认文本整体替换
                 val onlyMain = assistant.promptPreset.layout().entries.count { it.marker != true && it.identifier != "jailbreak" } <= 1
-                if (!CreatorAssistantDefinition.isCreator(assistant.id) || !onlyMain) assistant
-                else assistant.withMainPromptText(CreatorAssistantDefinition.upgradedSystemPrompt(assistant.mainPromptText))
+                if (!CreatorAssistantDefinition.isCreator(assistant.id) || !onlyMain) {
+                    assistant
+                } else {
+                    val currentMain = assistant.mainPromptText
+                    val nextMain = CreatorAssistantDefinition.upgradedSystemPrompt(currentMain)
+                    if (nextMain == currentMain) assistant else assistant.withMainPromptText(nextMain)
+                }
             }
-            if (upgraded == assistants) this else copy(assistants = upgraded)
+            if (upgraded === assistants) this else copy(assistants = upgraded)
+        } else {
+            copy(assistants = listOf(CreatorAssistantDefinition.defaultAssistant()) + assistants)
         }
-        else copy(assistants = listOf(CreatorAssistantDefinition.defaultAssistant()) + assistants)
 
     private fun Settings.normalizedForPersistence(): Settings {
         val settings = this
-            // 去重并清理无效引用
-            val validMcpServerIds = settings.mcpServers.map { it.id }.toSet()
-            val validLibraryEntryIds = settings.promptLibrary.mapNotNull { runCatching { Uuid.parse(it.identifier) }.getOrNull() }.toSet()
-            val validLorebookIds = settings.lorebooks.map { it.id }.toSet()
-            val validQuickMessageIds = settings.quickMessages.map { it.id }.toSet()
-            val asrProviders = settings.asrProviders.distinctBy { it.id }
-            return settings.copy(
-                providers = settings.providers.distinctBy { it.id }.map { provider ->
-                    when (provider) {
-                        is ProviderSetting.OpenAI -> provider.copy(
-                            models = provider.models.distinctBy { model -> model.id },
-                            apiKeys = provider.apiKeys.distinctBy { entry -> entry.id },
-                        )
-
-                        is ProviderSetting.Google -> provider.copy(
-                            models = provider.models.distinctBy { model -> model.id },
-                            apiKeys = provider.apiKeys.distinctBy { entry -> entry.id },
-                            serviceAccounts = provider.serviceAccounts.distinctBy { account -> account.id },
-                        )
-
-                        is ProviderSetting.Claude -> provider.copy(
-                            models = provider.models.distinctBy { model -> model.id },
-                            apiKeys = provider.apiKeys.distinctBy { entry -> entry.id },
-                        )
-
-                        is ProviderSetting.Codex -> provider.copy(
-                            models = provider.models.distinctBy { model -> model.id }
-                        )
-
-                        is ProviderSetting.Devin -> provider.copy(
-                            models = provider.models.distinctBy { model -> model.id }
-                        )
-
-                        is ProviderSetting.Antigravity -> provider.copy(
-                            models = provider.models.distinctBy { model -> model.id }
-                        )
-                    }
-                },
-                assistants = settings.assistants
-                    .distinctBy { it.id }.map { assistant ->
-                    assistant.copy(
-                        // 创造助手不能绑定工作区（App/Web/导入/恢复统一兜底）
-                        workspaceId = if (CreatorAssistantDefinition.isCreator(assistant.id)) null else assistant.workspaceId,
-                        // 过滤掉不存在的 MCP 服务器 ID
-                        mcpServers = assistant.mcpServers.filter { serverId ->
-                            serverId in validMcpServerIds
-                        }.toSet(),
-                        // 过滤掉不存在的提示词库条目 ID
-                        libraryEntryIds = assistant.libraryEntryIds.filter { id ->
-                            id in validLibraryEntryIds
-                        }.toSet(),
-                        // 过滤掉不存在的 Lorebook ID
-                        lorebookIds = assistant.lorebookIds.filter { id ->
-                            id in validLorebookIds
-                        }.toSet(),
-                        // 过滤掉不存在的快捷消息 ID
-                        quickMessageIds = assistant.quickMessageIds.filter { id ->
-                            id in validQuickMessageIds
-                        }.toSet()
-                    )
-                },
-                ttsProviders = settings.ttsProviders.distinctBy { it.id },
-                asrProviders = asrProviders,
-                selectedASRProviderId = settings.selectedASRProviderId
-                    ?.takeIf { id -> asrProviders.any { provider -> provider.id == id } }
-                    ?: asrProviders.firstOrNull()?.id,
-                favoriteModels = settings.favoriteModels.filter { uuid ->
-                    settings.providers.flatMap { it.models }.any { it.id == uuid }
-                },
-                promptLibrary = settings.promptLibrary.distinctBy { it.identifier },
-                lorebooks = settings.lorebooks.distinctBy { it.id },
-                quickMessages = settings.quickMessages.distinctBy { it.id },
-            )
+        // 去重并清理无效引用；元素未变化时保留原实例引用（===）以便下游判等 O(1) 短路
+        val validMcpServerIds = settings.mcpServers.mapTo(HashSet()) { it.id }
+        val validLibraryEntryIds = settings.promptLibrary.mapNotNullTo(HashSet()) {
+            runCatching { Uuid.parse(it.identifier) }.getOrNull()
         }
-    /** 启动次数直写单个 key，不经过 Settings 的字段级 CAS，也不升设置 revision */
+        val validLorebookIds = settings.lorebooks.mapTo(HashSet()) { it.id }
+        val validQuickMessageIds = settings.quickMessages.mapTo(HashSet()) { it.id }
+        val asrProviders = settings.asrProviders.distinctByPreservingIdentity { it.id }
+
+        val providers = settings.providers
+            .distinctByPreservingIdentity { it.id }
+            .mapPreservingIdentity { rawProvider ->
+                val provider = backfillBuiltInProviderMeta(rawProvider)
+                when (provider) {
+                    is ProviderSetting.OpenAI -> {
+                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }
+                        val apiKeys = provider.apiKeys.distinctByPreservingIdentity { entry -> entry.id }
+                        if (models === provider.models && apiKeys === provider.apiKeys) provider
+                        else provider.copy(models = models, apiKeys = apiKeys)
+                    }
+
+                    is ProviderSetting.Google -> {
+                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }
+                        val apiKeys = provider.apiKeys.distinctByPreservingIdentity { entry -> entry.id }
+                        val serviceAccounts = provider.serviceAccounts.distinctByPreservingIdentity { account -> account.id }
+                        if (models === provider.models && apiKeys === provider.apiKeys && serviceAccounts === provider.serviceAccounts) provider
+                        else provider.copy(models = models, apiKeys = apiKeys, serviceAccounts = serviceAccounts)
+                    }
+
+                    is ProviderSetting.Claude -> {
+                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }
+                        val apiKeys = provider.apiKeys.distinctByPreservingIdentity { entry -> entry.id }
+                        if (models === provider.models && apiKeys === provider.apiKeys) provider
+                        else provider.copy(models = models, apiKeys = apiKeys)
+                    }
+
+                    is ProviderSetting.Codex -> {
+                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }
+                        if (models === provider.models) provider else provider.copy(models = models)
+                    }
+
+                    is ProviderSetting.Devin -> {
+                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }
+                        if (models === provider.models) provider else provider.copy(models = models)
+                    }
+
+                    is ProviderSetting.Antigravity -> {
+                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }
+                        if (models === provider.models) provider else provider.copy(models = models)
+                    }
+                }
+            }
+
+        val assistants = settings.assistants
+            .distinctByPreservingIdentity { it.id }
+            .mapPreservingIdentity { assistant ->
+                // 创造助手不能绑定工作区（App/Web/导入/恢复统一兜底）
+                val workspaceId = if (CreatorAssistantDefinition.isCreator(assistant.id)) null else assistant.workspaceId
+                val mcpServers = assistant.mcpServers.retainAllPreservingIdentity(validMcpServerIds)
+                val libraryEntryIds = assistant.libraryEntryIds.retainAllPreservingIdentity(validLibraryEntryIds)
+                val lorebookIds = assistant.lorebookIds.retainAllPreservingIdentity(validLorebookIds)
+                val quickMessageIds = assistant.quickMessageIds.retainAllPreservingIdentity(validQuickMessageIds)
+                if (workspaceId == assistant.workspaceId &&
+                    mcpServers === assistant.mcpServers &&
+                    libraryEntryIds === assistant.libraryEntryIds &&
+                    lorebookIds === assistant.lorebookIds &&
+                    quickMessageIds === assistant.quickMessageIds
+                ) {
+                    assistant
+                } else {
+                    assistant.copy(
+                        workspaceId = workspaceId,
+                        mcpServers = mcpServers,
+                        libraryEntryIds = libraryEntryIds,
+                        lorebookIds = lorebookIds,
+                        quickMessageIds = quickMessageIds,
+                    )
+                }
+            }
+
+        val ttsProviders = settings.ttsProviders.distinctByPreservingIdentity { it.id }
+        val selectedASRProviderId = settings.selectedASRProviderId
+            ?.takeIf { id -> asrProviders.any { provider -> provider.id == id } }
+            ?: asrProviders.firstOrNull()?.id
+
+        val favoriteModels = if (settings.favoriteModels.isEmpty()) {
+            settings.favoriteModels
+        } else {
+            val validModelIds = HashSet<Uuid>()
+            for (provider in providers) {
+                for (model in provider.models) validModelIds.add(model.id)
+            }
+            if (settings.favoriteModels.all { it in validModelIds }) settings.favoriteModels
+            else settings.favoriteModels.filter { it in validModelIds }
+        }
+
+        val promptLibrary = settings.promptLibrary.distinctByPreservingIdentity { it.identifier }
+        val lorebooks = settings.lorebooks.distinctByPreservingIdentity { it.id }
+        val quickMessages = settings.quickMessages.distinctByPreservingIdentity { it.id }
+        val normalizedBall = settings.assistiveBall.normalized()
+        val assistiveBall = if (normalizedBall == settings.assistiveBall) settings.assistiveBall else normalizedBall
+
+        if (providers === settings.providers &&
+            assistants === settings.assistants &&
+            ttsProviders === settings.ttsProviders &&
+            asrProviders === settings.asrProviders &&
+            selectedASRProviderId == settings.selectedASRProviderId &&
+            favoriteModels === settings.favoriteModels &&
+            promptLibrary === settings.promptLibrary &&
+            lorebooks === settings.lorebooks &&
+            quickMessages === settings.quickMessages &&
+            assistiveBall === settings.assistiveBall
+        ) {
+            return settings
+        }
+
+        return settings.copy(
+            providers = providers,
+            assistants = assistants,
+            ttsProviders = ttsProviders,
+            asrProviders = asrProviders,
+            selectedASRProviderId = selectedASRProviderId,
+            favoriteModels = favoriteModels,
+            promptLibrary = promptLibrary,
+            lorebooks = lorebooks,
+            quickMessages = quickMessages,
+            assistiveBall = assistiveBall,
+        )
+    }
+
+    /** 启动次数写入独立文件，不触碰 settings.preferences_pb，也不升设置 revision */
     suspend fun incrementLaunchCount() {
-        dataStore.edit { preferences -> preferences[LAUNCH_COUNT] = (preferences[LAUNCH_COUNT] ?: 0) + 1 }
+        launchCounter.increment {
+            dataStore.data.withSettingsReadRetry().first()[LAUNCH_COUNT]
+        }
     }
 
     suspend fun setLaunchCount(count: Int) {
-        dataStore.edit { preferences -> preferences[LAUNCH_COUNT] = count }
+        launchCounter.set(count)
     }
 
     suspend fun updateSponsorAlertDismissedAt(value: Int) { update { it.copy(sponsorAlertDismissedAt = value) } }
@@ -1160,6 +1343,7 @@ data class Settings(
     val customThemes: List<CustomTheme> = emptyList(),
     val developerMode: Boolean = false,
     val displaySetting: DisplaySetting = DisplaySetting(),
+    val assistiveBall: AssistiveBallConfig = AssistiveBallConfig(),
     val networkSetting: NetworkSetting = NetworkSetting(),
     val favoriteModels: List<Uuid> = emptyList(),
     val chatModelId: Uuid = Uuid.random(),
@@ -1212,6 +1396,7 @@ data class Settings(
     val webServerJwtEnabled: Boolean = false,
     val webServerAccessPassword: String = "",
     val webServerLocalhostOnly: Boolean = false,
+    val webServerMdnsEnabled: Boolean = true,
     /** Off by default (intranet use): plain HTTP. On: TLS with the app's local CA. */
     val webServerHttpsEnabled: Boolean = false,
     val backupReminderConfig: BackupReminderConfig = BackupReminderConfig(),
@@ -1340,10 +1525,6 @@ data class DisplaySetting(
     val skipCropImage: Boolean = true,
     val enableNotificationOnMessageGeneration: Boolean = false,
     val enableLiveUpdateNotification: Boolean = false,
-    val enableFloatingChatWindow: Boolean = false,
-    val floatingChatStripWhileGenerating: Boolean = true,
-    val floatingChatAutoHide: Boolean = true,
-    val floatingChatOpacity: Float = 0.8f,
     val codeBlockAutoWrap: Boolean = false,
     val codeBlockAutoCollapse: Boolean = false,
     val showLineNumbers: Boolean = false,
@@ -1512,4 +1693,60 @@ val DEFAULT_PROMPT_LIBRARY: List<PromptEntry> = listOf(
         injectionOrder = 0,
     ).withLibraryMeta(enabled = true, anchor = LibraryEntryMeta.AFTER_SYSTEM)
 )
+
+private val DEFAULT_PROVIDERS_BY_ID: Map<Uuid, ProviderSetting> = DEFAULT_PROVIDERS.associateBy { it.id }
+
+internal fun backfillBuiltInProviderMeta(provider: ProviderSetting): ProviderSetting {
+    val defaultProvider = DEFAULT_PROVIDERS_BY_ID[provider.id] ?: return provider
+    if (provider.builtIn == defaultProvider.builtIn &&
+        provider.description === defaultProvider.description &&
+        provider.shortDescription === defaultProvider.shortDescription
+    ) {
+        return provider
+    }
+    return provider.copyProvider(
+        builtIn = defaultProvider.builtIn,
+        description = defaultProvider.description,
+        shortDescription = defaultProvider.shortDescription,
+    )
+}
+
+private inline fun <T, K> List<T>.distinctByPreservingIdentity(selector: (T) -> K): List<T> {
+    if (size <= 1) return this
+    val seen = HashSet<K>(size)
+    for (element in this) {
+        if (!seen.add(selector(element))) {
+            return distinctBy(selector)
+        }
+    }
+    return this
+}
+
+private inline fun <T> List<T>.mapPreservingIdentity(transform: (T) -> T): List<T> {
+    if (isEmpty()) return this
+    var copy: ArrayList<T>? = null
+    for (i in indices) {
+        val current = this[i]
+        val mapped = transform(current)
+        if (copy != null) {
+            copy.add(mapped)
+        } else if (mapped !== current) {
+            copy = ArrayList<T>(size)
+            for (j in 0 until i) copy.add(this[j])
+            copy.add(mapped)
+        }
+    }
+    return copy ?: this
+}
+
+private fun <T> Set<T>.retainAllPreservingIdentity(valid: Set<T>): Set<T> {
+    if (isEmpty()) return this
+    for (item in this) {
+        if (item !in valid) {
+            return filterTo(LinkedHashSet()) { it in valid }
+        }
+    }
+    return this
+}
+
 

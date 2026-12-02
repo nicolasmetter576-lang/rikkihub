@@ -3,6 +3,8 @@ package me.rerere.ai.provider.providers.google
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.httpFailure
 import me.rerere.ai.util.parseRetryAfterMillis
+import me.rerere.ai.util.releaseOnFirstChunk
+import me.rerere.ai.util.streamingJsonObjectBody
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -154,15 +156,7 @@ class GoogleProvider(
         ServiceAccountTokenProvider(client)
     }
 
-    // "<provider id>/<model id>" -> true: rejected with HTTP 400, skip streamed arguments for the
-    // rest of the process; false: one failed streamed-arguments attempt, skip only the retry.
-    private val streamedArgumentsSkips = ConcurrentHashMap<String, Boolean>()
-
-    private fun streamedArgumentsAllowed(key: String): Boolean {
-        val sticky = streamedArgumentsSkips[key] ?: return true
-        if (!sticky) streamedArgumentsSkips.remove(key, false)
-        return false
-    }
+    private val stickyStreamedArgumentsSkips: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private fun buildUrl(
         providerSetting: ProviderSetting.Google,
@@ -327,8 +321,7 @@ class GoogleProvider(
         if (providerSetting.useInteractionsApi && !providerSetting.vertexAI) {
             return@withContext interactionsApi.generateText(providerSetting, messages, params)
         }
-        val requestBody = buildCompletionRequestBody(messages, params)
-        val encodedBody = json.encodeToString(requestBody)
+        val requestBody = json.streamingJsonObjectBody(buildCompletionRequestBody(messages, params))
         val path = if (providerSetting.vertexAI) {
             "publishers/google/models/${params.model.modelId}:generateContent"
         } else {
@@ -349,7 +342,7 @@ class GoogleProvider(
             ) { url ->
                 headers(providerSetting.mergeCustomHeaders(params.customHeaders))
                 configureSessionHeaders(url.toString(), params.resolvedSessionId(providerSetting))
-                post(encodedBody.toRequestBody("application/json".toMediaType()))
+                post(requestBody)
                 configureReferHeaders(providerSetting.baseUrl)
             }
 
@@ -367,13 +360,18 @@ class GoogleProvider(
                 val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
 
                 val candidate = bodyJson["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
-                    ?: error("No candidates in response")
+                val finishReason = if (candidate == null) {
+                    bodyJson["promptFeedback"]?.jsonObject?.get("blockReason")?.jsonPrimitive?.contentOrNull
+                        ?.takeIf { it.isNotBlank() } ?: error("No candidates in response")
+                } else {
+                    candidate["finishReason"]?.jsonPrimitive?.contentOrNull
+                }
                 val usage = GoogleUsageNormalizer().update(bodyJson["usageMetadata"] as? JsonObject).accumulateUsage()
                 TextGenerationResult(
                     id = Uuid.random().toString(),
                     model = params.model.modelId,
-                    message = parseMessage(candidate),
-                    finishReason = candidate["finishReason"]?.jsonPrimitive?.contentOrNull,
+                    message = candidate?.let(::parseMessage) ?: UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()),
+                    finishReason = finishReason,
                     usage = usage.snapshot,
                     hasCompleteUsage = usage.hasCompleteUsage,
                 )
@@ -390,16 +388,23 @@ class GoogleProvider(
             return interactionsApi.streamText(providerSetting, messages, params)
         }
         val streamedArgumentsKey = "${providerSetting.id}/${params.model.modelId}"
+        val forceDisableStreamedArguments = !params.allowStreamedToolArguments ||
+            streamedArgumentsKey in stickyStreamedArgumentsSkips
         val streamArguments = providerSetting.vertexAI && providerSetting.streamFunctionCallArguments &&
-            supportsStreamedFunctionCallArguments(params) && streamedArgumentsAllowed(streamedArgumentsKey)
-        val requestBody = buildCompletionRequestBody(messages, params, streamFunctionCallArguments = streamArguments)
-        val encodedBody = json.encodeToString(requestBody)
+            !forceDisableStreamedArguments && supportsStreamedFunctionCallArguments(params)
+        val builtJson = buildCompletionRequestBody(
+            messages,
+            params,
+            streamFunctionCallArguments = streamArguments,
+            stripStreamedToolArguments = providerSetting.vertexAI && forceDisableStreamedArguments,
+        )
+        val effectiveStreamArguments = hasStreamFunctionCallArgumentsEnabled(builtJson)
+        val requestBody = json.streamingJsonObjectBody(builtJson)
         val path = if (providerSetting.vertexAI) {
             "publishers/google/models/${params.model.modelId}:streamGenerateContent"
         } else {
             "models/${params.model.modelId}:streamGenerateContent"
         }
-        Log.i(TAG, "streamText: $encodedBody")
 
         val candidates = credentialCandidates(providerSetting)
         return credentialPool.streamWithFailover(
@@ -416,7 +421,7 @@ class GoogleProvider(
             ) { url ->
                 headers(providerSetting.mergeCustomHeaders(params.customHeaders))
                 configureSessionHeaders(url.toString(), params.resolvedSessionId(providerSetting))
-                post(encodedBody.toRequestBody("application/json".toMediaType()))
+                post(requestBody)
                 configureReferHeaders(providerSetting.baseUrl)
             }
 
@@ -425,9 +430,9 @@ class GoogleProvider(
                 params = params,
                 request = request,
                 streamedArgumentsKey = streamedArgumentsKey,
-                streamArguments = streamArguments,
+                effectiveStreamArguments = effectiveStreamArguments,
             )
-        }
+        }.releaseOnFirstChunk(requestBody)
     }
 
     private fun streamSingleRequest(
@@ -435,9 +440,10 @@ class GoogleProvider(
         params: TextGenerationParams,
         request: Request,
         streamedArgumentsKey: String,
-        streamArguments: Boolean,
+        effectiveStreamArguments: Boolean,
     ): Flow<StreamChunk> = callbackFlow {
         var receivedEvents = false
+        val usesVertexStreamedArguments = providerSetting.vertexAI && effectiveStreamArguments
         val responseId = Uuid.random().toString()
         val decoder = GoogleStreamDecoder(responseId, params.model.modelId, vertexAI = providerSetting.vertexAI)
 
@@ -468,9 +474,7 @@ class GoogleProvider(
                         "Stream event failed: " + ((e as? ToolStreamProtocolException)?.code ?: "decode_error"),
                     )
                     val code = (e as? ToolStreamProtocolException)?.code
-                    if (streamArguments && (decoder.toolCallRejected || code in STREAMED_ARGUMENTS_SHAPE_CODES)) {
-                        // Retry once the classic way: the generation loop restarts the attempt on IOException.
-                        streamedArgumentsSkips[streamedArgumentsKey] = false
+                    if (usesVertexStreamedArguments && (decoder.toolCallRejected || code in STREAMED_ARGUMENTS_SHAPE_CODES)) {
                         close(StreamedArgumentsFallbackException("${e.message} ($code)", code = code))
                     } else {
                         close(e)
@@ -485,9 +489,9 @@ class GoogleProvider(
                 response: Response?
             ) {
                 if (isClosedForSend) return
-                if (streamArguments && !receivedEvents && response?.code == 400) {
+                if (usesVertexStreamedArguments && !receivedEvents && response?.code == 400) {
                     // Blind fallback (error bodies stay unread): a real 400 fails again without the field.
-                    streamedArgumentsSkips[streamedArgumentsKey] = true
+                    stickyStreamedArgumentsSkips.add(streamedArgumentsKey)
                     close(StreamedArgumentsFallbackException("Vertex rejected streamed tool arguments (HTTP 400)"))
                     return
                 }
@@ -507,8 +511,7 @@ class GoogleProvider(
                     close()
                 } catch (e: Throwable) {
                     val code = (e as? ToolStreamProtocolException)?.code
-                    if (streamArguments && code in STREAMED_ARGUMENTS_SHAPE_CODES) {
-                        streamedArgumentsSkips[streamedArgumentsKey] = false
+                    if (usesVertexStreamedArguments && code in STREAMED_ARGUMENTS_SHAPE_CODES) {
                         close(StreamedArgumentsFallbackException("${e.message} ($code)", code = code))
                     } else {
                         close(e)
@@ -536,6 +539,7 @@ class GoogleProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
         streamFunctionCallArguments: Boolean = false,
+        stripStreamedToolArguments: Boolean = false,
     ): JsonObject = buildJsonObject {
         // System message if available
         val systemMessages = messages.splitSystemPrompt().system
@@ -700,11 +704,36 @@ class GoogleProvider(
                 put("threshold", "OFF")
             })
         }
-    }.mergeCustomBody(params.customBody).also { body ->
+    }.mergeCustomBody(params.customBody).let { body ->
+        if (stripStreamedToolArguments) withoutStreamFunctionCallArguments(body) else body
+    }.also { body ->
         // 工作区禁用工具的最终 wire 保护：检查 tools[].functionDeclarations
         // 与 toolConfig.functionCallingConfig.allowedFunctionNames 的名字，
         // 命中禁用名即抛出 WorkspaceToolPolicyConflictException，不修改 body。
         params.workspaceToolPolicy?.enforceGoogleGenerateContentBody(body)
+    }
+
+    private fun hasStreamFunctionCallArgumentsEnabled(body: JsonObject): Boolean {
+        val toolConfig = body["toolConfig"] as? JsonObject
+        val functionConfig = toolConfig?.get("functionCallingConfig") as? JsonObject
+        return functionConfig?.get("streamFunctionCallArguments") == JsonPrimitive(true)
+    }
+
+    private fun withoutStreamFunctionCallArguments(body: JsonObject): JsonObject {
+        val toolConfig = body["toolConfig"] as? JsonObject ?: return body
+        val functionConfig = toolConfig["functionCallingConfig"] as? JsonObject ?: return body
+        if ("streamFunctionCallArguments" !in functionConfig) return body
+
+        val remainingFunctionConfig = functionConfig - "streamFunctionCallArguments"
+        val remainingToolConfig = if (remainingFunctionConfig.isEmpty()) {
+            toolConfig - "functionCallingConfig"
+        } else {
+            toolConfig + ("functionCallingConfig" to JsonObject(remainingFunctionConfig))
+        }
+        return JsonObject(
+            if (remainingToolConfig.isEmpty()) body - "toolConfig"
+            else body + ("toolConfig" to JsonObject(remainingToolConfig))
+        )
     }
 
     private fun commonRoleToGoogleRole(role: MessageRole): String {

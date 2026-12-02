@@ -3,10 +3,13 @@ package me.rerere.workspace
 import com.sun.net.httpserver.HttpServer
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetSocketAddress
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPOutputStream
 
 class ExampleUnitTest {
@@ -221,7 +224,62 @@ class ExampleUnitTest {
 
         assertEquals(0, result.exitCode)
         assertTrue(result.truncated)
+        assertTrue(result.stdoutTruncated)
+        assertFalse(result.stderrTruncated)
         assertEquals(MAX_OUTPUT_CHARS, result.stdout.length)
+    }
+
+    @Test
+    fun commandCaptureReportsEachTruncatedStream() {
+        val large = "printf '%0140000d' 0"
+        listOf(
+            "printf ok; $large >&2" to (false to true),
+            "$large; $large >&2" to (true to true),
+            "printf ok; printf warning >&2" to (false to false),
+        ).forEach { (command, expected) ->
+            val result = ProcessBuilder("/bin/sh", "-c", command).start().readResult(30_000)
+            assertEquals(command, 0, result.exitCode)
+            assertEquals(command, expected.first, result.stdoutTruncated)
+            assertEquals(command, expected.second, result.stderrTruncated)
+            assertEquals(command, expected.first || expected.second, result.truncated)
+        }
+    }
+
+    @Test
+    fun collectorSnapshotTracksTheTransitionFromExactLimitToTruncation() {
+        val prefix = "a".repeat(MAX_OUTPUT_CHARS)
+        val reachedLimit = CountDownLatch(1)
+        val releaseTail = CountDownLatch(1)
+        val stream = object : ByteArrayInputStream(prefix.toByteArray()) {
+            private var tailDelivered = false
+
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                val count = super.read(buffer, offset, length)
+                if (count >= 0 || tailDelivered) return count
+                reachedLimit.countDown()
+                if (!releaseTail.await(5, TimeUnit.SECONDS)) return -1
+                buffer[offset] = 'b'.code.toByte()
+                tailDelivered = true
+                return 1
+            }
+        }
+        val collector = StreamCollector(stream)
+        try {
+            assertTrue(reachedLimit.await(5, TimeUnit.SECONDS))
+            assertEquals(StreamSnapshot(prefix, truncated = false), collector.snapshot())
+        } finally {
+            releaseTail.countDown()
+            collector.join(5_000)
+        }
+        assertEquals(StreamSnapshot(prefix, truncated = true), collector.snapshot())
+    }
+
+    @Test
+    fun collectorSnapshotDropsAnIncompleteCodePointAtTheCaptureLimit() {
+        val prefix = "a".repeat(MAX_OUTPUT_CHARS - 1)
+        val truncated = StreamCollector((prefix + "😀").byteInputStream())
+        truncated.join(5_000)
+        assertEquals(StreamSnapshot(prefix, truncated = true), truncated.snapshot())
     }
 
     @Test

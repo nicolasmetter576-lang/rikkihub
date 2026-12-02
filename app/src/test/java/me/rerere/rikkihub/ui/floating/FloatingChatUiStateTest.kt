@@ -1,6 +1,8 @@
 package me.rerere.rikkihub.ui.floating
 
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.ContextCheckpointKind
+import me.rerere.ai.ui.ContextCheckpointMetadata
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -9,11 +11,16 @@ import me.rerere.rikkihub.data.model.GenerationPhase
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.model.toMessageNode
 import me.rerere.rikkihub.service.ChatError
-import me.rerere.rikkihub.service.FloatingChatWindow
+import me.rerere.rikkihub.service.AssistiveChatActivity
+import me.rerere.rikkihub.ui.floating.assistive.AssistiveBallStatus
+import me.rerere.rikkihub.ui.floating.assistive.assistiveBallStatus
 import me.rerere.rikkihub.service.MessageQueueState
 import me.rerere.rikkihub.service.QueuedMessage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.uuid.Uuid
@@ -165,25 +172,183 @@ class FloatingChatUiStateTest {
     }
 
     @Test
-    fun `window mode is the panel when expanded, the strip only while generating with the strip on`() {
+    fun `ball status prioritizes failed turn over approval over generation`() {
         val id = Uuid.random()
-        assertEquals(null, floatingWindowMode(null, generating = true, stripEnabled = true))
-        assertEquals(FloatingWindowMode.Panel, floatingWindowMode(FloatingChatWindow(id, expanded = true), true, true))
-        assertEquals(FloatingWindowMode.Strip, floatingWindowMode(FloatingChatWindow(id, expanded = false), true, true))
-        assertEquals(FloatingWindowMode.Bubble, floatingWindowMode(FloatingChatWindow(id, expanded = false), true, false))
-        assertEquals(FloatingWindowMode.Bubble, floatingWindowMode(FloatingChatWindow(id, expanded = false), false, true))
+        val active = AssistiveChatActivity(generating = setOf(id), awaitingApproval = setOf(id))
+        assertEquals(AssistiveBallStatus.ERROR, assistiveBallStatus(failed = true, active))
+        assertEquals(AssistiveBallStatus.APPROVAL, assistiveBallStatus(failed = false, active))
+        assertEquals(AssistiveBallStatus.GENERATING, assistiveBallStatus(failed = false, active.copy(awaitingApproval = emptySet())))
+        assertEquals(AssistiveBallStatus.IDLE, assistiveBallStatus(failed = false, AssistiveChatActivity()))
     }
 
     @Test
-    fun `bubble badge puts a pending approval above a running turn, and an error above a finished reply`() {
-        val pending = pendingToolReply()
-        assertEquals(BubbleBadge.Pending, state(regenerated(pending), pending.id, generating = true).bubbleBadge())
+    fun `multi-turn messages include full conversation, strip rk-title, handle checkpoints and attachments`() {
+        val longBody = "Section line\n".repeat(400) + "Final paragraph"
+        val user1 = UIMessage.user("Hi there")
+        val reply1 = UIMessage.assistant("First reply\n<rk-title>Greeting</rk-title>")
+        val checkpoint = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(UIMessagePart.Text("Compressed summary")),
+            isContextCheckpoint = true,
+            checkpointMeta = ContextCheckpointMetadata(kind = ContextCheckpointKind.MANUAL),
+        )
+        val userDoc = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(UIMessagePart.Document(url = "file:///tmp/notes.md", fileName = "notes.md")),
+        )
+        val synthetic = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(UIMessagePart.Text("internal")),
+            isSynthetic = true,
+        )
+        val streamingReply = UIMessage.assistant("$longBody\n<rk-ti")
+        val conversation = Conversation.ofId(Uuid.random()).copy(
+            messageNodes = listOf(
+                user1.toMessageNode(),
+                reply1.toMessageNode(),
+                checkpoint.toMessageNode(),
+                userDoc.toMessageNode(),
+                synthetic.toMessageNode(),
+                streamingReply.toMessageNode(),
+            )
+        )
 
-        val reply = UIMessage.assistant("done")
-        val error = ChatError(error = IllegalStateException("boom"))
-        assertEquals(BubbleBadge.Busy, state(regenerated(reply), reply.id, generating = true, error = error).bubbleBadge())
-        assertEquals(BubbleBadge.Error, state(regenerated(reply), reply.id, error = error).bubbleBadge())
-        assertEquals(BubbleBadge.Done, state(regenerated(reply), reply.id).bubbleBadge())
-        assertEquals(BubbleBadge.None, state(regenerated(reply), replyMessageId = null).bubbleBadge())
+        val state = state(conversation, streamingReply.id, generating = true)
+        assertEquals(5, state.messages.size)
+        assertEquals("Hi there", state.messages[0].text)
+        assertEquals("First reply", state.messages[1].text)
+        assertEquals(ContextCheckpointKind.MANUAL, state.messages[2].checkpointKind)
+        assertEquals("Compressed summary", state.messages[2].text)
+        assertEquals(listOf("notes.md"), state.messages[3].attachments)
+        assertTrue(state.messages[4].isStreaming)
+        assertEquals(longBody, state.messages[4].text)
+        assertTrue(state.messages[4].text.length > 3000)
+    }
+
+    @Test
+    fun `regenerating earlier branch uses replyMessageId and truncates stale trailing turns`() {
+        val reply = UIMessage.assistant("branched reply")
+        val state = state(regenerated(reply, selectIndex = 0), reply.id, generating = true)
+        assertEquals(2, state.messages.size)
+        assertEquals("first", state.messages[0].text)
+        assertEquals("branched reply", state.messages[1].text)
+        assertTrue(state.messages[1].isStreaming)
+    }
+
+    @Test
+    fun `floating markdown ast parser handles gfm headings, tables, code fences and partial markdown`() {
+        val sample = """
+            # Title
+            **Bold** and `code` and [link](https://example.com)
+
+            | Col1 | Col2 |
+            | --- | --- |
+            | A | B |
+
+            ```kotlin
+            val x = 1
+        """.trimIndent()
+        val ast = parseFloatingMarkdownAst(sample)
+        assertNotNull(ast)
+        assertTrue(ast.children.isNotEmpty())
+    }
+
+    @Test
+    fun `strip mode omits message list construction while keeping preview and phase intact`() {
+        val reply = UIMessage.assistant("streaming chunk")
+        val conversation = regenerated(reply)
+        val stripState = buildFloatingChatUiState(
+            conversation = conversation,
+            replyMessageId = reply.id,
+            generating = true,
+            compressing = false,
+            processingStatus = "Thinking",
+            queue = MessageQueueState(),
+            error = null,
+            includeMessages = false,
+        )
+        assertTrue(stripState.messages.isEmpty())
+        assertEquals("streaming chunk", stripState.preview)
+        assertEquals(GenerationPhase.Writing("streaming chunk"), stripState.phase)
+    }
+
+    @Test
+    fun `message item cache reuses unchanged historical turns across streaming chunks`() {
+        val cache = FloatingMessageItemCache()
+        val user1 = UIMessage.user("Question 1").toMessageNode()
+        val reply1 = UIMessage.assistant("Answer 1").toMessageNode()
+        val user2 = UIMessage.user("Question 2").toMessageNode()
+        val chunk1 = UIMessage.assistant("Part 1")
+        val conv1 = Conversation.ofId(Uuid.random()).copy(
+            messageNodes = listOf(user1, reply1, user2, chunk1.toMessageNode()),
+        )
+
+        val firstPass = buildFloatingChatUiState(
+            conversation = conv1,
+            replyMessageId = chunk1.id,
+            generating = true,
+            compressing = false,
+            processingStatus = null,
+            queue = MessageQueueState(),
+            error = null,
+            includeMessages = true,
+            messageCache = cache,
+        ).messages
+
+        val chunk2 = chunk1.copy(parts = listOf(UIMessagePart.Text("Part 1 + Part 2")))
+        val conv2 = conv1.copy(
+            messageNodes = listOf(user1, reply1, user2, chunk2.toMessageNode()),
+        )
+        val secondPass = buildFloatingChatUiState(
+            conversation = conv2,
+            replyMessageId = chunk2.id,
+            generating = true,
+            compressing = false,
+            processingStatus = null,
+            queue = MessageQueueState(),
+            error = null,
+            includeMessages = true,
+            messageCache = cache,
+        ).messages
+
+        assertEquals(4, secondPass.size)
+        assertSame(firstPass[0], secondPass[0])
+        assertSame(firstPass[1], secondPass[1])
+        assertSame(firstPass[2], secondPass[2])
+        assertNotSame(firstPass[3], secondPass[3])
+        assertEquals("Part 1 + Part 2", secondPass[3].text)
+        assertTrue(secondPass[3].isStreaming)
+
+        val settledPass = buildFloatingChatUiState(
+            conversation = conv2,
+            replyMessageId = null,
+            generating = false,
+            compressing = false,
+            processingStatus = null,
+            queue = MessageQueueState(),
+            error = null,
+            includeMessages = true,
+            messageCache = cache,
+        ).messages
+        assertSame(firstPass[0], settledPass[0])
+        assertFalse(settledPass[3].isStreaming)
+    }
+
+    @Test
+    fun `streaming floating markdown parse does not pollute settled ast cache`() {
+        clearFloatingMarkdownCache()
+        try {
+            val settled = "Settled **reply**"
+            parseFloatingMarkdownAst(settled, cacheable = true)
+            assertTrue(isFloatingMarkdownCached(settled))
+
+            val streamingPrefix = "Streaming **pref"
+            val ast = parseFloatingMarkdownAst(streamingPrefix, cacheable = false)
+            assertNotNull(ast)
+            assertFalse(isFloatingMarkdownCached(streamingPrefix))
+            assertTrue(isFloatingMarkdownCached(settled))
+        } finally {
+            clearFloatingMarkdownCache()
+        }
     }
 }

@@ -26,7 +26,12 @@ import me.rerere.rikkihub.web.dto.toListDto
 import me.rerere.rikkihub.data.repository.CharacterRepository
 import me.rerere.rikkihub.data.repository.FakeCharacterDAO
 import me.rerere.tavern.card.CharacterCard
+import kotlinx.datetime.LocalDateTime
 import kotlinx.serialization.json.JsonArray
+import me.rerere.tavern.core.JsMatch
+import me.rerere.tavern.core.JsRegex
+import me.rerere.tavern.core.JsRegexFactory
+import me.rerere.tavern.regex.QuickJsRegexRuntime
 import me.rerere.tavern.regex.RegexPlacement
 import me.rerere.tavern.regex.RegexScript
 import org.junit.After
@@ -38,6 +43,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 /** 网页端「仅显示」正则：服务端用 App 同一个引擎算好随消息下发，存储里的文字不动。 */
 class WebDisplayProjectionTest {
@@ -232,5 +238,115 @@ class WebDisplayProjectionTest {
         assertTrue(projector.dependsOnDepth(normalChat))
         assertEquals(mapOf(0 to "dog in reply"), projector.project(normalChat.toDto(), normalChat).messages.single().messages.single().display)
         assertEquals(mapOf(0 to "dog in reply"), projector.projectNode(normalChat.toDto().messages[0], normalChat, nodeIndex = 0).messages.single().display)
+    }
+
+    @Test
+    fun `streaming frames use isolated ring cache without evicting settled historical messages`() = runBlocking {
+        val matchCounter = AtomicInteger(0)
+        val baseRegex = QuickJsRegexRuntime()
+        val countingFactory = object : JsRegexFactory, AutoCloseable {
+            override suspend fun compile(source: String, flags: String): JsRegex =
+                wrap(baseRegex.compile(source, flags))
+
+            override suspend fun compileFromString(input: String): JsRegex? =
+                baseRegex.compileFromString(input)?.let(::wrap)
+
+            private fun wrap(delegate: JsRegex): JsRegex = object : JsRegex by delegate {
+                override suspend fun matchAll(text: String): List<JsMatch> {
+                    matchCounter.incrementAndGet()
+                    return delegate.matchAll(text)
+                }
+            }
+
+            override fun close() = baseRegex.close()
+        }
+
+        TavernRuntime(regexFactory = countingFactory).use { instrumentedRuntime ->
+            val assistant = Assistant(name = "a")
+            val settingsStore = store()
+            val tavern = TavernSettings(regexScripts = listOf(displayScript("cat", "dog")))
+            settingsStore.update { it.copy(assistants = listOf(assistant), tavern = tavern) }
+            withTimeout(10_000) {
+                settingsStore.settingsFlow.first { s -> s.assistants.any { it.id == assistant.id } && s.tavern == tavern }
+            }
+            val projector = WebDisplayProjector(settingsStore, instrumentedRuntime)
+
+            val finishedAt = LocalDateTime(2026, 12, 1, 12, 0, 0)
+            val historyMessages = (1..200).map { idx ->
+                UIMessage(
+                    role = MessageRole.ASSISTANT,
+                    parts = listOf(UIMessagePart.Text("historical cat #$idx")),
+                    finishedAt = finishedAt,
+                )
+            }
+            val settledConv = Conversation(
+                assistantId = assistant.id,
+                messageNodes = historyMessages.map { MessageNode.of(it) },
+            )
+
+            matchCounter.set(0)
+            projector.project(settledConv.toDto(isGenerating = false), settledConv, isGenerating = false)
+            assertEquals(200, matchCounter.get())
+
+            // Simulate 300 streaming frames with finishedAt == null (exceeding old 256-slot cache).
+            repeat(300) { frame ->
+                val streamingMsg = UIMessage(
+                    role = MessageRole.ASSISTANT,
+                    parts = listOf(
+                        UIMessagePart.Reasoning("closed cat thought"),
+                        UIMessagePart.Text("streaming cat token $frame"),
+                    ),
+                    finishedAt = null,
+                )
+                val streamingNode = MessageNode.of(streamingMsg)
+                val streamingConv = settledConv.copy(messageNodes = settledConv.messageNodes + streamingNode)
+                val projectedNode = projector.projectNode(
+                    node = streamingNode.toDto(),
+                    conversation = streamingConv,
+                    nodeIndex = streamingConv.messageNodes.lastIndex,
+                    isGenerating = true,
+                )
+                assertEquals("closed dog thought", projectedNode.messages.single().display?.get(0))
+                assertEquals("streaming dog token $frame", projectedNode.messages.single().display?.get(1))
+            }
+
+            // All 200 settled historical messages must STILL hit the settled cache (0 regex matches!).
+            val beforeHistoryReproject = matchCounter.get()
+            val reprojected = projector.project(settledConv.toDto(isGenerating = false), settledConv, isGenerating = false)
+            assertEquals(beforeHistoryReproject, matchCounter.get())
+            assertEquals("historical dog #1", reprojected.messages.first().messages.single().display?.get(0))
+            assertEquals("historical dog #200", reprojected.messages.last().messages.single().display?.get(0))
+        }
+    }
+
+    @Test
+    fun `display macro local variables do not leak across messages in a single projection`() = runBlocking {
+        val assistant = Assistant(name = "a")
+        val setScript = RegexScript(
+            id = "leak-set",
+            scriptName = "leak-set",
+            findRegex = "/\\[set]/g",
+            replaceString = "{{setvar::leaked::dirty}}SET",
+            placement = listOf(RegexPlacement.USER_INPUT),
+            markdownOnly = true,
+        )
+        val readScript = RegexScript(
+            id = "leak-read",
+            scriptName = "leak-read",
+            findRegex = "/\\[read]/g",
+            replaceString = "READ:{{getvar::leaked}}",
+            placement = listOf(RegexPlacement.AI_OUTPUT),
+            markdownOnly = true,
+        )
+        val projector = store().projector(assistant, TavernSettings(regexScripts = listOf(setScript, readScript)))
+        val conv = conversation(
+            assistant,
+            message(MessageRole.USER, UIMessagePart.Text("[set]")),
+            message(MessageRole.ASSISTANT, UIMessagePart.Text("[read]")),
+        )
+
+        val projected = projector.project(conv.toDto(), conv)
+        assertEquals("SET", projected.messages[0].messages.single().display?.get(0))
+        assertEquals("READ:", projected.messages[1].messages.single().display?.get(0))
     }
 }

@@ -303,12 +303,11 @@ fun isIdentifierValid(name: String): Boolean =
 
 /** ST:MacroRegistry.js:707 isArgsValid。 */
 private fun isArgsValid(def: MacroDefinition, args: List<String>): Boolean {
-    val hasListArgs = def.list != null
-    if (!hasListArgs) return args.size >= def.minArgs && args.size <= def.maxArgs
-    val minRequired = def.minArgs + def.list!!.min
+    val listSpec = def.list ?: return args.size >= def.minArgs && args.size <= def.maxArgs
+    val minRequired = def.minArgs + listSpec.min
     if (args.size < minRequired) return false
     val listCount = maxOf(0, args.size - def.maxArgs)
-    if (def.list.max != null && listCount > def.list.max) return false
+    if (listSpec.max != null && listCount > listSpec.max) return false
     return true
 }
 
@@ -329,12 +328,14 @@ private fun validateArgTypes(call: MacroCall, def: MacroDefinition, unnamedArgs:
     }
 }
 
+private val INTEGER_VALUE_REGEX = Regex("^-?\\d+$")
+
 /** ST:MacroRegistry.js:763 isValueOfType。 */
 private fun isValueOfType(value: String, type: MacroValueType): Boolean {
     val trimmed = Js.trim(value)
     return when (type) {
         MacroValueType.STRING -> true
-        MacroValueType.INTEGER -> Regex("^-?\\d+$").matches(trimmed)
+        MacroValueType.INTEGER -> INTEGER_VALUE_REGEX.matches(trimmed)
         MacroValueType.NUMBER -> Js.stringToNumber(trimmed).let { !it.isNaN() }
         MacroValueType.BOOLEAN -> Js.isTrueBoolean(trimmed) || Js.isFalseBoolean(trimmed)
     }

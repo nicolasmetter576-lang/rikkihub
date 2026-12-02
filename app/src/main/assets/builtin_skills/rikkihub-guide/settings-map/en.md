@@ -55,11 +55,39 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - Notifications
   - Enable notification after message generated
   - Live Update Notification [switch]
-  - Background floating window
-  - Scrolling bar while replying [switch]
+- Floating Window
+  - Enable Floating Window
+  - Show on startup [switch]
+  - Opacity
   - Auto-hide at the edge [switch]
-  - Floating window opacity
-  - Grant overlay permission
+  - Generation ticker [switch]
+  - Hide on these pages
+  - Grid
+  - Long press
+  - How to paste notes into chat
+  - Allow display over other apps
+  - Quick instructions
+  - Import from a JSON file
+  - Export to a JSON file
+  - Import from clipboard
+  - Copy JSON to clipboard
+  - ColorOS startup and background launches
+  - Foreground keep-alive
+  - Battery optimization exemption
+  - Accessibility keep-alive
+  - Cross-app selection access
+  - Capture cross-app selections for {选中文字}
+  - Open accessibility settings
+  - Root keep-alive
+  - Root authorization
+- Root authorization
+  - Enable Root
+  - Request or recheck Root access
+  - Overlay permission
+  - Device idle allowlist
+  - Active standby bucket
+  - Keep-alive watchdog
+  - Features using Root
 - Editor
   - Font, size and spacing of the workspace file editor and its preview. The Web editor has its own settings.
   - Auto-close pairs [switch]
@@ -76,7 +104,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 
 ## Models & Services
 
-- Default Model and Prompt
+- Default Model
   - Auto-generate Conversation Titles [switch]
   - Enable Chat Suggestions [switch]
   - Thinking Budget
@@ -162,6 +190,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - Web Server
   - Port
   - Only localhost [switch]
+  - mDNS (.local) broadcast [switch]
   - HTTPS [switch]
   - Enable authentication [switch]
   - Access password

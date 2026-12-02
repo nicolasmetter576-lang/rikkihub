@@ -25,23 +25,104 @@ internal data class WorkspaceMarkdownSpan(val start: Int, val end: Int, val styl
  * suffix. A span keeps its offsets before the edit and shifts after it; text typed inside a span
  * joins it (typing at its very end does not); a boundary inside replaced text snaps to the edit.
  */
-internal fun List<WorkspaceMarkdownSpan>.rebased(old: CharSequence, new: CharSequence): List<WorkspaceMarkdownSpan> {
+internal fun List<WorkspaceMarkdownSpan>.rebased(
+    old: CharSequence,
+    new: CharSequence,
+    maxEnd: Int = -1,
+): List<WorkspaceMarkdownSpan> {
+    if (isEmpty()) return this
     val shortest = minOf(old.length, new.length)
     var prefix = 0
     while (prefix < shortest && old[prefix] == new[prefix]) prefix++
+    if (prefix == old.length && prefix == new.length) return this
+    if (maxEnd in 0..prefix) return this
     var suffix = 0
     while (suffix < shortest - prefix && old[old.length - 1 - suffix] == new[new.length - 1 - suffix]) suffix++
-    if (prefix == old.length && prefix == new.length) return this
     val oldEditEnd = old.length - suffix
     val newEditEnd = new.length - suffix
     val delta = new.length - old.length
     fun start(x: Int) = when { x < prefix -> x; x >= oldEditEnd -> x + delta; else -> newEditEnd }
     fun end(x: Int) = when { x <= prefix -> x; x >= oldEditEnd -> x + delta; else -> prefix }
-    return mapNotNull { span ->
-        val start = start(span.start)
-        val end = end(span.end)
-        if (start < end) span.copy(start = start, end = end) else null
+    var out: ArrayList<WorkspaceMarkdownSpan>? = null
+    for (i in indices) {
+        val span = this[i]
+        val s = start(span.start)
+        val e = end(span.end)
+        if (s >= e) {
+            if (out == null) {
+                out = ArrayList(size)
+                for (j in 0 until i) out.add(this[j])
+            }
+        } else if (s != span.start || e != span.end) {
+            if (out == null) {
+                out = ArrayList(size)
+                for (j in 0 until i) out.add(this[j])
+            }
+            out.add(span.copy(start = s, end = e))
+        } else {
+            out?.add(span)
+        }
     }
+    return out ?: this
+}
+
+internal fun List<IntRange>.rebasedRanges(
+    old: CharSequence,
+    new: CharSequence,
+    maxEndExclusive: Int = -1,
+): List<IntRange> {
+    if (isEmpty()) return this
+    val shortest = minOf(old.length, new.length)
+    var prefix = 0
+    while (prefix < shortest && old[prefix] == new[prefix]) prefix++
+    if (prefix == old.length && prefix == new.length) return this
+    if (maxEndExclusive in 0..prefix) return this
+    var suffix = 0
+    while (suffix < shortest - prefix && old[old.length - 1 - suffix] == new[new.length - 1 - suffix]) suffix++
+    val oldEditEnd = old.length - suffix
+    val newEditEnd = new.length - suffix
+    val delta = new.length - old.length
+    fun start(x: Int) = when { x < prefix -> x; x >= oldEditEnd -> x + delta; else -> newEditEnd }
+    fun end(x: Int) = when { x <= prefix -> x; x >= oldEditEnd -> x + delta; else -> prefix }
+    var out: ArrayList<IntRange>? = null
+    for (i in indices) {
+        val range = this[i]
+        val origEnd = range.last + 1
+        val a = start(range.first)
+        val b = end(origEnd)
+        if (a >= b) {
+            if (out == null) {
+                out = ArrayList(size)
+                for (j in 0 until i) out.add(this[j])
+            }
+        } else if (a != range.first || b != origEnd) {
+            if (out == null) {
+                out = ArrayList(size)
+                for (j in 0 until i) out.add(this[j])
+            }
+            out.add(a until b)
+        } else {
+            out?.add(range)
+        }
+    }
+    return out ?: this
+}
+
+internal fun rebaseHalfOpenRange(start: Int, endExclusive: Int, old: CharSequence, new: CharSequence): IntRange? {
+    if (start >= endExclusive) return null
+    val shortest = minOf(old.length, new.length)
+    var prefix = 0
+    while (prefix < shortest && old[prefix] == new[prefix]) prefix++
+    if (prefix == old.length && prefix == new.length) return start until endExclusive
+    if (endExclusive <= prefix) return start until endExclusive
+    var suffix = 0
+    while (suffix < shortest - prefix && old[old.length - 1 - suffix] == new[new.length - 1 - suffix]) suffix++
+    val oldEditEnd = old.length - suffix
+    val newEditEnd = new.length - suffix
+    val delta = new.length - old.length
+    val a = when { start < prefix -> start; start >= oldEditEnd -> start + delta; else -> newEditEnd }
+    val b = when { endExclusive <= prefix -> endExclusive; endExclusive >= oldEditEnd -> endExclusive + delta; else -> prefix }
+    return if (a < b) a until b else null
 }
 
 /**
@@ -78,6 +159,9 @@ internal data class WorkspaceMarkdownAnalysis(
     val plainFallback: Boolean = false,
     /** GFM table blocks as half-open source ranges (`start until end`), in document order. */
     val tables: List<IntRange> = emptyList(),
+    /** Horizontal rules (`---`, `***`, `___`) as half-open source ranges, in document order. */
+    val rules: List<IntRange> = emptyList(),
+    val maxSpanEnd: Int = spans.maxOfOrNull { it.end } ?: 0,
 )
 
 /** Raw parser offsets are half-open UTF-16 indices into the EXACT input (no chat preprocessing).
@@ -91,6 +175,7 @@ internal object WorkspaceMarkdownAnalyzer {
     const val MAX_NODES = 30_000
     const val MAX_SPANS = 12_000
     const val MAX_DEPTH = 128
+    private val gfmFlavour = GFMFlavourDescriptor()
     private val headings = listOf(E.ATX_1, E.ATX_2, E.ATX_3, E.ATX_4, E.ATX_5, E.ATX_6)
     private val markers = setOf(T.ATX_HEADER, T.SETEXT_1, T.SETEXT_2, T.EMPH, T.BACKTICK,
         T.BLOCK_QUOTE, T.LIST_BULLET, T.LIST_NUMBER, T.CODE_FENCE_START, T.CODE_FENCE_END,
@@ -101,7 +186,7 @@ internal object WorkspaceMarkdownAnalyzer {
     fun analyze(source: String, checkCancelled: () -> Unit = {}): WorkspaceMarkdownAnalysis {
         fun fallback() = WorkspaceMarkdownAnalysis(source, emptyList(), emptyList(), true)
         if (source.length > MAX_SOURCE_CHARS || source.count { it == '\n' } >= MAX_LINES) return fallback()
-        val parser = MarkdownParser(GFMFlavourDescriptor(), false, object : CancellationToken {
+        val parser = MarkdownParser(gfmFlavour, false, object : CancellationToken {
             @OptIn(ExperimentalApi::class)
             override fun checkCancelled() = checkCancelled.invoke()
         })
@@ -110,6 +195,7 @@ internal object WorkspaceMarkdownAnalyzer {
         val spans = ArrayList<WorkspaceMarkdownSpan>()
         val links = ArrayList<WorkspaceMarkdownLink>()
         val tables = ArrayList<IntRange>()
+        val rules = ArrayList<IntRange>()
         val pending = ArrayDeque<Pair<ASTNode, Int>>()
         pending.add(root to 0)
         var nodes = 0
@@ -154,6 +240,7 @@ internal object WorkspaceMarkdownAnalyzer {
                 }
             }
             if (type in markers || (type in linkPunctuation && isInsideLink(node))) span(node, WorkspaceMarkdownStyle.MARKER)
+            if (type == T.HORIZONTAL_RULE && node.startOffset < node.endOffset) rules.add(node.startOffset until node.endOffset)
             // The delimiter row (`|---|:-:|`) is one separator token spanning the whole row.
             if (type == GT.TABLE_SEPARATOR && node.endOffset - node.startOffset > 1) span(node, WorkspaceMarkdownStyle.TABLE_DELIMITER)
             // Fenced/indented code contents are opaque. Do not interpret literal stars as emphasis.
@@ -163,7 +250,8 @@ internal object WorkspaceMarkdownAnalyzer {
         // Marker color wins over ancestor link/quote colors, without discarding ancestor weights.
         return WorkspaceMarkdownAnalysis(source,
             spans.filter { it.style != WorkspaceMarkdownStyle.MARKER } + spans.filter { it.style == WorkspaceMarkdownStyle.MARKER }, links,
-            tables = tables.sortedBy { it.first })
+            tables = tables.sortedBy { it.first },
+            rules = rules.sortedBy { it.first })
     }
 
     private fun isInsideLink(node: ASTNode): Boolean {

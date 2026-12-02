@@ -4,9 +4,12 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 import me.rerere.rikkihub.data.db.entity.AttachmentRetentionEntity
 import me.rerere.rikkihub.data.db.entity.OperationReceiptEntity
+
+private const val RECEIPT_SQLITE_IN_LIMIT = 900
 
 /**
  * 操作 receipt DAO。receipt 与业务写同事务（Repository 的 withTransaction 内调用）；
@@ -33,7 +36,26 @@ interface OperationReceiptDAO {
     fun recentFlow(limit: Int): Flow<List<OperationReceiptEntity>>
 
     @Query("DELETE FROM operation_receipts WHERE created_at < :olderThan AND phase IN ('APPLIED','FAILED','ROLLED_BACK','CANCELLED')")
-    suspend fun pruneFinishedBefore(olderThan: Long): Int
+    suspend fun pruneAllFinishedBefore(olderThan: Long): Int
+
+    @Query("SELECT operation_id FROM operation_receipts WHERE created_at < :olderThan AND phase IN ('APPLIED','FAILED','ROLLED_BACK','CANCELLED')")
+    suspend fun listFinishedIdsBefore(olderThan: Long): List<String>
+
+    @Query("DELETE FROM operation_receipts WHERE operation_id IN (:operationIds)")
+    suspend fun deleteByIds(operationIds: List<String>): Int
+
+    @Transaction
+    suspend fun pruneFinishedBefore(olderThan: Long, protectedProposalIds: Set<String> = emptySet()): Int {
+        if (protectedProposalIds.isEmpty()) return pruneAllFinishedBefore(olderThan)
+        val idsToDelete = listFinishedIdsBefore(olderThan).filterNot { opId ->
+            opId in protectedProposalIds || opId.substringBefore('/') in protectedProposalIds
+        }
+        var deleted = 0
+        for (chunk in idsToDelete.chunked(RECEIPT_SQLITE_IN_LIMIT)) {
+            deleted += deleteByIds(chunk)
+        }
+        return deleted
+    }
 
     @Query("DELETE FROM operation_receipts WHERE operation_id = :operationId")
     suspend fun delete(operationId: String): Int
@@ -56,6 +78,9 @@ interface AttachmentRetentionDAO {
 
     @Query("SELECT EXISTS(SELECT 1 FROM attachment_retention WHERE relative_path = :relativePath AND expires_at > :now)")
     suspend fun isRetained(relativePath: String, now: Long): Boolean
+
+    @Query("SELECT relative_path FROM attachment_retention WHERE expires_at > :nowMillis")
+    suspend fun getActiveRetainedPaths(nowMillis: Long): List<String>
 
     @Query("SELECT * FROM attachment_retention WHERE expires_at <= :now ORDER BY expires_at ASC")
     suspend fun expired(now: Long): List<AttachmentRetentionEntity>

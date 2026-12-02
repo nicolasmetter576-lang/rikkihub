@@ -6,6 +6,7 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.TextRange
 import me.rerere.ai.ui.UIMessagePart
 import kotlin.uuid.Uuid
 
@@ -33,6 +34,14 @@ class ChatInputState {
 
     fun setMessageText(text: String) {
         textContent.setTextAndPlaceCursorAtEnd(text)
+    }
+
+    fun insertTextAtSelection(text: String) {
+        textContent.edit {
+            val start = selection.min
+            replace(start, selection.max, text)
+            selection = TextRange(start + text.length)
+        }
     }
 
     // 追加到已有文本之后；已有内容且不以换行结尾时自动补一个换行

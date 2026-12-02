@@ -115,16 +115,32 @@ class WorkspaceFileSystem(
                     if (workspaceRevision(bytes) != expectedRevision) throw WorkspaceFileRevisionConflictException()
                     return bytes
                 }
-                val original = WorkspaceSourceText(currentBytes())
+                val oldBytes = currentBytes()
+                val original = WorkspaceSourceText(oldBytes)
                 if (text == original.content) {
                     // Do not rewrite, chmod, touch mtime or change the inode on no-op.
                     WorkspaceTextWriteResult(file.toEntry(rootCanonical), expectedRevision)
                 } else {
                     val bytes = original.encode(text, config.maxWriteBytes)
-                    WorkspaceChanges.notify(WorkspaceChange.Overwrite(file) { bytes })
+                    val newRevision = workspaceRevision(bytes)
+                    WorkspaceChanges.notify(
+                        WorkspaceChange.Overwrite(
+                            file = file,
+                            content = { bytes },
+                            previousBytes = { oldBytes },
+                            previousSha256 = expectedRevision,
+                            contentSha256 = newRevision,
+                        )
+                    )
                     atomicWorkspaceTextSave(file.toPath(), bytes, textSaveIo) { currentBytes() }
-                    WorkspaceChanges.notifyDone(WorkspaceChange.Written(file) { bytes })
-                    WorkspaceTextWriteResult(file.toEntry(rootCanonical), workspaceRevision(bytes))
+                    WorkspaceChanges.notifyDone(
+                        WorkspaceChange.Written(
+                            file = file,
+                            content = { bytes },
+                            contentSha256 = newRevision,
+                        )
+                    )
+                    WorkspaceTextWriteResult(file.toEntry(rootCanonical), newRevision)
                 }
             }
         }

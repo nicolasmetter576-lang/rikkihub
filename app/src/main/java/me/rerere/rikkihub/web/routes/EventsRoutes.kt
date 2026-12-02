@@ -64,7 +64,7 @@ fun Route.eventsRoutes(
                 event = "settings",
                 json = JsonInstant.encodeToString(projectSettingsForWeb(settings))
             )
-        }
+        }.distinctUntilChanged()
 
         // Conversation list invalidation, scoped to the currently selected assistant.
         val conversationListEvents = settingsStore.settingsFlow
@@ -72,21 +72,26 @@ fun Route.eventsRoutes(
             .distinctUntilChanged()
             .flatMapLatest { assistantId ->
                 combine(
-                    conversationRepo.getConversationsOfAssistant(assistantId),
+                    conversationRepo.observeConversationInvalidationRows(assistantId),
                     chatService.getConversationJobs()
-                ) { conversations, generationJobs ->
+                ) { rows, generationJobs ->
+                    val activeJobIds = if (generationJobs.isEmpty()) {
+                        emptySet()
+                    } else {
+                        generationJobs.keys.mapTo(HashSet(generationJobs.size * 2)) { it.toString() }
+                    }
                     // Key per conversation folds in generation state (so start/stop invalidates the
                     // sidebar even when content isn't persisted) and folderId (so moving a
                     // conversation between folders invalidates other clients' folder views).
-                    conversations.map { conversation ->
+                    rows.map { row ->
                         buildString {
-                            append(conversation.id)
+                            append(row.id)
                             append('|')
-                            append(conversation.updateAt.toEpochMilli())
+                            append(row.updateAt)
                             append('|')
-                            append(generationJobs[conversation.id] != null)
+                            append(row.id in activeJobIds)
                             append('|')
-                            append(conversation.folderId?.toString().orEmpty())
+                            append(row.folderId)
                         }
                     }
                 }

@@ -86,8 +86,8 @@ android {
         applicationId = if (coexist) "me.rerere.rikkihub.subagent" else "me.rerere.rikkihub"
         minSdk = 26
         targetSdk = 37
-        versionCode = 265
-        versionName = "2.60.0"
+        versionCode = 277
+        versionName = "2.69.0"
 
         // 各变体应用名：共存包 RikkiTomo / 发布包 RikkiRana / debug RikkiUmi
         manifestPlaceholders["appName"] = "Rikkihub"
@@ -283,6 +283,10 @@ kotlin {
     }
 }
 
+baselineProfile {
+    dexLayoutOptimization = true
+}
+
 // Local JVM tests need the desktop native library instead of the Android AAR.
 configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configureEach {
     resolutionStrategy.dependencySubstitution {
@@ -291,7 +295,16 @@ configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configu
     }
 }
 
+// Nothing in the shipped app needs full Kotlin reflection; ktor-server-core only pulls it in transitively.
+configurations.matching {
+    it.name.endsWith("RuntimeClasspath") && !it.name.endsWith("UnitTestRuntimeClasspath") &&
+        !it.name.endsWith("AndroidTestRuntimeClasspath")
+}.configureEach {
+    exclude(group = "org.jetbrains.kotlin", module = "kotlin-reflect")
+}
+
 dependencies {
+    implementation(libs.libsu.core)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.process)
@@ -459,7 +472,6 @@ dependencies {
     implementation(project(":oauth"))
     implementation(project(":mediagen"))
     implementation(project(":tavern"))
-    implementation(kotlin("reflect"))
 
     // tests
     testImplementation(libs.junit)

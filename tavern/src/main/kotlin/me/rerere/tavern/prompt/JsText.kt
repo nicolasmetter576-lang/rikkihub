@@ -58,9 +58,11 @@ internal fun sanitizeApiName(name: String): String {
 
 private fun isNameChar(c: Char): Boolean = c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '_'
 
+private val POSITIONAL_PLACEHOLDER_REGEX = Regex("\\{(\\d+)\\}")
+
 /** ST:public/scripts/utils.js:756 `stringFormat(format, value)`：只替换 `{0}`，其余 `{n}` 原样保留。 */
 internal fun stringFormat1(format: String, value: String): String =
-    Regex("\\{(\\d+)\\}").replace(format) { m -> if (m.groupValues[1] == "0") value else m.value }
+    POSITIONAL_PLACEHOLDER_REGEX.replace(format) { m -> if (m.groupValues[1] == "0") value else m.value }
 
 // ---- JSON 读写小工具：类型对得上的字段进类型化属性，对不上的原样留在 extra，保证无损往返 ----
 

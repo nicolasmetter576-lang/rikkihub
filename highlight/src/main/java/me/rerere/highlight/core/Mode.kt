@@ -130,14 +130,6 @@ internal class Mode {
     internal var beforeBegin: ModeCallback? = null
 
     /**
-     * Scratch space shared by [onBegin] and [onEnd] of the same mode.
-     *
-     * This is per-mode mutable state living on the shared compiled tree, so callbacks may only
-     * touch it while a [HighlightEngine.highlight] call owns the engine's monitor.
-     */
-    internal val data: MutableMap<String, Any?> = mutableMapOf()
-
-    /**
      * Shared modes must never be mutated by compilation; frozen modes are copied on use, mirroring
      * the `Object.isFrozen` branch of `expandOrCloneMode()` upstream.
      */
@@ -353,8 +345,16 @@ internal val MatchData.value: String get() = this[0].orEmpty()
 internal typealias ModeCallback = (match: MatchData, response: CallbackResponse) -> Unit
 
 /** Mirrors `Response` upstream: lets a callback veto the match it was handed. */
-internal class CallbackResponse(mode: Mode) {
-    val data: MutableMap<String, Any?> = mode.data
+internal class CallbackResponse(
+    initialData: MutableMap<String, Any?>? = null,
+) {
+    private var _data: MutableMap<String, Any?>? = initialData
+
+    val data: MutableMap<String, Any?>
+        get() = _data ?: HashMap<String, Any?>(2).also { _data = it }
+
+    internal val allocatedData: MutableMap<String, Any?>?
+        get() = _data
 
     var isMatchIgnored: Boolean = false
         private set

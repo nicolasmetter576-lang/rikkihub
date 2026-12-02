@@ -27,7 +27,7 @@ class RemovedSearchServicesMigrationTest {
     fun `removed service is dropped and selection after it shifts left`() {
         val (json, selected) = dropRemovedSearchServices("[$bing,$rikka,$exa]", selected = 2)
         val services = decode(json)
-        assertEquals(listOf("Bing", "Exa"), services.map { SearchServiceOptions.TYPES[it::class] })
+        assertEquals(listOf("Bing", "Exa"), services.map { it.displayName })
         assertEquals(1, selected)
     }
 

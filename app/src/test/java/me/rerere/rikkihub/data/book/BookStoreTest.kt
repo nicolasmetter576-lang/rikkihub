@@ -19,6 +19,8 @@ import me.rerere.rikkihub.data.book.history.ChapterDiff
 import me.rerere.rikkihub.data.book.history.BookHistoryStore
 import me.rerere.rikkihub.data.book.history.HistoryEntry
 import me.rerere.rikkihub.data.book.history.HistorySource
+import me.rerere.rikkihub.data.book.history.TurnBlockDto.BlockState.PENDING
+import me.rerere.rikkihub.data.book.history.TurnReviewActions
 import me.rerere.rikkihub.data.book.transfer.BookImport
 import me.rerere.rikkihub.data.book.transfer.BookImporter
 import me.rerere.rikkihub.data.book.transfer.ExportFormat
@@ -642,6 +644,66 @@ class BookStoreTest {
     private val p3 = "远处传来几声狗叫，又很快安静下来。"
 
     @Test
+    fun `review marks an edit in a late locked passage in a BOM and CRLF draft`() = withHistory { history ->
+        val actions = TurnReviewActions(store, history)
+        val path = "第1章.md"
+        val prefix = List(60) { "第${it + 1}段，镇上的灯一盏盏亮了起来。" }
+        val before = "\uFEFF" + (prefix + listOf(p2, p3)).joinToString("\r\n\r\n")
+        write(path, before)
+        history.scanAll()
+        aiTurn(history, actions, mapOf(path to before.replace(p2, p1)))
+        val row = prefix.size * 2
+        history.lockPassage("w", path, File(root, path).readBytes(), row..row, web = false)
+
+        val block = actions.load("w", "c", "m1")!!.files.single().blocks.single()
+        assertEquals(PENDING, block.state)
+        assertEquals(listOf(p1), block.new)
+        assertEquals("the edit overlaps the late passage lock", true, block.locked)
+    }
+
+    @Test
+    fun `review leaves an edit outside the earlier passage lock unlocked`() = withHistory { history ->
+        val actions = TurnReviewActions(store, history)
+        val path = "第1章.md"
+        val lines = listOf(p1, p2) + List(60) { "第${it + 3}段，镇上的灯一盏盏亮了起来。" }
+        val changedRow = p1.length + 2
+        write(path, lines.joinToString("\n"))
+        history.scanAll()
+        val after = lines.toMutableList().apply { this[changedRow] = p3 }.joinToString("\n")
+        aiTurn(history, actions, mapOf(path to after))
+        history.lockPassage("w", path, File(root, path).readBytes(), 1..1, web = false)
+
+        val block = actions.load("w", "c", "m1")!!.files.single().blocks.single()
+        assertEquals(PENDING, block.state)
+        assertEquals(listOf(p3), block.new)
+        assertEquals("the edit's row only overlaps the lock's character offsets", false, block.locked)
+    }
+
+    @Test
+    fun `review locks a deletion only when its reinsertion point is inside a passage lock`() = withHistory { history ->
+        val actions = TurnReviewActions(store, history)
+        val ranges = mapOf("before.md" to 2..3, "inside.md" to 1..2, "after.md" to 0..1)
+        val opening = "天刚亮，镇口已经有人在摆摊了。"
+        val closing = "等到傍晚，他才循着原路回家。"
+        val before = listOf(opening, p1, p2, p3, closing).joinToString("\n")
+        val after = listOf(opening, p1, p3, closing).joinToString("\n")
+        for (path in ranges.keys) write(path, before)
+        history.scanAll()
+        aiTurn(history, actions, ranges.keys.associateWith { after })
+        for ((path, rows) in ranges) {
+            history.lockPassage("w", path, File(root, path).readBytes(), rows, web = false)
+        }
+
+        val blocks = actions.load("w", "c", "m1")!!.files.associate { it.path to it.blocks.single() }
+        for (block in blocks.values) {
+            assertEquals(PENDING, block.state)
+            assertEquals(listOf(p2), block.old)
+            assertTrue(block.new.isEmpty())
+        }
+        assertEquals(mapOf("before.md" to false, "inside.md" to true, "after.md" to false), blocks.mapValues { it.value.locked })
+    }
+
+    @Test
     fun `rejecting blocks writes them back, keeps a version first and marks the turn reviewed`() = withHistory { history ->
         val actions = me.rerere.rikkihub.data.book.history.TurnReviewActions(store, history)
         File(root, "第1章.md").writeBytes(("\uFEFF" + listOf(p1, p2, p3).joinToString("\r\n\r\n")).toByteArray())
@@ -760,5 +822,64 @@ class BookStoreTest {
         val after = actions.load("w", "c", "m1")!!
         assertEquals(me.rerere.rikkihub.data.book.history.TurnStatus.PENDING, after.status)
         assertFalse(after.files.single { it.path == "b.md" }.done)
+    }
+
+    @Test
+    fun `replacement backups stream gzip, support legacy plain text and respect byte cap while keeping latest`() = runBlocking {
+        write("第1章.md", "阿青走在长街上。")
+        val replacer = replacer()
+        val q1 = query("第1章.md")
+        val r1 = replacer.apply("w", q1, targets(replacer.preview("w", q1)))
+        val undoEntryDir = File(base, "undo/w/${r1.undoId}")
+        assertTrue(undoEntryDir.list()!!.any { it.endsWith(".txt.gz") })
+        assertEquals(listOf("第1章.md"), replacer.undo("w", r1.undoId!!).restored)
+        assertEquals("阿青走在长街上。", File(root, "第1章.md").readText())
+
+        // 兼容升级前遗留的明文 .txt 备份
+        val r2 = replacer.apply("w", q1, targets(replacer.preview("w", q1)))
+        val legacyDir = File(base, "undo/w/${r2.undoId}")
+        File(legacyDir, "0.txt").writeText("阿青走在长街上。")
+        File(legacyDir, "0.txt.gz").delete()
+        val metaFile = File(legacyDir, "undo.json")
+        metaFile.writeText(metaFile.readText().replace("0.txt.gz", "0.txt"))
+        assertEquals(listOf("第1章.md"), replacer.undo("w", r2.undoId!!).restored)
+        assertEquals("阿青走在长街上。", File(root, "第1章.md").readText())
+
+        // 超出单作品撤销总容量上限时淘汰旧记录，但始终保留最新 1 条完整记录
+        val capped = BookReplacer(store, File(base, "undo-cap"), maxWorkspaceUndoBytes = 10L)
+        capped.apply("w", q1, targets(capped.preview("w", q1)))
+        Thread.sleep(3)
+        val qBack = BookReplaceQuery(listOf(ReplacePair("阿白", "阿青")), false, listOf("第1章.md"))
+        val latest = capped.apply("w", qBack, targets(capped.preview("w", qBack)))
+        assertEquals(1, capped.history("w").size)
+        assertEquals(latest.undoId, capped.history("w").single().id)
+        assertTrue(capped.isHistoryTruncatedSince("w", 0L))
+        assertEquals(listOf("第1章.md"), capped.undo("w", latest.undoId!!).restored)
+    }
+
+    @Test
+    fun `book index cache prunes deleted files while keeping external rename recognition`() = runBlocking {
+        write("第1章.md", "第一章正文")
+        write("第2章.md", "第二章正文")
+        write("未编入设定.md", "设定正文")
+        val initial = store.open("w")
+        val cacheFile = File(base, "cache/w.json")
+        assertTrue(cacheFile.readText().contains("未编入设定.md"))
+
+        store.deleteFile("w", "未编入设定.md")
+        store.deleteChapters("w", setOf(initial.entries[1].id))
+        val afterDelete = cacheFile.readText()
+        assertFalse(afterDelete.contains("未编入设定.md"))
+        assertFalse(afterDelete.contains("第2章.md"))
+
+        File(root, "第1章.md").renameTo(File(root, "第1章 重命名.md"))
+        val reopened = newStore().open("w")
+        assertEquals(listOf("第1章 重命名.md"), reopened.entries.map { it.path })
+        assertFalse(cacheFile.readText().contains("\"第1章.md\""))
+        assertTrue(cacheFile.readText().contains("\"第1章 重命名.md\""))
+
+        // 导入图片名含路径分隔符或 .. 时立即拒绝且不残留临时目录
+        assertTrue(runCatching { BookImporter(store).import("w", import("外章", images = mapOf("../evil.png" to { byteArrayOf(1) }))) }.isFailure)
+        assertTrue(leftovers().isEmpty())
     }
 }

@@ -8,11 +8,13 @@ import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.data.files.AttachmentLeaseRegistry
+import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.LeaseDeleteResult
 import me.rerere.rikkihub.data.files.extractUploadRelativePath
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Avatar
 import me.rerere.rikkihub.data.model.localFileUrls
+import me.rerere.rikkihub.data.repository.decodeUploadPercentUtf8
 
 /**
  * 存储清理的「保护原因」。wire 值见 [wireName]，前端按该值本地化展示。
@@ -64,37 +66,151 @@ class StorageProtectionEvaluator(
     private val dbHasReference: suspend (canonicalFileUrl: String, relativePath: String) -> Boolean,
     /** 活跃 session + 队列 + submitting 的 file:// URL 快照。 */
     private val sessionRefUrls: () -> Set<String>,
-    /** Settings 中实际文件引用（avatar/background/preset/userAvatar…）原始 URL 集合。 */
+    /** Settings 中实际文件引用（avatar/background/preset/userAvatar/chatCustomFontPath…）原始 URL 集合。 */
     private val settingsRefUrls: () -> Set<String>,
     /** Durable retention window (attachment_retention); true while unexpired. */
     private val isRetained: suspend (relativePath: String) -> Boolean = { false },
+    /**
+     * 单遍流式扫描活跃会话引用的 `upload/<name>` 集合；为 null 时 [prepareBatch]
+     * 自动回退逐项调用 [dbHasReference]（兼容仅注入逐项桩的单测）。
+     */
+    private val dbCollectReferencedUploadPaths: (suspend (candidateRelativePaths: Collection<String>) -> Set<String>)? = null,
+    /**
+     * 一次性查询未过期保留路径集合；为 null 时 [prepareBatch] 自动回退逐项调用 [isRetained]。
+     */
+    private val activeRetainedPaths: (suspend (nowMillis: Long) -> Set<String>)? = null,
+    /**
+     * 活跃会话世代/恢复戳（检测批处理清理期间并发软删会话恢复或外部写入）。
+     */
+    private val restoreGeneration: suspend () -> Long = { 0L },
 ) {
     suspend fun evaluateProtection(facts: StorageProtectionFacts): Set<StorageProtectionReason> {
         val reasons = mutableSetOf<StorageProtectionReason>()
 
-        val retained = try {
-            isRetained(facts.relativePath)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            reasons += StorageProtectionReason.CHECK_FAILED
-            false
+        if (checkRetainedOrRecordFailure(facts.relativePath, reasons)) {
+            reasons += StorageProtectionReason.RETAINED
         }
-        if (retained) reasons += StorageProtectionReason.RETAINED
 
         // DB 层（全库 message_node，覆盖所有会话所有分支；多形态 needle 由实现方决定）
-        val dbHit = try {
-            dbHasReference(facts.canonicalFileUrl, facts.relativePath)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            reasons += StorageProtectionReason.CHECK_FAILED
-            null
+        if (checkDbOrRecordFailure(facts.canonicalFileUrl, facts.relativePath, reasons)) {
+            reasons += StorageProtectionReason.REFERENCED_DB
         }
-        if (dbHit == true) reasons += StorageProtectionReason.REFERENCED_DB
 
         reasons += evaluateInMemory(facts)
         return reasons
+    }
+
+    /**
+     * 针对一批候选 `upload/<name>` 构建单遍预取评估快照，将 `3 × K` 次全表扫描收敛为 1 次流式扫描。
+     * 任一数据源抛错时严格记录 `CHECK_FAILED`（fail-closed，绝不静默放行删除）。
+     */
+    suspend fun prepareBatch(
+        candidateRelativePaths: Collection<String>,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): BatchStorageProtectionEvaluator {
+        var restoreGen = 0L
+        var restoreGenFailed = false
+        try {
+            restoreGen = restoreGeneration()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            restoreGenFailed = true
+        }
+
+        var retainedSet: Set<String>? = null
+        var retainedFailed = false
+        if (activeRetainedPaths != null) {
+            try {
+                retainedSet = activeRetainedPaths.invoke(nowMillis)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                retainedFailed = true
+            }
+        }
+
+        var dbSet: Set<String>? = null
+        var dbFailed = false
+        if (dbCollectReferencedUploadPaths != null) {
+            try {
+                dbSet = dbCollectReferencedUploadPaths.invoke(candidateRelativePaths)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                dbFailed = true
+            }
+        }
+
+        var sessionSet: Set<String>? = null
+        var sessionFailed = false
+        try {
+            sessionSet = normalizeFileRefKeys(sessionRefUrls())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            sessionFailed = true
+        }
+
+        var settingsSet: Set<String>? = null
+        var settingsFailed = false
+        try {
+            settingsSet = normalizeFileRefKeys(settingsRefUrls())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            settingsFailed = true
+        }
+
+        return BatchStorageProtectionEvaluator(
+            parent = this,
+            snapshotRestoreGeneration = restoreGen,
+            restoreGenCheckFailed = restoreGenFailed,
+            retainedPaths = retainedSet,
+            retainedCheckFailed = retainedFailed,
+            dbReferencedPaths = dbSet,
+            dbCheckFailed = dbFailed,
+            sessionKeys = sessionSet,
+            sessionCheckFailed = sessionFailed,
+            settingsKeys = settingsSet,
+            settingsCheckFailed = settingsFailed,
+        )
+    }
+
+    internal suspend fun hasRestoreGenerationChanged(batch: BatchStorageProtectionEvaluator): Boolean {
+        val current = try {
+            restoreGeneration()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return true
+        }
+        return current != batch.snapshotRestoreGeneration
+    }
+
+    internal suspend fun checkRetainedOrRecordFailure(
+        relativePath: String,
+        reasons: MutableSet<StorageProtectionReason>,
+    ): Boolean = try {
+        isRetained(relativePath)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        reasons += StorageProtectionReason.CHECK_FAILED
+        false
+    }
+
+    internal suspend fun checkDbOrRecordFailure(
+        canonicalFileUrl: String,
+        relativePath: String,
+        reasons: MutableSet<StorageProtectionReason>,
+    ): Boolean = try {
+        dbHasReference(canonicalFileUrl, relativePath)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        reasons += StorageProtectionReason.CHECK_FAILED
+        false
     }
 
     /**
@@ -142,13 +258,88 @@ class StorageProtectionEvaluator(
     }
 }
 
+class BatchStorageProtectionEvaluator internal constructor(
+    private val parent: StorageProtectionEvaluator,
+    internal val snapshotRestoreGeneration: Long,
+    private val restoreGenCheckFailed: Boolean,
+    private val retainedPaths: Set<String>?,
+    private val retainedCheckFailed: Boolean,
+    private val dbReferencedPaths: Set<String>?,
+    private val dbCheckFailed: Boolean,
+    private val sessionKeys: Set<String>?,
+    private val sessionCheckFailed: Boolean,
+    private val settingsKeys: Set<String>?,
+    private val settingsCheckFailed: Boolean,
+) {
+    suspend fun evaluateProtection(facts: StorageProtectionFacts): Set<StorageProtectionReason> {
+        val reasons = mutableSetOf<StorageProtectionReason>()
+
+        if (restoreGenCheckFailed) {
+            reasons += StorageProtectionReason.CHECK_FAILED
+        }
+
+        when {
+            retainedCheckFailed -> reasons += StorageProtectionReason.CHECK_FAILED
+            retainedPaths != null -> {
+                if (facts.relativePath in retainedPaths) {
+                    reasons += StorageProtectionReason.RETAINED
+                }
+            }
+            else -> {
+                if (parent.checkRetainedOrRecordFailure(facts.relativePath, reasons)) {
+                    reasons += StorageProtectionReason.RETAINED
+                }
+            }
+        }
+
+        when {
+            dbCheckFailed -> reasons += StorageProtectionReason.CHECK_FAILED
+            dbReferencedPaths != null -> {
+                if (facts.relativePath in dbReferencedPaths || facts.canonicalFileUrl in dbReferencedPaths) {
+                    reasons += StorageProtectionReason.REFERENCED_DB
+                }
+            }
+            else -> {
+                if (parent.checkDbOrRecordFailure(facts.canonicalFileUrl, facts.relativePath, reasons)) {
+                    reasons += StorageProtectionReason.REFERENCED_DB
+                }
+            }
+        }
+
+        when {
+            sessionCheckFailed -> reasons += StorageProtectionReason.CHECK_FAILED
+            sessionKeys != null -> {
+                if (facts.relativePath in sessionKeys || facts.canonicalFileUrl in sessionKeys) {
+                    reasons += StorageProtectionReason.REFERENCED_SESSION
+                }
+            }
+        }
+
+        when {
+            settingsCheckFailed -> reasons += StorageProtectionReason.CHECK_FAILED
+            settingsKeys != null -> {
+                if (facts.relativePath in settingsKeys || facts.canonicalFileUrl in settingsKeys) {
+                    reasons += StorageProtectionReason.REFERENCED_SETTINGS
+                }
+            }
+        }
+
+        if (facts.leaseExpiresAt != null && facts.leaseExpiresAt > facts.nowMillis) {
+            reasons += StorageProtectionReason.LEASED
+        }
+        if (facts.nowMillis - facts.createdAt < AttachmentLeaseRegistry.NEW_FILE_GUARD_MILLIS) {
+            reasons += StorageProtectionReason.NEW_FILE
+        }
+
+        return reasons
+    }
+}
+
 /**
  * 把一组引用 URL/路径归一化为可比对 key 集合：
  * - 能解析出 `upload/<name>` 的（file: URL、绝对路径、/api/files/path/…、裸相对路径）
- *   一律归一为相对路径 key；
+ *   一律归一为相对路径 key（同时覆盖百分号编码与解码形态，保留 `+` 字面量）；
  * - 无法归一的保留原字符串 key（即使内容一样形态不同也不会误命中）。
- * 逐条解析、不整串正则——这是比「整包 instr」更严格的等价物，
- * 因为 session/settings 侧是内存对象而不是 DB 文本。
  */
 fun normalizeFileRefKeys(urls: Collection<String>): Set<String> = buildSet {
     urls.forEach { raw ->
@@ -156,6 +347,36 @@ fun normalizeFileRefKeys(urls: Collection<String>): Set<String> = buildSet {
         if (trimmed.isEmpty()) return@forEach
         add(trimmed)
         extractUploadRelativePath(trimmed)?.let { add(it) }
+        extractDecodedUploadRelativePaths(trimmed, this)
+    }
+}
+
+private fun extractDecodedUploadRelativePaths(trimmed: String, out: MutableSet<String>) {
+    val path = when {
+        trimmed.startsWith("file://") -> {
+            var p = trimmed.removePrefix("file://")
+            if (!p.startsWith("/")) p = p.substringAfter('/', "")
+            p
+        }
+        trimmed.startsWith("file:") -> trimmed.removePrefix("file:")
+        trimmed.startsWith("/api/files/path/") -> trimmed.removePrefix("/api/files/path/")
+        else -> if (trimmed.contains("://")) return else trimmed
+    }.substringBefore('?').substringBefore('#')
+
+    val rel = when {
+        path.startsWith("${FileFolders.UPLOAD}/") -> path
+        else -> {
+            val idx = path.lastIndexOf("/files/")
+            if (idx >= 0) path.substring(idx + "/files/".length) else null
+        }
+    }?.takeIf { it.startsWith("${FileFolders.UPLOAD}/") } ?: return
+
+    val rawName = rel.removePrefix("${FileFolders.UPLOAD}/")
+    if (rawName.isEmpty() || '/' in rawName || rawName.contains("..")) return
+    out.add("${FileFolders.UPLOAD}/$rawName")
+    val decoded = decodeUploadPercentUtf8(rawName)
+    if (decoded.isNotEmpty() && '/' !in decoded && !decoded.contains("..")) {
+        out.add("${FileFolders.UPLOAD}/$decoded")
     }
 }
 
@@ -163,7 +384,7 @@ fun normalizeFileRefKeys(urls: Collection<String>): Set<String> = buildSet {
  * Settings 里实际可能持有文件引用的字段（保守覆盖）：
  * - 每个助手的 `avatar`（Avatar.Image）与 `background`；
  * - 每个助手 `presetMessages` 的全部本地附件 part（含工具嵌套）；
- * - `displaySetting.userAvatar`。
+ * - `displaySetting.userAvatar` 与 `displaySetting.chatCustomFontPath`。
  * 其余字段（lorebook/modeInjection/quickMessage 等）为纯文本，不携带附件。
  */
 fun collectSettingsFileRefs(settings: Settings): Set<String> = buildSet {
@@ -172,6 +393,9 @@ fun collectSettingsFileRefs(settings: Settings): Set<String> = buildSet {
     }
     (settings.displaySetting.userAvatar as? Avatar.Image)?.url
         ?.takeIf(::isLocalFileRef)
+        ?.let { add(it) }
+    settings.displaySetting.chatCustomFontPath
+        .takeIf(::isLocalFileRef)
         ?.let { add(it) }
 }
 
@@ -184,11 +408,12 @@ private fun collectAssistantFileRefs(assistant: Assistant, out: MutableSet<Strin
     }
 }
 
-/** 本地文件引用判定：file: scheme、绝对路径、upload/ 相对路径。 */
+/** 本地文件引用判定：file: scheme、绝对路径、upload/ 或 fonts/ 相对路径。 */
 internal fun isLocalFileRef(url: String): Boolean {
     val trimmed = url.trim()
     return trimmed.startsWith("file:") ||
-        trimmed.startsWith("${me.rerere.rikkihub.data.files.FileFolders.UPLOAD}/") ||
+        trimmed.startsWith("${FileFolders.UPLOAD}/") ||
+        trimmed.startsWith("${FileFolders.FONTS}/") ||
         trimmed.startsWith("/api/files/path/") ||
         (trimmed.startsWith("/") && !trimmed.startsWith("//"))
 }
@@ -279,9 +504,17 @@ internal class StorageDeleter(
     }
 
     /**
-     * 对已解析实体执行删除。返回 null 表示“解析后再次校验 canonical 失败”（极端异常）。
+     * 对已解析实体执行删除。
+     * 当传入 [batch] 时，先走单遍预取快照 O(1) 判定；若初筛拟删且检测到清理期间发生了会话恢复/变更
+     * （[StorageProtectionEvaluator.hasRestoreGenerationChanged]），自动补做单文件实时 DB/保留复核；
+     * 进入 [AttachmentLeaseRegistry.withLeaseLock] 后始终实时执行 [StorageProtectionEvaluator.evaluateInMemory]
+     * 与租约复查，封死并发竞态。
      */
-    suspend fun deleteResolved(entity: ManagedFileEntity, file: java.io.File): StorageDeleteOutcome {
+    suspend fun deleteResolved(
+        entity: ManagedFileEntity,
+        file: java.io.File,
+        batch: BatchStorageProtectionEvaluator? = null,
+    ): StorageDeleteOutcome {
         val now = nowMillis()
         val facts = StorageProtectionFacts(
             relativePath = entity.relativePath,
@@ -291,8 +524,19 @@ internal class StorageDeleter(
             nowMillis = now,
         )
 
-        // 1) 锁外完整评估（含 suspend DB 查询）
-        val outerReasons = evaluator.evaluateProtection(facts)
+        // 1) 锁外评估（批处理 O(1) 快照 + restoreGeneration 并发恢复单针复核；无 batch 时走实时完整评估）
+        val outerReasons = if (batch != null) {
+            val batchReasons = batch.evaluateProtection(facts)
+            if (batchReasons.isNotEmpty()) {
+                batchReasons
+            } else if (evaluator.hasRestoreGenerationChanged(batch)) {
+                evaluator.evaluateProtection(facts)
+            } else {
+                emptySet()
+            }
+        } else {
+            evaluator.evaluateProtection(facts)
+        }
         if (outerReasons.isNotEmpty()) {
             return StorageDeleteOutcome.Protected(outerReasons.sortedBy { it.ordinal }.map { it.wireName })
         }
@@ -341,4 +585,53 @@ internal class StorageDeleter(
             null -> StorageDeleteOutcome.Failed("internal_no_outcome")
         }
     }
+}
+
+internal data class StorageBatchCleanSummary(
+    val deletedCount: Int,
+    val skippedProtectedCount: Int,
+    val failedCount: Int,
+)
+
+internal suspend fun cleanStorageFilesProtected(
+    entities: List<ManagedFileEntity>,
+    olderThanDays: Int?,
+    nowMillis: Long,
+    evaluator: StorageProtectionEvaluator,
+    deleter: StorageDeleter,
+    resolveFile: (ManagedFileEntity) -> java.io.File?,
+): StorageBatchCleanSummary {
+    val candidates = filterStorageFiles(entities, query = null, olderThanDays = olderThanDays, nowMillis = nowMillis)
+    if (candidates.isEmpty()) {
+        return StorageBatchCleanSummary(deletedCount = 0, skippedProtectedCount = 0, failedCount = 0)
+    }
+    val batch = evaluator.prepareBatch(candidates.map { it.relativePath }, nowMillis)
+    var deletedCount = 0
+    var skippedProtectedCount = 0
+    var failedCount = 0
+    for (entity in candidates) {
+        currentCoroutineContext().ensureActive()
+        val resolvedFile = try {
+            resolveFile(entity)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        val outcome = if (resolvedFile == null) {
+            StorageDeleteOutcome.Failed("unsafe_path")
+        } else {
+            deleter.deleteResolved(entity, resolvedFile, batch)
+        }
+        when (outcome) {
+            is StorageDeleteOutcome.Deleted -> deletedCount++
+            is StorageDeleteOutcome.Protected -> skippedProtectedCount++
+            is StorageDeleteOutcome.Failed -> failedCount++
+        }
+    }
+    return StorageBatchCleanSummary(
+        deletedCount = deletedCount,
+        skippedProtectedCount = skippedProtectedCount,
+        failedCount = failedCount,
+    )
 }

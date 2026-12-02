@@ -14,10 +14,10 @@ data class ImportEdits(val titles: Map<Int, String> = emptyMap(), val merged: Se
 class BookImportSource(private val file: File, val name: String) : AutoCloseable {
     private val reader: EpubReader? = if (isZip(file)) EpubReader(file) else null
     val isText: Boolean get() = reader == null
-    private var decoded: TextDecoding.Decoded? = null
 
     /** 认出来或指定的编码；EPUB 为 null。 */
-    val charset: String? get() = decoded?.charset
+    var charset: String? = null
+        private set
 
     private val epub: BookImport by lazy { BookImporter.fromEpub(checkNotNull(reader).read(), reader) }
 
@@ -27,7 +27,7 @@ class BookImportSource(private val file: File, val name: String) : AutoCloseable
         if (file.length() > BookImporter.MAX_TXT_BYTES) throw BookImportException(BookImportException.Reason.TOO_LARGE)
         val text = TextDecoding.decode(file.readBytes(), charset)
             ?: throw BookImportException(BookImportException.Reason.UNKNOWN_ENCODING)
-        decoded = text
+        this.charset = text.charset
         return BookImporter.fromText(name, text.text, ChapterSplitter.split(text.text, rule))
     }
 
@@ -84,7 +84,7 @@ fun BookImport.edited(edits: ImportEdits): BookImport {
             pendingVolume = null
         }
     }
-    return BookImport(title, author, language, extension, result, images, cover)
+    return BookImport(title, author, language, extension, result, images, cover, imageWriters, imageCheckers)
 }
 
 /** 正文第一行就是旧标题时一起改，免得导出时两个标题都在。 */

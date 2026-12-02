@@ -2,6 +2,13 @@ package me.rerere.rikkihub.data.ai.prompts
 
 import me.rerere.rikkihub.data.ai.CompressionTemplates
 
+internal const val IN_TURN_CONTINUATION_FOCUS =
+    "Preserve the current user task, completed tool actions and their relevant results, changed files, " +
+        "and the next concrete step. Identify unfinished work and actions that must not be repeated."
+
+internal const val IN_TURN_CONTINUATION_INSTRUCTION =
+    "Continue the unfinished user task from this checkpoint. Preserve completed work and do not repeat completed tool actions."
+
 /**
  * 压缩指令，作为一条 user 消息追加在对话末尾，模型直接总结上方的对话历史。
  * 摘要会替代之前的全部历史；[structure] 是模板给的段落结构（内置模板见 [builtInCompressStructure]，

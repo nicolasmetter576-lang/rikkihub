@@ -230,7 +230,8 @@ class WorkspaceRequestCapabilitiesTest {
         val notice = plan.renderNotice(fileName = "out.txt", preview = "PREVIEW")
         assertTrue(notice.contains("[Tool output truncated: 100000 characters total]"))
         assertTrue(notice.contains("/tool_outputs/out.txt"))
-        assertTrue(notice.contains("cat /tool_outputs/out.txt"))
+        assertTrue(notice.contains("Full output saved to: /tool_outputs/out.txt"))
+        assertTrue(notice.contains("head -n 200 \"/tool_outputs/out.txt\""))
         assertTrue(notice.endsWith("PREVIEW"))
     }
 
@@ -244,7 +245,28 @@ class WorkspaceRequestCapabilitiesTest {
         assertEquals(BuiltinToolIds.BASH, plan.readbackStableId)
         val notice = plan.renderNotice(fileName = "o.txt", preview = "p")
         assertTrue(notice.contains("bash tool"))
-        assertTrue(notice.contains("cat /tool_outputs/o.txt"))
+        assertTrue(notice.contains("head -n 200 \"/tool_outputs/o.txt\""))
+    }
+
+    @Test
+    fun `missing output file gets an unsaved notice without readback guidance`() {
+        val plan = planToolOutputTruncation(
+            totalChars = 100_000, maxOutputChars = 32 * 1024,
+            capabilities = caps(tools = normalAllOn),
+            fallbackCanSave = false,
+        )!!
+
+        val failed = plan.renderNotice(fileName = null, preview = "PREVIEW", persistError = "permission denied")
+        assertTrue(failed.contains("saving the full output to /tool_outputs failed (permission denied)."))
+        assertTrue(failed.contains("do not blindly re-run actions with side effects"))
+        assertFalse(failed.contains("Full output saved to:"))
+        assertFalse(failed.contains("head -n 200"))
+        assertTrue(failed.endsWith("PREVIEW"))
+
+        val missing = plan.renderNotice(fileName = null, preview = "PREVIEW")
+        assertTrue(missing.contains("The full output was not saved."))
+        assertFalse(missing.contains("Full output saved to:"))
+        assertFalse(missing.contains("head -n 200"))
     }
 
     @Test
@@ -278,13 +300,59 @@ class WorkspaceRequestCapabilitiesTest {
         assertTrue(persisted.persistFullOutput)
         assertEquals(BuiltinToolIds.WORKSPACE_SHELL, persisted.readbackStableId)
         val notice = persisted.renderNotice("f.txt", "pv")
-        assertTrue(notice.contains("Use shell to read: `cat /tool_outputs/f.txt`"))
+        assertTrue(notice.contains("Full output saved to: /tool_outputs/f.txt"))
+        assertTrue(notice.contains("head -n 200 \"/tool_outputs/f.txt\""))
 
         val unsaved = planToolOutputTruncation(
             totalChars = 100_000, maxOutputChars = 32 * 1024,
             capabilities = null, fallbackCanSave = false,
         )!!
         assertFalse(unsaved.persistFullOutput)
+    }
+
+    @Test
+    fun `only the snapshot readback tool is recommended in the mount line and truncation notice`() {
+        val families = mapOf(
+            BuiltinToolIds.WORKSPACE_READ_FILE to Pair(
+                listOf("file read tool", "offset", "nextOffset"),
+                listOf("path=", "offset=0", "nextOffset"),
+            ),
+            BuiltinToolIds.STR_REPLACE_EDITOR to Pair(
+                listOf("file editor tool", "command=\"view\"", "view_range"),
+                listOf("command=\"view\"", "view_range", "16,000"),
+            ),
+            BuiltinToolIds.WORKSPACE_SHELL to Pair(
+                listOf("the shell", "head", "sed", "grep"),
+                listOf("head -n 200", "sed -n '1,200p'", "grep -n"),
+            ),
+            BuiltinToolIds.BASH to Pair(
+                listOf("the shell", "head", "sed", "grep"),
+                listOf("head -n 200", "sed -n '1,200p'", "grep -n"),
+            ),
+        )
+        for ((toolId, expectedPair) in families) {
+            val (expectedMount, expectedNotice) = expectedPair
+            val wireName = "custom_reader"
+            val capabilities = caps(tools = mapOf(toolId to wireName))
+            val mountLine = workspaceMountPromptLines(capabilities.exposedTargets, true, capabilities)
+                .lineSequence().single { it.contains("/tool_outputs") }
+            val notice = planToolOutputTruncation(100_000, 32_768, capabilities, fallbackCanSave = false)!!
+                .renderNotice("saved.txt", "preview")
+            expectedMount.forEach { assertTrue(mountLine, mountLine.contains(it)) }
+            assertFalse(mountLine, mountLine.contains("cat "))
+            families.keys.forEach { assertFalse(mountLine, mountLine.contains("`$it`")) }
+
+            assertTrue(notice, notice.contains("`$wireName`"))
+            expectedNotice.forEach { assertTrue(notice, notice.contains(it)) }
+            assertFalse(notice, notice.contains("cat "))
+            families.keys.forEach { assertFalse(notice, notice.contains("`$it`")) }
+
+            if (toolId == BuiltinToolIds.WORKSPACE_READ_FILE || toolId == BuiltinToolIds.STR_REPLACE_EDITOR) {
+                assertFalse(mountLine, mountLine.contains("the shell"))
+                assertFalse(notice, notice.contains("head -n"))
+                assertFalse(notice, notice.contains("grep -n"))
+            }
+        }
     }
 
     // ---------- user override not projected ----------

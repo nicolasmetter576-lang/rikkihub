@@ -61,6 +61,8 @@ import me.rerere.rikkihub.data.db.AppDatabaseFactory
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
 import me.rerere.rikkihub.data.ai.mcp.McpManager
+import me.rerere.rikkihub.service.ChatService
+import me.rerere.rikkihub.web.WebServerManager
 import me.rerere.rikkihub.data.network.SettingsProxySelector
 import me.rerere.rikkihub.data.network.SettingsProxyAuthenticator
 import me.rerere.rikkihub.data.network.SettingsSocks5Authenticator
@@ -125,6 +127,10 @@ val dataSourceModule = module {
 
     single {
         get<AppDatabase>().managedFileDao()
+    }
+
+    single {
+        get<AppDatabase>().noteDao()
     }
 
     single {
@@ -197,7 +203,19 @@ val dataSourceModule = module {
         MessageFtsManager(get())
     }
 
-    single { McpManager(settingsStore = get(), appScope = get(), filesManager = get()) }
+    single {
+        McpManager(
+            settingsStore = get(),
+            appScope = get(),
+            filesManager = get(),
+            baseOkHttpClient = get<OkHttpClient>().newChildClient(),
+            hasActiveExternalWork = {
+                getOrNull<ChatService>()?.hasActiveGenerationOrCompression() == true ||
+                    (WebServerManager.hasCreatedInstance &&
+                        getOrNull<WebServerManager>()?.state?.value?.isRunning == true)
+            },
+        )
+    }
 
     // T0 公共运行准入：workspace 级 gate/epoch/登记/cancel+join（纯内存，无 Context/DB）
     single { WorkspaceRuntimeGate() }

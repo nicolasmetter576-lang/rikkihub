@@ -33,9 +33,7 @@ class ImageEncodeCacheTest {
     }
 
     private fun resetCacheDir() {
-        val field = ImageEncodeCache::class.java.getDeclaredField("dir")
-        field.isAccessible = true
-        field.set(ImageEncodeCache, null)
+        ImageEncodeCache.resetForTesting()
     }
 
     private fun sha256Hex(input: String): String =
@@ -105,20 +103,15 @@ class ImageEncodeCacheTest {
     }
 
     @Test
-    fun `get refreshes mtime and put trims least recently used jpg entries above 256MB`() {
+    fun `get refreshes mtime and put trims least recently used jpg entries above 64MB`() {
         val cacheRoot = tempFolder.newFolder("cache-lru")
-        ImageEncodeCache.init(cacheRoot)
+        val cacheDir = cacheRoot.resolve("encoded_images").apply { mkdirs() }
 
         val k1 = "key-1"
         val k2 = "key-2"
         val k3 = "key-3"
         val k4 = "key-4"
 
-        ImageEncodeCache.put(k1, byteArrayOf(1))
-        ImageEncodeCache.put(k2, byteArrayOf(2))
-        ImageEncodeCache.put(k3, byteArrayOf(3))
-
-        val cacheDir = cacheRoot.resolve("encoded_images")
         val f1 = cacheDir.resolve("${sha256Hex("1|$k1")}.jpg")
         val f2 = cacheDir.resolve("${sha256Hex("1|$k2")}.jpg")
         val f3 = cacheDir.resolve("${sha256Hex("1|$k3")}.jpg")
@@ -127,11 +120,13 @@ class ImageEncodeCacheTest {
             setLastModified(500_000L)
         }
 
-        val hundredMb = 100L * 1024 * 1024
+        val twentyFiveMb = 25L * 1024 * 1024
         listOf(f1 to 1_000_000L, f2 to 2_000_000L, f3 to 3_000_000L).forEach { (file, mtime) ->
-            RandomAccessFile(file, "rw").use { it.setLength(hundredMb) }
+            RandomAccessFile(file, "rw").use { it.setLength(twentyFiveMb) }
             assertTrue(file.setLastModified(mtime))
         }
+
+        ImageEncodeCache.init(cacheRoot)
 
         // 命中 f1 会刷新其 mtime，使 f2 成为最久未使用的条目
         val hit = ImageEncodeCache.get(k1)
@@ -141,26 +136,56 @@ class ImageEncodeCacheTest {
         ImageEncodeCache.put(k4, byteArrayOf(4, 5, 6))
         val f4 = cacheDir.resolve("${sha256Hex("1|$k4")}.jpg")
 
-        assertFalse("LRU oldest entry f2 should be evicted", f2.exists())
+        assertFalse("LRU oldest entry f2 should be evicted above 64MB", f2.exists())
         assertTrue("Refreshed entry f1 should be preserved", f1.exists())
         assertTrue("Newer entry f3 should be preserved", f3.exists())
         assertTrue("Newly written entry f4 should exist", f4.exists())
         assertTrue("Non-jpg file should not be touched by trim", sentinel.exists())
+        assertEquals(3 to (twentyFiveMb * 2 + 3L), ImageEncodeCache.ledgerSnapshotForTesting())
     }
 
     @Test
-    fun `trim keeps the size bound while readers refresh entries concurrently`() {
+    fun `in-memory ledger tracks overwrites missing files and init switches without full directory scans`() {
+        val rootA = tempFolder.newFolder("ledger-a")
+        val rootB = tempFolder.newFolder("ledger-b")
+        ImageEncodeCache.init(rootA)
+
+        ImageEncodeCache.put("k1", ByteArray(100) { 1 })
+        assertEquals(1 to 100L, ImageEncodeCache.ledgerSnapshotForTesting())
+
+        // Overwriting same key updates ledger delta accurately
+        ImageEncodeCache.put("k1", ByteArray(40) { 2 })
+        assertEquals(1 to 40L, ImageEncodeCache.ledgerSnapshotForTesting())
+
+        ImageEncodeCache.put("k2", ByteArray(60) { 3 })
+        assertEquals(2 to 100L, ImageEncodeCache.ledgerSnapshotForTesting())
+
+        // External eviction of k1 self-heals ledger on get() miss
+        val f1 = rootA.resolve("encoded_images").resolve("${sha256Hex("1|k1")}.jpg")
+        assertTrue(f1.delete())
+        assertNull(ImageEncodeCache.get("k1"))
+        assertEquals(1 to 60L, ImageEncodeCache.ledgerSnapshotForTesting())
+
+        // Switching cache root resets ledger cleanly
+        ImageEncodeCache.init(rootB)
+        assertEquals(0 to 0L, ImageEncodeCache.ledgerSnapshotForTesting())
+        ImageEncodeCache.put("b1", ByteArray(25) { 4 })
+        assertEquals(1 to 25L, ImageEncodeCache.ledgerSnapshotForTesting())
+    }
+
+    @Test
+    fun `trim keeps the 64MB size bound while readers refresh entries concurrently`() {
         val cacheRoot = tempFolder.newFolder("cache-concurrent")
-        ImageEncodeCache.init(cacheRoot)
         val cacheDir = cacheRoot.resolve("encoded_images").apply { mkdirs() }
 
-        // 1500 个 256KiB 稀疏文件 = 375MiB，超过上限；读线程不停 get() 刷新修改时间
-        val keys = (0 until 1500).map { "entry-$it" }
+        // 320 个 256KiB 稀疏文件 = 80MiB，超过 64MiB 上限；读线程不停 get() 刷新修改时间
+        val keys = (0 until 320).map { "entry-$it" }
         keys.forEachIndexed { i, key ->
             val file = cacheDir.resolve("${sha256Hex("1|$key")}.jpg")
             RandomAccessFile(file, "rw").use { it.setLength(256L * 1024) }
             file.setLastModified(1_000_000L + i)
         }
+        ImageEncodeCache.init(cacheRoot)
 
         val stop = java.util.concurrent.atomic.AtomicBoolean(false)
         val readers = (0 until 8).map { t ->
@@ -173,17 +198,15 @@ class ImageEncodeCacheTest {
             }.apply { start() }
         }
         val oversized = mutableListOf<String>()
+        val fillerPayload = ByteArray(256 * 1024)
         try {
-            repeat(20) { iter ->
-                // 每轮再塞 32MiB 旧条目，逼 trim() 在读线程刷新时间时排序
-                repeat(128) { j ->
-                    val file = cacheDir.resolve("filler-$iter-$j.jpg")
-                    RandomAccessFile(file, "rw").use { it.setLength(256L * 1024) }
-                    file.setLastModified(1_000L + j)
+            repeat(12) { iter ->
+                // 每轮经 put 塞入 4MiB 新条目，触发超限淘汰并在并发 get() 下排序
+                repeat(16) { j ->
+                    ImageEncodeCache.put("filler-$iter-$j", fillerPayload)
                 }
-                ImageEncodeCache.put("probe-$iter", ByteArray(1024))
                 val total = cacheDir.listFiles()!!.filter { it.extension == "jpg" }.sumOf { it.length() }
-                if (total > 256L * 1024 * 1024) oversized += "iter=$iter total=$total"
+                if (total > ImageEncodeCache.MAX_TOTAL_BYTES) oversized += "iter=$iter total=$total"
             }
         } finally {
             stop.set(true)

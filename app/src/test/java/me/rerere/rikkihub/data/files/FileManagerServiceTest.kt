@@ -28,6 +28,7 @@ class FileManagerServiceTest {
         val upload: File,
         val phone: File,
         var access: FileManagerDeviceAccess,
+        var currentDay: LocalDate,
     )
 
     private fun env(
@@ -51,9 +52,9 @@ class FileManagerServiceTest {
             isLibraryCopy = { it in libraryCopies },
             workspaces = { workspaces.map { (name, dir) -> FileManagerWorkspace(name, dir, 0) } },
             workspacesFolderName = { "Workspaces" },
-            today = { LocalDate.of(2026, 11, 12) },
+            today = { env.currentDay },
         )
-        env = Env(service, library, upload, phone, FileManagerDeviceAccess.READY)
+        env = Env(service, library, upload, phone, FileManagerDeviceAccess.READY, LocalDate.of(2026, 11, 12))
         return env
     }
 
@@ -117,6 +118,38 @@ class FileManagerServiceTest {
         val day = File(env.library, "Chat uploads/2026-11-12")
         assertEquals("first", File(day, "a.txt").readText())
         assertEquals("second", File(day, "a (1).txt").readText())
+    }
+
+    @Test
+    fun `collect deduplicates identical content on the same day while keeping same-size distinct content`() = runBlocking {
+        val env = env(displayNames = mapOf("img1.png" to "image.png", "img2.png" to "image.png", "img3.png" to "image.png"))
+        val img1 = env.uploadFile("img1.png", "identical-screenshot-bytes")
+        val img2 = env.uploadFile("img2.png", "identical-screenshot-bytes")
+
+        // Same batch and subsequent send of identical bytes must not create "image (1).png"
+        env.send(listOf(
+            UIMessagePart.Image(img1.toURI().toString()),
+            UIMessagePart.Image(img2.toURI().toString()),
+        ))
+        val day1 = File(env.library, "Chat uploads/2026-11-12")
+        assertEquals(setOf("image.png"), day1.list()!!.toSet())
+
+        // Same-size (4 bytes) distinct content must still create a numbered copy
+        val docA = env.uploadFile("d1.txt", "aaaa")
+        val docB = env.uploadFile("d2.txt", "bbbb")
+        val docBRepeat = env.uploadFile("d3.txt", "bbbb")
+        env.send(listOf(UIMessagePart.Document(docA.toURI().toString(), fileName = "note.txt")))
+        env.send(listOf(UIMessagePart.Document(docB.toURI().toString(), fileName = "note.txt")))
+        env.send(listOf(UIMessagePart.Document(docBRepeat.toURI().toString(), fileName = "note.txt")))
+        assertEquals(setOf("image.png", "note.txt", "note (1).txt"), day1.list()!!.toSet())
+        assertEquals("aaaa", File(day1, "note.txt").readText())
+        assertEquals("bbbb", File(day1, "note (1).txt").readText())
+
+        // Next day collects into the new date folder independently
+        env.currentDay = LocalDate.of(2026, 11, 13)
+        val imgNextDay = env.uploadFile("img3.png", "identical-screenshot-bytes")
+        env.send(listOf(UIMessagePart.Image(imgNextDay.toURI().toString())))
+        assertEquals(setOf("image.png"), File(env.library, "Chat uploads/2026-11-13").list()!!.toSet())
     }
 
     @Test

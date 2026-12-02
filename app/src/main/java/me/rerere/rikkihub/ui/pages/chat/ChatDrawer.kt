@@ -10,7 +10,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -28,6 +28,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import androidx.compose.material3.DrawerDefaults
+import androidx.compose.material3.DrawerState
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.ContainedLoadingIndicator
@@ -39,6 +41,7 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,18 +50,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.collectAsLazyPagingItems
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.ChartColumn
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Folder01
@@ -104,16 +110,55 @@ fun ChatDrawerContent(
     vm: ChatVM,
     settings: Settings,
     currentId: Uuid,
+    drawerState: DrawerState? = null,
+) {
+    val context = LocalContext.current
+    val activity = context as ComponentActivity
+    val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
+    val conversations = drawerVm.conversations.collectAsLazyPagingItems()
+
+    val closedOffsetPx = -with(LocalDensity.current) { 300.dp.roundToPx().toFloat() }
+    val contentVisible by remember(drawerState, closedOffsetPx) {
+        derivedStateOf {
+            drawerState == null ||
+                drawerState.isOpen ||
+                drawerState.targetValue == DrawerValue.Open ||
+                drawerState.isAnimationRunning ||
+                (!drawerState.currentOffset.isNaN() && drawerState.currentOffset > closedOffsetPx + 0.5f)
+        }
+    }
+
+    ModalDrawerSheet(
+        // AMOLED 强劲模式下侧边栏和页面同为纯黑，描边分出右侧边界
+        modifier = Modifier.width(300.dp).amoledOutline(DrawerDefaults.shape)
+    ) {
+        if (contentVisible) {
+            ChatDrawerBody(
+                navController = navController,
+                vm = vm,
+                drawerVm = drawerVm,
+                conversations = conversations,
+                settings = settings,
+                currentId = currentId,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatDrawerBody(
+    navController: Navigator,
+    vm: ChatVM,
+    drawerVm: ChatDrawerVM,
+    conversations: LazyPagingItems<ConversationListItem>,
+    settings: Settings,
+    currentId: Uuid,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val repo = koinInject<ConversationRepository>()
 
-    val activity = context as ComponentActivity
-    val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
-
-    val conversations = drawerVm.conversations.collectAsLazyPagingItems()
     val folders by drawerVm.folders.collectAsStateWithLifecycle()
     val selectedFolderId by drawerVm.selectedFolderId.collectAsStateWithLifecycle()
     val memoryDreaming by drawerVm.memoryDreaming.collectAsStateWithLifecycle()
@@ -125,12 +170,17 @@ fun ChatDrawerContent(
 
     LaunchedEffect(conversationListState) {
         snapshotFlow {
-            conversationListState.firstVisibleItemIndex to
-                conversationListState.firstVisibleItemScrollOffset
+            Triple(
+                conversationListState.firstVisibleItemIndex,
+                conversationListState.firstVisibleItemScrollOffset,
+                conversations.itemCount,
+            )
         }
             .distinctUntilChanged()
-            .collectLatest { (index, offset) ->
-                drawerVm.saveScrollPosition(index, offset)
+            .collectLatest { (index, offset, itemCount) ->
+                if (itemCount > 0) {
+                    drawerVm.saveScrollPosition(index, offset)
+                }
             }
     }
 
@@ -154,14 +204,10 @@ fun ChatDrawerContent(
     var folderToRename by remember { mutableStateOf<Folder?>(null) }
     var folderToDelete by remember { mutableStateOf<Folder?>(null) }
 
-    ModalDrawerSheet(
-        // AMOLED 强劲模式下侧边栏和页面同为纯黑，描边分出右侧边界
-        modifier = Modifier.width(300.dp).amoledOutline(DrawerDefaults.shape)
+    Column(
+        modifier = Modifier.padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Column(
-            modifier = Modifier.padding(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
             BackupReminderCard(
                 settings = settings,
                 onClick = { navController.navigate(Screen.Backup) },
@@ -246,47 +292,63 @@ fun ChatDrawerContent(
                 )
             }
 
-            // 助手选择器
-            AssistantPicker(
-                settings = settings,
-                onSelectAssistant = { assistant ->
-                    val updateJob = vm.updateSettings { latest -> latest.copy(assistantId = assistant.id) }
-                    scope.launch {
-                        updateJob.join()
-                        val id = if (context.readBooleanPreference("create_new_conversation_on_start", true)) {
-                            Uuid.random()
-                        } else {
-                            repo.getConversationsOfAssistant(assistant.id)
-                                .first()
-                                .firstOrNull()
-                                ?.id ?: Uuid.random()
+            // 助手选择器 + 全局设置
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                AssistantPicker(
+                    settings = settings,
+                    onSelectAssistant = { assistant ->
+                        val updateJob = vm.updateSettings { latest -> latest.copy(assistantId = assistant.id) }
+                        scope.launch {
+                            updateJob.join()
+                            val id = if (context.readBooleanPreference("create_new_conversation_on_start", true)) {
+                                Uuid.random()
+                            } else {
+                                repo.getFirstConversationIdOfAssistant(assistant.id) ?: Uuid.random()
+                            }
+                            navigateToChatPage(navigator = navController, chatId = id)
                         }
-                        navigateToChatPage(navigator = navController, chatId = id)
-                    }
-                },
-                onReorderAssistants = { movedId, targetId ->
-                    vm.updateSettings { latest ->
-                        latest.copy(assistants = latest.assistants.moveByKey({ it.id }, movedId, targetId))
-                    }
-                },
-                onUpdateCardAppearance = { assistantId, note, cardWide ->
-                    vm.updateSettings { latest ->
-                        latest.copy(assistants = latest.assistants.updateCardAppearance(assistantId, note, cardWide))
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-                onClickSetting = {
-                    val currentAssistantId = settings.assistantId
-                    navController.navigate(Screen.AssistantDetail(id = currentAssistantId.toString()))
-                }
-            )
+                    },
+                    onReorderAssistants = { movedId, targetId ->
+                        vm.updateSettings { latest ->
+                            latest.copy(assistants = latest.assistants.moveByKey({ it.id }, movedId, targetId))
+                        }
+                    },
+                    onUpdateCardAppearance = { assistantId, note, cardWide ->
+                        vm.updateSettings { latest ->
+                            latest.copy(assistants = latest.assistants.updateCardAppearance(assistantId, note, cardWide))
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    onClickSetting = {
+                        val currentAssistantId = settings.assistantId
+                        navController.navigate(Screen.AssistantDetail(id = currentAssistantId.toString()))
+                    },
+                )
+
+                DrawerAction(
+                    modifier = Modifier.testTag("drawer_settings_button"),
+                    icon = {
+                        Icon(HugeIcons.Settings03, stringResource(R.string.settings))
+                    },
+                    label = { Text(stringResource(R.string.settings)) },
+                    onClick = {
+                        navController.navigate(Screen.Setting)
+                    },
+                )
+            }
 
             Row(
-                horizontalArrangement = Arrangement.SpaceAround,
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp)
+                    .padding(horizontal = 4.dp),
             ) {
                 DrawerAction(
                     icon = {
@@ -342,20 +404,13 @@ fun ChatDrawerContent(
                     },
                 )
 
-                Spacer(Modifier.weight(1f))
-
                 DrawerAction(
-                    icon = {
-                        Icon(HugeIcons.Settings03, null)
-                    },
-                    label = { Text(stringResource(R.string.settings)) },
-                    onClick = {
-                        navController.navigate(Screen.Setting)
-                    },
+                    icon = { Icon(HugeIcons.File02, stringResource(R.string.notes)) },
+                    label = { Text(stringResource(R.string.notes)) },
+                    onClick = { navController.navigate(Screen.Notes) },
                 )
             }
         }
-    }
 
     // 选择角色 Bottom Sheet
     if (showCharacterSheet) {
@@ -722,7 +777,7 @@ private fun DrawerAction(
     val strong = LocalAmoledStrong.current
     Surface(
         onClick = onClick,
-        modifier = modifier,
+        modifier = modifier.size(48.dp),
         color = if (strong) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.primaryContainer,
         shape = CircleShape,
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -734,11 +789,12 @@ private fun DrawerAction(
             }
         ) {
             Box(
-                modifier = Modifier
-                    .padding(10.dp)
-                    .size(20.dp),
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
             ) {
-                icon()
+                Box(modifier = Modifier.size(20.dp)) {
+                    icon()
+                }
             }
         }
     }

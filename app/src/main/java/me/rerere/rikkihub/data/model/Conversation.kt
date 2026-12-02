@@ -62,6 +62,18 @@ data class Conversation(
     @Transient
     val deletedAt: Long? = null,
 ) {
+    @Transient
+    private var pendingApprovalCache: Byte = 0
+
+    internal val hasPendingApproval: Boolean
+        get() {
+            val cached = pendingApprovalCache.toInt()
+            if (cached != 0) return cached == 2
+            val computed = messageNodes.any { it.hasPendingApproval }
+            pendingApprovalCache = if (computed) 2 else 1
+            return computed
+        }
+
     val files: List<Uri>
         get() = messageNodes
             .flatMap { node -> node.messages.flatMap { it.parts } }
@@ -131,6 +143,7 @@ data class Conversation(
         newNodes.addAll(oldNodes)
         // 上一条写回的消息所在的节点
         var anchor = prefixEnd - 1
+        var minTouchedIndex = Int.MAX_VALUE
 
         for (index in prefixEnd until messages.size) {
             val message = messages[index]
@@ -138,6 +151,7 @@ data class Conversation(
             if (found < 0 && index <= lastPresent) continue // 生成期间被删掉了
 
             val nodeIndex = if (found >= 0) found else anchor + 1
+            if (nodeIndex < minTouchedIndex) minTouchedIndex = nodeIndex
             val node = newNodes.getOrNull(nodeIndex) ?: message.toMessageNode().also { newNodes.add(it) }
 
             val newMessages = node.messages.toMutableList()
@@ -171,7 +185,13 @@ data class Conversation(
 
         return this.copy(
             messageNodes = newNodes
-        )
+        ).also { updated ->
+            if (this.pendingApprovalCache == 1.toByte()) {
+                val checkFrom = minOf(prefixEnd, minTouchedIndex).coerceAtLeast(0)
+                val tailPending = (checkFrom until newNodes.size).any { newNodes[it].hasPendingApproval }
+                updated.pendingApprovalCache = if (tailPending) 2 else 1
+            }
+        }
     }
 
     companion object {
@@ -197,6 +217,11 @@ data class MessageNode(
     @Transient
     val isFavorite: Boolean = false,
 ) {
+    @Transient
+    internal val hasPendingApproval: Boolean =
+        selectIndex in messages.indices &&
+            messages[selectIndex].parts.any { it is UIMessagePart.Tool && it.isPending }
+
     val currentMessage get() = if (messages.isEmpty() || selectIndex !in messages.indices) {
         throw IllegalStateException("MessageNode has no valid current message: messages.size=${messages.size}, selectIndex=$selectIndex")
     } else {

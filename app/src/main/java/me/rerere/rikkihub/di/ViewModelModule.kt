@@ -25,6 +25,7 @@ import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceVM
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookImportVM
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BeatBoardVM
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookOutlineVM
+import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookBranchMergeVM
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookHistoryVM
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookReplaceVM
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookTrashVM
@@ -138,7 +139,7 @@ val viewModelModule = module {
     viewModel {
         val conversations = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
         BookVM(
-            workspaceId = it.get(), store = get(), history = get(), actions = get(),
+            workspaceId = it.get(), store = get(), history = get(), actions = get(), branchActions = get(),
             conversationTitle = { id -> conversations.getConversationById(id)?.title?.takeIf { title -> title.isNotBlank() } },
         )
     }
@@ -146,10 +147,12 @@ val viewModelModule = module {
         val conversations = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
         BookHistoryVM(
             workspaceId = params[0], path = params[1], noticeId = params.values.getOrNull(2) as String?, history = get(), actions = get(),
+            branchActions = get(),
             conversationTitle = { id -> conversations.getConversationById(id)?.title?.takeIf { it.isNotBlank() } },
         )
     }
     viewModel { BookTrashVM(workspaceId = it.get(), history = get(), actions = get()) }
+    viewModel { params -> BookBranchMergeVM(workspaceId = params[0], branchId = params[1], actions = get(), history = get()) }
     viewModel { params ->
         val conversations = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
         me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookTurnReviewVM(

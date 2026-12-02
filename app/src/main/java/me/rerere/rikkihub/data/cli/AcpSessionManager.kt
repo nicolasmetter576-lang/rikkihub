@@ -99,6 +99,9 @@ class AcpSessionManager(
     private var live: Live? = null
     private var starting: PendingStart? = null
     private var idleJob: Job? = null
+    private var uiHiddenRetireJob: Job? = null
+    @Volatile
+    private var appInBackground: Boolean = false
     private val pendingApprovals = java.util.concurrent.ConcurrentHashMap<Pair<Uuid, String>, CompletableDeferred<CliApprovalDecision>>()
 
     private val _state = MutableStateFlow<CliProcessState?>(null)
@@ -109,8 +112,7 @@ class AcpSessionManager(
         // and a closer taking [mutex] could wait on a start that waits on the same sealed gate.
         appContext.registerComponentCallbacks(object : ComponentCallbacks2 {
             override fun onTrimMemory(level: Int) {
-                @Suppress("DEPRECATION")
-                if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) scope.launch { retireIdle(0L) }
+                onSystemTrimMemory(level)
             }
 
             override fun onConfigurationChanged(newConfig: Configuration) = Unit
@@ -120,6 +122,37 @@ class AcpSessionManager(
                 scope.launch { retireIdle(0L) }
             }
         })
+    }
+
+    fun onAppBackgroundChanged(inBackground: Boolean) {
+        appInBackground = inBackground
+        if (!inBackground) {
+            uiHiddenRetireJob?.cancel()
+            uiHiddenRetireJob = null
+        } else {
+            scheduleBackgroundRetire()
+        }
+    }
+
+    fun onSystemTrimMemory(level: Int) {
+        @Suppress("DEPRECATION")
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+                scope.launch { retireIdle(0L) }
+            }
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+                scheduleBackgroundRetire()
+            }
+        }
+    }
+
+    private fun scheduleBackgroundRetire() {
+        uiHiddenRetireJob?.cancel()
+        uiHiddenRetireJob = scope.launch {
+            delay(BACKGROUND_IDLE_TIMEOUT_MS)
+            retireIdle(BACKGROUND_IDLE_TIMEOUT_MS)
+        }
     }
 
     /**
@@ -179,6 +212,7 @@ class AcpSessionManager(
             started
         }
         idleJob?.cancel()
+        uiHiddenRetireJob?.cancel()
         try {
             return workspaceRepository.runtimeGate.withOperation(
                 workspaceId = launch.workspaceId,
@@ -186,12 +220,14 @@ class AcpSessionManager(
                 handleClass = WorkspaceHandleClass.CLI_SESSION,
             ) { workspaceRepository.watchingBook(launch.workspaceId) { block(current) } }
         } finally {
-            current.busy = false
+            // Update lastUsedAt BEFORE clearing busy so concurrent retireIdle never sees busy=false with stale timestamp.
             current.lastUsedAt = System.currentTimeMillis()
+            current.busy = false
             publishState()
+            val timeoutMs = if (appInBackground) BACKGROUND_IDLE_TIMEOUT_MS else IDLE_TIMEOUT_MS
             idleJob = scope.launch {
-                delay(IDLE_TIMEOUT_MS)
-                retireIdle(IDLE_TIMEOUT_MS)
+                delay(timeoutMs)
+                retireIdle(timeoutMs)
             }
         }
     }
@@ -233,7 +269,10 @@ class AcpSessionManager(
 
     private suspend fun retireIdle(minIdleMs: Long) = mutex.withLock {
         val existing = live ?: return@withLock
-        if (!existing.busy && System.currentTimeMillis() - existing.lastUsedAt >= minIdleMs) retireLocked(existing)
+        val hasPendingApproval = pendingApprovals.keys.any { it.first == existing.launch.conversationId }
+        if (!existing.busy && !hasPendingApproval && System.currentTimeMillis() - existing.lastUsedAt >= minIdleMs) {
+            retireLocked(existing)
+        }
     }
 
     private suspend fun retireLocked(existing: Live) {
@@ -330,7 +369,8 @@ class AcpSessionManager(
 
     companion object {
         private const val TAG = "AcpSessionManager"
-        const val IDLE_TIMEOUT_MS = 10 * 60_000L
+        const val IDLE_TIMEOUT_MS = 5 * 60_000L
+        internal const val BACKGROUND_IDLE_TIMEOUT_MS = 60_000L
         private const val CLOSE_AWAIT_MS = 4_000L
         private const val EXIT_PROBE_MS = 1_500L
     }

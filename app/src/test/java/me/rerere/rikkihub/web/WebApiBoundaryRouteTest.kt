@@ -8,15 +8,19 @@ import io.ktor.client.request.header
 import io.ktor.client.request.options
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.withCharset
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.install
 import io.ktor.server.auth.Authentication
 import io.ktor.server.auth.authenticate
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.server.response.header
+import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
@@ -40,6 +44,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.GZIPInputStream
 
 /**
  * Route-level tests for the production web boundary:
@@ -76,6 +81,7 @@ class WebApiBoundaryRouteTest {
         val dir = prepareFiles()
         val security = WebAuthSecurity(tmp.newFolder("web-auth"))
         application {
+            installWebCompression()
             install(ContentNegotiation) { json(JsonInstant) }
             installWebApiStatusPages()
             install(Authentication) { installWebJwtAuth(security) { config.get() } }
@@ -87,6 +93,16 @@ class WebApiBoundaryRouteTest {
                         security = security,
                         rateLimiter = WebAuthRateLimiter(globalAttemptLimit = 1000, hostFailureLimit = 1000),
                     ) { config.get() }
+                    get("/vendor/mermaid.min.js") {
+                        call.response.header(HttpHeaders.CacheControl, "public, max-age=86400")
+                        call.respondOutputStream(
+                            contentType = ContentType.Text.JavaScript.withCharset(Charsets.UTF_8),
+                        ) {
+                            VENDOR_MERMAID_STUB.toByteArray(Charsets.UTF_8)
+                                .inputStream()
+                                .use { it.copyTo(this) }
+                        }
+                    }
                     authenticate(WEB_OPEN_PROVIDER, WEB_JWT_PROVIDER) {
                         authenticatedWebAuthRoutes(security) { config.get() }
                         get("/settings") { call.respondText("ok-settings") }
@@ -130,6 +146,7 @@ class WebApiBoundaryRouteTest {
     private val ACTIVE = WebAuthConfig(jwtEnabled = true, accessPassword = "s3cret")
     private val DISABLED = WebAuthConfig(jwtEnabled = false, accessPassword = "")
     private val MISSING = WebAuthConfig(jwtEnabled = true, accessPassword = " ")
+    private val VENDOR_MERMAID_STUB = "globalThis.mermaid={};".repeat(64)
 
     private suspend fun io.ktor.client.statement.HttpResponse.errorCode(): String? =
         runCatching {
@@ -555,5 +572,82 @@ class WebApiBoundaryRouteTest {
         // engine's 404 is expected; the key point is the request passed the
         // gate + auth (not 401/403).
         assertEquals(HttpStatusCode.NotFound, unknown.status)
+    }
+
+    @Test
+    fun `vendor mermaid bundle is public across auth modes, gzipped, and origin checked`() =
+        testBoundary(ACTIVE) { cfg, _ ->
+            // Unauthenticated GET succeeds even when JWT auth is active, streams gzip, and sets nosniff + cache.
+            val gzipped = get("/api/vendor/mermaid.min.js") {
+                header(HttpHeaders.AcceptEncoding, "gzip")
+            }
+            assertEquals(HttpStatusCode.OK, gzipped.status)
+            assertEquals("gzip", gzipped.headers[HttpHeaders.ContentEncoding])
+            assertEquals("public, max-age=86400", gzipped.headers[HttpHeaders.CacheControl])
+            assertEquals("nosniff", gzipped.headers["X-Content-Type-Options"])
+            assertTrue(
+                gzipped.headers[HttpHeaders.ContentType].orEmpty().startsWith("text/javascript")
+            )
+            val decompressed = GZIPInputStream(gzipped.bodyAsBytes().inputStream())
+                .bufferedReader(Charsets.UTF_8)
+                .use { it.readText() }
+            assertEquals(VENDOR_MERMAID_STUB, decompressed)
+
+            // Cross-origin and opaque null Origin are still rejected with 403 WEB_ORIGIN_DENIED.
+            val cross = get("/api/vendor/mermaid.min.js") {
+                header(HttpHeaders.Origin, "https://evil.example")
+            }
+            assertEquals(HttpStatusCode.Forbidden, cross.status)
+            assertEquals(WEB_ERROR_ORIGIN_DENIED, cross.errorCode())
+
+            val nullOrigin = get("/api/vendor/mermaid.min.js") {
+                header(HttpHeaders.Origin, "null")
+            }
+            assertEquals(HttpStatusCode.Forbidden, nullOrigin.status)
+            assertEquals(WEB_ERROR_ORIGIN_DENIED, nullOrigin.errorCode())
+
+            // Same-origin Origin passes.
+            val sameOrigin = get("/api/vendor/mermaid.min.js") {
+                header(HttpHeaders.Host, "localhost:8080")
+                header(HttpHeaders.Origin, "http://localhost:8080")
+            }
+            assertEquals(HttpStatusCode.OK, sameOrigin.status)
+
+            // Even in password-missing fail-closed mode, public static vendor runtime remains reachable.
+            cfg.set(MISSING)
+            assertEquals(HttpStatusCode.OK, get("/api/vendor/mermaid.min.js").status)
+        }
+
+    @Test
+    fun `hashed static assets receive immutable cache header while html stays uncached`() = testApplication {
+        application {
+            installWebCachingHeaders()
+            routing {
+                get("/assets/c._id-1234abcd.js") {
+                    call.respondText("console.log(1);", ContentType.Text.JavaScript)
+                }
+                get("/index.html") {
+                    call.respondText("<!doctype html>", ContentType.Text.Html)
+                }
+                get("/assets/spa-fallback") {
+                    call.respondText("<!doctype html>", ContentType.Text.Html)
+                }
+            }
+        }
+        val client = createClient { }
+        val jsAsset = client.get("/assets/c._id-1234abcd.js")
+        assertEquals(HttpStatusCode.OK, jsAsset.status)
+        assertEquals(
+            "public, max-age=31536000, immutable",
+            jsAsset.headers[HttpHeaders.CacheControl],
+        )
+
+        val htmlEntry = client.get("/index.html")
+        assertEquals(HttpStatusCode.OK, htmlEntry.status)
+        assertNull(htmlEntry.headers[HttpHeaders.CacheControl])
+
+        val spaFallback = client.get("/assets/spa-fallback")
+        assertEquals(HttpStatusCode.OK, spaFallback.status)
+        assertNull(spaFallback.headers[HttpHeaders.CacheControl])
     }
 }

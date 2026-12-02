@@ -5,8 +5,11 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.runBlocking
+import me.rerere.rikkihub.data.creator.vault.CreatorAuditEntity
 import me.rerere.rikkihub.data.creator.vault.CreatorDatabase
 import me.rerere.rikkihub.data.creator.vault.CreatorProposalEntity
+import me.rerere.rikkihub.data.creator.vault.CreatorRecyclePayloadEntity
+import me.rerere.rikkihub.data.creator.vault.CreatorRetentionPolicy
 import me.rerere.rikkihub.data.creator.vault.CreatorSessionEntity
 import me.rerere.rikkihub.data.creator.vault.CreatorVault
 import org.junit.After
@@ -157,5 +160,61 @@ class CreatorVaultDatabaseTest {
         val history = db.creatorGrantShadowDao().historyOf("g1")
         assertEquals(1, history.size)
         assertEquals("ISSUED", history[0].kind)
+    }
+
+    @Test
+    fun pruneExpiredDeletesNullRefAndUnprotectedRowsWhileKeepingProtectedRefs() = runBlocking<Unit> {
+        val now = 200L * 24 * 60 * 60 * 1000
+        val expiredAt = now - CreatorRetentionPolicy.AUDIT_TTL_MILLIS - 1_000L
+
+        db.creatorAuditDao().insert(CreatorAuditEntity(atMillis = expiredAt, kind = "SYS", actor = "system", refId = null, detailJson = "{}"))
+        db.creatorAuditDao().insert(CreatorAuditEntity(atMillis = expiredAt, kind = "OLD", actor = "native", refId = "done-prop", detailJson = "{}"))
+        db.creatorAuditDao().insert(CreatorAuditEntity(atMillis = expiredAt, kind = "RECOVER", actor = "native", refId = "protected-prop", detailJson = "{}"))
+        db.creatorAuditDao().insert(CreatorAuditEntity(atMillis = now - 1_000L, kind = "FRESH", actor = "system", refId = null, detailJson = "{}"))
+
+        db.creatorRecycleDao().insert(
+            CreatorRecyclePayloadEntity(
+                payloadId = "expired-drop",
+                kind = "before",
+                refId = "done-prop",
+                blob = byteArrayOf(1),
+                createdAtMillis = 1_000L,
+                expiresAtMillis = now - 1_000L,
+            )
+        )
+        db.creatorRecycleDao().insert(
+            CreatorRecyclePayloadEntity(
+                payloadId = "expired-keep",
+                kind = "before",
+                refId = "protected-prop",
+                blob = byteArrayOf(2),
+                createdAtMillis = 1_000L,
+                expiresAtMillis = now - 1_000L,
+            )
+        )
+
+        vault.pruneExpiredAt(now, listOf("protected-prop"))
+
+        val remainingAudit = vault.recentAudit(10)
+        assertEquals(setOf("RECOVER", "FRESH"), remainingAudit.map { it.kind }.toSet())
+        assertNull(vault.getRecyclePayload("expired-drop"))
+        assertNotNull(vault.getRecyclePayload("expired-keep"))
+    }
+
+    @Test
+    fun pruneBeforeHandlesEmptyAndLargeProtectedSetsAboveSqliteBindLimit() = runBlocking<Unit> {
+        val cutoff = 10_000L
+        db.creatorAuditDao().insert(CreatorAuditEntity(atMillis = 1_000L, kind = "NULL_REF", actor = "system", refId = null, detailJson = "{}"))
+        db.creatorAuditDao().insert(CreatorAuditEntity(atMillis = 1_000L, kind = "DROP", actor = "native", refId = "drop-me", detailJson = "{}"))
+        db.creatorAuditDao().insert(CreatorAuditEntity(atMillis = 1_000L, kind = "KEEP_LARGE", actor = "native", refId = "keep-925", detailJson = "{}"))
+
+        val largeProtected = (1..950).map { "keep-$it" }
+        val removedWithLarge = db.creatorAuditDao().pruneBefore(cutoff, largeProtected)
+        assertEquals(2, removedWithLarge)
+        assertEquals(listOf("KEEP_LARGE"), vault.recentAudit(10).map { it.kind })
+
+        val removedWithEmpty = db.creatorAuditDao().pruneBefore(cutoff, emptyList())
+        assertEquals(1, removedWithEmpty)
+        assertTrue(vault.recentAudit(10).isEmpty())
     }
 }

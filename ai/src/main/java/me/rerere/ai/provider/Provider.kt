@@ -115,6 +115,7 @@ data class TextGenerationParams(
     val seed: Long? = null,
     /** In-process HTTP metadata only. Never serialized into settings, traces or request bodies. */
     @kotlinx.serialization.Transient val requestTag: Any? = null,
+    @kotlinx.serialization.Transient val allowStreamedToolArguments: Boolean = true,
 ) {
     /**
      * The default identity is a copy/codec-stable provenance marker, not a second

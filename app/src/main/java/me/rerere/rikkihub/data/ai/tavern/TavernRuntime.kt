@@ -19,6 +19,10 @@ class TavernRuntime(
     /** 分词器首次使用要加载编码表（约 1 秒）；应用启动后在后台线程调一次。 */
     fun warmUp() = TokenCounter.warmUp()
 
+    suspend fun trimMemory(minIdleMs: Long = 0L) {
+        (regexFactory as? QuickJsRegexRuntime)?.trimMemory(minIdleMs)
+    }
+
     override fun close() {
         (regexFactory as? AutoCloseable)?.close()
     }

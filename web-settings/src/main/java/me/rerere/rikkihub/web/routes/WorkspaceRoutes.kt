@@ -49,6 +49,7 @@ import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolDefaultApprovals
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
+import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findModelById
@@ -265,7 +266,7 @@ fun Route.workspaceRoutes(
 
         get("/{id}/files") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-            requireWorkspace(workspaceRepository, id)
+            val workspace = requireWorkspace(workspaceRepository, id)
             val area = parseArea(call.request.queryParameters["area"])
             val path = call.request.queryParameters["path"].orEmpty()
             val entries = try {
@@ -273,11 +274,14 @@ fun Route.workspaceRoutes(
             } catch (error: IllegalArgumentException) {
                 throw BadRequestException(error.message ?: "Invalid path")
             }
+            val visibleEntries = if (workspace.bookMode && area == WorkspaceStorageArea.FILES && path.isBlank()) {
+                entries.filterNot { it.name == BookStore.BOOK_DIR }
+            } else entries
             call.respond(
                 WorkspaceFileListResponse(
                     area = area.name,
                     path = path,
-                    entries = entries.map { it.toDto() },
+                    entries = visibleEntries.map { it.toDto() },
                 )
             )
         }

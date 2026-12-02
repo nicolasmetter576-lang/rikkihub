@@ -11,21 +11,39 @@ import kotlinx.coroutines.flow.Flow
 import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.repository.LightConversationEntity
 
+private const val LIGHT_CONVERSATION_COLUMNS =
+    "id, assistant_id as assistantId, title, is_pinned as isPinned, " +
+        "create_at as createAt, update_at as updateAt, folder_id as folderId, character_id as characterId"
+
 @Dao
 interface ConversationDAO {
-    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId AND deleted_at IS NULL ORDER BY is_pinned DESC, update_at DESC")
-    fun getConversationsOfAssistant(assistantId: String): Flow<List<ConversationEntity>>
+    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE assistant_id = :assistantId AND deleted_at IS NULL ORDER BY is_pinned DESC, update_at DESC")
+    fun getConversationsOfAssistant(assistantId: String): Flow<List<LightConversationEntity>>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND deleted_at IS NULL ORDER BY is_pinned DESC, update_at DESC")
+    @Query(
+        "SELECT id FROM conversationentity " +
+            "WHERE assistant_id = :assistantId AND deleted_at IS NULL " +
+            "ORDER BY is_pinned DESC, update_at DESC LIMIT 1"
+    )
+    suspend fun getFirstConversationIdOfAssistant(assistantId: String): String?
+
+    @Query(
+        "SELECT id, update_at AS updateAt, folder_id AS folderId " +
+            "FROM conversationentity WHERE assistant_id = :assistantId AND deleted_at IS NULL " +
+            "ORDER BY is_pinned DESC, update_at DESC"
+    )
+    fun observeConversationInvalidationRows(assistantId: String): Flow<List<ConversationInvalidationRow>>
+
+    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE assistant_id = :assistantId AND deleted_at IS NULL ORDER BY is_pinned DESC, update_at DESC")
     fun getConversationsOfAssistantPaging(assistantId: String): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND folder_id = '' AND deleted_at IS NULL ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC")
+    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE assistant_id = :assistantId AND folder_id = '' AND deleted_at IS NULL ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC")
     fun getUnfiledConversationsOfAssistantPaging(
         assistantId: String,
         sortByCreateTime: Boolean,
     ): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE folder_id = :folderId AND deleted_at IS NULL ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC")
+    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE folder_id = :folderId AND deleted_at IS NULL ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC")
     fun getConversationsOfFolderPaging(
         folderId: String,
         sortByCreateTime: Boolean,
@@ -34,7 +52,7 @@ interface ConversationDAO {
     @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId AND deleted_at IS NULL ORDER BY is_pinned DESC, update_at DESC LIMIT :limit")
     suspend fun getRecentConversationsOfAssistant(assistantId: String, limit: Int): List<ConversationEntity>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND title LIKE '%' || :searchText || '%' AND deleted_at IS NULL ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE assistant_id = :assistantId AND title LIKE '%' || :searchText || '%' AND deleted_at IS NULL ORDER BY is_pinned DESC, update_at DESC")
     fun searchConversationsOfAssistantPaging(assistantId: String, searchText: String): PagingSource<Int, LightConversationEntity>
 
     // 含软删除的会话：撤销删除后标题也不会和新 fork 重名
@@ -44,8 +62,15 @@ interface ConversationDAO {
     @Query("SELECT id FROM conversationentity WHERE deleted_at IS NULL")
     suspend fun getAllIds(): List<String>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE id IN (:ids) AND deleted_at IS NULL")
+    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE id IN (:ids) AND deleted_at IS NULL")
     suspend fun getLightConversationsByIds(ids: List<String>): List<LightConversationEntity>
+
+    @Query(
+        "SELECT id FROM conversationentity WHERE deleted_at IS NULL AND (:excluded IS NULL OR id != :excluded) " +
+            "AND EXISTS (SELECT 1 FROM message_node WHERE conversation_id = conversationentity.id) " +
+            "ORDER BY update_at DESC LIMIT 1"
+    )
+    suspend fun latestNonEmptyConversationId(excluded: String?): String?
 
     @Query("SELECT * FROM conversationentity WHERE id = :id AND deleted_at IS NULL")
     suspend fun getConversationById(id: String): ConversationEntity?
@@ -134,12 +159,26 @@ interface ConversationDAO {
         expectedGeneration: Long,
     ): Int
 
+    @Query("SELECT EXISTS(SELECT 1 FROM conversationentity WHERE deleted_at IS NOT NULL AND deleted_at < :cutoff LIMIT 1)")
+    suspend fun hasExpiredDeletedConversations(cutoff: Long): Boolean
+
+    @Query("SELECT id FROM conversationentity WHERE deleted_at IS NOT NULL AND deleted_at < :cutoff")
+    suspend fun getExpiredDeletedConversationIds(cutoff: Long): List<String>
+
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM favorites WHERE type = 'node' AND NOT EXISTS (" +
+            "SELECT 1 FROM message_node n " +
+            "WHERE n.id = substr(favorites.ref_key, 43) AND n.conversation_id = substr(favorites.ref_key, 6, 36)" +
+            ") LIMIT 1)"
+    )
+    suspend fun hasOrphanNodeFavorites(): Boolean
+
     /** 物理删除 [cutoff] 之前软删除的会话；节点经外键级联删除，FTS 在软删除时已清理。 */
     @Query("DELETE FROM conversationentity WHERE deleted_at IS NOT NULL AND deleted_at < :cutoff")
     suspend fun purgeDeletedBefore(cutoff: Long): Int
 
-    @Query("SELECT * FROM conversationentity WHERE is_pinned = 1 AND deleted_at IS NULL ORDER BY update_at DESC")
-    fun getPinnedConversations(): Flow<List<ConversationEntity>>
+    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE is_pinned = 1 AND deleted_at IS NULL ORDER BY update_at DESC")
+    fun getPinnedConversations(): Flow<List<LightConversationEntity>>
 
     @Query("SELECT is_pinned FROM conversationentity WHERE id = :id AND deleted_at IS NULL")
     suspend fun isPinned(id: String): Boolean?
@@ -231,4 +270,10 @@ data class ConversationReferenceRow(
     val lorebookIds: String,
     val revision: Long,
     val generation: Long,
+)
+
+data class ConversationInvalidationRow(
+    val id: String,
+    val updateAt: Long,
+    val folderId: String,
 )

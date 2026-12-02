@@ -85,11 +85,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEach
 import androidx.core.net.toUri
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import me.rerere.hugeicons.HugeIcons
@@ -99,6 +99,7 @@ import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.ui.components.table.DataTable
+import me.rerere.rikkihub.ui.components.ui.LocalExportContext
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.modifier.onClick
 import me.rerere.rikkihub.ui.theme.JetbrainsMono
@@ -113,6 +114,8 @@ import org.intellij.markdown.flavours.gfm.GFMElementTypes
 import org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 import org.intellij.markdown.parser.MarkdownParser
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import kotlin.time.Clock
 
 private val flavour by lazy {
@@ -121,9 +124,8 @@ private val flavour by lazy {
     )
 }
 
-private val parser by lazy {
-    MarkdownParser(flavour)
-}
+private const val SYNC_SETTLED_PARSE_LIMIT = 2_000
+private const val STREAM_MARKDOWN_THROTTLE_MS = 36L
 
 val THINKING_REGEX = Regex("<think>([\\s\\S]*?)(?:</think>|$)", RegexOption.DOT_MATCHES_ALL)
 private val BREAK_LINE_REGEX = Regex("(?i)<br\\s*/?>")
@@ -191,17 +193,66 @@ internal data class MarkdownParseResult(
     val preprocessed: String,
     val astTree: ASTNode,
     val hasHtml: Boolean,
+    val htmlDocument: Document? = null,
 )
+
+internal object SettledMarkdownAstCache {
+    private const val MAX_CHARS = 512_000
+    private const val MAX_ENTRY_CHARS = 32_000
+    private val lock = Any()
+    private var currentChars = 0
+    private val map = LinkedHashMap<String, MarkdownParseResult>(64, 0.75f, true)
+
+    fun get(key: String): MarkdownParseResult? = synchronized(lock) {
+        map[key]
+    }
+
+    fun put(key: String, value: MarkdownParseResult) {
+        if (key.length > MAX_ENTRY_CHARS) return
+        val weight = key.length.coerceAtLeast(1)
+        synchronized(lock) {
+            if (map.put(key, value) == null) {
+                currentChars += weight
+            }
+            val iterator = map.entries.iterator()
+            while (currentChars > MAX_CHARS && iterator.hasNext()) {
+                val eldest = iterator.next()
+                currentChars -= eldest.key.length.coerceAtLeast(1)
+                iterator.remove()
+            }
+        }
+    }
+
+    fun clear() = synchronized(lock) {
+        map.clear()
+        currentChars = 0
+    }
+}
 
 private fun ASTNode.containsHtml(): Boolean {
     if (type == MarkdownElementTypes.HTML_BLOCK || type == MarkdownTokenTypes.HTML_TAG) return true
     return children.any { it.containsHtml() }
 }
 
-private fun parseMarkdown(content: String): MarkdownParseResult {
+internal fun parseMarkdown(content: String): MarkdownParseResult {
     val preprocessed = preProcess(content)
-    val astTree = parser.buildMarkdownTreeFromString(preprocessed)
-    return MarkdownParseResult(preprocessed, astTree, astTree.containsHtml())
+    val astTree = MarkdownParser(flavour).buildMarkdownTreeFromString(preprocessed)
+    val hasHtml = astTree.containsHtml()
+    val htmlDocument = if (hasHtml) {
+        val html = generateMarkdownHtml(
+            content = content,
+            parsed = MarkdownParseResult(preprocessed = preprocessed, astTree = astTree, hasHtml = true),
+        )
+        runCatching { Jsoup.parse(html) }.getOrElse { Jsoup.parse("") }
+    } else {
+        null
+    }
+    return MarkdownParseResult(
+        preprocessed = preprocessed,
+        astTree = astTree,
+        hasHtml = hasHtml,
+        htmlDocument = htmlDocument,
+    )
 }
 
 @Composable
@@ -209,22 +260,63 @@ fun MarkdownBlock(
     content: String,
     modifier: Modifier = Modifier,
     style: TextStyle = LocalTextStyle.current,
-    onClickCitation: (String) -> Unit = {}
+    onClickCitation: (String) -> Unit = {},
+    isStreaming: Boolean = false,
 ) {
-    var data by remember { mutableStateOf<MarkdownParseResult?>(null) }
-
-    // 首次解析也在后台线程执行，避免首帧被同步 parse 阻塞（先以纯文本占位）
-    val updatedContent by rememberUpdatedState(content)
-    LaunchedEffect(Unit) {
-        snapshotFlow { updatedContent }
-            .distinctUntilChanged()
-            .mapLatest { parseMarkdown(it) }
-            .catch { exception -> exception.printStackTrace() }
-            .flowOn(Dispatchers.Default)
-            .collect { data = it }
+    val exporting = LocalExportContext.current
+    val syncParsed = remember(content, isStreaming, exporting) {
+        SettledMarkdownAstCache.get(content) ?: if (exporting || (!isStreaming && content.length <= SYNC_SETTLED_PARSE_LIMIT)) {
+            runCatching { parseMarkdown(content) }.getOrNull()?.also { parsed ->
+                if (!isStreaming) {
+                    SettledMarkdownAstCache.put(content, parsed)
+                }
+            }
+        } else {
+            null
+        }
     }
 
-    val parsed = data
+    var asyncData by remember { mutableStateOf<MarkdownParseResult?>(null) }
+    val updatedContent by rememberUpdatedState(content)
+    val updatedStreaming by rememberUpdatedState(isStreaming)
+
+    if (!exporting) {
+        LaunchedEffect(Unit) {
+            snapshotFlow { updatedContent to updatedStreaming }
+                .distinctUntilChanged()
+                .conflate()
+                .collect { (text, streaming) ->
+                    val cached = SettledMarkdownAstCache.get(text)
+                    if (cached != null) {
+                        asyncData = cached
+                        return@collect
+                    }
+                    if (!streaming && text.length <= SYNC_SETTLED_PARSE_LIMIT) {
+                        runCatching { parseMarkdown(text) }.onSuccess { parsed ->
+                            SettledMarkdownAstCache.put(text, parsed)
+                            asyncData = parsed
+                        }
+                        return@collect
+                    }
+                    val parsed = withContext(Dispatchers.Default) {
+                        runCatching { parseMarkdown(text) }
+                            .onFailure { it.printStackTrace() }
+                            .getOrNull()
+                    }
+                    if (parsed != null) {
+                        if (!streaming) {
+                            SettledMarkdownAstCache.put(text, parsed)
+                        }
+                        asyncData = parsed
+                    }
+                    if (streaming) {
+                        delay(STREAM_MARKDOWN_THROTTLE_MS)
+                    }
+                }
+        }
+    }
+
+    val parsed = syncParsed ?: asyncData
     when {
         parsed == null -> {
             ProvideTextStyle(style) {
@@ -749,6 +841,12 @@ private fun separateContentAndLists(listItemNode: ASTNode): Pair<List<ASTNode>, 
     return directContent to nestedLists
 }
 
+private class ParagraphRendered(
+    val text: AnnotatedString,
+    val inlineContents: Map<String, InlineTextContent>,
+    val hasInlineMath: Boolean,
+)
+
 @Composable
 private fun Paragraph(
     node: ASTNode,
@@ -769,13 +867,9 @@ private fun Paragraph(
         return
     }
 
+    val paragraphText = node.getTextInNode(content)
+    val latestOnClickCitation by rememberUpdatedState(onClickCitation)
     val colorScheme = MaterialTheme.colorScheme
-    val inlineContents = remember {
-        mutableStateMapOf<String, InlineTextContent>()
-    }
-    val hasInlineMath = remember(node) {
-        node.findChildOfTypeRecursive(GFMElementTypes.INLINE_MATH) != null
-    }
     val enableLatexRendering = LocalSettings.current.displaySetting.enableLatexRendering
     val quoteStyle = rememberQuotedTextStyle()
     val findStyle = rememberFindHighlightStyle()
@@ -789,15 +883,28 @@ private fun Paragraph(
             else Modifier
         )
     ) {
-        val annotatedString = remember(content, enableLatexRendering, latexColorArgb, quoteStyle, findStyle) {
-            buildAnnotatedString {
+        val rendered = remember(
+            paragraphText,
+            node.type,
+            trim,
+            enableLatexRendering,
+            latexColorArgb,
+            colorScheme,
+            textStyle,
+            density,
+            quoteStyle,
+            findStyle,
+        ) {
+            val localInlines = HashMap<String, InlineTextContent>(0)
+            val hasInlineMath = node.findChildOfTypeRecursive(GFMElementTypes.INLINE_MATH) != null
+            val annotatedString = buildAnnotatedString {
                 node.children.fastForEach { child ->
                     appendMarkdownNodeContent(
                         node = child,
                         content = content,
-                        inlineContents = inlineContents,
+                        inlineContents = localInlines,
                         colorScheme = colorScheme,
-                        onClickCitation = onClickCitation,
+                        onClickCitation = { latestOnClickCitation(it) },
                         style = textStyle,
                         density = density,
                         trim = trim,
@@ -806,15 +913,20 @@ private fun Paragraph(
                     )
                 }
             }.withQuotedTextHighlight(quoteStyle).withFindHighlight(findStyle)
+            ParagraphRendered(
+                text = annotatedString,
+                inlineContents = if (localInlines.isEmpty()) emptyMap() else localInlines,
+                hasInlineMath = hasInlineMath,
+            )
         }
         Text(
-            text = annotatedString,
+            text = rendered.text,
             modifier = Modifier,
-            inlineContent = inlineContents,
+            inlineContent = rendered.inlineContents,
             softWrap = true,
             overflow = TextOverflow.Visible,
             style = LocalTextStyle.current.copy(
-                lineHeight = if (hasInlineMath && enableLatexRendering) TextUnit.Unspecified else LocalTextStyle.current.lineHeight
+                lineHeight = if (rendered.hasInlineMath && enableLatexRendering) TextUnit.Unspecified else LocalTextStyle.current.lineHeight
             )
         )
     }
@@ -1169,26 +1281,42 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
                     color = latexColorArgb,
                 )
                 if (drawables.isEmpty()) {
-                    // 拆分失败时回退为单体内联渲染
-                    appendInlineContent(formula, "[Latex]")
-                    val (width, height) = with(density) {
-                        assumeLatexSize(
-                            latex = formula, fontSize = fontSizePx
-                        ).let {
-                            it.width().toSp() to it.height().toSp()
+                    // 拆分失败时回退为单体内联渲染，直接复用单次缓存构建避免二次构建 JLatexMathDrawable
+                    val singleDrawable = getLatexDrawable(
+                        latex = formula,
+                        fontSize = fontSizePx,
+                        color = latexColorArgb,
+                        background = Color.Transparent.toArgb(),
+                    )
+                    if (singleDrawable != null) {
+                        val key = "latex:single:${formula.hashCode()}"
+                        appendInlineContent(key, "[Latex]")
+                        val (width, height) = with(density) {
+                            singleDrawable.bounds.width().toSp() to singleDrawable.bounds.height().toSp()
+                        }
+                        inlineContents.putIfAbsent(
+                            key,
+                            InlineTextContent(
+                                placeholder = Placeholder(
+                                    width = width,
+                                    height = height,
+                                    placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+                                ),
+                                children = {
+                                    LatexDrawable(drawable = singleDrawable)
+                                },
+                            ),
+                        )
+                    } else {
+                        withStyle(
+                            SpanStyle(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 0.95.em,
+                            )
+                        ) {
+                            append(formula)
                         }
                     }
-                    inlineContents.putIfAbsent(/* key = */ formula,/* value = */ InlineTextContent(
-                        placeholder = Placeholder(
-                            width = width,
-                            height = height,
-                            placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter
-                        ), children = {
-                            MathInline(
-                                latex = formula, modifier = Modifier
-                            )
-                        })
-                    )
                 } else {
                     drawables.forEachIndexed { index, drawable ->
                         // 段间插入零宽空格，提供换行点

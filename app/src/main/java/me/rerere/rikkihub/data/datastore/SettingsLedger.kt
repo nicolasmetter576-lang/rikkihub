@@ -40,24 +40,29 @@ internal data class SettingsLedger(
         }
     }
 
-    /** Existing legacy objects have a stable revision-zero baseline, not a missing token. */
-    fun seed(settings: Settings): SettingsLedger = copy(
-        objects = objects + settingsObjects(settings).keys.filterNot(objects::containsKey)
-            .associateWith { SettingsLedgerEntry() },
-        collections = collections + settingsCollections(settings).keys.filterNot(collections::containsKey)
-            .associateWith { 0L },
-    )
+    fun seed(settings: Settings): SettingsLedger {
+        val missingObjects = settingsObjects(settings).keys.filterNot(objects::containsKey)
+        val missingCollections = settingsCollections(settings).keys.filterNot(collections::containsKey)
+        if (missingObjects.isEmpty() && missingCollections.isEmpty()) return this
+        return copy(
+            objects = if (missingObjects.isEmpty()) objects else objects + missingObjects.associateWith { SettingsLedgerEntry() },
+            collections = if (missingCollections.isEmpty()) collections else collections + missingCollections.associateWith { 0L },
+        )
+    }
 
-    fun changed(before: Settings, after: Settings): SettingsLedger {
-        val oldObjects = settingsObjects(before)
-        val newObjects = settingsObjects(after)
+    fun changed(
+        oldObjects: Map<String, Any?>,
+        newObjects: Map<String, Any?>,
+        oldCollections: Map<String, List<Any?>>,
+        newCollections: Map<String, List<Any?>>,
+    ): SettingsLedger {
         val nextObjects = objects.toMutableMap()
         for (key in oldObjects.keys + newObjects.keys) {
             val old = oldObjects[key]
             val new = newObjects[key]
             val entry = nextObjects[key] ?: SettingsLedgerEntry()
             nextObjects[key] = when {
-                old == new -> entry
+                old === new || old == new -> entry
                 new == null -> entry.copy(generation = entry.generation + 1, revision = 0, deleted = true)
                 old == null -> SettingsLedgerEntry(
                     generation = entry.generation + if (entry.deleted) 1 else 0,
@@ -66,14 +71,20 @@ internal data class SettingsLedger(
                 else -> entry.copy(revision = entry.revision + 1, deleted = false)
             }
         }
-        val oldCollections = settingsCollections(before)
-        val newCollections = settingsCollections(after)
         val nextCollections = collections.toMutableMap()
         for ((key, value) in newCollections) {
-            if (oldCollections[key] != value) nextCollections[key] = (nextCollections[key] ?: 0) + 1
+            val oldVal = oldCollections[key]
+            if (oldVal !== value && oldVal != value) nextCollections[key] = (nextCollections[key] ?: 0) + 1
         }
         return copy(objects = nextObjects, collections = nextCollections, commitRevision = commitRevision + 1)
     }
+
+    fun changed(before: Settings, after: Settings): SettingsLedger = changed(
+        oldObjects = settingsObjects(before),
+        newObjects = settingsObjects(after),
+        oldCollections = settingsCollections(before),
+        newCollections = settingsCollections(after),
+    )
 }
 
 @Serializable

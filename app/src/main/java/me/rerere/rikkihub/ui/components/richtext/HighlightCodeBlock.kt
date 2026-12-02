@@ -29,13 +29,15 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,6 +61,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.TimeZone
@@ -79,6 +85,7 @@ import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.hugeicons.stroke.View
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.ui.components.ui.LocalExportContext
 import me.rerere.rikkihub.ui.components.webview.WebView
 import me.rerere.rikkihub.ui.components.webview.WebViewContentCache
 import me.rerere.rikkihub.ui.components.webview.rememberWebViewState
@@ -102,8 +109,54 @@ import kotlin.time.Clock
 
 private const val COLLAPSE_LINES = 10
 private const val MAX_HIGHLIGHT_CODE_LENGTH = 4096
+private const val STREAM_HIGHLIGHT_THROTTLE_MS = 120L
 private val PREVIEWABLE_LANGUAGES = setOf("html", "svg")
 private val MARKDOWN_LANGUAGES = setOf("markdown", "md", "plaintext", "text", "txt", "")
+
+internal data class HighlightCacheKey(
+    val code: String,
+    val language: String,
+    val colors: HighlightTextColorPalette,
+)
+
+internal object CodeHighlightCache {
+    private const val MAX_ENTRIES = 48
+    private val lock = Any()
+    private val map = object : LinkedHashMap<HighlightCacheKey, AnnotatedString>(MAX_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<HighlightCacheKey, AnnotatedString>?): Boolean =
+            size > MAX_ENTRIES
+    }
+
+    fun get(key: HighlightCacheKey): AnnotatedString? = synchronized(lock) { map[key] }
+
+    fun put(key: HighlightCacheKey, value: AnnotatedString) = synchronized(lock) {
+        map[key] = value
+    }
+
+    fun clear() = synchronized(lock) {
+        map.clear()
+    }
+}
+
+internal fun normalizeCodeBlockLineEndings(code: String): String =
+    if ('\r' in code) code.replace("\r\n", "\n").replace('\r', '\n') else code
+
+internal fun splitHighlightedLines(highlighted: AnnotatedString): List<AnnotatedString> {
+    val text = highlighted.text
+    if (text.isEmpty()) return listOf(AnnotatedString(""))
+    val result = ArrayList<AnnotatedString>()
+    var start = 0
+    while (true) {
+        val nl = text.indexOf('\n', start)
+        if (nl < 0) {
+            result.add(highlighted.subSequence(start, text.length))
+            break
+        }
+        result.add(highlighted.subSequence(start, nl))
+        start = nl + 1
+    }
+    return result
+}
 
 /** Workspace bound to the current chat; null outside the chat page or when unbound. */
 val LocalChatWorkspaceId = staticCompositionLocalOf<String?> { null }
@@ -140,8 +193,97 @@ internal fun codeBlockWorkspaceFileName(timestamp: String, attempt: Int): String
     return if (attempt == 0) "$base.md" else "${base}_$attempt.md"
 }
 
+@Composable
+private fun rememberHighlightedCode(
+    code: String,
+    language: String,
+    colors: HighlightTextColorPalette,
+    completeCodeBlock: Boolean,
+): AnnotatedString {
+    val highlighter = LocalCodeHighlighter.current
+    val normalizedLanguage = remember(language) { language.trim().lowercase() }
+    val exporting = LocalExportContext.current
+    val cacheKey = remember(code, normalizedLanguage, colors, completeCodeBlock) {
+        if (completeCodeBlock && code.length <= MAX_HIGHLIGHT_CODE_LENGTH) {
+            HighlightCacheKey(code, normalizedLanguage, colors)
+        } else {
+            null
+        }
+    }
+    val syncCached = remember(cacheKey, exporting, code) {
+        if (code.isEmpty() || code.length > MAX_HIGHLIGHT_CODE_LENGTH) {
+            AnnotatedString(code)
+        } else {
+            cacheKey?.let { CodeHighlightCache.get(it) } ?: if (exporting) {
+                buildAnnotatedString {
+                    highlighter.highlight(code, normalizedLanguage).forEach { token ->
+                        buildHighlightText(token, colors)
+                    }
+                }.also { built -> cacheKey?.let { CodeHighlightCache.put(it, built) } }
+            } else {
+                null
+            }
+        }
+    }
+
+    var lastAsync by remember(normalizedLanguage, colors, highlighter) {
+        mutableStateOf<AnnotatedString?>(null)
+    }
+    val latestCode by rememberUpdatedState(code)
+    val latestComplete by rememberUpdatedState(completeCodeBlock)
+
+    if (!exporting) {
+        LaunchedEffect(normalizedLanguage, colors, highlighter) {
+            snapshotFlow { latestCode to latestComplete }
+                .distinctUntilChanged()
+                .conflate()
+                .collect { (src, complete) ->
+                    if (src.isEmpty() || src.length > MAX_HIGHLIGHT_CODE_LENGTH) {
+                        lastAsync = AnnotatedString(src)
+                        return@collect
+                    }
+                    val key = if (complete) HighlightCacheKey(src, normalizedLanguage, colors) else null
+                    val hit = key?.let { CodeHighlightCache.get(it) }
+                    if (hit != null) {
+                        lastAsync = hit
+                        return@collect
+                    }
+                    val built = withContext(Dispatchers.Default) {
+                        buildAnnotatedString {
+                            highlighter.highlight(src, normalizedLanguage) { ensureActive() }.forEach { token ->
+                                buildHighlightText(token, colors)
+                            }
+                        }
+                    }
+                    if (key != null) {
+                        CodeHighlightCache.put(key, built)
+                    }
+                    lastAsync = built
+                    if (!complete) {
+                        delay(STREAM_HIGHLIGHT_THROTTLE_MS)
+                    }
+                }
+        }
+    }
+
+    if (syncCached != null) return syncCached
+    val prev = lastAsync
+    if (prev != null) {
+        if (prev.text == code) return prev
+        if (code.length <= MAX_HIGHLIGHT_CODE_LENGTH && code.startsWith(prev.text)) {
+            return remember(prev, code) {
+                buildAnnotatedString {
+                    append(prev)
+                    append(code.substring(prev.text.length))
+                }
+            }
+        }
+    }
+    return remember(code) { AnnotatedString(code) }
+}
+
 /**
- * [CodeHighlightText] 的异步版本：首帧先渲染纯文本，高亮结果在 Default 线程算好后再替换，
+ * [CodeHighlightText] 的异步版本：首帧先渲染纯文本（或命中已定稿缓存），高亮结果在 Default 线程算好后再替换，
  * 避免流式渲染期间在主线程做语法高亮。
  */
 @Composable
@@ -159,21 +301,14 @@ private fun AsyncCodeHighlightText(
     softWrap: Boolean = true,
     maxLines: Int = Int.MAX_VALUE,
     minLines: Int = 1,
+    completeCodeBlock: Boolean = true,
 ) {
-    val highlighter = LocalCodeHighlighter.current
-    val annotatedString by produceState(initialValue = AnnotatedString(code), code, language, colors, highlighter) {
-        value = if (code.length > MAX_HIGHLIGHT_CODE_LENGTH) {
-            AnnotatedString(code)
-        } else {
-            withContext(Dispatchers.Default) {
-                buildAnnotatedString {
-                    highlighter.highlight(code, language).forEach { token ->
-                        buildHighlightText(token, colors)
-                    }
-                }
-            }
-        }
-    }
+    val annotatedString = rememberHighlightedCode(
+        code = code,
+        language = language,
+        colors = colors,
+        completeCodeBlock = completeCodeBlock,
+    )
 
     Text(
         modifier = modifier,
@@ -291,19 +426,24 @@ fun HighlightCodeBlock(
                 }
                 else -> {
                     val textStyle = LocalTextStyle.current.merge(style)
-                    val codeLines = remember(code) { code.lines() }
+                    val normalizedCode = remember(code) { normalizeCodeBlockLineEndings(code) }
+                    val codeLines = remember(normalizedCode) { normalizedCode.split('\n') }
                     val collapsedCode = remember(codeLines) { codeLines.take(COLLAPSE_LINES).joinToString("\n") }
-                    val displayCode = if (isExpanded) code else collapsedCode
-                    val displayLines = remember(displayCode) { displayCode.lines() }
+                    val displayCode = if (isExpanded) normalizedCode else collapsedCode
+                    val displayLines = remember(displayCode, isExpanded, codeLines) {
+                        if (isExpanded) codeLines else displayCode.split('\n')
+                    }
 
-                    // 如果显示行号且自动换行，需要逐行渲染以保持对齐
+                    // 如果显示行号且自动换行，整块高亮一次后按行切分渲染以保持对齐与跨行语法状态
                     when {
                         showLineNumbers && autoWrap -> {
                             CodeBlockWithLineNumbersWrapped(
+                                displayCode = displayCode,
                                 displayLines = displayLines,
                                 language = language,
                                 textStyle = textStyle,
                                 colorPalette = colorPalette,
+                                completeCodeBlock = completeCodeBlock,
                             )
                         }
                         else -> {
@@ -364,14 +504,26 @@ fun HighlightCodeBlock(
 
 @Composable
 private fun CodeBlockWithLineNumbersWrapped(
+    displayCode: String,
     displayLines: List<String>,
     language: String,
     textStyle: TextStyle,
     colorPalette: HighlightTextColorPalette,
+    completeCodeBlock: Boolean,
 ) {
     val lineNumberWidth = remember(displayLines.size) {
         displayLines.size.toString().length
     }
+    val fullHighlighted = rememberHighlightedCode(
+        code = displayCode,
+        language = language,
+        colors = colorPalette,
+        completeCodeBlock = completeCodeBlock,
+    )
+    val highlightedLines = remember(fullHighlighted) {
+        splitHighlightedLines(fullHighlighted)
+    }
+    val codeLineStyle = LocalTextStyle.current.copy(fontFeatureSettings = "'calt' 0, 'liga' 0, 'clig' 0")
     SelectionContainer {
         Column {
             displayLines.forEachIndexed { index, line ->
@@ -389,16 +541,15 @@ private fun CodeBlockWithLineNumbersWrapped(
                             modifier = Modifier.padding(end = 8.dp)
                         )
                     }
-                    AsyncCodeHighlightText(
-                        code = line,
-                        language = language,
+                    Text(
+                        text = highlightedLines.getOrElse(index) { AnnotatedString(line) },
+                        style = codeLineStyle,
                         fontSize = textStyle.fontSize,
                         lineHeight = textStyle.lineHeight,
-                        colors = colorPalette,
+                        fontFamily = JetbrainsMono,
                         overflow = TextOverflow.Visible,
                         softWrap = true,
-                        fontFamily = JetbrainsMono,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }
@@ -462,7 +613,8 @@ private fun CodeBlockDefault(
                 colors = colorPalette,
                 overflow = TextOverflow.Visible,
                 softWrap = autoWrap,
-                fontFamily = JetbrainsMono
+                fontFamily = JetbrainsMono,
+                completeCodeBlock = completeCodeBlock,
             )
         }
     }

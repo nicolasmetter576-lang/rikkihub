@@ -14,6 +14,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -585,5 +586,124 @@ class StreamChunkHandlerTest {
             listOf("beforeafter"),
             continuation.last().parts.filterIsInstance<UIMessagePart.Text>().map { it.text },
         )
+    }
+
+    @Test
+    fun `batched ingest and single snapshot matches step by step handle across all chunk kinds`() {
+        val initial = listOf(UIMessage.user("batched"))
+        val sequence = listOf(
+            StreamChunk.ReasoningStart("r1"),
+            StreamChunk.ReasoningDelta("r1", "step "),
+            StreamChunk.ReasoningDelta("r1", "one", metadata = buildJsonObject { put("sig", "s1") }),
+            StreamChunk.ReasoningEnd("r1"),
+            StreamChunk.TextStart("t1"),
+            StreamChunk.TextDelta("t1", "Hello "),
+            StreamChunk.TextDelta("t1", "world!"),
+            StreamChunk.ToolCallStart(id = "s-tool", toolName = "sea", toolCallId = "tmp-1"),
+            StreamChunk.ToolCallDelta(id = "s-tool", toolNameDelta = "rch", inputDelta = "{\"q\":"),
+            StreamChunk.ToolCallIdAssigned(id = "s-tool", toolCallId = "real-call-1"),
+            StreamChunk.ToolCallDelta(id = "s-tool", inputDelta = "\"kotlin\"}"),
+            StreamChunk.ToolCallOutput(toolCallId = "real-call-1", output = "found"),
+            StreamChunk.ToolCallEnd("s-tool"),
+            StreamChunk.ImageDelta("img-1", "data:image/jpeg;base64,partA"),
+            StreamChunk.ImageSnapshot("img-1", "fullJpeg"),
+            StreamChunk.ImageEnd("img-1"),
+            StreamChunk.Annotations(listOf(UIMessageAnnotation.UrlCitation("Doc", "https://example.com"))),
+            StreamChunk.Usage(UsageUpdate(promptTokens = 12, completionTokens = 8)),
+            StreamChunk.TextEnd("t1"),
+            StreamChunk.Finish("stop"),
+        )
+
+        val stepHandler = StreamChunkHandler(model)
+        var stepped = initial
+        sequence.forEach { chunk ->
+            stepped = stepHandler.handle(stepped, chunk)
+        }
+
+        val batchHandler = StreamChunkHandler(model)
+        sequence.forEach { chunk ->
+            batchHandler.ingest(initial, chunk)
+        }
+        val batched = batchHandler.snapshot()
+
+        val expected = stepped.last()
+        val actual = batched.last()
+        assertEquals(expected.parts.size, actual.parts.size)
+        assertEquals("step one", (actual.parts[0] as UIMessagePart.Reasoning).reasoning)
+        assertEquals("s1", (actual.parts[0] as UIMessagePart.Reasoning).metadata?.get("sig")?.jsonPrimitive?.content)
+        assertNotNull((actual.parts[0] as UIMessagePart.Reasoning).finishedAt)
+        assertEquals("Hello world!", (actual.parts[1] as UIMessagePart.Text).text)
+        val tool = actual.parts[2] as UIMessagePart.Tool
+        assertEquals("real-call-1", tool.toolCallId)
+        assertEquals("search", tool.toolName)
+        assertEquals("{\"q\":\"kotlin\"}", tool.input)
+        assertEquals(listOf(UIMessagePart.Text("found")), tool.output)
+        val image = actual.parts[3] as UIMessagePart.Image
+        assertEquals("data:image/jpeg;base64,fullJpeg", image.url)
+        assertEquals(expected.annotations, actual.annotations)
+        assertEquals(expected.usage, actual.usage)
+        assertNotNull(actual.finishedAt)
+    }
+
+    @Test
+    fun `snapshot defensively copies parts and annotations and resyncs on external mutation`() {
+        val base = listOf(UIMessage.user("go"))
+        val handler = StreamChunkHandler(model)
+
+        handler.ingest(base, StreamChunk.TextStart("t1"))
+        handler.ingest(base, StreamChunk.TextDelta("t1", "alpha"))
+        handler.ingest(base, StreamChunk.Annotations(listOf(UIMessageAnnotation.UrlCitation("A", "https://a.example"))))
+        val snap1 = handler.snapshot()
+
+        handler.ingest(snap1, StreamChunk.TextDelta("t1", "-beta"))
+        handler.ingest(snap1, StreamChunk.Annotations(listOf(UIMessageAnnotation.UrlCitation("B", "https://b.example"))))
+        handler.ingest(snap1, StreamChunk.ToolCallStart(id = "k1", toolName = "echo", toolCallId = "c1"))
+        handler.ingest(snap1, StreamChunk.ToolCallDelta(id = "k1", inputDelta = "{}"))
+        val snap2 = handler.snapshot()
+
+        assertEquals("alpha", (snap1.last().parts.first() as UIMessagePart.Text).text)
+        assertEquals(1, snap1.last().annotations.size)
+        assertEquals("alpha-beta", (snap2.last().parts.first() as UIMessagePart.Text).text)
+        assertEquals(2, snap2.last().annotations.size)
+
+        // Dual-ID conflict fails synchronously inside ingest before snapshot.
+        assertThrows(ToolStreamProtocolException::class.java) {
+            handler.ingest(snap2, StreamChunk.ToolCallStart(id = "k1", toolName = "echo", toolCallId = "c2"))
+        }
+
+        // External caller mutates tool output -> next ingest resyncs from mutated list.
+        val externallyExecuted = snap2.dropLast(1) + snap2.last().copy(
+            parts = snap2.last().parts.map { part ->
+                if (part is UIMessagePart.Tool) part.copy(output = listOf(UIMessagePart.Text("ok"))) else part
+            }
+        )
+        assertThrows(ToolStreamProtocolException::class.java) {
+            handler.ingest(externallyExecuted, StreamChunk.ToolCallIdAssigned(id = "k1", toolCallId = "c-late"))
+        }
+    }
+
+    @Test
+    fun `finishReasoning preserves message identity when no open reasoning part exists`() {
+        val settled = UIMessage.assistant("plain text")
+        assertSame(settled, settled.finishReasoning())
+
+        val alreadyClosed = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Reasoning(
+                    reasoning = "done",
+                    finishedAt = kotlin.time.Instant.fromEpochMilliseconds(1_000L),
+                ),
+                UIMessagePart.Text("answer"),
+            ),
+        )
+        assertSame(alreadyClosed, alreadyClosed.finishReasoning())
+
+        val open = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Reasoning(reasoning = "thinking", finishedAt = null)),
+        )
+        val closed = open.finishReasoning()
+        assertNotNull((closed.parts.single() as UIMessagePart.Reasoning).finishedAt)
     }
 }

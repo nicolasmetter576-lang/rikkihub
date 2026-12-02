@@ -1,5 +1,9 @@
 package me.rerere.rikkihub.data.character
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.rikkihub.data.ai.tavern.ActiveCharacter
 import me.rerere.rikkihub.data.datastore.Settings
@@ -7,11 +11,16 @@ import me.rerere.rikkihub.data.model.CharacterLocalSettings
 import me.rerere.rikkihub.data.model.CharacterRecord
 import me.rerere.rikkihub.data.model.Lorebook
 import me.rerere.rikkihub.data.repository.CharacterRepository
+import me.rerere.tavern.card.CardFormatException
 import me.rerere.tavern.card.CardFiles
 import me.rerere.tavern.card.CharacterBooks
 import me.rerere.tavern.card.CharacterCard
+import me.rerere.tavern.card.Charx
+import me.rerere.tavern.card.PngCards
 import me.rerere.tavern.worldinfo.WorldInfoBook
 import me.rerere.tavern.worldinfo.WorldInfoCodec
+import java.io.File
+import java.io.OutputStream
 import kotlin.uuid.Uuid
 
 enum class CharacterExportFormat(val extension: String, val mimeType: String) {
@@ -62,10 +71,11 @@ class CharacterService(
     suspend fun import(bytes: ByteArray, fileName: String): ImportedRecord {
         val imported = CardFiles.read(bytes)
         val card = imported.card
-        val book = card.characterBook?.takeIf { (it["entries"] as? kotlinx.serialization.json.JsonArray)?.isNotEmpty() == true }
+        val book = card.characterBook?.takeIf { (it["entries"] as? JsonArray)?.isNotEmpty() == true }
             ?.let { importBook(CharacterBooks.toWorldInfo(it), card) }
+        val storedCard = if (book != null) card.withData("character_book", null) else card
         val record = repository.create(
-            card = card,
+            card = storedCard,
             avatar = imported.avatar,
             avatarExt = imported.avatarExt,
             assets = imported.assets,
@@ -84,6 +94,77 @@ class CharacterService(
                 assets = imported.assets.size,
             ),
         )
+    }
+
+    /** 按磁盘文件流式嗅探并导入角色卡（先判 PNG 签名，再判标准 ZIP 或前 1 MiB 内的 SFX CHARX，最后兜底 JSON）。 */
+    suspend fun importFile(file: File, fileName: String): ImportedRecord = withContext(Dispatchers.IO) {
+        if (!file.isFile || file.length() == 0L) throw CardFormatException("The file is empty")
+        val headerCap = minOf(file.length(), (SFX_SCAN_LIMIT + 4).toLong()).toInt()
+        val rawHeader = ByteArray(headerCap)
+        val readCount = file.inputStream().use { inp ->
+            var offset = 0
+            while (offset < headerCap) {
+                val n = inp.read(rawHeader, offset, headerCap - offset)
+                if (n < 0) break
+                offset += n
+            }
+            offset
+        }
+        if (readCount == 0) throw CardFormatException("The file is empty")
+        val header = if (readCount == rawHeader.size) rawHeader else rawHeader.copyOf(readCount)
+        when {
+            PngCards.isPng(header) -> {
+                if (file.length() > MAX_PNG_CARD_BYTES) throw CardFormatException("The file is too large")
+                import(file.readBytes(), fileName)
+            }
+            isStandardZipHeader(header) -> importCharxFile(file, sfxOffset = 0, fileName = fileName)
+            else -> {
+                val sfxOffset = findSfxZipOffset(header)
+                if (sfxOffset > 0) {
+                    importCharxFile(file, sfxOffset = sfxOffset, fileName = fileName)
+                } else {
+                    if (file.length() > MAX_JSON_CARD_BYTES) throw CardFormatException("The file is too large")
+                    import(file.readBytes(), fileName)
+                }
+            }
+        }
+    }
+
+    private suspend fun importCharxFile(file: File, sfxOffset: Int, fileName: String): ImportedRecord {
+        val id = Uuid.random()
+        val dir = repository.directory(id)
+        try {
+            val unpacked = Charx.readFile(file, sfxOffset = sfxOffset) { path, input ->
+                repository.writeAssetStream(dir, path, input)
+            }
+            val card = if (unpacked.card.fav) unpacked.card.withExtension("fav", JsonPrimitive(false)) else unpacked.card
+            val book = card.characterBook?.takeIf { (it["entries"] as? JsonArray)?.isNotEmpty() == true }
+                ?.let { importBook(CharacterBooks.toWorldInfo(it), card) }
+            val storedCard = if (book != null) card.withData("character_book", null) else card
+            val record = repository.createWithPreparedAssets(
+                id = id,
+                card = storedCard,
+                avatar = unpacked.avatar,
+                avatarExt = unpacked.avatarExt,
+                sourceName = fileName,
+                local = CharacterLocalSettings(embeddedBookId = book?.bookId),
+            )
+            return ImportedRecord(
+                record,
+                ImportReport(
+                    container = "charx",
+                    cardFormat = unpacked.sourceFormat,
+                    book = book,
+                    regexScripts = card.regexScripts.size,
+                    greetings = card.greetings.size,
+                    hasDepthPrompt = card.depthPrompt.prompt.isNotBlank(),
+                    assets = unpacked.assetCount,
+                ),
+            )
+        } catch (e: Throwable) {
+            withContext(NonCancellable) { dir.deleteRecursively() }
+            throw e
+        }
     }
 
     /** 空白角色，只有名字。 */
@@ -115,16 +196,41 @@ class CharacterService(
 
     /** 导出：卡里的世界书换成角色当前挂着的卡内世界书（编辑过的内容跟着走），不带“收藏”标记。 */
     suspend fun export(id: Uuid, format: CharacterExportFormat): ExportedCharacter {
+        val out = java.io.ByteArrayOutputStream()
+        val fileName = exportTo(id, format, out)
+        return ExportedCharacter(fileName, format.mimeType, out.toByteArray())
+    }
+
+    /** 流式导出角色到 [output]（不关闭 [output]），返回建议下载文件名。 */
+    suspend fun exportTo(id: Uuid, format: CharacterExportFormat, output: OutputStream): String = withContext(Dispatchers.IO) {
         val record = repository.get(id) ?: throw NoSuchElementException("No character with id $id")
         val card = cardForExport(record)
-        val avatar = repository.avatarFile(record)?.readBytes()
+        val fileName = safeFileName(card.name) + "." + format.extension
+        val avatarFile = repository.avatarFile(record)
         val ext = record.avatarPath.substringAfterLast('.', "").lowercase().ifEmpty { null }
-        val bytes = when (format) {
-            CharacterExportFormat.PNG -> CardFiles.toPng(card, avatar?.let { if (ext == "png") it else toPng(it, ext) })
-            CharacterExportFormat.JSON -> CardFiles.toJson(card)
-            CharacterExportFormat.CHARX -> CardFiles.toCharx(card, avatar, ext, repository.assets(id))
+        when (format) {
+            CharacterExportFormat.PNG -> {
+                val avatar = avatarFile?.readBytes()
+                output.write(CardFiles.toPng(card, avatar?.let { if (ext == "png") it else toPng(it, ext) }))
+                output.flush()
+            }
+            CharacterExportFormat.JSON -> {
+                output.write(CardFiles.toJson(card))
+                output.flush()
+            }
+            CharacterExportFormat.CHARX -> {
+                val assets = repository.assetFiles(id)
+                Charx.writeTo(
+                    output = output,
+                    card = card,
+                    avatarStream = avatarFile?.let { file -> { file.inputStream() } },
+                    avatarExt = ext,
+                    assetPaths = assets.keys,
+                    openAsset = { path -> assets[path]?.takeIf { it.isFile }?.inputStream() },
+                )
+            }
         }
-        return ExportedCharacter(safeFileName(card.name) + "." + format.extension, format.mimeType, bytes)
+        fileName
     }
 
     /** 导出用的那张卡（也给 Web 预览用）。 */
@@ -150,8 +256,9 @@ class CharacterService(
         val bookId = record?.local?.embeddedBookId
         if (removed) setRegexAllowed(id, false)
         if (removed && deleteEmbeddedBook && bookId != null) {
-            val others = repository.getMany(repository.summaries().map { it.id }.filter { it != id })
-            if (others.none { bookId in it.local.bookIds }) updateSettings { s -> s.copy(lorebooks = s.lorebooks.filterNot { it.id == bookId }) }
+            if (!repository.isBookUsedByOtherCharacters(id, bookId)) {
+                updateSettings { s -> s.copy(lorebooks = s.lorebooks.filterNot { it.id == bookId }) }
+            }
         }
         return removed
     }
@@ -166,4 +273,24 @@ class CharacterService(
 
     private fun safeFileName(name: String): String =
         name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.').ifEmpty { "character" }.take(80)
+
+    private companion object {
+        const val SFX_SCAN_LIMIT = 1 shl 20
+        const val MAX_JSON_CARD_BYTES = 32L * 1024 * 1024
+        const val MAX_PNG_CARD_BYTES = 128L * 1024 * 1024
+
+        fun isStandardZipHeader(b: ByteArray): Boolean =
+            b.size >= 4 && b[0] == 0x50.toByte() && b[1] == 0x4B.toByte() && (b[2] == 0x03.toByte() || b[2] == 0x05.toByte())
+
+        fun findSfxZipOffset(b: ByteArray): Int {
+            if (b.size < 4 || b[0] != 'M'.code.toByte()) return -1
+            val limit = minOf(b.size - 4, SFX_SCAN_LIMIT)
+            for (i in 1..limit) {
+                if (b[i] == 0x50.toByte() && b[i + 1] == 0x4B.toByte() && b[i + 2] == 0x03.toByte() && b[i + 3] == 0x04.toByte()) {
+                    return i
+                }
+            }
+            return -1
+        }
+    }
 }

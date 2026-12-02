@@ -7,6 +7,7 @@ import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.tavern.core.JsRegexSpec
 import me.rerere.tavern.core.JsRegexSyntaxException
 import me.rerere.tavern.core.JsRegexTimeoutException
 import org.junit.After
@@ -114,5 +115,74 @@ class QuickJsRegexRuntimeTest {
             engine.close()
         }
         assertTrue(failures.joinToString("\n"), failures.isEmpty())
+    }
+
+    @Test fun matchAllBatchHandlesLargeRuleSetsSmallCacheAndEmptyInput() = runBlocking {
+        assertTrue(runtime.matchAllBatch(emptyList(), "abc").isEmpty())
+
+        // Empty text must NOT be short-circuited: /^$/ matches empty input at index 0.
+        val emptyMatches = runtime.matchAllBatch(listOf(JsRegexSpec("^$", "g"), JsRegexSpec("a", "g")), "")
+        assertEquals(2, emptyMatches.size)
+        assertEquals(1, emptyMatches[0].size)
+        assertEquals(0, emptyMatches[0][0].index)
+        assertEquals("", emptyMatches[0][0].text)
+        assertTrue(emptyMatches[1].isEmpty())
+
+        // > 300 rules across two consecutive passes + duplicate (source, flags) sharing one compiled ID.
+        val specs = buildList {
+            for (i in 0 until 340) {
+                add(JsRegexSpec("token_$i=(\\d+)", "g"))
+            }
+            add(JsRegexSpec("(?<tag>hit)_(\\w+)", "g"))
+            add(JsRegexSpec("(?<tag>hit)_(\\w+)", "g"))
+        }
+        val sample = "prefix token_0=12 middle hit_alpha token_339=987 hit_beta suffix"
+        repeat(2) {
+            val res = runtime.matchAllBatch(specs, sample)
+            assertEquals(specs.size, res.size)
+            assertEquals("12", res[0].single().groups.single())
+            assertEquals("987", res[339].single().groups.single())
+            assertTrue(res[150].isEmpty())
+            assertEquals(res[340], res[341])
+            assertEquals(listOf(listOf("hit", "alpha"), listOf("hit", "beta")), res[340].map { it.groups })
+            assertEquals(listOf("hit", "hit"), res[340].map { it.named["tag"] })
+            assertEquals(0, runtime.boundTextLengthForTest())
+        }
+
+        // Small cacheSize = 2 with 10 distinct specs must chunk by <= cacheSize without evicting live IDs.
+        val tiny = QuickJsRegexRuntime(cacheSize = 2)
+        try {
+            val tinySpecs = (0 until 10).map { JsRegexSpec("w$it", "g") }
+            val tinyRes = tiny.matchAllBatch(tinySpecs, "w0 w3 w9 w0")
+            assertEquals(2, tinyRes[0].size)
+            assertEquals(1, tinyRes[3].size)
+            assertEquals(1, tinyRes[9].size)
+            assertTrue(tinyRes[5].isEmpty())
+            assertEquals(0, tiny.boundTextLengthForTest())
+        } finally {
+            tiny.close()
+        }
+    }
+
+    @Test fun matchAllBatchIsolatesSyntaxErrorsAndTimeoutsAndClearsBoundText() = runBlocking {
+        val fast = QuickJsRegexRuntime(evalTimeoutMillis = 250)
+        try {
+            val specs = listOf(
+                JsRegexSpec("start_(\\d+)", "g"),
+                JsRegexSpec("(", "g"),
+                JsRegexSpec("^(a+)+$", ""),
+                JsRegexSpec("end_(\\w+)", "g"),
+            )
+            val input = "a".repeat(40) + "b start_42 end_ok"
+            val batch = fast.matchAllBatch(specs, input)
+            assertEquals(4, batch.size)
+            assertEquals(listOf("42"), batch[0].single().groups)
+            assertTrue(batch[1].isEmpty())
+            assertTrue(batch[2].isEmpty())
+            assertEquals(listOf("ok"), batch[3].single().groups)
+            assertEquals(0, fast.boundTextLengthForTest())
+        } finally {
+            fast.close()
+        }
     }
 }

@@ -79,7 +79,14 @@ internal class BeatBoardEditor(
 
 /** 节拍写作：一章拆成节拍逐个生成、逐个重写，满意了写进正文。 */
 @Composable
-internal fun BeatBoardSheet(workspaceId: String, chapterId: String, editor: BeatBoardEditor, onOpenSettings: () -> Unit, onDismiss: () -> Unit) {
+internal fun BeatBoardSheet(
+    workspaceId: String,
+    chapterId: String,
+    editor: BeatBoardEditor,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit,
+    branchMode: Boolean = false,
+) {
     val vm: BeatBoardVM = koinViewModel(key = "beats-$workspaceId-$chapterId", parameters = { parametersOf(workspaceId, chapterId) })
     val state by vm.state.collectAsStateWithLifecycle()
     val job by vm.job.collectAsStateWithLifecycle(null)
@@ -103,7 +110,7 @@ internal fun BeatBoardSheet(workspaceId: String, chapterId: String, editor: Beat
         val insertions = BeatPlacement.place(editor.text, notes, beats, style, cursor)
         if (insertions.isEmpty()) return
         editor.insert(insertions)
-        vm.markInsertions(insertions)
+        if (!branchMode) vm.markInsertions(insertions)
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -124,6 +131,11 @@ internal fun BeatBoardSheet(workspaceId: String, chapterId: String, editor: Beat
                 TextButton(onClick = vm::split, enabled = !running, modifier = Modifier.testTag("beats-split")) { Text(stringResource(R.string.book_beats_split)) }
                 IconButton(onClick = onOpenSettings) { Icon(HugeIcons.Settings03, stringResource(R.string.book_settings_title), Modifier.size(20.dp)) }
             }
+            if (branchMode) Text(
+                stringResource(R.string.book_beats_branch_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             JobRow(job, notes, onDismiss = vm::dismissJob)
             LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 8.dp)) {
                 if (notes.beats.isEmpty()) item("empty") {
@@ -136,10 +148,11 @@ internal fun BeatBoardSheet(workspaceId: String, chapterId: String, editor: Beat
                         live = job?.takeIf { it.current == beat.id }?.text,
                         queued = job?.queue?.contains(beat.id) == true,
                         outdated = notes.outdated(beat),
-                        found = BeatPlacement.located(editor.text, beat, style) != null,
-                        canReplace = editor.editable && BeatPlacement.replacement(editor.text, beat, style) != null,
+                        found = !branchMode && BeatPlacement.located(editor.text, beat, style) != null,
+                        canReplace = !branchMode && editor.editable && BeatPlacement.replacement(editor.text, beat, style) != null,
                         editable = editor.editable,
                         running = running,
+                        branchMode = branchMode,
                         onEdit = { editing = beat.id },
                         onStep = { vm.step(beat, it) },
                         onLock = { vm.toggleLock(beat.id) },
@@ -172,7 +185,7 @@ internal fun BeatBoardSheet(workspaceId: String, chapterId: String, editor: Beat
                     shape = MaterialTheme.shapes.medium,
                     modifier = Modifier.weight(1f).testTag("beats-write-all"),
                 ) { Text(stringResource(R.string.book_beats_write_all), maxLines = 1) }
-                Box(Modifier.weight(1f)) {
+                if (!branchMode) Box(Modifier.weight(1f)) {
                     Button(
                         onClick = { inserting = true },
                         enabled = editor.editable && pending.isNotEmpty(),
@@ -257,6 +270,7 @@ private fun BeatCard(
     canReplace: Boolean,
     editable: Boolean,
     running: Boolean,
+    branchMode: Boolean,
     onEdit: () -> Unit,
     onStep: (Int) -> Unit,
     onLock: () -> Unit,
@@ -303,6 +317,7 @@ private fun BeatCard(
                 live != null -> stringResource(R.string.book_beats_writing_now)
                 queued -> stringResource(R.string.book_beats_queued)
                 draft == null -> stringResource(R.string.book_beats_unwritten)
+                branchMode -> null
                 beat.inserted.isNotEmpty() && !found -> stringResource(R.string.book_beats_edited)
                 canReplace -> stringResource(R.string.book_beats_inserted_other)
                 beat.inserted.isNotEmpty() -> stringResource(R.string.book_beats_inserted)
@@ -354,16 +369,26 @@ private fun BeatCard(
                         )
                         entry(R.string.book_beats_write_with, enabled = !running && !beat.locked, onClick = onRequest)
                         if (draft != null) {
-                            if (beat.inserted.isEmpty()) {
-                                entry(R.string.book_beats_insert_in_order, enabled = editable, onClick = onInsert)
-                                entry(R.string.book_beats_insert_at_cursor, enabled = editable, onClick = onInsertAtCursor)
-                            } else entry(R.string.book_beats_forget, onClick = onForget)
-                            entry(R.string.copy, onClick = onCopy)
+                            if (!branchMode) {
+                                if (beat.inserted.isEmpty()) {
+                                    entry(R.string.book_beats_insert_in_order, enabled = editable, onClick = onInsert)
+                                    entry(R.string.book_beats_insert_at_cursor, enabled = editable, onClick = onInsertAtCursor)
+                                } else entry(R.string.book_beats_forget, onClick = onForget)
+                                entry(R.string.copy, onClick = onCopy)
+                            }
                             entry(R.string.book_beats_remove_draft, enabled = !beat.locked, onClick = onRemoveDraft)
                         }
                         entry(R.string.book_beats_move_up) { onMove(-1) }
                         entry(R.string.book_beats_move_down) { onMove(1) }
                     }
+                }
+            }
+            if (branchMode && draft != null) Row {
+                TextButton(onClick = onInsertAtCursor, enabled = editable, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text(stringResource(R.string.book_beats_branch_insert_at_cursor))
+                }
+                TextButton(onClick = onCopy, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text(stringResource(R.string.copy))
                 }
             }
         }

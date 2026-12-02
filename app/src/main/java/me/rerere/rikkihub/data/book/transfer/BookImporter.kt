@@ -10,6 +10,7 @@ import me.rerere.rikkihub.data.book.BookManifest
 import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.book.BookVolume
 import java.io.File
+import java.io.OutputStream
 
 class BookImportException(val reason: Reason) : RuntimeException(reason.name) {
     enum class Reason { TOO_LARGE, UNKNOWN_ENCODING, NO_TEXT }
@@ -33,6 +34,16 @@ class BookImport(
     val chapters: List<ImportChapter>,
     val images: Map<String, () -> ByteArray?> = emptyMap(),
     val cover: String? = null,
+    val imageWriters: Map<String, (OutputStream) -> Boolean> = images.mapValues { (_, load) ->
+        { out ->
+            val bytes = load()
+            if (bytes == null) false else {
+                out.write(bytes)
+                true
+            }
+        }
+    },
+    internal val imageCheckers: Map<String, () -> Boolean> = emptyMap(),
 )
 
 /** 把导入好的一本书写进作品工作区：先写临时文件夹，全部成功再就位；中途失败不留半本。 */
@@ -56,9 +67,16 @@ class BookImporter(private val store: BookStore) {
         try {
             check(staging.mkdirs()) { "Cannot create a folder in the workspace" }
             names.firstOrNull { File(root, it).exists() }?.let { error("File already exists: $it") }
-            val images = import.images.mapNotNull { (name, load) -> load()?.let { name to it } }
+            for (name in import.imageWriters.keys) {
+                require(name.isNotEmpty() && '/' !in name && '\\' !in name && name != ".." && name != ".") {
+                    "Invalid image name: $name"
+                }
+            }
+            val candidateImageNames = import.imageWriters.keys.filter { name ->
+                import.imageCheckers[name]?.invoke() ?: true
+            }
             // 正文里引用的图片名准备阶段就定了：撞上已有文件时换一个新文件夹
-            val imageDir = if (images.any { File(root, "$IMAGE_DIR/${it.first}").exists() }) {
+            val imageDir = if (candidateImageNames.any { File(root, "$IMAGE_DIR/$it").exists() }) {
                 generateSequence(2) { it + 1 }.map { "$IMAGE_DIR-$it" }.first { !File(root, it).exists() }
             } else IMAGE_DIR
             import.chapters.forEachIndexed { index, chapter ->
@@ -66,9 +84,18 @@ class BookImporter(private val store: BookStore) {
                     if (imageDir == IMAGE_DIR) chapter.content else chapter.content.replace("]($IMAGE_DIR/", "]($imageDir/"),
                 )
             }
-            images.forEach { (name, bytes) -> File(staging, "images").apply { mkdirs() }.resolve(name).writeBytes(bytes) }
+            val writtenImages = ArrayList<String>(candidateImageNames.size)
+            if (candidateImageNames.isNotEmpty()) {
+                val stagingImages = File(staging, "images").apply { mkdirs() }
+                for (name in candidateImageNames) {
+                    val writer = import.imageWriters.getValue(name)
+                    val target = File(stagingImages, name)
+                    val wrote = target.outputStream().buffered(64 * 1024).use { out -> writer(out) }
+                    if (wrote) writtenImages += name else target.delete()
+                }
+            }
             names.forEach { place(File(staging, it), File(root, it), moved) }
-            images.forEach { (name, _) -> place(File(staging, "images/$name"), File(root, "$imageDir/$name"), moved) }
+            writtenImages.forEach { name -> place(File(staging, "images/$name"), File(root, "$imageDir/$name"), moved) }
             return imageDir
         } finally {
             staging.deleteRecursively()
@@ -156,7 +183,17 @@ class BookImporter(private val store: BookStore) {
                 ImportChapter(chapter.title, content, chapter.volume)
             }
             if (chapters.isEmpty()) throw BookImportException(BookImportException.Reason.NO_TEXT)
-            return BookImport(book.title, book.author, book.language.substringBefore('-'), "md", chapters, book.images.mapValues { (_, path) -> { reader.image(path) } }, book.cover)
+            return BookImport(
+                title = book.title,
+                author = book.author,
+                language = book.language.substringBefore('-'),
+                extension = "md",
+                chapters = chapters,
+                images = book.images.mapValues { (_, path) -> { reader.image(path) } },
+                cover = book.cover,
+                imageWriters = book.images.mapValues { (_, path) -> { out -> reader.copyImage(path, out) } },
+                imageCheckers = book.images.mapValues { (_, path) -> { reader.hasImageEntry(path) } },
+            )
         }
     }
 }

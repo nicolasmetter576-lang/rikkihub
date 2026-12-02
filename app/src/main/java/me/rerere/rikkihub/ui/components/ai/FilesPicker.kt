@@ -2,6 +2,7 @@ package me.rerere.rikkihub.ui.components.ai
 
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.Message02
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkihub.ui.pages.assistant.detail.PromptEntrySwitches
@@ -49,8 +50,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,8 +81,14 @@ import me.rerere.hugeicons.stroke.Package01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Settings02
 import me.rerere.hugeicons.stroke.Video01
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.service.ContextUsage
 import me.rerere.rikkihub.service.contextUsage
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.utils.formatNumber
@@ -124,6 +134,7 @@ internal fun FilesPicker(
     onPickVideo: () -> Unit,
     onPickAudio: () -> Unit,
     onSketch: () -> Unit,
+    onOpenNotes: () -> Unit,
     onStartVoiceMode: (() -> Unit)? = null,
     onToggleCacheKeepAlive: (Boolean) -> Unit = {},
     onToggleQubagu: (Boolean) -> Unit = {},
@@ -157,10 +168,28 @@ internal fun FilesPicker(
         }
         val contextUsage = if (contextTokens != null && contextLength != null) contextTokens.toFloat() / contextLength else null
         if (!isCliSession && onOpenContextBreakdown != null) {
-            val displayUsage = remember(conversation.messageNodes) { conversation.contextUsage("") }
+            val currentConversation by rememberUpdatedState(conversation)
+            val displayUsage by produceState<ContextUsage?>(
+                initialValue = contextTokens?.let { ContextUsage(it, exact = true) },
+                key1 = conversation.id,
+            ) {
+                snapshotFlow { currentConversation }
+                    .distinctUntilChanged { a, b -> a.messageNodes === b.messageNodes }
+                    .collectLatest { conv ->
+                        val exact = conv.lastContextTokens()
+                        if (exact != null) {
+                            value = ContextUsage(exact, exact = true)
+                        } else {
+                            if (value != null) delay(150L)
+                            value = withContext(Dispatchers.Default) {
+                                conv.contextUsage("")
+                            }
+                        }
+                    }
+            }
             val usageLabel = remember(displayUsage, contextLength) {
                 buildString {
-                    append(displayUsage.tokens.formatNumber())
+                    append(displayUsage?.tokens?.formatNumber() ?: "…")
                     if (contextLength != null) {
                         append(" / ")
                         append(contextLength.formatNumber())
@@ -205,6 +234,7 @@ internal fun FilesPicker(
                 add(AttachmentAction(HugeIcons.Camera01, R.string.take_picture, onTakePic))
                 add(AttachmentAction(HugeIcons.Image02, R.string.photo, onPickImage))
                 add(AttachmentAction(HugeIcons.PaintBoard, R.string.sketch, onSketch))
+                add(AttachmentAction(HugeIcons.File02, R.string.notes, onOpenNotes))
                 if (provider != null && provider is ProviderSetting.Google && !isCliSession) {
                     add(AttachmentAction(HugeIcons.Video01, R.string.video, onPickVideo))
                     add(AttachmentAction(HugeIcons.MusicNote03, R.string.audio, onPickAudio))

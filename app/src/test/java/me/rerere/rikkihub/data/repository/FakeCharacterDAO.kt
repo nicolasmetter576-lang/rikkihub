@@ -27,6 +27,8 @@ internal class FakeCharacterDAO : CharacterDAO {
 
     override suspend fun get(id: String): CharacterEntity? = rows.value.find { it.id == id }
     override suspend fun getMany(ids: List<String>): List<CharacterEntity> = rows.value.filter { it.id in ids }
+    override suspend fun getOtherLocalSettings(excludedId: String): List<String> =
+        rows.value.filter { it.id != excludedId }.map { it.localSettings }
     override suspend fun count(): Int = rows.value.size
 
     override suspend fun insert(entity: CharacterEntity) {

@@ -10,7 +10,7 @@ import me.rerere.rikkihub.data.db.entity.UsageRecordEntity
 
 @Dao
 interface UsageRecordDAO {
-    @Query("SELECT (SELECT COUNT(*) FROM usage_record) + (SELECT COUNT(*) FROM quota_snapshot)")
+    @Query("SELECT COALESCE((SELECT MAX(id) FROM usage_record), 0) + COALESCE((SELECT MAX(id) FROM quota_snapshot), 0)")
     fun observeRevision(): Flow<Long>
 
     @Insert
@@ -61,7 +61,7 @@ interface UsageRecordDAO {
     @Query("DELETE FROM usage_record WHERE provider_id IS :providerId AND model_id IS :modelId")
     suspend fun deleteUsage(providerId: String?, modelId: String?)
 
-    @Query("DELETE FROM quota_snapshot WHERE account_key LIKE :prefix || '%'")
+    @Query("DELETE FROM quota_snapshot WHERE account_key >= :prefix AND account_key < (:prefix || char(65535))")
     suspend fun deleteSnapshots(prefix: String)
 
     @Insert
@@ -73,8 +73,29 @@ interface UsageRecordDAO {
     )
     suspend fun getLatestSnapshot(accountKey: String, window: String): QuotaSnapshotEntity?
 
-    @Query("SELECT * FROM quota_snapshot WHERE account_key LIKE :prefix || '%' ORDER BY account_key, window, created_at")
-    suspend fun getSnapshots(prefix: String): List<QuotaSnapshotEntity>
+    @Query(
+        "SELECT * FROM quota_snapshot " +
+            "WHERE account_key >= :prefix AND account_key < (:prefix || char(65535)) AND created_at >= :since " +
+            "ORDER BY account_key, window, created_at"
+    )
+    suspend fun getSnapshots(prefix: String, since: Long = 0L): List<QuotaSnapshotEntity>
+
+    @Query(
+        "SELECT * FROM quota_snapshot WHERE id IN (" +
+            "SELECT (" +
+                "SELECT q2.id FROM quota_snapshot q2 " +
+                "WHERE q2.account_key = g.account_key AND q2.window = g.window " +
+                "ORDER BY q2.created_at DESC, q2.id DESC LIMIT 1" +
+            ") FROM (" +
+                "SELECT DISTINCT account_key, window FROM quota_snapshot " +
+                "WHERE account_key >= :prefix AND account_key < (:prefix || char(65535))" +
+            ") g" +
+        ") ORDER BY account_key, window, created_at"
+    )
+    suspend fun getLatestSnapshotsByPrefix(prefix: String): List<QuotaSnapshotEntity>
+
+    @Query("DELETE FROM quota_snapshot WHERE created_at < :beforeMillis")
+    suspend fun pruneSnapshotsBefore(beforeMillis: Long): Int
 }
 
 data class UsageGroupRow(

@@ -8,6 +8,8 @@ import me.rerere.tavern.macro.MacroUnnamedArgDef
 import me.rerere.tavern.macro.MacroValueType
 import me.rerere.tavern.variable.Js
 
+private val START_TAG_REGEX = Regex("<START>", RegexOption.IGNORE_CASE)
+
 /**
  * env / 角色卡 / 系统字段宏。ST:public/scripts/macros/definitions/env-macros.js + state-macros.js。
  * group/groupNotMuted/notChar 按单人语义（names 字段由 env 填好，单人时 = char/char/user）。
@@ -53,7 +55,7 @@ fun registerEnvMacros(registry: MacroRegistry) {
                 ""
             } else {
                 if (!raw.startsWith("<START>")) raw = "<START>\n" + raw.trim()
-                val blocks = Regex("<START>", RegexOption.IGNORE_CASE).split(raw).drop(1)
+                val blocks = START_TAG_REGEX.split(raw).drop(1)
                     .map { "<START>\n${it.trim()}\n" }
                 blocks.joinToString("")
             }

@@ -40,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -52,6 +53,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
@@ -72,6 +75,7 @@ import me.rerere.rikkihub.data.book.BookVolume
 import me.rerere.rikkihub.data.book.ChapterNumbers
 import me.rerere.rikkihub.data.book.ChapterStatus
 import me.rerere.rikkihub.data.book.history.BookHistory
+import me.rerere.rikkihub.data.book.history.BranchSummaryDto
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
@@ -120,6 +124,7 @@ fun BookPane(vm: BookVM, workspaceId: String, workspaceName: String, modifier: M
             onOutline = { nav.navigate(Screen.BookOutline(workspaceId)) },
             onChapterOutline = { nav.navigate(Screen.ChapterOutline(workspaceId, it)) },
             onHistory = { nav.navigate(Screen.BookHistory(workspaceId, it)) },
+            onMergeBranch = { nav.navigate(Screen.BookBranchMerge(workspaceId, it)) },
             onNotice = { nav.navigate(Screen.BookHistory(workspaceId, it.path, it.id)) },
             onTrash = { nav.navigate(Screen.BookTrash(workspaceId)) },
             onTurn = { nav.navigate(Screen.BookTurnReview(workspaceId, it.conversationId, it.messageId)) },
@@ -178,6 +183,7 @@ private fun BookContents(
     onOutline: () -> Unit,
     onChapterOutline: (String) -> Unit,
     onHistory: (String) -> Unit,
+    onMergeBranch: (String) -> Unit,
     onNotice: (LockNotice) -> Unit,
     onTrash: () -> Unit,
     onTurn: (me.rerere.rikkihub.data.book.history.TurnRecord) -> Unit,
@@ -191,12 +197,27 @@ private fun BookContents(
     var showSynopses by rememberSaveable { mutableStateOf(false) }
     var collapsed by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var unlistedOpen by rememberSaveable { mutableStateOf(false) }
+    var orphansOpen by rememberSaveable { mutableStateOf(false) }
+    val branchState by vm.branches.collectAsStateWithLifecycle()
+    var branchChapterId by remember { mutableStateOf<String?>(null) }
+    var deletingBranch by remember { mutableStateOf<BranchSummaryDto?>(null) }
+    val branchScope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val lockState by vm.locks.collectAsStateWithLifecycle()
     val undo by vm.undo.collectAsStateWithLifecycle()
     var noticesOpen by remember { mutableStateOf(false) }
     var unlockingChapter by remember { mutableStateOf<String?>(null) }
     var unlockingPassages by remember { mutableStateOf<String?>(null) }
     val toaster = LocalToaster.current
+    fun branchWork(block: suspend () -> Unit) = branchScope.launch {
+        try {
+            block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            toaster.show(context.getString(branchFailureResource(error)), type = ToastType.Error)
+        }
+    }
     val undoFailed = stringResource(R.string.book_lock_undo_failed)
     LaunchedEffect(vm) { vm.undoFailed.collect { toaster.show(undoFailed, type = ToastType.Error) } }
     val keepFailed = stringResource(R.string.book_lock_keep_failed)
@@ -225,6 +246,7 @@ private fun BookContents(
             onRecent = { recentOpen = true },
         )
         LockNoticeBanner(lockState, onOpen = { noticesOpen = true }, onRetry = vm::retryLocks)
+        if (branchState.branchesBroken) BranchBrokenBanner(onRetry = { vm.retryBranches() })
         turnState.banner?.let { record ->
             BookTurnBanner(record, turnState.titles[record.conversationId], onOpen = { onTurn(record) }, onDismiss = { vm.dismissBanner(record) })
         }
@@ -285,6 +307,8 @@ private fun BookContents(
                                 onUnlock = { unlockingChapter = entry.path },
                                 onUnlockPassages = { unlockingPassages = entry.path },
                                 showSynopsis = showSynopses,
+                                branchCount = branchState.branchesByChapter[entry.path].orEmpty().size,
+                                onBranches = if (branchState.branchesBroken) null else { { branchChapterId = entry.id } },
                                 onOpen = { if (entry.missing) dialog = BookDialog.Relink(entry.id) else onOpen(entry.path) },
                                 onRead = { onRead(entry.path) },
                                 onEdit = { dialog = BookDialog.EditChapter(entry.id) },
@@ -319,6 +343,43 @@ private fun BookContents(
                         }
                     }
                 }
+                if (branchState.orphanedBranches.isNotEmpty()) {
+                    item("orphaned-branches") {
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { orphansOpen = !orphansOpen },
+                            horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(if (orphansOpen) HugeIcons.ArrowDown01 else HugeIcons.ArrowRight01, null, Modifier.size(18.dp))
+                            Text(
+                                stringResource(R.string.book_branch_orphans, branchState.orphanedBranches.size),
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    if (orphansOpen) items(branchState.orphanedBranches, key = { "branch:${it.id}" }) { branch ->
+                        BookBranchRow(branch, onOpen = { onOpen(branch.path) }) {
+                            BranchMoreMenu { close ->
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.book_branch_promote)) },
+                                    onClick = {
+                                        close()
+                                        branchWork {
+                                            val path = vm.promoteOrphan(branch.id)
+                                            unlistedOpen = true
+                                            toaster.show(context.getString(R.string.book_branch_promoted, path), type = ToastType.Success)
+                                        }
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error) },
+                                    onClick = { close(); deletingBranch = branch },
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
         LockUndoBar(undo, onUndo = vm::undoLocks, onTimeout = vm::clearUndo)
@@ -340,6 +401,27 @@ private fun BookContents(
                 selected = emptySet()
             },
         )
+    }
+
+    branchChapterId?.let(book::entry)?.takeUnless { it.missing || branchState.branchesBroken }?.let { entry ->
+        val branches = branchState.branchesByChapter[entry.path].orEmpty()
+        BookBranchesSheet(
+            chapterPath = entry.path,
+            chapterTitle = entry.title,
+            branches = branches,
+            newOnOpen = branches.isEmpty(),
+            vm = vm,
+            onDismiss = { branchChapterId = null },
+            onOpen = { branchChapterId = null; onOpen(it) },
+            onMerge = { branchChapterId = null; onMergeBranch(it) },
+            onHistory = { branchChapterId = null; onHistory(it) },
+        )
+    }
+    deletingBranch?.let { branch ->
+        BranchDeleteDialog(branch, onDismiss = { deletingBranch = null }) {
+            deletingBranch = null
+            branchWork { vm.deleteBranch(branch.id) }
+        }
     }
 
     when (val current = dialog) {
@@ -615,6 +697,8 @@ private fun BookChapterRow(
     onUnlock: () -> Unit,
     onUnlockPassages: () -> Unit,
     showSynopsis: Boolean,
+    branchCount: Int,
+    onBranches: (() -> Unit)?,
     hasVolumes: Boolean,
     onOpen: () -> Unit,
     onRead: () -> Unit,
@@ -639,6 +723,14 @@ private fun BookChapterRow(
         )
         Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
             Text(entry.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (branchCount > 0 && onBranches != null) {
+                Text(
+                    stringResource(R.string.book_branch_count, branchCount),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.clickable(onClick = onBranches).padding(vertical = AppSpacing.xxs),
+                )
+            }
             if (showSynopsis && entry.chapter.synopsis.isNotBlank()) {
                 Text(
                     entry.chapter.synopsis,
@@ -677,6 +769,13 @@ private fun BookChapterRow(
                 item(stringResource(R.string.book_chapter_edit), onClick = onEdit)
                 if (!entry.missing) item(stringResource(R.string.book_outline_chapter), onClick = onOutline)
                 if (!entry.missing) item(stringResource(R.string.book_history_title), onClick = onHistory)
+                if (!entry.missing && onBranches != null) {
+                    item(
+                        if (branchCount == 0) stringResource(R.string.book_branch_create)
+                        else stringResource(R.string.book_branch_manage, branchCount),
+                        onClick = onBranches,
+                    )
+                }
                 if (!entry.missing) {
                     if (locks?.chapter != null) item(stringResource(R.string.book_lock_unlock_chapter), onClick = onUnlock)
                     else item(stringResource(R.string.book_lock_chapter), onClick = onLock)

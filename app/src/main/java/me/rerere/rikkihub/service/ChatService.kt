@@ -11,6 +11,9 @@ import me.rerere.rikkihub.data.ai.UsageRecorder
 import me.rerere.rikkihub.data.workspace.WorkspaceFileSnapshotTransformer
 import me.rerere.rikkihub.data.workspace.withWorkspaceFileSnapshot
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.widget.Toast
 import android.util.Log
 import androidx.core.net.toUri
 import kotlinx.coroutines.CancellationException
@@ -33,6 +36,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
@@ -149,6 +153,12 @@ import me.rerere.tavern.core.GenerationType
 import me.rerere.rikkihub.data.ai.transformers.WorkspaceReminderTransformer
 import me.rerere.rikkihub.data.event.AppEvent
 import me.rerere.rikkihub.data.event.AppEventBus
+import me.rerere.rikkihub.data.assistive.AssistivePostAction
+import me.rerere.rikkihub.data.assistive.AssistiveQuickInstruction
+import me.rerere.rikkihub.data.assistive.MAX_ASSISTIVE_TEMPLATE_LENGTH
+import me.rerere.rikkihub.data.assistive.assistiveAssistant
+import me.rerere.rikkihub.data.assistive.assistiveChatModel
+import me.rerere.rikkihub.data.repository.NoteRepository
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findModelById
@@ -200,6 +210,8 @@ import me.rerere.rikkihub.data.ai.CompressionRequestLimitException
 import me.rerere.rikkihub.data.ai.CompressionRunResult
 import me.rerere.rikkihub.data.ai.CompressionTimeoutException
 import me.rerere.rikkihub.data.ai.CompressionToolCallException
+import me.rerere.rikkihub.data.ai.CompressionSummaryTruncatedException
+import me.rerere.rikkihub.data.ai.prompts.IN_TURN_CONTINUATION_FOCUS
 import me.rerere.rikkihub.data.ai.parallelToolCallsPrompt
 import me.rerere.rikkihub.data.ai.prompts.buildChunkFinalPrompt
 import me.rerere.rikkihub.data.ai.prompts.buildChunkStagePrompt
@@ -236,6 +248,18 @@ internal fun backgroundTextGenerationParams(
     // keep the SDK default (including its manual-session-header compatibility).
     if (conversationId != null) params.copy(sessionId = conversationId.toString()) else params
 }
+
+internal fun buildAssistiveActivityFlow(
+    activeReplyJobs: Flow<Map<Uuid, Uuid>>,
+    pendingApprovalSessions: Flow<Set<ConversationSession>>,
+): Flow<AssistiveChatActivity> = combine(activeReplyJobs, pendingApprovalSessions) { generating, pendingSessions ->
+    val pendingIds = if (pendingSessions.isEmpty()) {
+        emptySet()
+    } else {
+        pendingSessions.mapTo(HashSet(pendingSessions.size)) { it.id }
+    }
+    AssistiveChatActivity(generating.keys, pendingIds)
+}.distinctUntilChanged()
 
 internal fun requireTitleGenerationTarget(
     model: Model?,
@@ -379,6 +403,23 @@ private val inputTransformers by lazy {
     )
 }
 
+internal data class AssistiveChatActivity(
+    val generating: Set<Uuid> = emptySet(),
+    val awaitingApproval: Set<Uuid> = emptySet(),
+)
+
+internal class AssistiveBindingException(override val message: String) : IllegalStateException(message)
+
+internal fun requireAssistiveChatModel(settings: Settings, id: Uuid, missingMessage: () -> String): Model =
+    settings.assistiveChatModel(id) ?: throw AssistiveBindingException(missingMessage())
+
+internal fun chatInputBudget(settings: Settings, assistant: Assistant, overrideId: Uuid?, missingMessage: () -> String): Int? {
+    val model = overrideId?.let { requireAssistiveChatModel(settings, it, missingMessage) }
+        ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
+        ?: return null
+    return compressionInputBudget(model, assistant.maxTokens)
+}
+
 class ChatService(
     private val context: Application,
     private val appScope: AppScope,
@@ -416,6 +457,7 @@ class ChatService(
     private val skillManager: SkillManager? = null,
     /** 作品的版本史：一轮生成结束后收尾逐处审阅的记录（null：测试里不开作品）。 */
     private val bookHistory: BookHistory? = null,
+    private val noteRepository: NoteRepository,
 ) {
     // workspace 系统提示注入 (依赖 workspaceRepository, 故在类内构造)
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
@@ -516,6 +558,10 @@ class ChatService(
         return sessions.values.filter { session ->
             sessionWorkspaceId(session, settings) == workspaceId
         }
+    }
+
+    private val assistiveBoundModelMap = object : LinkedHashMap<Uuid, Uuid>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Uuid, Uuid>?): Boolean = size > 32
     }
 
     /**
@@ -638,6 +684,7 @@ class ChatService(
         conversationId: Uuid,
         baseline: List<UIMessage>,
         modelId: Uuid,
+        modelOverrideId: Uuid?,
         assistantId: Uuid,
         systemPrompt: String?,
         assistantPromptPreset: me.rerere.tavern.prompt.PromptPreset,
@@ -662,9 +709,11 @@ class ChatService(
             ?: return@check "assistant removed"
         if (assistant.promptPreset != assistantPromptPreset) return@check "assistant system prompt changed"
         if (assistant.tavernMode != assistantTavernMode) return@check "assistant tavern mode changed"
-        val currentModelId = assistant.chatModelId ?: settings.chatModelId
+        val currentModelId = session.generationModelOverrideId() ?: assistant.chatModelId ?: settings.chatModelId
         if (currentModelId != modelId) return@check "conversation model changed"
-        if (settings.findModelById(modelId) == null) return@check "model removed"
+        if (modelOverrideId != null) {
+            if (settings.assistiveChatModel(modelId) == null) return@check "model or provider unavailable"
+        } else if (settings.findModelById(modelId) == null) return@check "model removed"
         cacheWarmGoogleProtocolChange(requestProvider, currentModelId, settings)?.let { return@check it }
         if (!cacheWarmPrefixIntact(baseline, conversation.currentMessages)) {
             return@check "baseline messages modified"
@@ -757,6 +806,7 @@ class ChatService(
         workspaceDeviceUsageUnregister()
         sessions.values.forEach { it.cleanup() }
         sessions.clear()
+        pendingApprovalSessions.value = emptySet()
         _sessionsVersion.update { it + 1 }
     }
 
@@ -783,6 +833,7 @@ class ChatService(
                     // 工具 victim 取消穿透上来的情形与助手重绑触发的会话取消）不
                     // pause 队列——未开始的禁用调用由 pending 清理写实，与用户
                     // 主动停止的 pause 语义区分。
+                    if (cause != null) session?.discardMessageRun()
                     if (shouldPauseQueueOnGenerationFinished(cause)) {
                         session?.messageQueue?.pause()
                     }
@@ -790,6 +841,11 @@ class ChatService(
                         session.messageQueue.failReplyWaiters(context.getString(R.string.chat_page_voice_tool_approval))
                     }
                     appScope.launch { dispatchNextQueuedMessage(id) }
+                },
+                onPendingApprovalChanged = { targetSession, pending ->
+                    pendingApprovalSessions.update { current ->
+                        if (pending) current + targetSession else current - targetSession
+                    }
                 },
             ).also {
                 created = true
@@ -811,6 +867,7 @@ class ChatService(
         }
         if (sessions.remove(conversationId, session)) {
             session.cleanup()
+            pendingApprovalSessions.update { it - session }
             _sessionsVersion.update { it + 1 }
             Log.i(TAG, "removeSession: $conversationId (remaining: ${sessions.size})")
             // 没人再看这个对话了：有待整理的轮次就不必等空闲计时（CLI 会话不跑记忆整理）
@@ -858,9 +915,6 @@ class ChatService(
     fun getReplyMessageIdFlow(conversationId: Uuid): StateFlow<Uuid?> =
         getOrCreateSession(conversationId).replyMessageId
 
-    fun getGenerationStartedAtFlow(conversationId: Uuid): StateFlow<Long?> =
-        getOrCreateSession(conversationId).generationStartedAt
-
     fun getConversationJobs(): Flow<Map<Uuid, Job?>> {
         return _sessionsVersion.flatMapLatest {
             val currentSessions = sessions.values.toList()
@@ -875,6 +929,30 @@ class ChatService(
             }
         }
     }
+
+    internal fun assistiveReplyStartedAt(conversationId: Uuid): StateFlow<Long?> =
+        getOrCreateSession(conversationId).assistiveReplyStartedAt
+
+    private val activeReplyJobs = MutableStateFlow<Map<Uuid, Uuid>>(emptyMap())
+    private val pendingApprovalSessions = MutableStateFlow<Set<ConversationSession>>(emptySet())
+
+    internal val assistiveActivity: Flow<AssistiveChatActivity>
+        get() = buildAssistiveActivityFlow(activeReplyJobs, pendingApprovalSessions)
+
+    internal suspend fun regenerateLastForAssistiveBall(conversationId: Uuid): Boolean =
+        withConversationSession(conversationId) { session ->
+            initializeSession(session)
+            synchronized(session) {
+                if (session.getJob() != null ||
+                    session.state.value.pendingToolCalls.isNotEmpty() ||
+                    session.isCompressing
+                ) return@synchronized false
+                val last = session.state.value.currentMessages.lastOrNull()
+                    ?.takeIf { it.role == MessageRole.ASSISTANT } ?: return@synchronized false
+                regenerateAtMessageLocked(session, last)
+                true
+            }
+        }
 
     private fun launchGenerationJob(
         conversationId: Uuid,
@@ -915,14 +993,18 @@ class ChatService(
 
         return appScope.launch(start = CoroutineStart.LAZY) {
             val generationId = Uuid.random()
-            val foregroundStarted = ChatGenerationForegroundService.acquire(
-                context = context,
-                generationId = generationId,
-                conversationId = conversationId,
-            )
+            sessions[conversationId]?.assistiveReplyStartedAt?.value = System.currentTimeMillis()
+            activeReplyJobs.update { it + (conversationId to generationId) }
+            var foregroundStarted = false
             try {
+                foregroundStarted = ChatGenerationForegroundService.acquire(
+                    context = context,
+                    generationId = generationId,
+                    conversationId = conversationId,
+                )
                 block()
             } finally {
+                activeReplyJobs.update { if (it[conversationId] == generationId) it - conversationId else it }
                 if (foregroundStarted) {
                     ChatGenerationForegroundService.release(context, generationId)
                 }
@@ -971,6 +1053,10 @@ class ChatService(
                 }
             }
         }
+        if (session.modelOverrideId == null) {
+            val remembered = synchronized(assistiveBoundModelMap) { assistiveBoundModelMap[session.id] }
+            if (remembered != null) session.bindModel(remembered)
+        }
     }
 
     /** [characterId] 只在会话还不存在时用：新建一个和这个角色的会话（带开场白）。 */
@@ -982,6 +1068,70 @@ class ChatService(
             // Keep the fork's lazy pending-tool repair, including inactive branches.
             scheduleWorkspacePendingRepair(conversationId, "conversation loaded")
         }
+
+    internal suspend fun prepareAssistivePanelConversation(conversationId: Uuid) =
+        withConversationSession(conversationId) { session ->
+            initializeSession(session)
+            scheduleStaleCliCleanup(conversationId)
+            scheduleWorkspacePendingRepair(conversationId, "conversation loaded")
+        }
+
+    internal fun validateAssistiveInstruction(instruction: AssistiveQuickInstruction, settings: Settings) {
+        require(instruction.template.length <= MAX_ASSISTIVE_TEMPLATE_LENGTH)
+        val assistant = assistiveInstructionAssistant(instruction, settings)
+        assistiveInstructionModel(instruction, settings, assistant)
+    }
+
+    private fun assistiveInstructionAssistant(instruction: AssistiveQuickInstruction, settings: Settings): Assistant =
+        settings.assistiveAssistant(instruction.assistantId)
+            ?: throw AssistiveBindingException(context.getString(R.string.assistive_instruction_assistant_missing))
+
+    private fun assistiveInstructionModel(instruction: AssistiveQuickInstruction, settings: Settings, assistant: Assistant): Uuid? {
+        val override = instruction.modelId?.let {
+            Uuid.parseOrNull(it)
+                ?: throw AssistiveBindingException(context.getString(R.string.assistive_instruction_model_missing))
+        }
+        val modelId = override ?: assistant.chatModelId ?: settings.chatModelId
+        if (settings.assistiveChatModel(modelId) == null) {
+            throw AssistiveBindingException(context.getString(
+                if (override != null) R.string.assistive_instruction_model_missing else R.string.chat_page_voice_select_model,
+            ))
+        }
+        return override
+    }
+
+    internal suspend fun startAssistiveInstruction(instruction: AssistiveQuickInstruction, text: String): Uuid {
+        require(instruction.template.length <= MAX_ASSISTIVE_TEMPLATE_LENGTH && text.isNotBlank())
+        val settings = settingsStore.settingsFlow.first { !it.init }
+        val assistant = assistiveInstructionAssistant(instruction, settings)
+        val modelId = assistiveInstructionModel(instruction, settings, assistant)
+        val id = Uuid.random()
+        withConversationSession(id) { session ->
+            session.initialize {
+                Conversation.ofId(id, assistantId = assistant.id, newConversation = true)
+                    .copy(cliSession = null)
+                    .updateCurrentMessages(assistant.presetMessages)
+            }
+            synchronized(session) {
+                if (modelId != null) {
+                    synchronized(assistiveBoundModelMap) { assistiveBoundModelMap[id] = modelId }
+                }
+                session.bindModel(modelId)
+                session.messageQueue.enqueue(QueuedMessage(
+                    parts = listOf(UIMessagePart.Text(text)),
+                    modelOverrideId = modelId,
+                    literalInput = true,
+                    postAction = instruction.postAction,
+                ))
+                dispatchNextQueuedMessage(id)
+            }
+        }
+        return id
+    }
+
+    internal fun assistiveModelOverrideId(conversationId: Uuid): Uuid? =
+        sessions[conversationId]?.modelOverrideId
+            ?: synchronized(assistiveBoundModelMap) { assistiveBoundModelMap[conversationId] }
 
     /**
      * 新建并保存一个和 [characterId] 的会话（开场白已在里面），返回会话 id。App 进聊天页时才建草稿，
@@ -1090,13 +1240,31 @@ class ChatService(
 
     fun sendMessage(conversationId: Uuid, content: List<UIMessagePart>, answer: Boolean = true) {
         if (content.isEmptyInputMessage()) return
-        val parts = collectAttachments(content)
         val session = getOrCreateSession(conversationId)
         synchronized(session) {
+            val override = session.modelOverrideId.takeIf { session.state.value.cliSession == null }
+            try {
+                override?.let { requireOverrideModel(settingsStore.settingsFlow.value, it) }
+            } catch (e: AssistiveBindingException) {
+                pauseForModelError(session, e)
+                throw e
+            }
+            val parts = collectAttachments(content)
             if (session.messageQueue.state.value.messages.isEmpty()) session.messageQueue.resume()
-            session.messageQueue.enqueue(parts, answer)
+            session.messageQueue.enqueue(QueuedMessage(parts = parts, answer = answer, modelOverrideId = override))
             dispatchNextQueuedMessage(conversationId)
         }
+    }
+
+    private fun requireOverrideModel(settings: Settings, id: Uuid): Model =
+        requireAssistiveChatModel(settings, id) { context.getString(R.string.assistive_instruction_model_missing) }
+
+    private fun pauseForModelError(session: ConversationSession, error: AssistiveBindingException) {
+        if (session.assistiveReplyStartedAt.value == null) {
+            session.assistiveReplyStartedAt.value = System.currentTimeMillis()
+        }
+        session.messageQueue.pause()
+        addError(error, session.id, title = context.getString(R.string.error_title_send_message))
     }
 
     /** Marks the sent attachments as collected and copies the new ones into the file manager library. */
@@ -1118,7 +1286,18 @@ class ChatService(
             }
             check(session.state.value.pendingToolCalls.isEmpty()) { context.getString(R.string.chat_page_voice_tools_before_resume) }
             if (session.messageQueue.state.value.messages.isEmpty()) session.messageQueue.resume()
-            session.messageQueue.enqueue(listOf(UIMessagePart.Text(text)), reply = reply)
+            val override = session.modelOverrideId.takeIf { session.state.value.cliSession == null }
+            try {
+                override?.let { requireOverrideModel(settingsStore.settingsFlow.value, it) }
+            } catch (e: AssistiveBindingException) {
+                pauseForModelError(session, e)
+                throw e
+            }
+            session.messageQueue.enqueue(QueuedMessage(
+                parts = listOf(UIMessagePart.Text(text)),
+                reply = reply,
+                modelOverrideId = override,
+            ))
             dispatchNextQueuedMessage(conversationId)
         }
         return reply
@@ -1136,9 +1315,17 @@ class ChatService(
             // A running compression owns the history; sends wait in the queue until it ends.
             if (session.isCompressing) return null
             val peeked = session.messageQueue.peekNext() ?: return null
-            if (peeked.answer && autoCompressLocked(session, peeked)) return null
+            try {
+                peeked.modelOverrideId?.let { requireOverrideModel(settingsStore.settingsFlow.value, it) }
+                if (peeked.answer && autoCompressLocked(session, peeked)) return null
+            } catch (e: AssistiveBindingException) {
+                pauseForModelError(session, e)
+                return null
+            }
             val next = session.messageQueue.takeNext() ?: return null
+            invalidateOverflowRetryLocked(session, resetQuota = true)
             session.submittingMessage = next
+            session.beginMessageRun(next)
             return sendQueuedMessage(session, next)
         }
     }
@@ -1174,9 +1361,14 @@ class ChatService(
 
                 val currentConversation = session.state.value
                 val settings = settingsStore.settingsFlow.first()
-                val assistant = settings.getAssistantById(currentConversation.assistantId)
-                    ?: settings.getCurrentAssistant()
-                val cli = currentConversation.cliSession != null
+                val assistant = if (queued.literalInput) {
+                    settings.assistiveAssistant(currentConversation.assistantId.toString())
+                        ?: throw AssistiveBindingException(context.getString(R.string.assistive_instruction_assistant_missing))
+                } else {
+                    settings.getAssistantById(currentConversation.assistantId) ?: settings.getCurrentAssistant()
+                }
+                val overrideModel = queued.modelOverrideId?.let { requireOverrideModel(settings, it) }
+                val cli = currentConversation.cliSession != null && !queued.literalInput
                 val newConversation = if (cli) {
                     // CLI 对话：正文原样交给 CLI，不过酒馆正则/宏，也不附首条文件列表（CLI 自己会看）
                     check(assistant.workspaceId != null) { context.getString(R.string.cli_error_no_workspace) }
@@ -1188,18 +1380,22 @@ class ChatService(
                     )
                 } else {
                     // 用户输入先过 USER_INPUT 正则再求宏，结果存进消息（宏求值有副作用：变量写进会话/设置）
-                    val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
-                    val sent = tavernInput.processSend(
-                        parts = content,
-                        assistant = assistant,
-                        settings = settings,
-                        model = model ?: Model(),
-                        conversationId = conversationId,
-                        metadata = currentConversation.tavernMetadata,
-                        history = currentConversation.currentMessages,
-                        ownMacros = RikkihubMacros.resolvers(context, settings, model ?: Model(), assistant),
-                        character = activeCharacterOf(currentConversation, settings),
-                    )
+                    val sent = queued.processInput {
+                        val model = overrideModel
+                            ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
+                            ?: Model()
+                        tavernInput.processSend(
+                            parts = content,
+                            assistant = assistant,
+                            settings = settings,
+                            model = model,
+                            conversationId = conversationId,
+                            metadata = currentConversation.tavernMetadata,
+                            history = currentConversation.currentMessages,
+                            ownMacros = RikkihubMacros.resolvers(context, settings, model, assistant),
+                            character = activeCharacterOf(currentConversation, settings),
+                        )
+                    }
                     sent.globalVariables?.let { updated ->
                         settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updated)) }
                     }
@@ -1211,6 +1407,8 @@ class ChatService(
                         messageNodes = currentConversation.messageNodes + UIMessage(
                             role = MessageRole.USER,
                             parts = processedContent,
+                            literalInput = queued.literalInput,
+                            chatModelOverrideId = queued.modelOverrideId,
                         ).toMessageNode(),
                         tavernMetadata = sent.metadata ?: currentConversation.tavernMetadata,
                     )
@@ -1222,6 +1420,7 @@ class ChatService(
                 if (answer) {
                     if (cli) handleCliMessageComplete(conversationId) else handleMessageComplete(conversationId)
                 }
+                if (!answer || cli) session.discardMessageRun(queued.runId)
 
                 queued.reply?.completeWith(runCatching {
                     val messages = session.state.value.currentMessages
@@ -1237,10 +1436,16 @@ class ChatService(
                 // The ordinary autoplay collector must not read a late voice reply again.
                 if (queued.reply == null) _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
+                session.discardMessageRun(queued.runId)
                 queued.reply?.completeExceptionally(e)
                 e.printStackTrace()
                 if (e is CancellationException) throw e
-                session.messageQueue.pause()
+                synchronized(session) {
+                    if (e is AssistiveBindingException && session.submittingMessage?.id == queued.id) {
+                        session.messageQueue.returnToFront(queued)
+                    }
+                    session.messageQueue.pause()
+                }
                 addError(e, conversationId, title = context.getString(R.string.error_title_send_message))
             }
         }
@@ -1308,9 +1513,19 @@ class ChatService(
     fun regenerateAtMessage(
         conversationId: Uuid,
         message: UIMessage,
-        regenerateAssistantMsg: Boolean = true
+        regenerateAssistantMsg: Boolean = true,
     ) = synchronized(getOrCreateSession(conversationId)) {
-        val session = getOrCreateSession(conversationId)
+        regenerateAtMessageLocked(getOrCreateSession(conversationId), message, regenerateAssistantMsg)
+    }
+
+    private fun regenerateAtMessageLocked(
+        session: ConversationSession,
+        message: UIMessage,
+        regenerateAssistantMsg: Boolean = true,
+        reusePreparedTurn: PreparedTurn? = null,
+        dryRunTurnPreparation: Boolean = false,
+    ) {
+        val conversationId = session.id
         requireNotCompressing(session)
         val previousJob = session.getJob()
 
@@ -1320,6 +1535,7 @@ class ChatService(
         ) {
             try {
                 previousJob?.join()
+                session.discardMessageRun()
                 if (message.role == MessageRole.USER || regenerateAssistantMsg) {
                     clearConversationErrors(conversationId)
                 }
@@ -1339,14 +1555,20 @@ class ChatService(
                         ?.currentMessage?.role == MessageRole.ASSISTANT
                     if (hasReply) {
                         // 后面已有回复：新回复成为它的另一个分支，旧回复（含已执行的工具结果）留着
-                        handleMessageComplete(conversationId, messageRange = 0..indexAt, generationType = GenerationType.REGENERATE)
+                        handleMessageComplete(
+                            conversationId, messageRange = 0..indexAt, generationType = GenerationType.REGENERATE,
+                            reusePreparedTurn = reusePreparedTurn, dryRunTurnPreparation = dryRunTurnPreparation,
+                        )
                     } else {
                         // 后面没有回复：截止到当前消息
                         val newConversation = conversation.copy(
                             messageNodes = conversation.messageNodes.subList(0, indexAt + 1)
                         )
                         saveConversation(conversationId, newConversation)
-                        handleMessageComplete(conversationId)
+                        handleMessageComplete(
+                            conversationId, reusePreparedTurn = reusePreparedTurn,
+                            dryRunTurnPreparation = dryRunTurnPreparation,
+                        )
                     }
                 } else {
                     if (regenerateAssistantMsg) {
@@ -1422,6 +1644,7 @@ class ChatService(
                     if (conversation.currentMessages.none { message ->
                             message.getTools().any { it.toolCallId == toolCallId && it.isPending }
                         }) return@afterPreviousGeneration
+                    session.generationModelOverrideId()?.let { requireOverrideModel(settingsStore.settingsFlow.value, it) }
                     val newApprovalState = when {
                         answer != null -> ToolApprovalState.Answered(answer)
                         approved -> ToolApprovalState.Approved
@@ -1523,8 +1746,10 @@ class ChatService(
         assistantId: Uuid,
         workspaceId: Uuid?,
         model: Model,
+        modelOverrideId: Uuid? = null,
     ): suspend () -> ChatToolSnapshot = {
         val freshSettings = settingsStore.settingsFlow.value
+        modelOverrideId?.let { requireOverrideModel(freshSettings, it) }
         val freshConversation = getConversationFlow(conversationId).value
         check(freshConversation.assistantId == assistantId) {
             "conversation assistant changed mid-run " +
@@ -1558,7 +1783,23 @@ class ChatService(
         conversationId: Uuid,
         messageRange: ClosedRange<Int>? = null,
         generationType: GenerationType = GenerationType.NORMAL,
+        reusePreparedTurn: PreparedTurn? = null,
+        dryRunTurnPreparation: Boolean = false,
     ) {
+        val session = getOrCreateSession(conversationId)
+        val previousOverflow = synchronized(session) { session.lastOverflowFailure }
+        val run = session.activeMessageRun
+        val runId = run?.runId
+        val modelOverrideId = if (run != null) run.modelOverrideId else session.modelOverrideId
+        var generationEnd: GenerationChunk.GenerationEnd.Reason? = null
+        var requestNodes = emptyList<MessageNode>()
+        var historicalRegenerate = false
+        var historicalTail: Pair<Uuid, Uuid>? = null
+        var requestEndMessageId: Uuid? = null
+        var lastGeneratedReplyId: Uuid? = null
+        var midTurnAfterToolExecution = false
+        var frozenTurn: PreparedTurn? = null
+        var canReuseFrozenTurn: ((Conversation, Settings) -> Boolean)? = null
         val settings = settingsStore.settingsFlow.first()
         val initialConversation = getConversationFlow(conversationId).value
         // workspace 归属精确绑定会话助手。缺失时不允许借用全局助手的
@@ -1570,7 +1811,8 @@ class ChatService(
         val assistant = conversationAssistant
             ?: settings.getCurrentAssistant().copy(workspaceId = null)
         // 模型在 run 开始固定：快照刷新绝不暗换模型。
-        val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
+        val model = modelOverrideId?.let { requireOverrideModel(settings, it) }
+            ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
             ?: throw IllegalStateException("No chat model selected")
 
         val senderName = if (assistant.useAssistantAvatar) {
@@ -1606,6 +1848,14 @@ class ChatService(
             // check invalid messages（先 reconcile 遗留 workspace pending，再判删）
             checkInvalidMessages(conversationId)
             val conversation = getConversationFlow(conversationId).value
+            requestNodes = if (messageRange == null) conversation.messageNodes else {
+                conversation.messageNodes.subList(messageRange.start, messageRange.endInclusive + 1)
+            }
+            historicalRegenerate = messageRange != null && messageRange.endInclusive < conversation.messageNodes.lastIndex
+            if (historicalRegenerate) {
+                val tail = conversation.messageNodes.last()
+                historicalTail = tail.id to tail.currentMessage.id
+            }
 
             // workspace 元数据只从会话助手归属取；会话助手缺失 → null（工具面
             // 与能力面都拿不到工作区），不回落全局助手。非 READY 由 createSnapshot
@@ -1632,6 +1882,7 @@ class ChatService(
                 assistantId = initialConversation.assistantId,
                 workspaceId = initialWorkspaceId,
                 model = model,
+                modelOverrideId = modelOverrideId,
             )
 
             val initialSnapshot = try {
@@ -1647,6 +1898,7 @@ class ChatService(
                     ),
                     conversationId = conversationId,
                 )
+                runId?.let(session::discardMessageRun)
                 return
             }
 
@@ -1658,36 +1910,45 @@ class ChatService(
             // 不会取消整个 turn。生成 job 派发到 admission 的缝由
             // isWorkspaceBusy 探针补上。无工作区会话不登记（设备面不涉及）。
             suspend fun runGenerationTurn() {
-            val session = getOrCreateSession(conversationId)
-            val chatForTurn = conversation.currentMessages.let {
-                if (messageRange != null) it.subList(messageRange.start, messageRange.endInclusive + 1) else it
-            }
+            val chatForTurn = requestNodes.map { it.currentMessage }
             // 审批后继续时接着上一条助手消息写，本轮回复就是它；否则等第一次输出
             session.replyMessageId.value = chatForTurn.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.id
-            val turn = prepareTurn(
+            val turn = reusePreparedTurn ?: prepareTurn(
                 conversation = conversation,
                 assistant = assistant,
                 model = model,
                 messages = chatForTurn,
                 generationType = generationType,
+                dryRun = dryRunTurnPreparation,
             )
+            frozenTurn = turn
+            val preparedSettings = settingsStore.settingsFlow.value
+            val assistantId = conversation.assistantId
+            val systemPrompt = conversation.customSystemPrompt
+            val characterId = conversation.characterId
+            val libraryIds = conversation.modeInjectionIds
+            val lorebookIds = conversation.lorebookIds
+            val tavernMetadata = session.state.value.tavernMetadata
+            canReuseFrozenTurn = { current, latestSettings ->
+                latestSettings == preparedSettings && current.assistantId == assistantId &&
+                    current.customSystemPrompt == systemPrompt && current.characterId == characterId &&
+                    current.modeInjectionIds == libraryIds && current.lorebookIds == lorebookIds &&
+                    current.tavernMetadata == tavernMetadata
+            }
+            val startingReply = chatForTurn.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
+            val startedMidTurn = startingReply?.isMidTurnAfterToolExecution() == true
             // 世界书激活记录：生成开始前就有的消息不动，之后出现的回复补上记录（见 ActivationRecord）
             val knownMessageIds = conversation.currentMessages.mapTo(HashSet()) { it.id }
             val activationRecord = ActivationRecord.encode(turn.activations)
             // claudelife：每次用户发起的生成（发送/重新生成/审批后继续）一个轮次号；
             // 保活因失败/上下文变化停止后，本轮次后续请求不再重建任务。
             val cacheWarmGeneration = session.cacheWarmer?.newGeneration() ?: 0L
+            // Hand off tool results before a following provider failure can cancel the stream.
             generationLoop.generateTextObserved(
                 settings = settings,
                 model = model,
                 processingStatus = session.processingStatus,
-                messages = conversation.currentMessages.let {
-                    if (messageRange != null) {
-                        it.subList(messageRange.start, messageRange.endInclusive + 1)
-                    } else {
-                        it
-                    }
-                },
+                messages = chatForTurn,
                 assistant = assistant,
                 conversationId = conversationId,
                 conversationSystemPrompt = conversation.customSystemPrompt,
@@ -1702,35 +1963,39 @@ class ChatService(
                 toolSnapshotProvider = toolSnapshotProvider,
                 // claudelife：每次真实 provider 请求开始侧（含重试 attempt）
                 // 以本次完整构建输入建立/替换本会话的保活任务，旧任务与在途重放同时取消。
-                requestObserver = session.cacheWarmer?.let { warmer ->
-                    ProviderRequestObserver { providerSetting, requestMessages, params, contextMessages ->
-                        warmer.start(
-                            request = CacheWarmRequest(
-                                providerSetting = providerSetting,
-                                messages = requestMessages,
-                                params = params,
-                                contextMessages = contextMessages,
-                            ),
-                            generation = cacheWarmGeneration,
-                            isCurrent = cacheWarmContextCheck(
-                                conversationId = conversationId,
-                                baseline = contextMessages,
-                                modelId = model.id,
-                                assistantId = conversation.assistantId,
-                                systemPrompt = conversation.customSystemPrompt,
-                                assistantPromptPreset = assistant.promptPreset,
-                                assistantTavernMode = assistant.tavernMode,
-                                requestProvider = providerSetting,
-                                // 本 attempt 实际捕获的策略快照与
-                                // observer 启动时刻的别名表（随重试刷新），
-                                // isCurrent 闭包与 gate/最新 settings 实际比较。
-                                requestPolicy = params.workspaceToolPolicy,
-                                requestToolOverrides = settingsStore.settingsFlow.value.toolOverrides,
-                            ),
-                        )
-                    }
+                requestObserver = ProviderRequestObserver { providerSetting, requestMessages, params, contextMessages ->
+                    val end = contextMessages.lastOrNull()
+                    requestEndMessageId = end?.id
+                    midTurnAfterToolExecution = end != null && end.role == MessageRole.ASSISTANT &&
+                        (end.getTools().any { it.hasOverflowExecutionResult(allowLegacyResult = false) } ||
+                            (startedMidTurn && end.id == startingReply?.id))
+                    session.cacheWarmer?.start(
+                        request = CacheWarmRequest(
+                            providerSetting = providerSetting,
+                            messages = requestMessages,
+                            params = params,
+                            contextMessages = contextMessages,
+                        ),
+                        generation = cacheWarmGeneration,
+                        isCurrent = cacheWarmContextCheck(
+                            conversationId = conversationId,
+                            baseline = contextMessages,
+                            modelId = model.id,
+                            modelOverrideId = modelOverrideId,
+                            assistantId = conversation.assistantId,
+                            systemPrompt = conversation.customSystemPrompt,
+                            assistantPromptPreset = assistant.promptPreset,
+                            assistantTavernMode = assistant.tavernMode,
+                            requestProvider = providerSetting,
+                            // 本 attempt 实际捕获的策略快照与
+                            // observer 启动时刻的别名表（随重试刷新），
+                            // isCurrent 闭包与 gate/最新 settings 实际比较。
+                            requestPolicy = params.workspaceToolPolicy,
+                            requestToolOverrides = settingsStore.settingsFlow.value.toolOverrides,
+                        ),
+                    )
                 },
-            ).onCompletion { cause ->
+            ).buffer(0).onCompletion { cause ->
                 try {
                     session.finishGenerationAfterStream(
                         cause = cause,
@@ -1766,7 +2031,10 @@ class ChatService(
                                     .updateCurrentMessages(chunkMessages)
                                 updateConversation(conversationId, updatedConversation, checkFileRefs = false)
                                 val reply = chunkMessages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
-                                reply?.let { session.replyMessageId.value = it.id }
+                                reply?.let {
+                                    lastGeneratedReplyId = it.id
+                                    session.replyMessageId.value = it.id
+                                }
                                 val executed = reply?.parts?.count { it is UIMessagePart.Tool && it.isExecuted } ?: 0
                                 val previousExecuted = executedTools
                                 executedTools = executed
@@ -1787,6 +2055,7 @@ class ChatService(
                                 saveMidTurn(session)
                             }
                             is GenerationChunk.GenerationEnd -> {
+                                generationEnd = chunk.reason
                                 val stopReason = classifyGenerationStopReason(chunk.reason, lastStepFinishReason)
                                 if (stopReason != null) {
                                     session.replyMessageId.value?.let { replyId ->
@@ -1839,22 +2108,81 @@ class ChatService(
             }
             // 兜底取消 Live Update 通知（生成开始前失败时 onCompletion 不会执行）
             appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
+            runId?.let(session::discardMessageRun)
             if (it is CancellationException) throw it
             sessions[conversationId]?.messageQueue?.pause()
 
             it.printStackTrace()
-            val overflow = it.isContextLengthError()
-            addError(
-                it,
-                conversationId,
-                title = context.getString(R.string.error_title_generation),
-                solution = if (overflow) ChatErrorSolution.CompressAndRetry else null,
-            )
-            if (overflow) scheduleOverflowRetry(conversationId)
+            val overflow = it !is CompressionSummaryTruncatedException && it.isContextLengthError()
+            val failure = synchronized(session) {
+                val latest = session.state.value.messageNodes
+                val endId = requestEndMessageId ?: requestNodes.lastOrNull()?.currentMessage?.id
+                val end = if (historicalRegenerate) {
+                    latest.lastOrNull { node -> node.currentMessage.id == endId }
+                } else {
+                    latest.lastOrNull()?.takeIf { node ->
+                        node.currentMessage.id == endId || node.currentMessage.id == lastGeneratedReplyId
+                    }
+                }
+                val anchor = requestNodes.asReversed()
+                    .firstOrNull { node -> node.currentMessage.role == MessageRole.USER }
+                    ?.currentMessage
+                    ?.let { message ->
+                        if (message.isContextCheckpoint) message.checkpointMeta.inTurnAnchor() ?: message.id
+                        else message.id
+                    }
+                val record = if (overflow && end != null && anchor != null) {
+                    val generatedTail = latest.lastOrNull()?.takeIf { historicalRegenerate &&
+                        it.currentMessage.id == lastGeneratedReplyId
+                    }
+                    OverflowFailureContext(
+                        anchorUserMessageId = anchor,
+                        requestEndNodeId = end.id,
+                        requestEndMessageId = end.currentMessage.id,
+                        isHistoricalRegenerate = historicalRegenerate,
+                        midTurnAfterToolExecution = midTurnAfterToolExecution,
+                        frozenTurn = frozenTurn,
+                        historicalTail = generatedTail?.let { node -> node.id to node.currentMessage.id } ?: historicalTail,
+                        canReuseFrozenTurn = canReuseFrozenTurn,
+                    ).takeIf { failure ->
+                        failure.matches(latest) && requestNodes.withIndex().all { (index, requested) ->
+                            val current = latest.getOrNull(index)
+                            current != null && current.id == requested.id &&
+                                current.currentMessage.id == requested.currentMessage.id &&
+                                (requested.currentMessage.role == MessageRole.ASSISTANT ||
+                                    requested.currentMessage.parts == current.currentMessage.parts)
+                        }
+                    }
+                } else null
+                session.lastOverflowFailure = record
+                addError(
+                    it,
+                    conversationId,
+                    title = context.getString(R.string.error_title_generation),
+                    solution = if (record != null) ChatErrorSolution.CompressAndRetry else null,
+                )
+                record
+            }
+            if (failure != null) scheduleOverflowRetry(session, failure)
             Logging.log(TAG, "handleMessageComplete: $it")
             Logging.log(TAG, it.stackTraceToString())
         }.onSuccess {
             val finalConversation = getConversationFlow(conversationId).value
+            if (runId != null && generationEnd != GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL) {
+                currentCoroutineContext().ensureActive()
+                if (generationEnd == GenerationChunk.GenerationEnd.Reason.COMPLETED) {
+                    val reply = lastGeneratedReplyId?.let { replyId ->
+                        finalConversation.messageNodes.firstNotNullOfOrNull { node ->
+                            node.messages.firstOrNull { it.id == replyId }
+                        }
+                    }
+                    session.finishMessageRun(runId, finalConversation, reply)?.let { (action, text) ->
+                        applyAssistivePostAction(conversationId, action, text)
+                    }
+                } else {
+                    session.discardMessageRun(runId)
+                }
+            }
 
             launchWithConversationReference(conversationId) {
                 generateTitle(conversationId, finalConversation)
@@ -1863,9 +2191,40 @@ class ChatService(
                 generateSuggestion(conversationId, finalConversation)
             }
             // 停在等工具审批时最后一轮还没结束，整理器会把它留到审批之后
-            if (settingsStore.settingsFlow.value.getAssistantById(finalConversation.assistantId)?.enableMemory == true) {
-                memoryConsolidationScheduler.onTurnFinished(finalConversation)
+            val mayConsolidate = synchronized(session) {
+                if (session.lastOverflowFailure === previousOverflow) session.lastOverflowFailure = null
+                session.lastOverflowFailure == null && !session.isCompressing
             }
+            val assistant = settingsStore.settingsFlow.value.getAssistantById(finalConversation.assistantId)
+            if (mayConsolidate && assistant?.enableMemory == true && finalConversation.cliSession == null) {
+                memoryConsolidationScheduler.onTurnFinished(
+                    finalConversation,
+                    allowAutoHold = assistant.autoConsolidateMemory,
+                )
+            }
+        }
+    }
+
+    private suspend fun applyAssistivePostAction(conversationId: Uuid, action: AssistivePostAction, text: String) {
+        try {
+            val message = when (action) {
+                AssistivePostAction.NONE -> return
+                AssistivePostAction.COPY_RESULT -> {
+                    context.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newPlainText(null, text))
+                    R.string.assistive_instruction_copied
+                }
+                AssistivePostAction.SAVE_AS_NOTE -> {
+                    noteRepository.create(text)
+                    R.string.assistive_instruction_note_saved
+                }
+            }
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            addError(e, conversationId, title = context.getString(R.string.assistive_instruction_post_failed), affectsReply = false)
+            Toast.makeText(context, R.string.assistive_instruction_post_failed, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -2765,31 +3124,41 @@ class ChatService(
         }
     }
 
-    /**
-     * 回复因上下文超限失败后「压缩后重试」：最后一条用户消息及之后的留在检查点后面，之前的压进摘要，
-     * 成功后从那条用户消息重新生成。失败后队列是暂停的，排着的消息不挡这次压缩。
-     */
+    /** 回复超限后优先压旧历史，必要时收束已有工具结果的当前回合。 */
     suspend fun compressAndRetry(conversationId: Uuid, origin: CompressOrigin) {
         withConversationSession(conversationId) { session ->
             initializeSession(session)
             val job = synchronized(session) {
                 requireNotAlreadyCompressing(session)
                 requireIdle(session, conversationId, allowQueued = true)
-                val nodes = session.state.value.messageNodes
-                val userIndex = nodes.indexOfLast {
-                    it.currentMessage.role == MessageRole.USER && !it.currentMessage.isContextCheckpoint
-                }
-                if (userIndex < 0) {
-                    throw CompressRejectedException(
-                        CompressErrorCodes.NOTHING_TO_COMPRESS,
-                        context.getString(R.string.chat_page_compress_nothing_to_compress),
+                val current = session.state.value
+                val failure = session.lastOverflowFailure
+                val plan = planOverflowRetry(
+                    current, failure, inputBudgetFor(current, settingsStore.settingsFlow.value, session.generationModelOverrideId()),
+                    forceInTurn = false,
+                )
+                when (plan) {
+                    is OverflowRetryPlan.Ready -> {
+                        val tail = current.messageNodes.last()
+                        val retryFailure = failure ?: OverflowFailureContext(
+                            anchorUserMessageId = plan.anchorUserMessageId,
+                            requestEndNodeId = tail.id,
+                            requestEndMessageId = tail.currentMessage.id,
+                            isHistoricalRegenerate = false,
+                            midTurnAfterToolExecution = tail.currentMessage.isMidTurnAfterToolExecution(),
+                            frozenTurn = null,
+                        ).also { session.lastOverflowFailure = it }
+                        beginCompressionLocked(session, plan.toCompressRequest(), origin, retryFailure)
+                    }
+                    is OverflowRetryPlan.Rejected -> throw CompressRejectedException(
+                        plan.code,
+                        context.getString(when (plan.code) {
+                            CompressErrorCodes.CONVERSATION_CHANGED -> R.string.chat_page_compress_conversation_changed
+                            CompressErrorCodes.TURN_NOT_COMPRESSIBLE -> R.string.chat_page_compress_turn_not_compressible
+                            else -> R.string.chat_page_compress_nothing_to_compress
+                        }),
                     )
                 }
-                val request = CompressRequest(
-                    keepRecent = nodes.size - userIndex,
-                    retryMessageId = nodes[userIndex].currentMessage.id,
-                )
-                beginCompressionLocked(session, request, origin)
             }
             job.start()
         }
@@ -2847,10 +3216,11 @@ class ChatService(
     }
 
     /** 会话对话模型的输入预算；模型未知或上下文窗口未知时为 null。 */
-    private fun inputBudgetFor(conversation: Conversation, settings: Settings): Int? {
+    private fun inputBudgetFor(conversation: Conversation, settings: Settings, modelOverrideId: Uuid?): Int? {
         val assistant = settings.getAssistantById(conversation.assistantId) ?: settings.getCurrentAssistant()
-        val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId) ?: return null
-        return compressionInputBudget(model, assistant.maxTokens)
+        return chatInputBudget(settings, assistant, modelOverrideId) {
+            context.getString(R.string.assistive_instruction_model_missing)
+        }
     }
 
     private fun requireNotAlreadyCompressing(session: ConversationSession) {
@@ -2859,11 +3229,22 @@ class ChatService(
         }
     }
 
+    private fun invalidateOverflowRetryLocked(session: ConversationSession, resetQuota: Boolean = false) {
+        if (resetQuota) session.resetOverflowRetry() else session.lastOverflowFailure = null
+        clearConversationErrors(session.id) { it.solution == ChatErrorSolution.CompressAndRetry }
+    }
+
     /**
      * 在 `synchronized(session)` 内调用：校验范围、置运行状态并建好（未启动的）任务，调用方在锁外或锁内 `start()`。
      * 忙碌状态由调用方检查（自动压缩在派发排队消息时发起，队列本来就不空）。
      */
-    private fun beginCompressionLocked(session: ConversationSession, request: CompressRequest, origin: CompressOrigin): Job {
+    private fun beginCompressionLocked(
+        session: ConversationSession,
+        request: CompressRequest,
+        origin: CompressOrigin,
+        overflowFailure: OverflowFailureContext? = null,
+        modelOverrideId: Uuid? = session.generationModelOverrideId(),
+    ): Job {
         val current = session.state.value
         if (current.cliSession != null) {
             throw CompressRejectedException(
@@ -2906,14 +3287,14 @@ class ChatService(
         clearConversationErrors(session.id) { it.solution == ChatErrorSolution.CompressAndRetry }
         // The task holds its own reference: leaving the chat page no longer stops it.
         session.acquire()
-        val outcome = java.util.concurrent.atomic.AtomicReference<CompressState?>(null)
+        val outcome = java.util.concurrent.atomic.AtomicReference<CompressionOutcome?>(null)
         return appScope.launch(start = CoroutineStart.LAZY) {
-            outcome.set(runCompression(session, snapshot, current, request, origin, startedAt))
+            outcome.set(runCompression(session, snapshot, current, request, origin, startedAt, overflowFailure, modelOverrideId))
         }.also { job ->
             session.compressJob = job
             // Runs even when cancelled before the body started, so state and reference never leak.
             job.invokeOnCompletion { cause ->
-                finishCompression(session, job, request, origin, startedAt, outcome.get(), cause)
+                finishCompression(session, job, request, origin, startedAt, outcome.get(), cause, overflowFailure)
             }
         }
     }
@@ -2931,7 +3312,7 @@ class ChatService(
             session.compressSuggestion.value = null
             return false
         }
-        val budget = inputBudgetFor(conversation, settings) ?: return false
+        val budget = inputBudgetFor(conversation, settings, next.modelOverrideId) ?: return false
         val pendingText = next.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
         val usage = conversation.contextUsage(pendingText)
         val percent = usagePercent(usage.tokens, budget) ?: return false
@@ -2965,7 +3346,10 @@ class ChatService(
             targetTokens = (budget * config.targetPercent / 100),
         )
         return try {
-            beginCompressionLocked(session, CompressRequest(keepRecent = keep), CompressOrigin.AUTO).start()
+            beginCompressionLocked(
+                session, CompressRequest(keepRecent = keep), CompressOrigin.AUTO,
+                modelOverrideId = next.modelOverrideId,
+            ).start()
             true
         } catch (rejected: CompressRejectedException) {
             Log.i(TAG, "auto compression skipped for ${session.id}: ${rejected.code}")
@@ -2973,34 +3357,47 @@ class ChatService(
         }
     }
 
-    /** 回复因上下文超限失败：自动档位下等这次生成结束后压缩一次再重试；同一条用户消息只自动重试一次。 */
-    private fun scheduleOverflowRetry(conversationId: Uuid) {
-        val session = sessions[conversationId] ?: return
-        val conversation = session.state.value
-        val config = settingsStore.settingsFlow.value.compression.resolvedFor(conversation.compression)
-        if (config.mode != AutoCompressMode.AUTO || conversation.cliSession != null) return
-        val userMessage = conversation.currentMessages.lastOrNull { it.role == MessageRole.USER && !it.isContextCheckpoint }
-            ?: return
-        val key = "overflow:${userMessage.id}"
-        synchronized(session) {
-            if (session.autoCompressHistoryKey == key) return
-            session.autoCompressHistoryKey = key
-        }
+    private fun scheduleOverflowRetry(session: ConversationSession, failure: OverflowFailureContext) {
+        val conversationId = session.id
         val generation = session.getJob()
         launchWithConversationReference(conversationId) {
             generation?.join()
-            try {
-                compressAndRetry(conversationId, CompressOrigin.AUTO)
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                addError(e, conversationId, title = context.getString(R.string.error_title_compress_conversation))
+            val job = synchronized(session) {
+                val current = session.state.value
+                val settings = settingsStore.settingsFlow.value
+                val config = settings.compression.resolvedFor(current.compression)
+                val currentGeneration = session.getJob()
+                if (session.lastOverflowFailure !== failure ||
+                    (currentGeneration != null && currentGeneration !== generation) ||
+                    config.mode != AutoCompressMode.AUTO || current.cliSession != null
+                ) return@launchWithConversationReference
+                val budget = try {
+                    inputBudgetFor(current, settings, session.generationModelOverrideId())
+                } catch (e: AssistiveBindingException) {
+                    pauseForModelError(session, e)
+                    return@launchWithConversationReference
+                }
+                val plan = session.automaticOverflowRetryPlan(failure, budget) ?: return@launchWithConversationReference
+                try {
+                    requireIdle(session, conversationId, allowQueued = true)
+                    beginCompressionLocked(session, plan.toCompressRequest(), CompressOrigin.AUTO, failure).also {
+                        session.recordAutomaticOverflowRetry(plan)
+                    }
+                } catch (e: CompressRejectedException) {
+                    return@launchWithConversationReference
+                } catch (e: ConversationBusyException) {
+                    return@launchWithConversationReference
+                } catch (e: me.rerere.rikkihub.data.mutation.ConversationDirtyException) {
+                    return@launchWithConversationReference
+                }
             }
+            job.start()
         }
     }
 
     /** 取消正在进行的压缩；返回是否真的有任务被取消。提交开始后不可取消（要么全成要么不动）。 */
     fun cancelCompression(conversationId: Uuid): Boolean {
-        val job = sessions[conversationId]?.compressJob?.takeIf { it.isActive } ?: return false
+        val job = sessions[conversationId]?.compressJob ?: return false
         job.cancel()
         return true
     }
@@ -3021,6 +3418,8 @@ class ChatService(
         val totalUsage: TokenUsage?,
     )
 
+    private data class CompressionOutcome(val state: CompressState, val checkpointMessageId: Uuid? = null)
+
     /** Body of the task; returns the terminal state, or throws [CancellationException] when cancelled. */
     private suspend fun runCompression(
         session: ConversationSession,
@@ -3029,14 +3428,17 @@ class ChatService(
         request: CompressRequest,
         origin: CompressOrigin,
         startedAt: Long,
-    ): CompressState {
+        overflowFailure: OverflowFailureContext?,
+        modelOverrideId: Uuid?,
+    ): CompressionOutcome {
         fun finished(
             status: CompressStatus,
             code: String? = null,
             message: String? = null,
             generated: CompressionGenerationOutcome? = null,
             targetConversationId: Uuid? = null,
-        ) = CompressState(
+            checkpointMessageId: Uuid? = null,
+        ) = CompressionOutcome(CompressState(
             status = status,
             origin = origin,
             startedAt = startedAt,
@@ -3053,7 +3455,7 @@ class ChatService(
             createNewConversation = request.createNewConversation,
             targetConversationId = targetConversationId,
             totalUsage = generated?.totalUsage,
-        )
+        ), checkpointMessageId)
         return try {
             val generated = summarizeForCompression(
                 session = session,
@@ -3062,6 +3464,7 @@ class ChatService(
                 request = request,
                 origin = origin,
                 startedAt = startedAt,
+                modelOverrideId = modelOverrideId,
             )
             currentCoroutineContext().ensureActive()
             val summary = if (request.review) {
@@ -3107,16 +3510,22 @@ class ChatService(
                 summarizedCount = generated.summarizedCount,
                 supersededCheckpointNodeId = generated.supersededCheckpointNodeId,
                 usage = generated.totalUsage,
+                inTurnContinuation = request.inTurnContinuation,
+                anchorUserMessageId = request.anchorUserMessageId?.toString(),
             )
-            val targetId = withContext(NonCancellable) {
+            val (targetId, checkpointId) = withContext(NonCancellable) {
                 if (request.createNewConversation) {
-                    commitCompressionToNewConversation(session, snapshot, summary, checkpointMeta).id
+                    commitCompressionToNewConversation(session, snapshot, summary, checkpointMeta).id to null
                 } else {
-                    commitCompression(session, snapshot, summary, checkpointMeta)
-                    null
+                    null to commitCompression(
+                        session, snapshot, summary, checkpointMeta, request.requireTailAnchor, overflowFailure,
+                    )
                 }
             }
-            finished(CompressStatus.SUCCEEDED, generated = generated, targetConversationId = targetId)
+            finished(
+                CompressStatus.SUCCEEDED, generated = generated, targetConversationId = targetId,
+                checkpointMessageId = checkpointId,
+            )
         } catch (rejected: CompressRejectedException) {
             finished(CompressStatus.FAILED, rejected.code, rejected.message)
         } catch (limit: CompressionRequestLimitException) {
@@ -3137,6 +3546,16 @@ class ChatService(
                 CompressErrorCodes.TOOL_CALL_RESPONSE,
                 context.getString(R.string.chat_page_compress_tool_call_response),
             )
+        } catch (truncated: CompressionSummaryTruncatedException) {
+            val (code, message) = when (truncated.stopReason) {
+                MessageStopReason.MAX_TOKENS -> CompressErrorCodes.SUMMARY_TRUNCATED to
+                    R.string.chat_page_compress_summary_truncated
+                MessageStopReason.CONTENT_FILTER -> CompressErrorCodes.SUMMARY_BLOCKED to
+                    R.string.chat_page_compress_summary_blocked
+                MessageStopReason.INCOMPLETE, MessageStopReason.STEP_LIMIT -> CompressErrorCodes.SUMMARY_INCOMPLETE to
+                    R.string.chat_page_compress_summary_incomplete
+            }
+            finished(CompressStatus.FAILED, code, context.getString(message))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -3152,10 +3571,11 @@ class ChatService(
         request: CompressRequest,
         origin: CompressOrigin,
         startedAt: Long,
-        outcome: CompressState?,
+        outcome: CompressionOutcome?,
         cause: Throwable?,
+        overflowFailure: OverflowFailureContext?,
     ) {
-        val final = outcome ?: CompressState(
+        val final = outcome?.state ?: CompressState(
             status = if (cause is CancellationException) CompressStatus.CANCELLED else CompressStatus.FAILED,
             origin = origin,
             startedAt = startedAt,
@@ -3166,53 +3586,68 @@ class ChatService(
             createNewConversation = request.createNewConversation,
         )
         synchronized(session) {
-            if (session.compressJob === job) session.compressJob = null
+            check(session.compressJob === job)
+            session.compressJob = null
             session.compressState.value = final
+            val current = session.state.value
+            val sameFailure = session.lastOverflowFailure === overflowFailure
+            val solution = overflowCompressionRetrySolution(
+                request, final, session.lastOverflowFailure?.takeIf { sameFailure }, current.messageNodes,
+            )
+            if (solution != null || (final.status == CompressStatus.FAILED && origin != CompressOrigin.WEB)) {
+                addError(
+                    IllegalStateException(final.errorMessage ?: final.errorCode
+                        ?: context.getString(R.string.chat_page_compress_cancelled)),
+                    conversationId = session.id,
+                    title = context.getString(R.string.error_title_compress_conversation),
+                    solution = solution,
+                )
+            }
+            if (request.retryMessageId != null && final.status == CompressStatus.SUCCEEDED) {
+                runCatching {
+                    val tail = current.messageNodes.lastOrNull()?.currentMessage
+                    val canContinue = if (request.inTurnContinuation) {
+                        val checkpointId = checkNotNull(outcome?.checkpointMessageId)
+                        tail?.id == checkpointId
+                    } else overflowFailure?.matches(current.messageNodes) != false
+                    if (!sameFailure || !canContinue || session.getJob()?.isCompleted == false) {
+                        throw CompressRejectedException(
+                            CompressErrorCodes.CONVERSATION_CHANGED,
+                            context.getString(R.string.chat_page_compress_conversation_changed),
+                        )
+                    }
+                    val preparedTurn = overflowFailure?.takeIf {
+                        origin == CompressOrigin.AUTO ||
+                            it.canReuseFrozenTurn?.invoke(current, settingsStore.settingsFlow.value) == true
+                    }?.frozenTurn
+                    val midTurn = overflowFailure?.let { !it.isHistoricalRegenerate && it.midTurnAfterToolExecution }
+                        ?: (tail?.isMidTurnAfterToolExecution() == true)
+                    if (request.inTurnContinuation || midTurn) {
+                        continueGenerationLocked(session, preparedTurn)
+                    } else {
+                        val user = current.currentMessages.first { it.id == request.retryMessageId }
+                        regenerateAtMessageLocked(
+                            session, user, reusePreparedTurn = preparedTurn, dryRunTurnPreparation = true,
+                        )
+                    }
+                }.onFailure { error ->
+                    addError(error, session.id, title = context.getString(R.string.error_title_regenerate_message))
+                }
+            }
         }
         session.release()
-        // Web 手动发起的失败由它自己的对话框显示；App 与自动压缩的失败走错误卡片（Web 也会收到）
-        if (final.status == CompressStatus.FAILED && origin != CompressOrigin.WEB) {
-            addError(
-                IllegalStateException(final.errorMessage ?: final.errorCode),
-                conversationId = session.id,
-                title = context.getString(R.string.error_title_compress_conversation),
-            )
-        }
-        val retry = request.retryMessageId?.takeIf { final.status == CompressStatus.SUCCEEDED }
-            ?.let { id -> session.state.value.currentMessages.firstOrNull { it.id == id } }
-        if (retry != null) {
-            runCatching { retryAfterCompression(session.id, retry) }.onFailure { error ->
-                addError(error, session.id, title = context.getString(R.string.error_title_regenerate_message))
-            }
-        } else {
-            // Messages sent meanwhile were held in the queue; release them in order.
-            dispatchNextQueuedMessage(session.id)
-        }
+        dispatchNextQueuedMessage(session.id)
     }
 
-    /**
-     * 超限压缩成功后重试那一轮。回复停在已执行的工具结果上（多步回合中途超限）时接着这一轮往下生成，
-     * 已完成的步骤都留着；否则按对用户消息重新生成处理（已有回复留作另一个分支）。
-     */
-    private fun retryAfterCompression(conversationId: Uuid, userMessage: UIMessage) {
-        val nodes = getOrCreateSession(conversationId).state.value.messageNodes
-        val userIndex = nodes.indexOfFirst { it.currentMessage.id == userMessage.id }
-        val reply = nodes.getOrNull(userIndex + 1)?.currentMessage
-        val midTurn = reply?.role == MessageRole.ASSISTANT &&
-            (reply.parts.lastOrNull() as? UIMessagePart.Tool)?.isExecuted == true
-        if (midTurn) continueGeneration(conversationId) else regenerateAtMessage(conversationId, userMessage)
-    }
-
-    /** 接着当前分支最后一条回复继续生成（与审批之后继续同一条路径）。 */
-    private fun continueGeneration(conversationId: Uuid) = synchronized(getOrCreateSession(conversationId)) {
-        val session = getOrCreateSession(conversationId)
-        requireNotCompressing(session)
-        val previousJob = session.getJob()
+    /** 安装续写任务时调用方持有会话锁，排队的用户消息等续写结束后再派发。 */
+    private fun continueGenerationLocked(session: ConversationSession, preparedTurn: PreparedTurn?) {
+        val conversationId = session.id
         val job = launchGenerationJob(conversationId = conversationId, keepAliveInBackground = true) {
             try {
-                previousJob?.join()
                 clearConversationErrors(conversationId)
-                handleMessageComplete(conversationId)
+                handleMessageComplete(
+                    conversationId, reusePreparedTurn = preparedTurn, dryRunTurnPreparation = true,
+                )
                 _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -3286,12 +3721,14 @@ class ChatService(
         request: CompressRequest,
         origin: CompressOrigin,
         startedAt: Long,
+        modelOverrideId: Uuid?,
     ): CompressionGenerationOutcome {
         val settings = settingsStore.settingsFlow.first()
         val conversationAssistant = settings.getAssistantById(snapshot.assistantId)
         val assistant = conversationAssistant ?: settings.getCurrentAssistant().copy(workspaceId = null)
         val config = settings.compression.resolvedFor(snapshot.compression)
-        val chatModel = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
+        val chatModel = modelOverrideId?.let { requireOverrideModel(settings, it) }
+            ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
         // 另选的压缩模型不再和对话共用请求前缀（命中不了缓存），被删掉时回到对话模型
         val model = config.modelId?.let { settings.findModelById(it) }
             ?: chatModel
@@ -3303,6 +3740,13 @@ class ChatService(
         val locale = Locale.getDefault().displayName
         val compressionBudget = compressionInputBudget(model, config.summaryTokens)
         val chatBudget = chatModel?.let { compressionInputBudget(it, assistant.maxTokens) }
+        val focus = if (request.inTurnContinuation) {
+            listOf(request.additionalPrompt, IN_TURN_CONTINUATION_FOCUS).filter { it.isNotBlank() }.joinToString("\n")
+        } else request.additionalPrompt
+        val fixedTokens = originalConversation.fixedContextTokens()
+        val summaryTokens = if (request.inTurnContinuation && chatBudget != null) {
+            minOf(config.summaryTokens, (chatBudget - fixedTokens - IN_TURN_CHECKPOINT_OVERHEAD).coerceAtLeast(1))
+        } else config.summaryTokens
 
         val carriedPlan = planCarriedOriginals(
             conversation = originalConversation,
@@ -3313,7 +3757,7 @@ class ChatService(
             includeReplies = request.carryIncludeReplies ?: config.carryIncludeReplies,
             excludedNodeIds = request.carryExcludedNodeIds,
             edits = request.carryEdits,
-            summaryTokens = config.summaryTokens,
+            summaryTokens = summaryTokens,
             targetPercent = config.targetPercent,
             chatBudget = chatBudget,
         )
@@ -3331,13 +3775,13 @@ class ChatService(
             previousCheckpointNode?.currentMessage?.takeUnless { it.isClearContextCheckpoint }
         }
         val previousSummaryText = previousSummaryNode?.toText().orEmpty()
-        val materials = serializeForChunkedCompression(range)
+        val materials = serializeForChunkedCompression(range, includeToolMedia = request.inTurnContinuation)
 
         val renderStage = { prev: String, seg: String, target: Int ->
-            buildChunkStagePrompt(prev, seg, request.additionalPrompt, target, locale)
+            buildChunkStagePrompt(prev, seg, focus, target, locale)
         }
         val renderFinal = { prev: String, seg: String, target: Int ->
-            buildChunkFinalPrompt(structure, prev, seg, request.additionalPrompt, target, locale)
+            buildChunkFinalPrompt(structure, prev, seg, focus, target, locale)
         }
 
         suspend fun runStandalone(
@@ -3360,7 +3804,7 @@ class ChatService(
                 materials = materials,
                 initialPreviousSummary = previousSummaryText,
                 inputBudgetTokens = budgetTokens,
-                summaryTokens = config.summaryTokens,
+                summaryTokens = summaryTokens,
                 maxRequests = maxRequests,
                 timeoutSeconds = config.chunkTimeoutSeconds,
                 initialMaxSegmentTokens = initialMaxSegmentTokens,
@@ -3386,18 +3830,18 @@ class ChatService(
 
         val runResult: CompressionRunResult
         val cacheBypassed: Boolean
-        if (request.fromOriginal) {
+        if (request.fromOriginal || (request.inTurnContinuation && !separateModel && !range.hasNonTextMediaInRange())) {
             runResult = runStandalone(compressionBudget ?: DEFAULT_UNKNOWN_WINDOW_CHUNK_BUDGET, config.maxChunkRequests)
             cacheBypassed = true
         } else {
             val singlePassPrompt = buildCompressPrompt(
                 structure = structure,
-                focus = request.additionalPrompt,
-                summaryTokens = config.summaryTokens,
+                focus = focus,
+                summaryTokens = summaryTokens,
                 locale = locale,
             )
             val summarizedMessages = listOfNotNull(previousSummaryNode) + range.map { it.currentMessage }
-            val singlePassTokens = originalConversation.fixedContextTokens() +
+            val singlePassTokens = fixedTokens +
                 summarizedMessages.sumOf { it.estimatedTokens() } +
                 TokenCounter.count(singlePassPrompt)
             if (compressionBudget != null && singlePassTokens > compressionBudget) {
@@ -3438,7 +3882,9 @@ class ChatService(
                         timeoutSeconds = config.chunkTimeoutSeconds,
                     )
                 } catch (e: Throwable) {
-                    if (e is CancellationException || !e.isContextLengthError()) throw e
+                    if (e is CancellationException || e is CompressionSummaryTruncatedException ||
+                        !e.isContextLengthError()
+                    ) throw e
                     // 单次请求意外超限时自动退到分段压缩：保持完整输入预算，仅收紧单段原文上限触发拆段
                     val materialsTokens = materials.sumOf { TokenCounter.count(it) }
                     val fallbackSegCap = if (materialsTokens > 16) {
@@ -3464,7 +3910,11 @@ class ChatService(
             }
         }
 
-        val combinedSummary = appendCarriedOriginals(runResult.summary, carriedPlan.items)
+        val (combinedSummary, carriedCount) = if (request.inTurnContinuation) {
+            buildInTurnCheckpoint(runResult.summary, carriedPlan.items, request, chatBudget?.minus(fixedTokens))
+        } else {
+            appendCarriedOriginals(runResult.summary, carriedPlan.items) to carriedPlan.items.size
+        }
         return CompressionGenerationOutcome(
             summary = combinedSummary,
             templateId = templateId,
@@ -3473,7 +3923,7 @@ class ChatService(
             totalChunks = runResult.totalChunks,
             chunked = runResult.chunked,
             cacheBypassed = cacheBypassed,
-            carriedCount = carriedPlan.items.size,
+            carriedCount = carriedCount,
             rangeStartNodeId = range.firstOrNull()?.id,
             rangeEndNodeId = range.lastOrNull()?.id,
             summarizedCount = range.size,
@@ -3491,38 +3941,43 @@ class ChatService(
         snapshot: Conversation,
         summary: String,
         meta: ContextCheckpointMetadata,
-    ) = session.withPersistence {
-        val busy = synchronized(session) {
-            when {
+        requireTailAnchor: Boolean,
+        overflowFailure: OverflowFailureContext?,
+    ): Uuid = session.withPersistence {
+        val (updated, checkpointId) = synchronized(session) {
+            val busy = when {
                 session.isGenerating -> "GENERATING"
                 session.hasPendingToolApprovals() -> "PENDING_APPROVAL"
                 session.submittingMessage != null -> "SUBMITTING"
                 else -> null
             }
+            val current = session.state.value
+            val code = if (overflowFailure != null &&
+                (session.lastOverflowFailure !== overflowFailure || !overflowFailure.matches(current.messageNodes))
+            ) {
+                CompressErrorCodes.CONVERSATION_CHANGED
+            } else compressionCommitError(snapshot, current, busy, requireTailAnchor)
+            when (code) {
+                null -> Unit
+                CompressErrorCodes.CONVERSATION_BUSY -> throw CompressRejectedException(
+                    CompressErrorCodes.CONVERSATION_BUSY, "Conversation became busy ($busy)",
+                )
+                else -> throw CompressRejectedException(
+                    CompressErrorCodes.CONVERSATION_CHANGED,
+                    context.getString(R.string.chat_page_compress_conversation_changed),
+                )
+            }
+            val compressed = checkNotNull(current.insertContextCheckpoint(
+                afterNodeId = snapshot.messageNodes.last().id,
+                summary = summary,
+                meta = meta,
+            ))
+            val checkpointId = compressed.messageNodes[snapshot.messageNodes.size].currentMessage.id
+            session.replaceConversation(compressed.copy(chatSuggestions = emptyList())) to checkpointId
         }
-        val current = session.state.value
-        when (compressionCommitError(snapshot, current, busy)) {
-            null -> Unit
-            CompressErrorCodes.CONVERSATION_BUSY -> throw CompressRejectedException(
-                CompressErrorCodes.CONVERSATION_BUSY, "Conversation became busy ($busy)",
-            )
-            else -> throw CompressRejectedException(
-                CompressErrorCodes.CONVERSATION_CHANGED,
-                context.getString(R.string.chat_page_compress_conversation_changed),
-            )
-        }
-        val compressed = current.insertContextCheckpoint(
-            afterNodeId = snapshot.messageNodes.last().id,
-            summary = summary,
-            meta = meta,
-        )
-            ?: throw CompressRejectedException(
-                CompressErrorCodes.CONVERSATION_CHANGED,
-                context.getString(R.string.chat_page_compress_conversation_changed),
-            )
-        val updated = session.replaceConversation(compressed.copy(chatSuggestions = emptyList()))
         persistConversationSnapshot(updated)
         revalidateCacheWarm(session.id)
+        checkpointId
     }
 
     /** 基于压缩摘要和切点之后保留的最近消息新建会话，原会话保持不变。 */
@@ -3632,32 +4087,34 @@ class ChatService(
                 )
             }
             session.withPersistence {
-                synchronized(session) {
+                val updated = synchronized(session) {
                     requireNotAlreadyCompressing(session)
                     requireIdle(session, conversationId)
-                }
-                val latest = session.state.value
-                if (!canClearContext(latest.messageNodes)) {
-                    throw CompressRejectedException(
-                        CompressErrorCodes.NOTHING_TO_COMPRESS,
-                        context.getString(R.string.chat_page_compress_nothing_to_compress),
+                    val latest = session.state.value
+                    if (!canClearContext(latest.messageNodes)) {
+                        throw CompressRejectedException(
+                            CompressErrorCodes.NOTHING_TO_COMPRESS,
+                            context.getString(R.string.chat_page_compress_nothing_to_compress),
+                        )
+                    }
+                    val prevCpIdx = latest.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
+                    val prevCpNode = latest.messageNodes.getOrNull(prevCpIdx)
+                    val coveredNodes = latest.messageNodes.drop(prevCpIdx + 1)
+                        .filterNot { it.currentMessage.isContextCheckpoint }
+                    val meta = ContextCheckpointMetadata(
+                        kind = ContextCheckpointKind.CLEAR,
+                        rangeStartNodeId = coveredNodes.firstOrNull()?.id,
+                        rangeEndNodeId = coveredNodes.lastOrNull()?.id,
+                        summarizedCount = coveredNodes.size,
+                        supersededCheckpointNodeId = prevCpNode?.id,
+                    )
+                    invalidateOverflowRetryLocked(session, resetQuota = true)
+                    session.compressSuggestion.value = null
+                    session.autoCompressHistoryKey = null
+                    session.replaceConversation(
+                        latest.appendClearContextCheckpoint(meta).copy(chatSuggestions = emptyList())
                     )
                 }
-                val prevCpIdx = latest.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
-                val prevCpNode = latest.messageNodes.getOrNull(prevCpIdx)
-                val coveredNodes = latest.messageNodes.drop(prevCpIdx + 1)
-                    .filterNot { it.currentMessage.isContextCheckpoint }
-                val meta = ContextCheckpointMetadata(
-                    kind = ContextCheckpointKind.CLEAR,
-                    rangeStartNodeId = coveredNodes.firstOrNull()?.id,
-                    rangeEndNodeId = coveredNodes.lastOrNull()?.id,
-                    summarizedCount = coveredNodes.size,
-                    supersededCheckpointNodeId = prevCpNode?.id,
-                )
-                val cleared = latest.appendClearContextCheckpoint(meta).copy(chatSuggestions = emptyList())
-                val updated = session.replaceConversation(cleared)
-                session.compressSuggestion.value = null
-                session.autoCompressHistoryKey = null
                 persistConversationSnapshot(updated)
                 revalidateCacheWarm(conversationId)
                 listContextRecords(updated.messageNodes).last()
@@ -3676,19 +4133,20 @@ class ChatService(
             requireIdle(session, conversationId)
         }
         session.withPersistence {
-            synchronized(session) {
+            val (updated, removedIds) = synchronized(session) {
                 requireNotAlreadyCompressing(session)
                 requireIdle(session, conversationId)
+                val latest = session.state.value
+                val (nextNodes, removedIds) = revokeCheckpointNodes(
+                    nodes = latest.messageNodes,
+                    checkpointNodeId = checkpointNodeId,
+                    cascadeLater = cascadeLater,
+                ) ?: throw NotFoundException("Context checkpoint not found")
+                invalidateOverflowRetryLocked(session)
+                session.replaceConversation(
+                    latest.copy(messageNodes = nextNodes, chatSuggestions = emptyList())
+                ) to removedIds
             }
-            val latest = session.state.value
-            val (nextNodes, removedIds) = revokeCheckpointNodes(
-                nodes = latest.messageNodes,
-                checkpointNodeId = checkpointNodeId,
-                cascadeLater = cascadeLater,
-            ) ?: throw NotFoundException("Context checkpoint not found")
-            val updated = session.replaceConversation(
-                latest.copy(messageNodes = nextNodes, chatSuggestions = emptyList())
-            )
             persistConversationSnapshot(updated)
             revalidateCacheWarm(conversationId)
             removedIds
@@ -4234,6 +4692,7 @@ class ChatService(
             session.cancelJobs()
             if (!session.isInUse && sessions.remove(conversationId, session)) {
                 session.cleanup()
+                pendingApprovalSessions.update { it - session }
                 _sessionsVersion.update { it + 1 }
             }
         }
@@ -4283,17 +4742,30 @@ class ChatService(
 
     suspend fun saveConversation(conversationId: Uuid, conversation: Conversation) {
         require(conversation.id == conversationId)
-        // 引入模型快照之前的旧消息在会话下次保存时补齐（模型还在的才补得上）
-        val withSnapshots = conversation.fillModelSnapshots(settingsStore.settingsFlow.value)
-        withConversationSession(conversationId) { session ->
+        persistConversationUpdate(conversationId) { conversation }
+    }
+
+    private suspend fun persistConversationUpdate(
+        conversationId: Uuid,
+        invalidateOverflow: Boolean = false,
+        update: (Conversation) -> Conversation?,
+    ) {
+        val saved = withConversationSession(conversationId) { session ->
             session.withPersistence {
-                val updated = session.replaceConversation(withSnapshots) { new, old -> checkFilesDelete(new, old) }
+                val updated = synchronized(session) {
+                    val next = update(session.state.value) ?: return@withPersistence false
+                    val withSnapshots = next.fillModelSnapshots(settingsStore.settingsFlow.value)
+                    session.replaceConversation(withSnapshots) { new, old ->
+                        if (invalidateOverflow) invalidateOverflowRetryLocked(session)
+                        checkFilesDelete(new, old)
+                    }
+                }
                 persistConversationSnapshot(updated)
                 revalidateCacheWarm(conversationId)
+                true
             }
         }
-        // Still gated on generation, approval, pause and edit placeholders.
-        dispatchNextQueuedMessage(conversationId)
+        if (saved) dispatchNextQueuedMessage(conversationId)
     }
 
     /**
@@ -4384,11 +4856,6 @@ class ChatService(
         val parts = collectAttachments(editedParts)
 
         val currentConversation = getConversationFlow(conversationId).value
-        val affectedNodeIds = if (revokeAffectedCheckpoints) {
-            affectedCheckpointsForMessage(currentConversation.messageNodes, messageId).mapTo(HashSet()) { it.id }
-        } else {
-            emptySet()
-        }
         val settings = settingsStore.settingsFlow.first()
         val assistant = settings.getAssistantById(currentConversation.assistantId)
             ?: settings.getCurrentAssistant()
@@ -4397,17 +4864,14 @@ class ChatService(
             if (isCli) parts else tavernInput.processEdit(parts, assistant, settings, activeCharacterOf(currentConversation, settings)),
             currentConversation, assistant,
         )
-        val (updatedNodes, edited) = applyEditedMessageNodes(
-            nodes = currentConversation.messageNodes,
-            messageId = messageId,
-            processedParts = processedParts,
-            isCli = isCli,
-        )
-
-        if (!edited) return
-
-        val finalNodes = if (affectedNodeIds.isEmpty()) updatedNodes else updatedNodes.filterNot { it.id in affectedNodeIds }
-        saveConversation(conversationId, currentConversation.copy(messageNodes = finalNodes))
+        persistConversationUpdate(conversationId, invalidateOverflow = true) { latest ->
+            val (updatedNodes, edited) = applyEditedMessageNodes(latest.messageNodes, messageId, processedParts, isCli)
+            if (!edited) return@persistConversationUpdate null
+            val affected = if (revokeAffectedCheckpoints) {
+                affectedCheckpointsForMessage(latest.messageNodes, messageId).mapTo(HashSet()) { it.id }
+            } else emptySet()
+            latest.copy(messageNodes = updatedNodes.filterNot { it.id in affected })
+        }
     }
 
     suspend fun forkConversationAtMessage(
@@ -4452,27 +4916,24 @@ class ChatService(
         selectIndex: Int
     ) {
         val session = getOrCreateSession(conversationId)
-        val currentConversation = session.state.value
-        val targetNode = currentConversation.messageNodes.firstOrNull { it.id == nodeId }
-            ?: throw NotFoundException("Message node not found")
-
-        if (selectIndex !in targetNode.messages.indices) {
-            throw BadRequestException("Invalid selectIndex")
+        val switched = session.withPersistence {
+            val targetNode = session.state.value.messageNodes.firstOrNull { it.id == nodeId }
+                ?: throw NotFoundException("Message node not found")
+            if (selectIndex !in targetNode.messages.indices) throw BadRequestException("Invalid selectIndex")
+            if (targetNode.selectIndex == selectIndex) return@withPersistence false
+            // 先使恢复目标失效，避免分支写入期间安装续写。
+            synchronized(session) { invalidateOverflowRetryLocked(session) }
+            conversationRepo.updateNodeSelectIndex(conversationId, nodeId, selectIndex)
+            session.updateState { conversation ->
+                conversation.copy(
+                    messageNodes = conversation.messageNodes.map { node ->
+                        if (node.id == nodeId) node.copy(selectIndex = selectIndex) else node
+                    }
+                )
+            }
+            true
         }
-
-        if (targetNode.selectIndex == selectIndex) {
-            return
-        }
-
-        // 只改 select_index 单列：节点内容不变，不需要整表删插重建
-        conversationRepo.updateNodeSelectIndex(conversationId, nodeId, selectIndex)
-        session.updateState { conversation ->
-            conversation.copy(
-                messageNodes = conversation.messageNodes.map { node ->
-                    if (node.id == nodeId) node.copy(selectIndex = selectIndex) else node
-                }
-            )
-        }
+        if (!switched) return
         // claudelife：切换分支 → 旧基线不再适用即停止保活。
         revalidateCacheWarm(conversationId)
 
@@ -4490,29 +4951,16 @@ class ChatService(
         failIfMissing: Boolean = true,
         revokeAffectedCheckpoints: Boolean = false,
     ) {
-        val currentConversation = getConversationFlow(conversationId).value
-        val affectedNodeIds = if (revokeAffectedCheckpoints) {
-            affectedCheckpointsForMessage(currentConversation.messageNodes, messageId).mapTo(HashSet()) { it.id }
-        } else {
-            emptySet()
-        }
-        val updatedConversation = buildConversationAfterMessageDelete(currentConversation, messageId)
-
-        if (updatedConversation == null) {
-            if (failIfMissing) {
-                throw NotFoundException("Message not found")
+        persistConversationUpdate(conversationId, invalidateOverflow = true) { latest ->
+            val updated = buildConversationAfterMessageDelete(latest, messageId)
+            if (updated == null) {
+                if (failIfMissing) throw NotFoundException("Message not found")
+                return@persistConversationUpdate null
             }
-            return
+            if (!revokeAffectedCheckpoints) return@persistConversationUpdate updated
+            val affected = affectedCheckpointsForMessage(latest.messageNodes, messageId).mapTo(HashSet()) { it.id }
+            updated.copy(messageNodes = updated.messageNodes.filterNot { it.id in affected })
         }
-
-        val finalConversation = if (affectedNodeIds.isEmpty()) {
-            updatedConversation
-        } else {
-            updatedConversation.copy(
-                messageNodes = updatedConversation.messageNodes.filterNot { it.id in affectedNodeIds },
-            )
-        }
-        saveConversation(conversationId, finalConversation)
     }
 
     suspend fun deleteMessage(
@@ -4711,6 +5159,7 @@ class ChatService(
         val session = sessions[conversationId] ?: return
         val jobs = synchronized(session) {
             session.messageQueue.pause()
+            session.discardMessageRun()
             session.cancelJobs()
         }
         if (jobs.isEmpty()) return

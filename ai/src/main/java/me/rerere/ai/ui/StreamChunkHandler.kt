@@ -85,119 +85,247 @@ class StreamChunkHandler(private val model: Model? = null) {
     private val strictToolStreamKeys = mutableSetOf<String>()
     private val toolCallEndedKeys = mutableSetOf<String>()
 
+    private sealed interface DirtySlot {
+        class Text(
+            val buffer: StringBuilder,
+            var metadata: JsonObject?,
+        ) : DirtySlot
+
+        class Reasoning(
+            val buffer: StringBuilder,
+            var metadata: JsonObject?,
+            var reasoningType: ReasoningType,
+        ) : DirtySlot
+
+        class Tool(
+            val nameBuffer: StringBuilder,
+            val inputBuffer: StringBuilder,
+            var metadata: JsonObject?,
+        ) : DirtySlot
+
+        class Image(
+            val buffer: StringBuilder,
+            var metadata: JsonObject?,
+        ) : DirtySlot
+    }
+
+    private var lastSnapshotList: List<UIMessage>? = null
+    private var prefixMessages: List<UIMessage> = emptyList()
+    private var assistantBase: UIMessage? = null
+    private val workingParts = ArrayList<UIMessagePart>()
+    private val workingAnnotations = ArrayList<UIMessageAnnotation>()
+    private val dirtySlotByPartIndex = HashMap<Int, DirtySlot>()
+
     /**
      * 将一个 [chunk] 合并进消息列表末尾的助手消息，并返回新的消息列表。
      *
      * @throws IllegalArgumentException 当 [messages] 为空时抛出
      */
     fun handle(messages: List<UIMessage>, chunk: StreamChunk): List<UIMessage> {
-        require(messages.isNotEmpty()) { "messages must not be empty" }
-
-        val targetMessages = if (messages.last().role != MessageRole.ASSISTANT) {
-            messages + UIMessage(modelId = model?.id, role = MessageRole.ASSISTANT, parts = emptyList())
-        } else {
-            messages
-        }
-        val updatedMessage = append(targetMessages.last(), chunk)
-        return targetMessages.dropLast(1) + updatedMessage
+        ingest(messages, chunk)
+        return snapshot()
     }
 
-    private fun append(message: UIMessage, chunk: StreamChunk): UIMessage = with(message) {
+    /**
+     * 将一个 [chunk] 摄取进内部缓冲与协议状态机，按需由 [snapshot] 物化不可变消息列表。
+     *
+     * @throws IllegalArgumentException 当 [baseMessages] 为空时抛出
+     */
+    fun ingest(baseMessages: List<UIMessage>, chunk: StreamChunk) {
+        require(baseMessages.isNotEmpty()) { "messages must not be empty" }
+        resyncIfNeeded(baseMessages)
+        appendChunk(chunk)
+    }
+
+    /**
+     * 将当前脏缓冲物化并返回不可变的消息列表快照（对 parts 与 annotations 做防御浅拷贝）。
+     */
+    fun snapshot(): List<UIMessage> {
+        val base = checkNotNull(assistantBase) { "snapshot() called before ingest()" }
+        materializeAllDirty()
+        val partsCopy = if (workingParts.isEmpty()) emptyList() else ArrayList(workingParts)
+        val annotationsCopy = if (workingAnnotations.isEmpty()) emptyList() else ArrayList(workingAnnotations)
+        val updatedAssistant = base.copy(
+            parts = partsCopy,
+            annotations = annotationsCopy,
+        )
+        val out = ArrayList<UIMessage>(prefixMessages.size + 1)
+        out.addAll(prefixMessages)
+        out.add(updatedAssistant)
+        lastSnapshotList = out
+        return out
+    }
+
+    private fun resyncIfNeeded(baseMessages: List<UIMessage>) {
+        if (assistantBase != null && baseMessages === lastSnapshotList) return
+        dirtySlotByPartIndex.clear()
+        val last = baseMessages.last()
+        if (last.role != MessageRole.ASSISTANT) {
+            prefixMessages = ArrayList(baseMessages)
+            assistantBase = UIMessage(modelId = model?.id, role = MessageRole.ASSISTANT, parts = emptyList())
+            workingParts.clear()
+            workingAnnotations.clear()
+        } else {
+            prefixMessages = if (baseMessages.size == 1) {
+                emptyList()
+            } else {
+                ArrayList(baseMessages.subList(0, baseMessages.lastIndex))
+            }
+            assistantBase = last
+            workingParts.clear()
+            workingParts.addAll(last.parts)
+            workingAnnotations.clear()
+            workingAnnotations.addAll(last.annotations)
+        }
+        lastSnapshotList = baseMessages
+    }
+
+    private fun materializePart(index: Int, slot: DirtySlot) {
+        val current = workingParts.getOrNull(index) ?: return
+        workingParts[index] = when (slot) {
+            is DirtySlot.Text -> {
+                val part = current as? UIMessagePart.Text ?: return
+                part.copy(
+                    text = slot.buffer.toString(),
+                    metadata = slot.metadata,
+                )
+            }
+
+            is DirtySlot.Reasoning -> {
+                val part = current as? UIMessagePart.Reasoning ?: return
+                part.copy(
+                    reasoning = slot.buffer.toString(),
+                    metadata = slot.metadata,
+                    reasoningType = slot.reasoningType,
+                )
+            }
+
+            is DirtySlot.Tool -> {
+                val part = current as? UIMessagePart.Tool ?: return
+                part.copy(
+                    toolName = slot.nameBuffer.toString(),
+                    input = slot.inputBuffer.toString(),
+                    metadata = slot.metadata,
+                )
+            }
+
+            is DirtySlot.Image -> {
+                val part = current as? UIMessagePart.Image ?: return
+                part.copy(
+                    url = slot.buffer.toString(),
+                    metadata = slot.metadata,
+                )
+            }
+        }
+    }
+
+    private fun materializeAllDirty() {
+        if (dirtySlotByPartIndex.isEmpty()) return
+        for ((index, slot) in dirtySlotByPartIndex) {
+            materializePart(index, slot)
+        }
+        dirtySlotByPartIndex.clear()
+    }
+
+    private fun appendChunk(chunk: StreamChunk) {
         when (chunk) {
             is StreamChunk.TextStart -> {
-                if (chunk.id in textPartIndexes) this
-                else copy(parts = parts + UIMessagePart.Text("", chunk.metadata)).also {
-                    textPartIndexes[chunk.id] = parts.size
+                materializeAllDirty()
+                if (chunk.id !in textPartIndexes) {
+                    val newIndex = workingParts.size
+                    workingParts.add(UIMessagePart.Text("", chunk.metadata))
+                    textPartIndexes[chunk.id] = newIndex
                     textBuffers[chunk.id] = StringBuilder()
                 }
             }
+
             is StreamChunk.TextDelta -> {
                 val index = textPartIndexes[chunk.id]
                 // 容忍 Provider 未发送 Start：首次收到 Delta 时直接创建对应 part。
-                if (index == null || parts.getOrNull(index) !is UIMessagePart.Text) {
-                    copy(parts = parts + UIMessagePart.Text(chunk.text, chunk.metadata)).also {
-                        textPartIndexes[chunk.id] = parts.size
-                        textBuffers[chunk.id] = StringBuilder(chunk.text)
-                    }
+                if (index == null || workingParts.getOrNull(index) !is UIMessagePart.Text) {
+                    materializeAllDirty()
+                    val newIndex = workingParts.size
+                    workingParts.add(UIMessagePart.Text(chunk.text, chunk.metadata))
+                    textPartIndexes[chunk.id] = newIndex
+                    textBuffers[chunk.id] = StringBuilder(chunk.text)
                 } else {
-                    val buffer = textBuffers.getOrPut(chunk.id) {
-                        StringBuilder((parts[index] as UIMessagePart.Text).text)
-                    }
+                    val existing = workingParts[index] as UIMessagePart.Text
+                    val buffer = textBuffers.getOrPut(chunk.id) { StringBuilder(existing.text) }
                     buffer.append(chunk.text)
-                    copy(parts = parts.toMutableList().apply {
-                        val text = get(index) as UIMessagePart.Text
-                        set(
-                            index, text.copy(
-                                text = buffer.toString(),
-                                metadata = chunk.metadata ?: text.metadata,
-                            )
-                        )
-                    })
+                    val slot = (dirtySlotByPartIndex[index] as? DirtySlot.Text)
+                        ?: DirtySlot.Text(buffer, existing.metadata).also { dirtySlotByPartIndex[index] = it }
+                    if (chunk.metadata != null) slot.metadata = chunk.metadata
                 }
             }
 
-            is StreamChunk.TextEnd -> this.also {
+            is StreamChunk.TextEnd -> {
+                materializeAllDirty()
                 textPartIndexes.remove(chunk.id)
                 textBuffers.remove(chunk.id)
             }
 
             is StreamChunk.ReasoningStart -> {
-                if (chunk.id in reasoningPartIndexes) this
-                else copy(parts = parts + UIMessagePart.Reasoning(
-                    reasoning = "",
-                    createdAt = Clock.System.now(),
-                    finishedAt = null,
-                    metadata = chunk.metadata,
-                    reasoningType = chunk.reasoningType,
-                )).also {
-                    reasoningPartIndexes[chunk.id] = parts.size
+                materializeAllDirty()
+                if (chunk.id !in reasoningPartIndexes) {
+                    val newIndex = workingParts.size
+                    workingParts.add(
+                        UIMessagePart.Reasoning(
+                            reasoning = "",
+                            createdAt = Clock.System.now(),
+                            finishedAt = null,
+                            metadata = chunk.metadata,
+                            reasoningType = chunk.reasoningType,
+                        )
+                    )
+                    reasoningPartIndexes[chunk.id] = newIndex
                     reasoningBuffers[chunk.id] = StringBuilder()
                 }
             }
 
             is StreamChunk.ReasoningDelta -> {
                 val index = reasoningPartIndexes[chunk.id]
-                if (index == null || parts.getOrNull(index) !is UIMessagePart.Reasoning) {
-                    copy(parts = parts + UIMessagePart.Reasoning(
-                        reasoning = chunk.text,
-                        createdAt = Clock.System.now(),
-                        finishedAt = null,
-                        metadata = chunk.metadata,
-                        reasoningType = chunk.reasoningType,
-                    )).also {
-                        reasoningPartIndexes[chunk.id] = parts.size
-                        reasoningBuffers[chunk.id] = StringBuilder(chunk.text)
-                    }
-                } else {
-                    val buffer = reasoningBuffers.getOrPut(chunk.id) {
-                        StringBuilder((parts[index] as UIMessagePart.Reasoning).reasoning)
-                    }
-                    buffer.append(chunk.text)
-                    copy(parts = parts.toMutableList().apply {
-                        val reasoning = get(index) as UIMessagePart.Reasoning
-                        set(index, reasoning.copy(
-                            reasoning = buffer.toString(),
-                            metadata = chunk.metadata ?: reasoning.metadata,
+                if (index == null || workingParts.getOrNull(index) !is UIMessagePart.Reasoning) {
+                    materializeAllDirty()
+                    val newIndex = workingParts.size
+                    workingParts.add(
+                        UIMessagePart.Reasoning(
+                            reasoning = chunk.text,
+                            createdAt = Clock.System.now(),
+                            finishedAt = null,
+                            metadata = chunk.metadata,
                             reasoningType = chunk.reasoningType,
-                        ))
-                    })
+                        )
+                    )
+                    reasoningPartIndexes[chunk.id] = newIndex
+                    reasoningBuffers[chunk.id] = StringBuilder(chunk.text)
+                } else {
+                    val existing = workingParts[index] as UIMessagePart.Reasoning
+                    val buffer = reasoningBuffers.getOrPut(chunk.id) { StringBuilder(existing.reasoning) }
+                    buffer.append(chunk.text)
+                    val slot = (dirtySlotByPartIndex[index] as? DirtySlot.Reasoning)
+                        ?: DirtySlot.Reasoning(buffer, existing.metadata, chunk.reasoningType).also {
+                            dirtySlotByPartIndex[index] = it
+                        }
+                    if (chunk.metadata != null) slot.metadata = chunk.metadata
+                    slot.reasoningType = chunk.reasoningType
                 }
             }
 
             is StreamChunk.ReasoningEnd -> {
+                materializeAllDirty()
                 reasoningBuffers.remove(chunk.id)
                 val index = reasoningPartIndexes.remove(chunk.id)
-                if (index == null || parts.getOrNull(index) !is UIMessagePart.Reasoning) this
-                else copy(parts = parts.toMutableList().apply {
-                    val reasoning = get(index) as UIMessagePart.Reasoning
-                    set(index, reasoning.copy(
+                val reasoning = index?.let { workingParts.getOrNull(it) } as? UIMessagePart.Reasoning
+                if (reasoning != null) {
+                    workingParts[index] = reasoning.copy(
                         finishedAt = Clock.System.now(),
                         metadata = chunk.metadata ?: reasoning.metadata,
-                    ))
-                })
+                    )
+                }
             }
 
             is StreamChunk.ToolCallStart -> {
+                materializeAllDirty()
                 if (chunk.toolCallId != null) {
                     // ---- 双 ID 路径（strict）：chunk.id 是内部 streamKey ----
                     // 只按 streamKey→partIndex 精确路由，绝不用外部 toolCallId
@@ -219,18 +347,20 @@ class StreamChunkHandler(private val model: Model? = null) {
                                 message = "tool call start reuses an ended stream key",
                             )
                         }
-                        copy(parts = parts + UIMessagePart.Tool(
-                            toolCallId = chunk.toolCallId,
-                            toolName = chunk.toolName,
-                            input = "",
-                            metadata = chunk.metadata,
-                        )).also {
-                            toolCallPartIndexes[chunk.id] = parts.size
-                            toolNameBuffers[chunk.id] = StringBuilder(chunk.toolName)
-                            toolInputBuffers[chunk.id] = StringBuilder()
-                        }
+                        val newIndex = workingParts.size
+                        workingParts.add(
+                            UIMessagePart.Tool(
+                                toolCallId = chunk.toolCallId,
+                                toolName = chunk.toolName,
+                                input = "",
+                                metadata = chunk.metadata,
+                            )
+                        )
+                        toolCallPartIndexes[chunk.id] = newIndex
+                        toolNameBuffers[chunk.id] = StringBuilder(chunk.toolName)
+                        toolInputBuffers[chunk.id] = StringBuilder()
                     } else {
-                        val existing = parts.getOrNull(mappedIndex) as? UIMessagePart.Tool
+                        val existing = workingParts.getOrNull(mappedIndex) as? UIMessagePart.Tool
                             ?: throw ToolStreamProtocolException(
                                 code = "tool_call_start_missing_part",
                                 message = "tool call stream key maps to a missing " +
@@ -270,11 +400,11 @@ class StreamChunkHandler(private val model: Model? = null) {
                     // 绝不能把新 call 的 delta 拼进旧 call）；未执行同 id part 且
                     // 名字兼容时复用 part；名字互不兼容 = 同 id 全新调用，追加为
                     // 新 part，与非流式 isSameCallSnapshot 规则对称。
-                    val existingIndex = parts.indexOfLast {
+                    val existingIndex = workingParts.indexOfLast {
                         it is UIMessagePart.Tool && it.toolCallId == chunk.id && !it.isExecuted
                     }
                     val existing = existingIndex.takeIf { it >= 0 }
-                        ?.let { parts[it] as UIMessagePart.Tool }
+                        ?.let { workingParts[it] as UIMessagePart.Tool }
                         ?.takeIf {
                             chunk.toolName.isBlank() || it.toolName.isBlank() ||
                                 chunk.toolName.startsWith(it.toolName) ||
@@ -283,21 +413,24 @@ class StreamChunkHandler(private val model: Model? = null) {
                     if (existing != null) {
                         reuseToolPart(existingIndex, existing, chunk)
                     } else {
-                        copy(parts = parts + UIMessagePart.Tool(
-                            toolCallId = chunk.id,
-                            toolName = chunk.toolName,
-                            input = "",
-                            metadata = chunk.metadata,
-                        )).also {
-                            toolCallPartIndexes[chunk.id] = parts.size
-                            toolNameBuffers[chunk.id] = StringBuilder(chunk.toolName)
-                            toolInputBuffers[chunk.id] = StringBuilder()
-                        }
+                        val newIndex = workingParts.size
+                        workingParts.add(
+                            UIMessagePart.Tool(
+                                toolCallId = chunk.id,
+                                toolName = chunk.toolName,
+                                input = "",
+                                metadata = chunk.metadata,
+                            )
+                        )
+                        toolCallPartIndexes[chunk.id] = newIndex
+                        toolNameBuffers[chunk.id] = StringBuilder(chunk.toolName)
+                        toolInputBuffers[chunk.id] = StringBuilder()
                     }
                 }
             }
 
             is StreamChunk.ToolCallIdAssigned -> {
+                materializeAllDirty()
                 // 真实 wire id 迟到补绑：只按 streamKey→partIndex 精确命中进行中
                 // part 就地改 toolCallId，不回扫旧 external id 历史。空白外部 id
                 // 与三种定位错误（未知 key / 已 End / part 已执行）一律 fail-closed。
@@ -318,16 +451,14 @@ class StreamChunkHandler(private val model: Model? = null) {
                         message = "tool call id assignment targets unknown or " +
                             "ended stream key (assigned id '${chunk.toolCallId}')",
                     )
-                val part = parts.getOrNull(index) as? UIMessagePart.Tool
+                val part = workingParts.getOrNull(index) as? UIMessagePart.Tool
                 if (part == null || part.isExecuted) {
                     throw ToolStreamProtocolException(
                         code = "tool_call_id_assign_executed",
                         message = "tool call id assignment targets an executed part",
                     )
                 }
-                copy(parts = parts.toMutableList().apply {
-                    set(index, part.copy(toolCallId = chunk.toolCallId))
-                })
+                workingParts[index] = part.copy(toolCallId = chunk.toolCallId)
             }
 
             is StreamChunk.ToolCallDelta -> {
@@ -348,12 +479,12 @@ class StreamChunkHandler(private val model: Model? = null) {
                                     "stream key after its ToolCallEnd",
                             )
                         }
-                        parts.indexOfLast {
+                        workingParts.indexOfLast {
                             it is UIMessagePart.Tool && it.toolCallId == chunk.id &&
                                 !it.isExecuted
                         }.takeIf { it >= 0 }?.also { toolCallPartIndexes[chunk.id] = it }
                     }
-                val tool = index?.let { parts.getOrNull(it) } as? UIMessagePart.Tool
+                val tool = index?.let { workingParts.getOrNull(it) } as? UIMessagePart.Tool
                 if (tool == null || tool.isExecuted) {
                     if (chunk.id in strictToolStreamKeys) {
                         throw ToolStreamProtocolException(
@@ -366,23 +497,21 @@ class StreamChunkHandler(private val model: Model? = null) {
                                 "targets a missing or executed part",
                         )
                     }
-                    this
                 } else {
                     val nameBuffer = toolNameBuffers.getOrPut(chunk.id) { StringBuilder(tool.toolName) }
                         .append(chunk.toolNameDelta)
                     val inputBuffer = toolInputBuffers.getOrPut(chunk.id) { StringBuilder(tool.input) }
                         .append(chunk.inputDelta)
-                    copy(parts = parts.toMutableList().apply {
-                        set(index, tool.copy(
-                            toolName = nameBuffer.toString(),
-                            input = inputBuffer.toString(),
-                            metadata = chunk.metadata ?: tool.metadata,
-                        ))
-                    })
+                    val slot = (dirtySlotByPartIndex[index] as? DirtySlot.Tool)
+                        ?: DirtySlot.Tool(nameBuffer, inputBuffer, tool.metadata).also {
+                            dirtySlotByPartIndex[index] = it
+                        }
+                    if (chunk.metadata != null) slot.metadata = chunk.metadata
                 }
             }
 
-            is StreamChunk.ToolCallEnd -> this.also {
+            is StreamChunk.ToolCallEnd -> {
+                materializeAllDirty()
                 toolCallPartIndexes.remove(chunk.id)
                 toolNameBuffers.remove(chunk.id)
                 toolInputBuffers.remove(chunk.id)
@@ -390,74 +519,83 @@ class StreamChunkHandler(private val model: Model? = null) {
             }
 
             is StreamChunk.ToolCallOutput -> {
-                val index = parts.indexOfLast { it is UIMessagePart.Tool && it.toolCallId == chunk.toolCallId }
-                if (index < 0) {
-                    this
-                } else {
-                    copy(parts = parts.toMutableList().apply {
-                        set(index, (parts[index] as UIMessagePart.Tool).copy(
-                            output = listOf(UIMessagePart.Text(chunk.output))
-                        ))
-                    })
+                materializeAllDirty()
+                val index = workingParts.indexOfLast { it is UIMessagePart.Tool && it.toolCallId == chunk.toolCallId }
+                if (index >= 0) {
+                    workingParts[index] = (workingParts[index] as UIMessagePart.Tool).copy(
+                        output = listOf(UIMessagePart.Text(chunk.output))
+                    )
                 }
             }
 
             is StreamChunk.ServerToolStart -> {
+                materializeAllDirty()
                 val index = serverToolPartIndexes[chunk.id]
-                    ?: parts.indexOfFirst {
+                    ?: workingParts.indexOfFirst {
                         it is UIMessagePart.ServerTool && it.toolCallId == chunk.id
                     }
                 if (index < 0) {
-                    copy(parts = parts + UIMessagePart.ServerTool(
-                        toolCallId = chunk.id,
-                        toolName = chunk.toolName,
-                        input = chunk.input,
-                        status = ServerToolStatus.IN_PROGRESS,
-                        metadata = chunk.metadata,
-                    )).also { serverToolPartIndexes[chunk.id] = parts.size }
+                    val newIndex = workingParts.size
+                    workingParts.add(
+                        UIMessagePart.ServerTool(
+                            toolCallId = chunk.id,
+                            toolName = chunk.toolName,
+                            input = chunk.input,
+                            status = ServerToolStatus.IN_PROGRESS,
+                            metadata = chunk.metadata,
+                        )
+                    )
+                    serverToolPartIndexes[chunk.id] = newIndex
                 } else {
                     serverToolPartIndexes[chunk.id] = index
-                    copy(parts = parts.toMutableList().apply {
-                        val tool = get(index) as UIMessagePart.ServerTool
-                        set(index, tool.copy(
-                            toolName = chunk.toolName.ifBlank { tool.toolName },
-                            input = chunk.input ?: tool.input,
-                            metadata = mergeMetadata(tool.metadata, chunk.metadata),
-                        ))
-                    })
+                    val tool = workingParts[index] as UIMessagePart.ServerTool
+                    workingParts[index] = tool.copy(
+                        toolName = chunk.toolName.ifBlank { tool.toolName },
+                        input = chunk.input ?: tool.input,
+                        metadata = mergeMetadata(tool.metadata, chunk.metadata),
+                    )
                 }
             }
 
             is StreamChunk.ServerToolInputDelta -> {
                 val buffer = serverToolInputBuffers.getOrPut(chunk.id) { StringBuilder() }
                 buffer.append(chunk.inputDelta)
-                updateServerTool(chunk.id) { tool ->
-                    tool.copy(metadata = mergeMetadata(tool.metadata, chunk.metadata))
+                if (chunk.metadata != null) {
+                    materializeAllDirty()
+                    updateServerTool(chunk.id) { tool ->
+                        tool.copy(metadata = mergeMetadata(tool.metadata, chunk.metadata))
+                    }
                 }
             }
 
             is StreamChunk.ServerToolInputEnd -> {
+                materializeAllDirty()
                 val input = serverToolInputBuffers.remove(chunk.id)?.toString()?.takeIf { it.isNotBlank() }
                     ?.let(::parseServerToolJson)
-                if (input == null) this else updateServerTool(chunk.id) { it.copy(input = input) }
+                if (input != null) {
+                    updateServerTool(chunk.id) { it.copy(input = input) }
+                }
             }
 
             is StreamChunk.ServerToolEnd -> {
+                materializeAllDirty()
                 val bufferedInput = serverToolInputBuffers.remove(chunk.id)?.toString()?.takeIf { it.isNotBlank() }
                     ?.let(::parseServerToolJson)
                 val index = serverToolPartIndexes[chunk.id]
-                    ?: parts.indexOfFirst {
+                    ?: workingParts.indexOfFirst {
                         it is UIMessagePart.ServerTool && it.toolCallId == chunk.id
                     }
                 if (index < 0) {
-                    copy(parts = parts + UIMessagePart.ServerTool(
-                        toolCallId = chunk.id,
-                        toolName = "",
-                        input = chunk.input ?: bufferedInput,
-                        output = chunk.output,
-                        status = chunk.status,
-                        metadata = chunk.metadata,
-                    ))
+                    workingParts.add(
+                        UIMessagePart.ServerTool(
+                            toolCallId = chunk.id,
+                            toolName = "",
+                            input = chunk.input ?: bufferedInput,
+                            output = chunk.output,
+                            status = chunk.status,
+                            metadata = chunk.metadata,
+                        )
+                    )
                 } else {
                     updateServerTool(chunk.id) { tool ->
                         tool.copy(
@@ -469,85 +607,101 @@ class StreamChunkHandler(private val model: Model? = null) {
                     }
                 }
             }
+
             is StreamChunk.ImageStart -> {
-                if (chunk.id in imagePartIndexes) this
-                else {
+                materializeAllDirty()
+                if (chunk.id !in imagePartIndexes) {
                     val url = "data:${chunk.mimeType};base64,"
-                    copy(parts = parts + UIMessagePart.Image(
-                        url = url,
-                        metadata = chunk.metadata,
-                    )).also {
-                        imagePartIndexes[chunk.id] = parts.size
-                        imageBuffers[chunk.id] = StringBuilder(url)
-                    }
+                    val newIndex = workingParts.size
+                    workingParts.add(
+                        UIMessagePart.Image(
+                            url = url,
+                            metadata = chunk.metadata,
+                        )
+                    )
+                    imagePartIndexes[chunk.id] = newIndex
+                    imageBuffers[chunk.id] = StringBuilder(url)
                 }
             }
 
             is StreamChunk.ImageDelta -> {
                 val index = imagePartIndexes[chunk.id]
-                if (index == null || parts.getOrNull(index) !is UIMessagePart.Image) {
-                    copy(parts = parts + UIMessagePart.Image(chunk.data, chunk.metadata)).also {
-                        imagePartIndexes[chunk.id] = parts.size
-                        imageBuffers[chunk.id] = StringBuilder(chunk.data)
-                    }
+                if (index == null || workingParts.getOrNull(index) !is UIMessagePart.Image) {
+                    materializeAllDirty()
+                    val newIndex = workingParts.size
+                    workingParts.add(UIMessagePart.Image(chunk.data, chunk.metadata))
+                    imagePartIndexes[chunk.id] = newIndex
+                    imageBuffers[chunk.id] = StringBuilder(chunk.data)
                 } else {
-                    val buffer = imageBuffers.getOrPut(chunk.id) {
-                        StringBuilder((parts[index] as UIMessagePart.Image).url)
-                    }
+                    val existing = workingParts[index] as UIMessagePart.Image
+                    val buffer = imageBuffers.getOrPut(chunk.id) { StringBuilder(existing.url) }
                     buffer.append(chunk.data)
-                    copy(parts = parts.toMutableList().apply {
-                        val image = get(index) as UIMessagePart.Image
-                        set(index, image.copy(
-                            url = buffer.toString(),
-                            metadata = chunk.metadata ?: image.metadata,
-                        ))
-                    })
+                    val slot = (dirtySlotByPartIndex[index] as? DirtySlot.Image)
+                        ?: DirtySlot.Image(buffer, existing.metadata).also { dirtySlotByPartIndex[index] = it }
+                    if (chunk.metadata != null) slot.metadata = chunk.metadata
                 }
             }
 
             is StreamChunk.ImageSnapshot -> {
+                materializeAllDirty()
                 val index = imagePartIndexes[chunk.id]
-                if (index == null || parts.getOrNull(index) !is UIMessagePart.Image) {
+                if (index == null || workingParts.getOrNull(index) !is UIMessagePart.Image) {
                     val url = "data:image/png;base64,${chunk.data}"
-                    copy(
-                        parts = parts + UIMessagePart.Image(
+                    val newIndex = workingParts.size
+                    workingParts.add(
+                        UIMessagePart.Image(
                             url = url,
                             metadata = chunk.metadata,
                         )
-                    ).also {
-                        imagePartIndexes[chunk.id] = parts.size
-                        imageBuffers[chunk.id] = StringBuilder(url)
-                    }
+                    )
+                    imagePartIndexes[chunk.id] = newIndex
+                    imageBuffers[chunk.id] = StringBuilder(url)
                 } else {
-                    copy(parts = parts.toMutableList().apply {
-                        val image = get(index) as UIMessagePart.Image
-                        // Snapshot 是一张完整的可渲染图片，只替换 data URL 的数据部分；
-                        // 与 ImageDelta 不同，它不会把数据追加到上一帧之后。
-                        val dataUrlPrefix = image.url.substringBefore(",").takeIf { it.startsWith("data:") }
-                            ?: "data:image/png;base64"
-                        val url = "$dataUrlPrefix,${chunk.data}"
-                        imageBuffers[chunk.id] = StringBuilder(url)
-                        set(index, image.copy(
-                            url = url,
-                            metadata = chunk.metadata ?: image.metadata,
-                        ))
-                    })
+                    val image = workingParts[index] as UIMessagePart.Image
+                    // Snapshot 是一张完整的可渲染图片，只替换 data URL 的数据部分；
+                    // 与 ImageDelta 不同，它不会把数据追加到上一帧之后。
+                    val dataUrlPrefix = image.url.substringBefore(",").takeIf { it.startsWith("data:") }
+                        ?: "data:image/png;base64"
+                    val url = "$dataUrlPrefix,${chunk.data}"
+                    imageBuffers[chunk.id] = StringBuilder(url)
+                    workingParts[index] = image.copy(
+                        url = url,
+                        metadata = chunk.metadata ?: image.metadata,
+                    )
                 }
             }
 
-            is StreamChunk.ImageEnd -> this.also {
+            is StreamChunk.ImageEnd -> {
+                materializeAllDirty()
                 imagePartIndexes.remove(chunk.id)
                 imageBuffers.remove(chunk.id)
             }
 
-            is StreamChunk.Annotations -> copy(annotations = (annotations + chunk.annotations).distinct())
-            is StreamChunk.Usage -> {
-                usageAccumulator.update(chunk.update)
-                copy(usage = usageAccumulator.snapshot)
+            is StreamChunk.Annotations -> {
+                materializeAllDirty()
+                val merged = (workingAnnotations + chunk.annotations).distinct()
+                workingAnnotations.clear()
+                workingAnnotations.addAll(merged)
             }
-            is StreamChunk.Finish -> copy(
-                finishedAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
-            ).finishReasoning().also {
+
+            is StreamChunk.Usage -> {
+                materializeAllDirty()
+                usageAccumulator.update(chunk.update)
+                assistantBase = checkNotNull(assistantBase).copy(usage = usageAccumulator.snapshot)
+            }
+
+            is StreamChunk.Finish -> {
+                materializeAllDirty()
+                val finishInstant = Clock.System.now()
+                for (i in workingParts.indices) {
+                    val part = workingParts[i]
+                    if (part is UIMessagePart.Reasoning && part.finishedAt == null) {
+                        workingParts[i] = part.copy(finishedAt = finishInstant)
+                    }
+                }
+                assistantBase = checkNotNull(assistantBase).copy(
+                    finishedAt = finishInstant.toLocalDateTime(TimeZone.currentSystemDefault()),
+                )
                 // Finish 同时结束尚未显式结束的 reasoning，并释放本次响应流的索引状态。
                 textPartIndexes.clear()
                 reasoningPartIndexes.clear()
@@ -572,11 +726,11 @@ class StreamChunkHandler(private val model: Model? = null) {
      * —— 否则已确认前缀会整体丢失或名称倒退（曾用 existing.toolName 补种
      * 导致 End→Start→Delta 序列名称回退）。
      */
-    private fun UIMessage.reuseToolPart(
+    private fun reuseToolPart(
         existingIndex: Int,
         existing: UIMessagePart.Tool,
         chunk: StreamChunk.ToolCallStart,
-    ): UIMessage {
+    ) {
         val nextName = when {
             chunk.toolName.isBlank() -> existing.toolName
             chunk.toolName.startsWith(existing.toolName) -> chunk.toolName
@@ -587,29 +741,25 @@ class StreamChunkHandler(private val model: Model? = null) {
             ?.also { it.clear(); it.append(nextName) }
             ?: StringBuilder(nextName)
         toolInputBuffers.getOrPut(chunk.id) { StringBuilder(existing.input) }
-        return if (existing.toolName != nextName || chunk.metadata != null) {
-            copy(parts = parts.toMutableList().apply {
-                set(existingIndex, existing.copy(
-                    toolName = nextName,
-                    metadata = chunk.metadata ?: existing.metadata,
-                ))
-            })
-        } else this
+        if (existing.toolName != nextName || chunk.metadata != null) {
+            workingParts[existingIndex] = existing.copy(
+                toolName = nextName,
+                metadata = chunk.metadata ?: existing.metadata,
+            )
+        }
     }
 
-    private fun UIMessage.updateServerTool(
+    private fun updateServerTool(
         id: String,
         transform: (UIMessagePart.ServerTool) -> UIMessagePart.ServerTool,
-    ): UIMessage {
+    ) {
         val index = serverToolPartIndexes[id]
-            ?: parts.indexOfFirst {
+            ?: workingParts.indexOfFirst {
                 it is UIMessagePart.ServerTool && it.toolCallId == id
             }.takeIf { it >= 0 }?.also { serverToolPartIndexes[id] = it }
-            ?: return this
-        val part = parts.getOrNull(index) as? UIMessagePart.ServerTool ?: return this
-        return copy(parts = parts.toMutableList().apply {
-            set(index, transform(part))
-        })
+            ?: return
+        val part = workingParts.getOrNull(index) as? UIMessagePart.ServerTool ?: return
+        workingParts[index] = transform(part)
     }
 }
 

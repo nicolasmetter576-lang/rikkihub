@@ -167,7 +167,10 @@ class TurnReviewActions(private val store: BookStore, private val history: BookH
         }
         val before = file.before?.let { history.read(workspaceId, it) } ?: return common
         val review = withContext(Dispatchers.Default) { TurnReview.review(before, after, snapshot.content) }
-        val ranges = locks?.passages?.filter { it.dormantSince == null }?.let { BookLocks.rangesIn(snapshot.content, it).values.toList() }.orEmpty()
+        val lockedRows = locks?.passages.orEmpty().filter { it.dormantSince == null }.takeIf { it.isNotEmpty() }?.let { passages ->
+            val doc = BookLocks.Doc(snapshot.content)
+            passages.mapNotNull { BookLocks.locate(it, doc) }
+        }.orEmpty()
         val blocks = review.pieces.mapIndexed { index, piece ->
             val rows = piece.rows
             TurnBlockDto(
@@ -175,7 +178,13 @@ class TurnReviewActions(private val store: BookStore, private val history: BookH
                 old = piece.old,
                 new = piece.new,
                 spans = spansOf(piece.old, piece.new),
-                locked = rows != null && ranges.any { lock -> if (rows.isEmpty()) rows.first in lock.first + 1..lock.last else rows.first <= lock.last && lock.first <= rows.last },
+                locked = rows != null && lockedRows.any { lock ->
+                    if (rows.isEmpty()) {
+                        rows.first in lock.first + 1..lock.last
+                    } else {
+                        rows.first <= lock.last && lock.first <= rows.last
+                    }
+                },
                 state = TurnBlockDto.BlockState.valueOf(piece.state.name),
                 partner = piece.partner,
             )

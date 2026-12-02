@@ -26,7 +26,8 @@ import { takeReveal } from "@overlay/lib/editor-reveal";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { WorkspaceBeatsPanel } from "@overlay/components/workspace/workspace-beats-panel";
 import { WorkspaceBookHistory } from "@overlay/components/workspace/workspace-book-history";
-import { bookApi, bookLocksQueryKey, bookQueryKey, insertionChanges, type BeatInsertion } from "@overlay/lib/book";
+import { useBookBranches } from "@overlay/components/workspace/workspace-book-branches";
+import { bookApi, bookLocksQueryKey, bookQueryKey, insertionChanges, isBranchPath, type BeatInsertion } from "@overlay/lib/book";
 import { lockedPassages, setLockedRanges, touchesLocked } from "@overlay/lib/book-locks";
 import { reportSettingsError } from "@overlay/components/settings/settings-ui";
 import { workspaceApi, workspaceQueryKeys } from "@overlay/lib/workspace";
@@ -50,6 +51,7 @@ export interface WorkspaceSourceEditorProps {
   onSelectionChange?: (selection: { from: number; to: number } | null) => void;
   /** 作品版本历史整章还原或取回一段后：重新读文件。 */
   onFileReplaced?: () => void;
+  onOpenFile?: (path: string) => void;
 }
 
 /** 选区能否再造：去掉两端空白后非空且不超过再造的上限。 */
@@ -115,7 +117,7 @@ export function createEditorTheme(dark: boolean, typography: EditorTypography = 
 }
 
 /** A file of a workspace's own files area, from the editor's key. */
-function workspaceFileOf(key?: string): { workspaceId: string; path: string } | null {
+export function workspaceFileOf(key?: string): { workspaceId: string; path: string } | null {
   const match = key ? /^([0-9a-f-]{36}):FILES:(.+)$/.exec(key) : null;
   return match ? { workspaceId: match[1], path: match[2] } : null;
 }
@@ -135,7 +137,7 @@ export function WorkspaceSourceEditor({
   typography = WEB_EDITOR_TYPOGRAPHY_DEFAULT,
   centered = false,
   tuiqiaoKey,
-  onSelectionChange, onFileReplaced,
+  onSelectionChange, onFileReplaced, onOpenFile,
 }: WorkspaceSourceEditorProps) {
   const { t } = useTranslation("workspace");
   const viewRef = useRef<EditorView | null>(null);
@@ -155,21 +157,26 @@ export function WorkspaceSourceEditor({
     enabled: workspaceFile !== null && workspace.data?.bookMode === true,
     retry: false,
   });
-  const chapter = workspaceFile ? book.data?.items.find(item => item.type === "chapter" && item.path === workspaceFile.path) : undefined;
   const inBook = workspaceFile !== null && workspace.data?.bookMode === true;
+  const branchMode = workspaceFile !== null && isBranchPath(workspaceFile.path);
+  const branches = useBookBranches(bookWorkspaceId, inBook && branchMode);
+  const chapterPath = branchMode
+    ? branches.data?.branches.find(branch => branch.path === workspaceFile.path)?.chapterPath
+    : workspaceFile?.path;
+  const chapter = chapterPath ? book.data?.items.find(item => item.type === "chapter" && item.path === chapterPath) : undefined;
   // 定稿锁：整章锁定时只读（解锁只在 App 里）；段落锁画竖条，挡住会改到它的推敲、再造、节拍换稿
   const queryClient = useQueryClient();
   const locksKey = ["workspaces", bookWorkspaceId, "book", "locks", workspaceFile?.path ?? ""] as const;
   const fileLocks = useQuery({
     queryKey: locksKey,
     queryFn: () => bookApi.fileLocks(bookWorkspaceId, workspaceFile?.path ?? ""),
-    enabled: inBook && workspaceFile !== null,
+    enabled: inBook && !branchMode,
     retry: false,
     // 位置对应读到的那一版稿子，之后随编辑映射；中途重取会对不上没保存的修改
     staleTime: Infinity,
     refetchOnWindowFocus: false,
   });
-  const chapterLocked = fileLocks.data?.chapter === true;
+  const chapterLocked = !branchMode && fileLocks.data?.chapter === true;
   const readOnly = readOnlyProp || chapterLocked;
   const sizes = useSettingsStore(s => s.settings?.displaySetting?.workspaceMarkdownHeadingSizes === true);
   const degraded = markdownStylesDegraded(value);
@@ -307,7 +314,8 @@ export function WorkspaceSourceEditor({
     toast.success(t("writing.format_done"));
   };
   const extensions = useMemo<Extension[]>(() => {
-    const result: Extension[] = [EditorView.lineWrapping, createEditorTheme(dark, typography, centered), writingFind(dark), findKeys, lockedPassages];
+    const result: Extension[] = [EditorView.lineWrapping, createEditorTheme(dark, typography, centered), writingFind(dark), findKeys];
+    if (!branchMode) result.push(lockedPassages);
     if (autoPair && !readOnly) result.push(writingPairs(dark));
     if (semantic && !degraded && isMarkdownFileName(fileName)) {
       // GFM extensions are bundled locally (@lezer/markdown), no CDN or new parser.
@@ -315,7 +323,7 @@ export function WorkspaceSourceEditor({
       if (sizes) result.push(markdownSizeTheme);
     }
     return result;
-  }, [dark, fileName, semantic, sizes, degraded, typography, centered, findKeys, autoPair, readOnly]);
+  }, [dark, fileName, semantic, sizes, degraded, typography, centered, findKeys, autoPair, readOnly, branchMode]);
   // A web font that finishes loading changes glyph widths: let CodeMirror re-measure lines.
   useEffect(() => {
     const fonts = typeof document === "undefined" ? undefined : document.fonts;
@@ -336,6 +344,7 @@ export function WorkspaceSourceEditor({
 
   // 锁读到了（打开、加锁之后）或编辑器刚建好：把段落位置交给编辑器，之后随编辑映射
   const applyLocks = (view: EditorView | null) => {
+    if (branchMode) return;
     const passages = fileLocks.data?.passages ?? [];
     view?.dispatch({
       effects: setLockedRanges.of(
@@ -417,7 +426,7 @@ export function WorkspaceSourceEditor({
     <button type="button" data-testid="history-toolbar" className={toolButton} title={t("book.history_title")}
       onMouseDown={event => event.preventDefault()} onClick={() => setHistoryOpen(true)}>{t("book.history_title")}</button>
   ) : null;
-  const lockMenu = inBook && workspaceFile && !readOnlyProp ? (
+  const lockMenu = inBook && workspaceFile && !readOnlyProp && !branchMode ? (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <button type="button" data-testid="lock-toolbar" className={cn(toolButton, "inline-flex items-center gap-0.5")}
@@ -548,13 +557,15 @@ export function WorkspaceSourceEditor({
     {tuiqiaoEnabled ? <WorkspaceTuiqiaoPanel request={tuiqiaoRequest} onClose={() => setTuiqiaoRequest(null)} onPick={pickTuiqiao} /> : null}
     {tuiqiaoEnabled ? <WorkspaceZaizaoPanel request={zaizaoRequest} onClose={() => setZaizaoRequest(null)} onPick={pickZaizao} /> : null}
     {historyOpen && workspaceFile ? (
-      <WorkspaceBookHistory workspaceId={bookWorkspaceId} path={workspaceFile.path} onClose={() => setHistoryOpen(false)} onChanged={onFileReplaced} />
+      <WorkspaceBookHistory workspaceId={bookWorkspaceId} path={workspaceFile.path} onClose={() => setHistoryOpen(false)} onChanged={onFileReplaced} onOpenFile={onOpenFile} />
     ) : null}
     {beatsOpen && chapter ? (
       <WorkspaceBeatsPanel
         key={chapter.id}
         workspaceId={bookWorkspaceId}
         chapterId={chapter.id}
+        branchMode={branchMode}
+        fileName={fileName}
         text={value}
         getText={() => viewRef.current?.state.doc.toString() ?? ""}
         getCursor={() => viewRef.current?.state.selection.main.head ?? 0}

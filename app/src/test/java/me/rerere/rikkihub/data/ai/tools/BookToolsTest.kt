@@ -1,22 +1,49 @@
 package me.rerere.rikkihub.data.ai.tools
 
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.book.Book
 import me.rerere.rikkihub.data.book.BookChapter
 import me.rerere.rikkihub.data.book.BookFileInfo
 import me.rerere.rikkihub.data.book.BookManifest
+import me.rerere.rikkihub.data.book.BookReplacer
+import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.book.BookVolume
 import me.rerere.rikkihub.data.book.ChapterStatus
 import me.rerere.rikkihub.data.book.assembleBook
+import me.rerere.rikkihub.data.book.history.BookBranchActions
+import me.rerere.rikkihub.data.book.history.BookHistory
+import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
+import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.mutation.MutationRuntime
+import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.workspace.LocalWorkspaceBackend
+import me.rerere.workspace.RootfsInstaller
+import me.rerere.workspace.WorkspaceManager
+import me.rerere.workspace.WorkspaceShellStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.lang.reflect.Proxy
 
 class BookToolsTest {
+    @get:Rule
+    val tmp = TemporaryFolder()
+
     private fun info(words: Int = 100) = BookFileInfo(1, 1, "x", words)
 
     private fun book(chapters: Int = 3, extra: List<String> = listOf("新章.md")): Book {
@@ -73,6 +100,50 @@ class BookToolsTest {
         assertTrue(text, text.contains("2. 第2章 — 100 words, draft, /workspace/第2章.md\n   梗概2"))
         assertTrue(text, text.contains("- /workspace/新章.md"))
         assertFalse(bookContentsText(book(), null, null, synopses = false).contains("梗概"))
+    }
+
+    @Test
+    fun `book contents lists active branches under their chapter only`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val base = tmp.root
+            val workspace = WorkspaceEntity(
+                id = "w", name = "长夜", root = "w", shellStatus = WorkspaceShellStatus.DISABLED.name,
+                createdAt = 1, updatedAt = 1, bookMode = true,
+            )
+            val dao = Proxy.newProxyInstance(WorkspaceDAO::class.java.classLoader, arrayOf(WorkspaceDAO::class.java)) { _, method, args ->
+                when (method.name) {
+                    "getById" -> workspace.takeIf { args[0] == it.id }
+                    else -> error("Unexpected ${method.name}")
+                }
+            } as WorkspaceDAO
+            val dataStore = PreferenceDataStoreFactory.create(scope = scope, produceFile = { File(base, "settings.preferences_pb") })
+            val settings = SettingsStore.forTesting(dataStore, MutationRuntime(File(base, "mutation"), File(base, "restore.marker")), scope)
+            val manager = WorkspaceManager(base).apply { ensureWorkspace(workspace.root) }
+            val repository = WorkspaceRepository(dao, LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null), settings)
+            val store = BookStore(repository, File(base, "cache"))
+            val root = manager.filesDir(workspace.root)
+            File(root, "第1章.md").writeText("原版结局。")
+            File(root, "第2章.md").writeText("下一章。")
+            val history = BookHistory(scope, freeSpace = { Long.MAX_VALUE }).apply { setBooks(mapOf(workspace.id to root)) }
+            val actions = BookBranchActions(store, history, BookReplacer(store, File(base, "undo"), history))
+            val first = actions.createFromCurrent(workspace.id, "第1章.md", "换个结局")
+            val second = actions.createFromCurrent(workspace.id, "第1章.md", "另一种结局")
+            val pending = history.pinAndReserveBranch(workspace.id, "第2章.md", "下一章。".toByteArray(), "尚未完成", emptySet())
+            val contents = createBookTools(workspace, { false }, store, history).single { it.name == BuiltinToolIds.BOOK_CONTENTS }
+            val text = (contents.execute(JsonObject(emptyMap())).single() as UIMessagePart.Text).text
+            val lines = text.lines()
+            val chapterOne = lines.indexOfFirst { it.startsWith("1. ") }
+            val chapterTwo = lines.indexOfFirst { it.startsWith("2. ") }
+            val branchLine = "   branches: 换个结局 (/workspace/${first.path}), 另一种结局 (/workspace/${second.path})"
+            assertTrue(text, chapterOne >= 0 && chapterTwo > chapterOne)
+            assertTrue(text, first.path.startsWith(".book/branches/") && second.path.startsWith(".book/branches/"))
+            assertEquals(listOf(branchLine), lines.subList(chapterOne + 1, chapterTwo))
+            assertEquals(listOf(branchLine), lines.filter { it.trimStart().startsWith("branches:") })
+            assertFalse(text, text.contains(pending.path))
+        } finally {
+            scope.cancel()
+        }
     }
 
     @Test

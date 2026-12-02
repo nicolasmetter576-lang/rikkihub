@@ -1,8 +1,12 @@
 package me.rerere.rikkihub.data.book
 
+import kotlinx.serialization.Serializable
+
+@Serializable
 data class ReplacePair(val find: String, val replace: String)
 
 /** 一处命中：[start] 是全文里的 UTF-16 偏移，[pair] 是命中的是第几组；[locked] 落在定稿锁定的段落里。 */
+@Serializable
 data class ReplaceHit(
     val start: Int,
     val length: Int,
@@ -62,15 +66,21 @@ internal object BookReplace {
     }
 
     /** 把选中的命中（起点集合；null = 全部）换掉。 */
-    fun replace(text: String, pairs: List<ReplacePair>, ignoreCase: Boolean, selected: Set<Int>?): Pair<String, Int> {
-        val hits = find(text, pairs, ignoreCase).filter { selected == null || it.start in selected }
+    fun replace(text: String, pairs: List<ReplacePair>, ignoreCase: Boolean, selected: Set<Int>?): Pair<String, Int> =
+        replace(text, pairs, find(text, pairs, ignoreCase), selected)
+
+    fun replace(text: String, pairs: List<ReplacePair>, hits: List<ReplaceHit>, selected: Set<Int>?): Pair<String, Int> {
+        if (hits.isEmpty()) return text to 0
         val out = StringBuilder(text.length)
         var at = 0
-        hits.forEach { hit ->
+        var count = 0
+        for (hit in hits) {
+            if (selected != null && hit.start !in selected) continue
             out.append(text, at, hit.start).append(pairs[hit.pair].replace)
             at = hit.start + hit.length
+            count++
         }
-        return out.append(text, at, text.length).toString() to hits.size
+        return out.append(text, at, text.length).toString() to count
     }
 
     private fun firstChars(c: Char, ignoreCase: Boolean): Set<Char> =

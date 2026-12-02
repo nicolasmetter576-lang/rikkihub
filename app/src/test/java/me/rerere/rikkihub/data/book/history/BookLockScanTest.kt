@@ -179,6 +179,19 @@ class BookLockScanTest {
     }
 
     @Test
+    fun `a same-size edit landing in the lock's mtime tick is still noticed`() {
+        seed("第1章.md", tight)
+        val row = BookLocks.Doc(tight).keys.indexOf(lt)
+        history.lockPassage("w", "第1章.md", File(files, "第1章.md").readBytes(), row..row, web = false)
+        val file = File(files, "第1章.md")
+        val tick = file.lastModified()
+        file.writeText(tight.replace("眉眼", "眉目"))
+        file.setLastModified(tick)
+        runBlocking { history.scan("w") }
+        assertEquals(1, notices().size)
+    }
+
+    @Test
     fun `keep this change unlocks and goes back to the changed text`() {
         seed("第1章.md", tight)
         history.lockChapter("w", "第1章.md", File(files, "第1章.md").readBytes(), web = false)
@@ -244,5 +257,37 @@ class BookLockScanTest {
         assertTrue(runBlocking { history.putBack("w", notice.id) })
         assertEquals(tight, read("第1章.md"))
         assertNotNull(runBlocking { history.locksOf("w", "第1章.md") }?.chapter)
+    }
+
+    @Test
+    fun `incremental lock stamp skips clean rechecks and detects same-size atomic replacement`() {
+        val original = "定稿正文甲乙丙丁戊己庚辛壬癸"
+        val tampered = "篡改正文甲乙丙丁戊己庚辛壬癸"
+        assertEquals(original.toByteArray().size, tampered.toByteArray().size)
+        seed("第1章.md", original)
+        history.lockChapter("w", "第1章.md", File(files, "第1章.md").readBytes(), web = false)
+
+        // 首次全量校验建立快照，第二次无改动扫描静默快筛通过
+        runBlocking { history.scanAll() }
+        runBlocking { history.scanAll() }
+        assertTrue(notices().isEmpty())
+
+        // 快照已建立后若底稿 .gz 丢失，快筛必须感知缺失并自动补存底稿
+        val lockedSha = runBlocking { history.locksOf("w", "第1章.md") }!!.chapter!!.sha
+        val baseObj = File(files.parentFile, "history/objects/$lockedSha.gz")
+        assertTrue(baseObj.delete())
+        runBlocking { history.scanAll() }
+        assertTrue(baseObj.isFile)
+        assertEquals(original, runBlocking { history.read("w", lockedSha) })
+
+        // 同字节长度的原子 rename 替换改变 inode/mtime，必使快筛失效并检出外部篡改
+        val staged = File(files, ".swap.tmp").apply { writeText(tampered) }
+        java.nio.file.Files.move(
+            staged.toPath(),
+            File(files, "第1章.md").toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+        )
+        runBlocking { history.scanAll() }
+        assertEquals(LockNotice.Kind.CHANGED, notices().single().kind)
     }
 }

@@ -1,18 +1,26 @@
 import * as React from "react";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router";
 import { toast } from "sonner";
 
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { extractErrorMessage } from "~/lib/error";
 import { ApiError } from "~/services/api";
+import { CreateNameDialog } from "@overlay/components/settings/settings-ui";
 import {
   beforeAiEdits,
   bookApi,
+  bookQueryKey,
+  branchApiErrorKey,
+  branchDisplayName,
+  isBranchPath,
   type BookHistory,
   type BookHistoryComparison,
+  type BranchSummary,
   type DiffBlock,
   type DiffSpan,
   type HistoryEntry,
@@ -58,6 +66,7 @@ export function WorkspaceBookHistory({
   noticeId,
   onClose,
   onChanged,
+  onOpenFile,
 }: {
   workspaceId: string;
   path: string;
@@ -66,8 +75,13 @@ export function WorkspaceBookHistory({
   onClose: () => void;
   /** 稿子被还原或取回过：编辑器要重新读 */
   onChanged?: () => void;
+  onOpenFile?: (path: string) => void;
 }) {
   const { t } = useTranslation("workspace");
+  const queryClient = useQueryClient();
+  const [fork, setFork] = React.useState<{ sha: string; created?: BranchSummary } | null>(null);
+  const [forkError, setForkError] = React.useState<string | null>(null);
+  const [forking, setForking] = React.useState(false);
   const [history, setHistory] = React.useState<BookHistory | null>(null);
   const [onlyBeforeAi, setOnlyBeforeAi] = React.useState(false);
   const [selected, setSelected] = React.useState<VersionEntry | null>(null);
@@ -133,6 +147,7 @@ export function WorkspaceBookHistory({
 
   const entries = history ? (onlyBeforeAi ? beforeAiEdits(history.entries, history.currentWriter) : history.entries) : [];
   const changed = comparison?.diff.blocks.some((block) => block.type === "changed") ?? false;
+  const created = fork?.created;
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -178,9 +193,19 @@ export function WorkspaceBookHistory({
                   </Button>
                 </div>
               ) : null}
-              <p className="text-xs text-muted-foreground">
-                {t("book.history_this_version")} · {label(selected.source)} · {formatTime(selected.at)}
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-muted-foreground">
+                  {t("book.history_this_version")} · {label(selected.source)} · {formatTime(selected.at)}
+                </p>
+                {!isBranchPath(path) ? (
+                  <Button size="sm" variant="outline" disabled={busy} onClick={() => {
+                    setForkError(null);
+                    setFork({ sha: selected.sha });
+                  }}>
+                    {t("book.branch.from_version")}
+                  </Button>
+                ) : null}
+              </div>
               {!comparison ? (
                 <p className="text-sm text-muted-foreground">{t("list.loading")}</p>
               ) : !changed ? (
@@ -231,7 +256,15 @@ export function WorkspaceBookHistory({
                         className="flex w-full items-baseline justify-between gap-3 px-3 py-2 text-left hover:bg-muted/50"
                         onClick={() => setSelected(entry)}
                       >
-                        <span className="min-w-0 truncate text-sm">{label(entry.source)}</span>
+                        <span className="min-w-0 text-sm">
+                          <span className="block truncate">{label(entry.source)}</span>
+                          {history.pinned?.includes(entry.sha) ? (
+                            <span className="block text-xs text-muted-foreground">{t("book.branch.lock_pin")}</span>
+                          ) : null}
+                          {history.branchPinned?.includes(entry.sha) ? (
+                            <span className="block text-xs text-muted-foreground">{t("book.branch.fork_pin")}</span>
+                          ) : null}
+                        </span>
                         <span className="shrink-0 text-xs text-muted-foreground">{formatTime(entry.at)}</span>
                       </button>
                     ) : (
@@ -280,6 +313,51 @@ export function WorkspaceBookHistory({
           </DialogFooter>
         ) : null}
       </DialogContent>
+      <CreateNameDialog
+        open={fork != null && !fork.created}
+        onOpenChange={(open) => { if (!open && !forking) setFork(null); }}
+        title={t("book.branch.from_version")}
+        placeholder={t("book.branch.name")}
+        submitLabel={t("book.branch.create")}
+        loading={forking}
+        extra={forkError ? <p role="alert" className="text-xs text-destructive">{t(forkError)}</p> : null}
+        onSubmit={async (name) => {
+          if (!fork || forking) return;
+          setForking(true);
+          setForkError(null);
+          try {
+            const created = await bookApi.createBranch(workspaceId, { path, name, versionSha: fork.sha });
+            void queryClient.invalidateQueries({ queryKey: bookQueryKey(workspaceId) });
+            void load().catch(report);
+            setFork({ ...fork, created });
+          } catch (error) {
+            setForkError(branchApiErrorKey(error));
+          } finally {
+            setForking(false);
+          }
+        }}
+      />
+      {created ? (
+        <Dialog open onOpenChange={open => { if (!open) setFork(null); }}>
+          <DialogContent>
+            <DialogHeader><DialogTitle>{t("book.branch.created")}</DialogTitle></DialogHeader>
+            <p className="text-sm">{created.name}</p>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setFork(null)}>{t("book.cancel")}</Button>
+              {onOpenFile ? (
+                <Button onClick={() => {
+                  onClose();
+                  onOpenFile(created.path);
+                }}>{t("book.branch.open")}</Button>
+              ) : (
+                <Button asChild>
+                  <Link to={`/workspaces/${workspaceId}?tab=files&file=${encodeURIComponent(created.path)}`}>{t("book.branch.open")}</Link>
+                </Button>
+              )}
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
     </Dialog>
   );
 }
@@ -309,15 +387,18 @@ export function DiffLinesView({
   new: added,
   spans,
   rejected = false,
+  labels,
 }: {
   old: string[];
   new: string[];
   spans?: DiffSpan[][] | null;
   rejected?: boolean;
+  labels?: [string, string];
 }) {
   return (
     <div className="grid gap-2 md:grid-cols-2">
       <div className="space-y-1">
+        {labels ? <p className="text-xs text-muted-foreground">{labels[0]}</p> : null}
         {spans
           ? spans.map((line, i) => (
               <p key={i}>
@@ -331,6 +412,7 @@ export function DiffLinesView({
             ))}
       </div>
       <div className={rejected ? "space-y-1 text-muted-foreground line-through" : "space-y-1"}>
+        {labels ? <p className="text-xs text-muted-foreground">{labels[1]}</p> : null}
         {spans
           ? spans.map((line, i) => (
               <p key={i}>
@@ -402,7 +484,9 @@ export function WorkspaceBookTrash({
     setBusy(true);
     try {
       const { path } = await bookApi.restoreTrashed(workspaceId, item);
-      toast.success(t("book.trash_restored", { path }));
+      toast.success(t("book.trash_restored", {
+        path: isBranchPath(path) ? t("book.branch.file_label", { name: branchDisplayName(path) }) : path,
+      }));
       onChanged();
     } catch (error) {
       toast.error(extractErrorMessage(error, t("book.history_failed")));
@@ -427,9 +511,11 @@ export function WorkspaceBookTrash({
               {items.map((item) => (
                 <div key={`${item.key}/${item.name}`} className="flex items-center gap-2 px-3 py-1.5">
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm">{item.path.split("/").pop()}</p>
+                    <p className="truncate text-sm">{isBranchPath(item.path)
+                      ? t("book.branch.file_label", { name: branchDisplayName(item.path) })
+                      : item.path.split("/").pop()}</p>
                     <p className="truncate text-xs text-muted-foreground">
-                      {[item.path.includes("/") ? item.path.slice(0, item.path.lastIndexOf("/")) : null, formatTime(item.at)]
+                      {[!isBranchPath(item.path) && item.path.includes("/") ? item.path.slice(0, item.path.lastIndexOf("/")) : null, formatTime(item.at)]
                         .filter(Boolean)
                         .join(" · ")}
                     </p>

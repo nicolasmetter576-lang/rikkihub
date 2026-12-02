@@ -55,11 +55,39 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - 通知
   - 在訊息產生後啟用通知
   - 即時更新通知 [switch]
-  - 背景懸浮視窗
-  - 輸出時顯示捲動橫條 [switch]
+- 懸浮視窗
+  - 啟用懸浮視窗
+  - 開機自動顯示 [switch]
+  - 不透明度
   - 貼邊自動隱藏 [switch]
-  - 懸浮窗不透明度
+  - 生成時頂部捲動橫條 [switch]
+  - 自動隱藏頁面
+  - 九宮格
+  - 長按
+  - 便籤貼入對話方式
   - 授予懸浮視窗權限
+  - 快捷指令
+  - 從 JSON 檔案匯入
+  - 匯出為 JSON 檔案
+  - 從剪貼簿匯入
+  - 複製 JSON 到剪貼簿
+  - ColorOS 自動啟動與背景彈出
+  - 前景常駐
+  - 電池最佳化允許清單
+  - 無障礙常駐
+  - 跨應用程式選取可讀取
+  - 跨應用程式選取擷取（供 {选中文字} 使用）
+  - 開啟系統無障礙設定
+  - Root 常駐
+  - Root 授權
+- Root 授權
+  - 啟用 Root
+  - 申請或重新檢查 Root 授權
+  - 懸浮視窗權限
+  - 裝置閒置允許清單
+  - 活躍待命群組
+  - 常駐監控程式
+  - 使用 Root 權限的功能
 - 編輯器
   - 工作區檔案編輯器與預覽的字型、字號和間距。Web 端編輯器另有一套設定。
   - 自動補全成對符號 [switch]
@@ -76,7 +104,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 
 ## 模型與服務
 
-- 預設模型與提示
+- 預設模型
   - 自動生成對話標題 [switch]
   - 啟用聊天建議 [switch]
   - 思考預算
@@ -162,6 +190,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - Web伺服器
   - 連接埠
   - 僅限本機 [switch]
+  - 區域網路 .local 網域名稱廣播 (mDNS) [switch]
   - HTTPS [switch]
   - 啟用身分驗證 [switch]
   - 存取密碼

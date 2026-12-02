@@ -158,32 +158,35 @@ sealed class SearchServiceOptions {
     abstract val id: Uuid
 
     open val displayName: String
-        get() = TYPES[this::class] ?: "Unknown"
+        get() = TYPES[this::class]?.displayName ?: "Unknown"
+
+    /** A selectable search service: its display name and a factory for default options. */
+    class Type(val displayName: String, val create: () -> SearchServiceOptions)
 
     companion object {
         val DEFAULT = DuckDuckGoOptions()
 
         val TYPES = mapOf(
-            DuckDuckGoOptions::class to "DuckDuckGo",
-            BingLocalOptions::class to "Bing",
-            ZhipuOptions::class to "智谱",
-            DoubaoOptions::class to "豆包",
-            TavilyOptions::class to "Tavily",
-            ExaOptions::class to "Exa",
-            SearXNGOptions::class to "SearXNG",
-            LinkUpOptions::class to "LinkUp",
-            BraveOptions::class to "Brave",
-            MetasoOptions::class to "秘塔",
-            OllamaOptions::class to "Ollama",
-            PerplexityOptions::class to "Perplexity",
-            FirecrawlOptions::class to "Firecrawl",
-            JinaOptions::class to "Jina",
-            BochaOptions::class to "博查",
-            GrokOptions::class to "Grok",
-            TinyfishOptions::class to "Tinyfish",
-            SerperOptions::class to "Serper",
-            DeepSeekOptions::class to "DeepSeek",
-            CustomJsOptions::class to "Custom JS",
+            DuckDuckGoOptions::class to Type("DuckDuckGo", ::DuckDuckGoOptions),
+            BingLocalOptions::class to Type("Bing", ::BingLocalOptions),
+            ZhipuOptions::class to Type("智谱", ::ZhipuOptions),
+            DoubaoOptions::class to Type("豆包", ::DoubaoOptions),
+            TavilyOptions::class to Type("Tavily", ::TavilyOptions),
+            ExaOptions::class to Type("Exa", ::ExaOptions),
+            SearXNGOptions::class to Type("SearXNG", ::SearXNGOptions),
+            LinkUpOptions::class to Type("LinkUp", ::LinkUpOptions),
+            BraveOptions::class to Type("Brave", ::BraveOptions),
+            MetasoOptions::class to Type("秘塔", ::MetasoOptions),
+            OllamaOptions::class to Type("Ollama", ::OllamaOptions),
+            PerplexityOptions::class to Type("Perplexity", ::PerplexityOptions),
+            FirecrawlOptions::class to Type("Firecrawl", ::FirecrawlOptions),
+            JinaOptions::class to Type("Jina", ::JinaOptions),
+            BochaOptions::class to Type("博查", ::BochaOptions),
+            GrokOptions::class to Type("Grok", ::GrokOptions),
+            TinyfishOptions::class to Type("Tinyfish", ::TinyfishOptions),
+            SerperOptions::class to Type("Serper", ::SerperOptions),
+            DeepSeekOptions::class to Type("DeepSeek", ::DeepSeekOptions),
+            CustomJsOptions::class to Type("Custom JS", ::CustomJsOptions),
         )
     }
 

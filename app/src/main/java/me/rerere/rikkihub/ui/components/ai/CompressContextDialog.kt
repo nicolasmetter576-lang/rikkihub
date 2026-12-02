@@ -26,6 +26,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -40,6 +41,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import me.rerere.ai.core.MessageRole
 import me.rerere.hugeicons.HugeIcons
@@ -94,6 +96,15 @@ fun CompressContextDialog(
     val resolved = config.resolvedFor(conversation.compression)
     val hasCheckpoint = remember(conversation.messageNodes) { hasContextCheckpoint(conversation.messageNodes) }
     var additionalPrompt by remember { mutableStateOf("") }
+    var debouncedPrompt by remember { mutableStateOf(additionalPrompt) }
+    LaunchedEffect(additionalPrompt) {
+        if (additionalPrompt.isEmpty()) {
+            debouncedPrompt = ""
+        } else {
+            delay(250L)
+            debouncedPrompt = additionalPrompt
+        }
+    }
     // 默认全部压缩，请求前缀与对话一致，缓存命中最好
     var keepRecent by remember { mutableIntStateOf(0) }
     var templateId by remember { mutableStateOf(resolved.templateId) }
@@ -133,7 +144,7 @@ fun CompressContextDialog(
         carryExcludedNodeIds,
         carryEdits,
         structure,
-        additionalPrompt,
+        debouncedPrompt,
         conversation.messageNodes,
         budget,
         compressionBudget,
@@ -155,7 +166,7 @@ fun CompressContextDialog(
                 maxChunkRequests = resolved.maxChunkRequests,
                 separateModel = separateModel,
                 structure = structure,
-                focus = additionalPrompt,
+                focus = debouncedPrompt,
                 locale = locale,
             )
         }

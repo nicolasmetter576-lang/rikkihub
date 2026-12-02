@@ -61,4 +61,30 @@ class WorkspaceReaderTextTest {
         assertEquals(emptyList<IntRange>(), lines[2].code)
         assertEquals(emptyList<IntRange>(), readingLines("`x` “y”", markdown = false).single().code)
     }
+
+    @Test
+    fun mixedLineEndingsAndTrailingBreaksMatchCanonicalSplit() {
+        val sample = "第一行\r\n第二行\r第三行\n\r第四行\r"
+        assertEquals(
+            listOf("第一行", "第二行", "第三行", "", "第四行", ""),
+            readingLines(sample, markdown = false).map { it.text },
+        )
+        assertEquals(listOf(""), readingLines("", markdown = true).map { it.text })
+    }
+
+    @Test
+    fun fencedLinesWithoutMarkdownPunctuationKeepCodeRangesAndIdeographicIndentStaysProse() {
+        val lines = readingLines(
+            "　　她轻声说：“出发吧。”\r\n~~~\nplain_call(\"not dialogue\")\nsimple_ident\n~~~\r“外部对话”",
+            markdown = true,
+        )
+        assertEquals(
+            listOf("　　她轻声说：“出发吧。”", "plain_call(\"not dialogue\")", "simple_ident", "“外部对话”"),
+            lines.map { it.text },
+        )
+        assertEquals(emptyList<IntRange>(), lines[0].code)
+        assertEquals(listOf(lines[1].text.indices), lines[1].code)
+        assertEquals(listOf(lines[2].text.indices), lines[2].code)
+        assertEquals(emptyList<IntRange>(), lines[3].code)
+    }
 }

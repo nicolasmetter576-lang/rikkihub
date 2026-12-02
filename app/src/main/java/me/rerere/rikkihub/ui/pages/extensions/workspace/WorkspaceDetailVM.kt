@@ -41,6 +41,7 @@ import java.io.OutputStream
 import android.webkit.MimeTypeMap
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
+import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.FileManagerSource
@@ -226,7 +227,8 @@ class WorkspaceDetailVM(
         // 各 setter 不再需要写后手动 loadWorkspace()
         viewModelScope.launch {
             repository.getByIdFlow(id).collect { workspace ->
-                _state.update { it.copy(workspace = workspace) }
+                val previous = _state.getAndUpdate { it.copy(workspace = workspace) }
+                if ((previous.workspace?.bookMode == true) != (workspace?.bookMode == true)) refresh()
                 _subagentPresetEditor.update { editor ->
                     val draft = editor.draft
                     if (draft == null || draft.workspaceId != null) editor else editor.copy(
@@ -304,14 +306,16 @@ class WorkspaceDetailVM(
     /** 列当前目录；会清掉 error，所以要在它之后再写结果提示 */
     private suspend fun loadEntries() {
         _state.update { it.copy(loading = true, error = null) }
+        val (area, path) = state.value.let { it.area to it.path }
         runCatching {
-            repository.listFiles(
-                id = id,
-                area = state.value.area,
-                path = state.value.path,
-            )
+            repository.listFiles(id = id, area = area, path = path)
         }.onSuccess { entries ->
-            _state.update { it.copy(entries = entries, loading = false) }
+            _state.update { state ->
+                val visibleEntries = if (area == WorkspaceStorageArea.FILES && path.isBlank() &&
+                    (bookHistory.isBook(id) || state.workspace?.bookMode == true)
+                ) entries.filterNot { it.name == BookStore.BOOK_DIR } else entries
+                state.copy(entries = visibleEntries, loading = false)
+            }
         }.onFailure { error ->
             _state.update {
                 it.copy(

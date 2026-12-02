@@ -1,22 +1,27 @@
 package me.rerere.rikkihub.web
 
-import com.auth0.jwt.JWT
-import com.auth0.jwt.JWTVerifier
-import com.auth0.jwt.algorithms.Algorithm
-import com.auth0.jwt.interfaces.Payload
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.Date
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlin.uuid.Uuid
 
 /**
@@ -154,7 +159,11 @@ class WebAuthSecurity(
         }
     }
 
-    private fun algorithm(): Algorithm = Algorithm.HMAC256(secret())
+    private fun hmac(input: ByteArray): ByteArray =
+        Mac.getInstance("HmacSHA256").run {
+            init(SecretKeySpec(secret(), "HmacSHA256"))
+            doFinal(input)
+        }
 
     /**
      * Revocation epoch: binds every session/ticket to the CURRENT auth config.
@@ -168,48 +177,82 @@ class WebAuthSecurity(
             revokedSessionJtis.clear()
             consumedTicketJtis.clear()
         }
-        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
-        mac.init(javax.crypto.spec.SecretKeySpec(secret(), "HmacSHA256"))
-        val digest = mac.doFinal(
-            "web-epoch|$epochNonce|${config.jwtEnabled}|${config.accessPassword}".toByteArray(Charsets.UTF_8)
-        )
-        digest.toHex()
+        hmac("web-epoch|$epochNonce|${config.jwtEnabled}|${config.accessPassword}".toByteArray(Charsets.UTF_8))
+            .toHex()
     }
+
+    // ---- HS256 tokens ----
+
+    private fun issue(
+        type: String,
+        config: WebAuthConfig,
+        now: Long,
+        expiresAt: Long,
+        extraClaims: Map<String, String> = emptyMap(),
+    ): String {
+        val claims = buildJsonObject {
+            put("iss", WEB_JWT_ISSUER)
+            put("aud", WEB_JWT_AUDIENCE)
+            put("sub", WEB_JWT_SUBJECT)
+            put(WEB_JWT_TYPE_CLAIM, type)
+            put(WEB_JWT_EPOCH_CLAIM, currentEpoch(config))
+            extraClaims.forEach { (name, value) -> put(name, value) }
+            put("jti", Uuid.random().toString())
+            put("iat", now / 1000)
+            put("exp", expiresAt / 1000)
+        }
+        val signingInput = base64Url.encodeToString(WEB_JWT_HEADER.toByteArray()) + "." +
+            base64Url.encodeToString(claims.toString().toByteArray())
+        return signingInput + "." + base64Url.encodeToString(hmac(signingInput.toByteArray()))
+    }
+
+    /**
+     * Checks signature, `alg`, issuer, audience, subject and the exp/nbf/iat window
+     * exactly as the Auth0 verifier of 2.68.1 did, so tokens already held by
+     * browsers keep working. `typ`/`epo`/revocation are checked by the callers.
+     */
+    fun verify(rawToken: String): WebJwt? {
+        val parts = rawToken.split('.')
+        if (parts.size != 3) return null
+        val header = decodeJsonPart(parts[0]) ?: return null
+        if ((header["alg"] as? JsonPrimitive)?.content != "HS256") return null
+        val signature = runCatching { Base64.getUrlDecoder().decode(parts[2]) }.getOrNull() ?: return null
+        if (!MessageDigest.isEqual(signature, hmac("${parts[0]}.${parts[1]}".toByteArray()))) return null
+
+        val jwt = WebJwt(decodeJsonPart(parts[1]) ?: return null)
+        if (jwt.claim("iss") != WEB_JWT_ISSUER || jwt.claim("sub") != WEB_JWT_SUBJECT) return null
+        val audiences = when (val aud = jwt.claims["aud"]) {
+            is JsonPrimitive -> listOf(aud)
+            is JsonArray -> aud.filterIsInstance<JsonPrimitive>()
+            else -> emptyList()
+        }
+        if (audiences.none { it.isString && it.content == WEB_JWT_AUDIENCE }) return null
+
+        val now = nowMillis()
+        val (exp, nbf, iat) = listOf("exp", "nbf", "iat").map { name ->
+            val value = jwt.claims[name] ?: return@map null
+            ((value as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull ?: return null) * 1000
+        }
+        if (exp != null && now >= exp) return null
+        if (nbf != null && now < nbf) return null
+        if (iat != null && now < iat) return null
+        return jwt
+    }
+
+    private fun decodeJsonPart(part: String): JsonObject? = runCatching {
+        Json.parseToJsonElement(String(Base64.getUrlDecoder().decode(part), Charsets.UTF_8)) as? JsonObject
+    }.getOrNull()
 
     // ---- sessions ----
 
     fun issueSession(config: WebAuthConfig, now: Long = nowMillis()): Pair<String, Long> {
         val expiresAt = now + WEB_SESSION_TTL_MILLIS
-        val token = JWT.create()
-            .withIssuer(WEB_JWT_ISSUER)
-            .withAudience(WEB_JWT_AUDIENCE)
-            .withSubject(WEB_JWT_SUBJECT)
-            .withClaim(WEB_JWT_TYPE_CLAIM, WEB_JWT_TYPE_SESSION)
-            .withClaim(WEB_JWT_EPOCH_CLAIM, currentEpoch(config))
-            .withJWTId(Uuid.random().toString())
-            .withIssuedAt(Date(now))
-            .withExpiresAt(Date(expiresAt))
-            .sign(algorithm())
-        return token to expiresAt
+        return issue(WEB_JWT_TYPE_SESSION, config, now, expiresAt) to expiresAt
     }
 
-    /** Verifies signature/issuer/audience/subject only; `typ`/`epo`/revocation in [validateSessionJwt]. */
-    fun sessionVerifier(): JWTVerifier {
-        val verifier = JWT.require(algorithm())
-            .withIssuer(WEB_JWT_ISSUER)
-            .withAudience(WEB_JWT_AUDIENCE)
-            .withSubject(WEB_JWT_SUBJECT)
-        val clock = object : java.time.Clock() {
-            override fun getZone(): java.time.ZoneId = java.time.ZoneOffset.UTC
-            override fun withZone(zone: java.time.ZoneId): java.time.Clock = this
-            override fun instant(): java.time.Instant = java.time.Instant.ofEpochMilli(nowMillis())
-        }
-        return (verifier as JWTVerifier.BaseVerification).build(clock)
-    }
-
-    fun validateSessionJwt(jwt: Payload, config: WebAuthConfig): Boolean {
-        if (jwt.getClaim(WEB_JWT_TYPE_CLAIM).asString() != WEB_JWT_TYPE_SESSION) return false
-        if (jwt.getClaim(WEB_JWT_EPOCH_CLAIM).asString() != currentEpoch(config)) return false
+    fun validateSessionJwt(jwt: WebJwt, config: WebAuthConfig): Boolean {
+        if (jwt.claim(WEB_JWT_TYPE_CLAIM) != WEB_JWT_TYPE_SESSION) return false
+        if (jwt.claim(WEB_JWT_EPOCH_CLAIM) != currentEpoch(config)) return false
         val jti = jwt.id ?: return false
         return !revokedSessionJtis.contains(jti)
     }
@@ -237,19 +280,14 @@ class WebAuthSecurity(
     ): Pair<String, Long> {
         val expiresAt = minOf(now + WEB_TICKET_TTL_MILLIS, sessionExpiresAtMillis)
         require(expiresAt > now) { "parent session expired" }
-        val token = JWT.create()
-            .withIssuer(WEB_JWT_ISSUER)
-            .withAudience(WEB_JWT_AUDIENCE)
-            .withSubject(WEB_JWT_SUBJECT)
-            .withClaim(WEB_JWT_TYPE_CLAIM, WEB_JWT_TYPE_TICKET)
-            .withClaim(WEB_JWT_EPOCH_CLAIM, currentEpoch(config))
-            .withClaim(WEB_JWT_SCOPE_CLAIM, scope.serialName)
-            .withClaim(WEB_JWT_TARGET_CLAIM, target)
-            .withClaim(WEB_JWT_SESSION_CLAIM, sessionJti)
-            .withJWTId(Uuid.random().toString())
-            .withIssuedAt(Date(now))
-            .withExpiresAt(Date(expiresAt))
-            .sign(algorithm())
+        val token = issue(
+            WEB_JWT_TYPE_TICKET, config, now, expiresAt,
+            extraClaims = mapOf(
+                WEB_JWT_SCOPE_CLAIM to scope.serialName,
+                WEB_JWT_TARGET_CLAIM to target,
+                WEB_JWT_SESSION_CLAIM to sessionJti,
+            ),
+        )
         return token to expiresAt
     }
 
@@ -264,17 +302,15 @@ class WebAuthSecurity(
         scope: WebTicketScope,
         targetPath: String,
     ): Boolean {
-        val jwt = runCatching {
-            sessionVerifier().verify(rawToken)
-        }.getOrNull() ?: return false
-        if (jwt.getClaim(WEB_JWT_TYPE_CLAIM).asString() != WEB_JWT_TYPE_TICKET) return false
-        if (jwt.getClaim(WEB_JWT_EPOCH_CLAIM).asString() != currentEpoch(config)) return false
-        if (jwt.getClaim(WEB_JWT_SCOPE_CLAIM).asString() != scope.serialName) return false
-        if (jwt.getClaim(WEB_JWT_TARGET_CLAIM).asString() != targetPath) return false
-        val sessionJti = jwt.getClaim(WEB_JWT_SESSION_CLAIM).asString() ?: return false
+        val jwt = verify(rawToken) ?: return false
+        if (jwt.claim(WEB_JWT_TYPE_CLAIM) != WEB_JWT_TYPE_TICKET) return false
+        if (jwt.claim(WEB_JWT_EPOCH_CLAIM) != currentEpoch(config)) return false
+        if (jwt.claim(WEB_JWT_SCOPE_CLAIM) != scope.serialName) return false
+        if (jwt.claim(WEB_JWT_TARGET_CLAIM) != targetPath) return false
+        val sessionJti = jwt.claim(WEB_JWT_SESSION_CLAIM) ?: return false
         if (revokedSessionJtis.contains(sessionJti)) return false
         val jti = jwt.id ?: return false
-        return consumedTicketJtis.addIfAbsent(jti, jwt.expiresAt?.time ?: return false)
+        return consumedTicketJtis.addIfAbsent(jti, jwt.expiresAtMillis ?: return false)
     }
 
     /**
@@ -399,6 +435,16 @@ class WebAuthRateLimiter(
 private val WEB_JWT_ISSUER = "rikkihub-web"
 private val WEB_JWT_AUDIENCE = "rikkihub-web-client"
 private val WEB_JWT_SUBJECT = "web-access"
+private const val WEB_JWT_HEADER = """{"alg":"HS256","typ":"JWT"}"""
+private val base64Url = Base64.getUrlEncoder().withoutPadding()
+
+/** Claims of a web token that passed [WebAuthSecurity.verify]; the web auth principal. */
+class WebJwt internal constructor(internal val claims: JsonObject) {
+    val id: String? get() = claim("jti")
+    val expiresAtMillis: Long? get() = (claims["exp"] as? JsonPrimitive)?.longOrNull?.times(1000)
+
+    fun claim(name: String): String? = (claims[name] as? JsonPrimitive)?.takeIf { it.isString }?.content
+}
 
 internal fun secureEquals(left: String, right: String): Boolean {
     return MessageDigest.isEqual(left.toByteArray(Charsets.UTF_8), right.toByteArray(Charsets.UTF_8))

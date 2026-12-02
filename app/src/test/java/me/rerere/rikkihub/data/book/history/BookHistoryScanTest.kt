@@ -2,6 +2,8 @@ package me.rerere.rikkihub.data.book.history
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -274,5 +276,44 @@ class BookHistoryScanTest {
         assertTrue(store.paused)
         assertTrue(objects().isEmpty())
         assertFalse(store.entries("a.md").any { it is HistoryEntry.Version })
+    }
+
+    @Test
+    fun `passive scanAll avoids orphan manual objects while watching persists head for shell recovery`() {
+        seed("a.md", "v0")
+        fs.writeTextWithRevision(files, "a.md", "h1", fs.readTextSnapshot(files, "a.md").revision)
+        history.flush("w")
+        run { history.scanAll() }
+        now += 1_000
+        fs.writeTextWithRevision(files, "a.md", "h2", fs.readTextSnapshot(files, "a.md").revision)
+        history.flush("w")
+        run { history.scanAll() }
+
+        // 被动回前台巡检不会把 10 分钟手写中间态 h1/h2 刷成孤儿 .gz
+        assertEquals(setOf(BookHistoryStore.sha256("v0".toByteArray()) + ".gz"), objects().map { it.name }.toSet())
+
+        // 外部命令动手前的 watching 扫描会强制落盘当前 Head，确保命令误删后可从回收站找回最新 h2
+        run { history.watching("w") { shell { File(files, "a.md").delete() } } }
+        val trashed = run { history.trashed("w") }.single()
+        assertEquals("h2", File(files.parentFile, "history/trash/${trashed.key}/${trashed.name}").readText())
+    }
+
+    @Test
+    fun `setBooks reports newly added ids and concurrent scanAll coalesces`() {
+        val second = File(tmp.newFolder("book2"), "files").apply { mkdirs() }.canonicalFile
+        seed("a.md", "one")
+        File(second, "b.md").writeText("two")
+
+        assertEquals(emptySet<String>(), history.setBooks(mapOf("w" to files)))
+        val added = history.setBooks(mapOf("w" to files, "w2" to second))
+        assertEquals(setOf("w2"), added)
+
+        runBlocking {
+            history.scanBooks(added)
+            assertTrue(File(second.parentFile, "history/index.json").isFile)
+            (1..6).map { async { history.scanAll() } }.awaitAll()
+        }
+        assertEquals(HistorySource.Initial, run { history.currentWriter("w", "a.md") })
+        assertEquals(HistorySource.Initial, run { history.currentWriter("w2", "b.md") })
     }
 }

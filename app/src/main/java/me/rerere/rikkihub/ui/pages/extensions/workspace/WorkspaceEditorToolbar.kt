@@ -112,6 +112,10 @@ internal class WorkspaceEditorToolbarActions(
     val onHistory: (() -> Unit)? = null,
     /** The text is locked as final: only the buttons that don't change it (find, history). */
     val readOnly: Boolean = false,
+    /** Synchronous flush barrier invoked before any toolbar action reads or edits [TextFieldState]. */
+    val onBeforeAction: () -> Unit = {},
+    /** True while an embedded sub-editor holds pending un-flushed edits that flush into an undo step. */
+    val hasPendingEdits: Boolean = false,
 ) {
     val locked: Boolean get() = qubagu?.active == true
 }
@@ -183,34 +187,65 @@ private fun WorkspaceEditorToolbarButton(
     val label = stringResource(item.label)
     val unlocked = !actions.locked
     when (item) {
-        WorkspaceEditorToolbarItem.UNDO -> WorkspaceEditorToolbarTextButton(onClick = { state.undoState.undo(); onEdited() }, size, enabled = unlocked && state.undoState.canUndo, fill = fill) { ToolbarLabel(label, fill) }
+        WorkspaceEditorToolbarItem.UNDO -> WorkspaceEditorToolbarTextButton(onClick = {
+            actions.onBeforeAction()
+            if (state.undoState.canUndo) {
+                state.undoState.undo()
+                onEdited()
+            }
+        }, size, enabled = unlocked && (state.undoState.canUndo || actions.hasPendingEdits), fill = fill) { ToolbarLabel(label, fill) }
 
-        WorkspaceEditorToolbarItem.REDO -> WorkspaceEditorToolbarTextButton(onClick = { state.undoState.redo(); onEdited() }, size, enabled = unlocked && state.undoState.canRedo, fill = fill) { ToolbarLabel(label, fill) }
+        WorkspaceEditorToolbarItem.REDO -> WorkspaceEditorToolbarTextButton(onClick = {
+            actions.onBeforeAction()
+            if (state.undoState.canRedo) {
+                state.undoState.redo()
+                onEdited()
+            }
+        }, size, enabled = unlocked && state.undoState.canRedo, fill = fill) { ToolbarLabel(label, fill) }
 
         WorkspaceEditorToolbarItem.QUBAGU -> actions.qubagu?.let { qubagu ->
-            WorkspaceEditorToolbarTextButton(onClick = qubagu.onToggle, size, enabled = !qubagu.scanning, fill = fill, checked = qubagu.active) {
+            WorkspaceEditorToolbarTextButton(onClick = {
+                actions.onBeforeAction()
+                qubagu.onToggle()
+            }, size, enabled = !qubagu.scanning, fill = fill, checked = qubagu.active) {
                 ToolbarLabel(if (qubagu.scanning) stringResource(R.string.qubagu_toolbar_scanning) else label, fill)
             }
         }
 
-        WorkspaceEditorToolbarItem.BEATS -> WorkspaceEditorToolbarTextButton(onClick = { actions.onBeats?.invoke() }, size, enabled = unlocked, fill = fill) { ToolbarLabel(label, fill) }
+        WorkspaceEditorToolbarItem.BEATS -> WorkspaceEditorToolbarTextButton(onClick = {
+            actions.onBeforeAction()
+            actions.onBeats?.invoke()
+        }, size, enabled = unlocked, fill = fill) { ToolbarLabel(label, fill) }
 
-        WorkspaceEditorToolbarItem.HISTORY -> WorkspaceEditorToolbarTextButton(onClick = { actions.onHistory?.invoke() }, size, fill = fill) { ToolbarLabel(label, fill) }
+        WorkspaceEditorToolbarItem.HISTORY -> WorkspaceEditorToolbarTextButton(onClick = {
+            actions.onBeforeAction()
+            actions.onHistory?.invoke()
+        }, size, fill = fill) { ToolbarLabel(label, fill) }
 
         WorkspaceEditorToolbarItem.TUIQIAO, WorkspaceEditorToolbarItem.ZAIZAO -> {
             // Selection only (user decision): the button is grey until text is selected.
             val action = if (item == WorkspaceEditorToolbarItem.TUIQIAO) actions.onTuiqiao else actions.onZaizao
             val selection = state.selection
-            WorkspaceEditorToolbarTextButton(onClick = { action?.invoke(selection.min, selection.max) }, size, enabled = unlocked && action != null && !selection.collapsed, fill = fill) {
+            WorkspaceEditorToolbarTextButton(onClick = {
+                actions.onBeforeAction()
+                val current = state.selection
+                if (!current.collapsed) action?.invoke(current.min, current.max)
+            }, size, enabled = unlocked && action != null && !selection.collapsed, fill = fill) {
                 ToolbarLabel(label, fill)
             }
         }
 
-        WorkspaceEditorToolbarItem.FIND -> WorkspaceEditorToolbarTextButton(onClick = actions.onFind, size, fill = fill) { ToolbarLabel(label, fill) }
+        WorkspaceEditorToolbarItem.FIND -> WorkspaceEditorToolbarTextButton(onClick = {
+            actions.onBeforeAction()
+            actions.onFind()
+        }, size, fill = fill) { ToolbarLabel(label, fill) }
 
-        WorkspaceEditorToolbarItem.FORMAT -> actions.formatKind?.let { WorkspaceEditorFormatButton(state, it, label, size, fill, unlocked, onEdited) }
+        WorkspaceEditorToolbarItem.FORMAT -> actions.formatKind?.let {
+            WorkspaceEditorFormatButton(state, it, label, size, fill, unlocked, actions.onBeforeAction, onEdited)
+        }
 
         else -> WorkspaceEditorToolbarTextButton(onClick = {
+            actions.onBeforeAction()
             val selection = state.selection
             val edit = workspaceMarkdownCommand(state.text.toString(), selection.start, selection.end, item.command!!)
             state.edit {
@@ -231,6 +266,7 @@ private fun WorkspaceEditorFormatButton(
     size: WorkspaceEditorToolbarSize,
     fill: Boolean,
     enabled: Boolean,
+    onBeforeAction: () -> Unit,
     onEdited: () -> Unit,
 ) {
     val toaster = LocalToaster.current
@@ -239,7 +275,10 @@ private fun WorkspaceEditorFormatButton(
     val unchangedMessage = stringResource(R.string.workspace_editor_format_unchanged)
     // A plain button like the others (no dropdown arrow): the menu opens below it.
     Box {
-        WorkspaceEditorToolbarTextButton(onClick = { expanded = true }, size, enabled = enabled, fill = fill) { ToolbarLabel(label, fill) }
+        WorkspaceEditorToolbarTextButton(onClick = {
+            onBeforeAction()
+            expanded = true
+        }, size, enabled = enabled, fill = fill) { ToolbarLabel(label, fill) }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             val selection = state.selection
             val scope = if (selection.collapsed) stringResource(R.string.workspace_editor_format_scope_all) else {
@@ -260,6 +299,7 @@ private fun WorkspaceEditorFormatButton(
                     leadingIcon = { Icon(icon, contentDescription = null) },
                     onClick = {
                         expanded = false
+                        onBeforeAction()
                         val current = state.selection
                         val edit = WorkspaceWritingFormat.apply(state.text.toString(), current.start, current.end, command, kind)
                         if (edit == null) {

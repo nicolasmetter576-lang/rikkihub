@@ -269,6 +269,7 @@ class UsageStatsService(
     private suspend fun quotaEstimates(catalog: ProviderCatalog): Map<UsageProviderKind, List<QuotaEstimate>> {
         val result = mutableMapOf<UsageProviderKind, List<QuotaEstimate>>()
         val current = currentSnapshots()
+        val since = clock() - QUOTA_HISTORY_WINDOW_MS
         for ((kind, prefix) in listOf(
             UsageProviderKind.DEVIN to "devin:",
             UsageProviderKind.ANTIGRAVITY to "antigravity:",
@@ -276,9 +277,18 @@ class UsageStatsService(
         )) {
             val active = current?.filter { it.accountKey.startsWith(prefix) }
             val keys = active?.map { it.accountKey }?.toSet()
-            val history = dao.getSnapshots(prefix).filter { keys == null || it.accountKey in keys }
+            val history = dao.getSnapshots(prefix, since).filter { keys == null || it.accountKey in keys }
             val known = history.map { it.accountKey to it.window }.toSet()
-            val snapshots = history + active.orEmpty().filter { (it.accountKey to it.window) !in known }
+            val fallback = if (active != null) {
+                active.filter { (it.accountKey to it.window) !in known }
+            } else {
+                dao.getLatestSnapshotsByPrefix(prefix).filter { (it.accountKey to it.window) !in known }
+            }
+            val snapshots = if (fallback.isEmpty()) {
+                history
+            } else {
+                (history + fallback).sortedWith(compareBy({ it.accountKey }, { it.window }, { it.createdAt }))
+            }
             if (snapshots.isEmpty()) continue
             result[kind] = estimateKind(kind, snapshots, catalog, active)
         }
@@ -425,6 +435,8 @@ class UsageStatsService(
         const val MIN_DROP_FOR_ESTIMATE = 0.05
         /** 参与稳定性比较的一段至少下降 2% */
         const val MIN_DROP_FOR_VARIATION = 0.02
+        /** 额度斜率反推只读取近 30 天采样窗口（最新读数另有兜底） */
+        const val QUOTA_HISTORY_WINDOW_MS = 30L * 86_400_000L
 
         fun kindOf(setting: ProviderSetting): UsageProviderKind = when (setting) {
             is ProviderSetting.Devin -> UsageProviderKind.DEVIN

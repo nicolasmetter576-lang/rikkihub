@@ -51,22 +51,27 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.book.history.ChapterDiff
 import me.rerere.rikkihub.data.book.history.HistoryEntry
 import me.rerere.rikkihub.data.book.history.HistorySource
 import me.rerere.rikkihub.data.book.history.TrashedFile
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
+import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.CustomColors
+import me.rerere.workspace.WorkspaceStorageArea
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
 import java.text.DateFormat
@@ -77,10 +82,18 @@ import java.util.Date
 fun BookHistoryPage(workspaceId: String, path: String, noticeId: String? = null) {
     val vm: BookHistoryVM = koinViewModel(key = "book-history-$workspaceId-$path-$noticeId", parameters = { parametersOf(workspaceId, path, noticeId) })
     val state by vm.state.collectAsStateWithLifecycle()
+    val nav = LocalNavController.current
+    val toaster = LocalToaster.current
+    val context = LocalContext.current
     var confirmRestore by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var lockedRestore by remember { mutableStateOf(false) }
+    var forkVersion by remember { mutableStateOf<HistoryEntry.Version?>(null) }
+    LifecycleResumeEffect(vm) {
+        vm.reload()
+        onPauseOrDispose { }
+    }
     BookHistoryNotices(vm.notices, onLocked = { lockedRestore = true })
     val selected = state.selected
     BackHandler(enabled = selected != null) { vm.select(null) }
@@ -90,7 +103,10 @@ fun BookHistoryPage(workspaceId: String, path: String, noticeId: String? = null)
                 title = {
                     Column {
                         Text(stringResource(R.string.book_history_title), maxLines = 1)
-                        Text(path.substringAfterLast('/'), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            if (state.isBranch) stringResource(R.string.book_branch_label, branchFileName(path)) else path.substringAfterLast('/'),
+                            style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 },
                 navigationIcon = {
@@ -101,19 +117,29 @@ fun BookHistoryPage(workspaceId: String, path: String, noticeId: String? = null)
                     if (selected != null) Box {
                         IconButton(onClick = { menu = true }) { Icon(HugeIcons.MoreVertical, stringResource(R.string.more_options)) }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            // 锁还在用的永久版本不能删，说明原因
                             val inUse = selected.sha in state.inUse
+                            val branchInUse = selected.sha in state.branchPinned
+                            val canDelete = !inUse && !branchInUse && !state.branchesBroken && !state.busy
+                            if (!state.isBranch) DropdownMenuItem(
+                                text = { Text(stringResource(R.string.book_branch_from_version)) },
+                                enabled = !state.busy && !state.branchesBroken,
+                                onClick = {
+                                    menu = false
+                                    forkVersion = selected
+                                },
+                            )
                             DropdownMenuItem(
                                 text = {
                                     Column {
                                         Text(
                                             stringResource(R.string.book_history_delete_version),
-                                            color = if (inUse) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                                            color = if (canDelete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                         if (inUse) Text(stringResource(R.string.book_lock_version_in_use), style = MaterialTheme.typography.bodySmall)
+                                        if (branchInUse) Text(stringResource(R.string.book_branch_version_in_use), style = MaterialTheme.typography.bodySmall)
                                     }
                                 },
-                                enabled = !inUse,
+                                enabled = canDelete,
                                 onClick = {
                                     menu = false
                                     confirmDelete = true
@@ -148,13 +174,32 @@ fun BookHistoryPage(workspaceId: String, path: String, noticeId: String? = null)
         },
         containerColor = CustomColors.topBarColors.containerColor,
     ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding)) {
-            when {
-                state.loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
-                selected == null -> BookHistoryList(state, vm.currentWriter, onToggle = vm::setOnlyBeforeAi, onSelect = vm::select)
-                else -> BookHistoryCompare(state, selected, onTakeBack = vm::takeBack, onPutBack = vm::putBackNotice, onRelock = vm::relockNotice)
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            if (state.branchesBroken) BranchBrokenBanner(onRetry = vm::retryBranches)
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                when {
+                    state.loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+                    selected == null -> BookHistoryList(state, vm.currentWriter, onToggle = vm::setOnlyBeforeAi, onSelect = vm::select)
+                    else -> BookHistoryCompare(state, selected, onTakeBack = vm::takeBack, onPutBack = vm::putBackNotice, onRelock = vm::relockNotice)
+                }
             }
         }
+    }
+    forkVersion?.let { version ->
+        BranchNameDialog(
+            title = stringResource(R.string.book_branch_from_version),
+            onDismiss = { forkVersion = null },
+            onSave = { name ->
+                val branch = vm.createBranch(version.sha, name)
+                toaster.show(
+                    context.getString(R.string.book_branch_created, branch.name),
+                    type = ToastType.Success,
+                    action = ToastAction(context.getString(R.string.book_branch_open)) {
+                        nav.navigate(Screen.WorkspaceFileEditor(workspaceId, WorkspaceStorageArea.FILES.name, branch.path))
+                    },
+                )
+            },
+        )
     }
     RikkaConfirmDialog(
         show = confirmRestore,
@@ -224,11 +269,14 @@ private fun BookHistoryList(
                     verticalArrangement = Arrangement.Center,
                 ) {
                     Text(historySourceLabel(entry.source, state.conversations), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    val pinned = entry.sha in state.pinned
+                    val labels = listOfNotNull(
+                        stringResource(R.string.book_lock_pinned_version).takeIf { entry.sha in state.pinned },
+                        stringResource(R.string.book_branch_pinned_version).takeIf { entry.sha in state.branchPinned },
+                    )
                     Text(
-                        if (pinned) "$time · ${stringResource(R.string.book_lock_pinned_version)}" else time,
+                        (listOf(time) + labels).joinToString(" · "),
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (pinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (labels.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 is HistoryEntry.Deleted -> HistoryInfoRow("${stringResource(R.string.book_history_deleted)} · ${historySourceLabel(entry.source, state.conversations)}", time)
@@ -341,7 +389,13 @@ private fun ChangedBlock(block: ChapterDiff.Block.Changed, enabled: Boolean, onT
  * 能逐字比的段只标出改了的字。空行不画。[rejected]：选了拒绝，旧稿转正常色、新稿整段划线，所见即结果。
  */
 @Composable
-internal fun DiffLines(old: List<String>, new: List<String>, spans: List<List<ChapterDiff.Span>>?, rejected: Boolean = false) {
+internal fun DiffLines(
+    old: List<String>,
+    new: List<String>,
+    spans: List<List<ChapterDiff.Span>>?,
+    rejected: Boolean = false,
+    showOld: Boolean = true,
+) {
     val removedColor = MaterialTheme.colorScheme.error.copy(alpha = 0.18f)
     val addedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
     val muted = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -349,11 +403,13 @@ internal fun DiffLines(old: List<String>, new: List<String>, spans: List<List<Ch
     val oldStyle = if (rejected) normal else muted
     val newStyle = if (rejected) muted.copy(textDecoration = TextDecoration.LineThrough) else normal
     if (spans != null) {
-        spans.forEach { line -> Text(paragraph(line, keep = ChapterDiff.Kind.REMOVED, removedColor, strike = !rejected), style = oldStyle) }
+        if (showOld) spans.forEach { line -> Text(paragraph(line, keep = ChapterDiff.Kind.REMOVED, removedColor, strike = !rejected), style = oldStyle) }
         spans.forEach { line -> Text(paragraph(line, keep = ChapterDiff.Kind.ADDED, addedColor), style = newStyle) }
     } else {
-        old.filter { it.isNotBlank() }.forEach { line ->
-            Text(line, style = oldStyle, textDecoration = if (rejected) null else TextDecoration.LineThrough, modifier = Modifier.fillMaxWidth().background(removedColor))
+        if (showOld) {
+            old.filter { it.isNotBlank() }.forEach { line ->
+                Text(line, style = oldStyle, textDecoration = if (rejected) null else TextDecoration.LineThrough, modifier = Modifier.fillMaxWidth().background(removedColor))
+            }
         }
         new.filter { it.isNotBlank() }.forEach { line ->
             Text(line, style = newStyle, modifier = Modifier.fillMaxWidth().background(addedColor))
@@ -404,6 +460,7 @@ fun BookTrashPage(workspaceId: String) {
                             )
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.book_history_clear), color = MaterialTheme.colorScheme.error) },
+                                enabled = !state.branchesBroken && !state.busy,
                                 onClick = {
                                     menu = false
                                     confirmClear = true
@@ -419,6 +476,7 @@ fun BookTrashPage(workspaceId: String) {
         containerColor = CustomColors.topBarColors.containerColor,
     ) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.xs)) {
+            if (state.branchesBroken) item { BranchBrokenBanner(onRetry = vm::retryBranches) }
             if (state.paused) item { PausedNotice() }
             item {
                 Text(
@@ -432,12 +490,17 @@ fun BookTrashPage(workspaceId: String) {
                 Text(stringResource(R.string.book_trash_empty_state), color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(AppSpacing.md))
             }
             items(state.items, key = { "${it.key}/${it.name}" }) { item ->
+                val isBranch = vm.isBranch(item.path)
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
-                        Text(item.path.substringAfterLast('/'), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (isBranch) {
+                            Text(stringResource(R.string.book_branch_label, branchFileName(item.path)), style = MaterialTheme.typography.bodyLarge)
+                        } else {
+                            Text(item.path.substringAfterLast('/'), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                         Text(
                             listOfNotNull(
-                                item.path.substringBeforeLast('/', "").ifEmpty { null },
+                                item.path.substringBeforeLast('/', "").takeUnless { isBranch || it.isEmpty() },
                                 formatHistoryTime(item.at),
                                 Formatter.formatShortFileSize(context, item.size),
                             ).joinToString(" · "),
@@ -488,8 +551,14 @@ fun BookTrashPage(workspaceId: String) {
             confirmDelete = null
         },
         onDismiss = { confirmDelete = null },
-    ) { Text(confirmDelete?.path.orEmpty()) }
+    ) {
+        confirmDelete?.let {
+            Text(if (vm.isBranch(it.path)) stringResource(R.string.book_branch_label, branchFileName(it.path)) else it.path)
+        }
+    }
 }
+
+private fun branchFileName(path: String) = path.substringAfterLast('/').substringBeforeLast('.')
 
 @Composable
 private fun PausedNotice() {
@@ -521,13 +590,16 @@ private fun BookHistoryNotices(notices: kotlinx.coroutines.flow.Flow<BookHistory
                 BookHistoryNotice.Missing -> toaster.show(missing, type = ToastType.Error)
                 BookHistoryNotice.Cleared -> toaster.show(cleared, type = ToastType.Success)
                 is BookHistoryNotice.PutBack -> toaster.show(
-                    context.getString(R.string.book_trash_restored, notice.path) +
+                    context.getString(R.string.book_trash_restored, if (notice.isBranch) {
+                        context.getString(R.string.book_branch_label, branchFileName(notice.path))
+                    } else notice.path) +
                         (if (notice.locked) "\n" + context.getString(R.string.book_lock_restored_still_locked) else ""),
                     type = ToastType.Success,
                 )
                 BookHistoryNotice.Locked -> onLocked()
                 BookHistoryNotice.NoticeHandled -> toaster.show(handled, type = ToastType.Success)
                 BookHistoryNotice.PutBackFailed -> toaster.show(putBackFailed, type = ToastType.Error)
+                is BookHistoryNotice.BranchFailure -> toaster.show(context.getString(notice.message), type = ToastType.Error)
                 is BookHistoryNotice.Failed -> toaster.show(notice.message, type = ToastType.Error)
             }
         }

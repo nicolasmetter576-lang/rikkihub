@@ -2,7 +2,6 @@ package me.rerere.rikkihub
 
 import android.app.Application
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.registry.ModelsDevCatalog
@@ -13,7 +12,6 @@ import androidx.compose.runtime.Composer
 import androidx.compose.runtime.tooling.ComposeStackTraceMode
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -25,12 +23,14 @@ import me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkihub.data.ai.tools.markStaleRunningSubagentLogs
 import me.rerere.rikkihub.data.files.FileFolders
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.launchIn
@@ -48,6 +48,7 @@ import me.rerere.rikkihub.data.sync.LocalSnapshotScheduler
 import me.rerere.rikkihub.data.sync.LocalSnapshotStore
 import me.rerere.rikkihub.data.sync.RestoreFailedException
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.service.WebServerController
 import me.rerere.rikkihub.service.WebServerService
 import me.rerere.rikkihub.utils.CrashHandler
 import me.rerere.rikkihub.utils.EmojiData
@@ -58,21 +59,43 @@ import me.rerere.rikkihub.data.mutation.MutationRuntime
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import org.koin.android.ext.android.get
+import org.koin.android.ext.android.getKoin
 import org.koin.android.ext.koin.androidContext
 import org.koin.android.ext.koin.androidLogger
 import org.koin.androidx.workmanager.koin.workManagerFactory
+import org.koin.core.context.GlobalContext
 import org.koin.core.context.startKoin
+import me.rerere.rikkihub.service.AssistiveKeepAliveCoordinator
 import me.rerere.rikkihub.service.MediaCreationService
+import android.content.ComponentCallbacks2
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import coil3.disk.DiskCache
+import coil3.disk.directory
+import coil3.gif.AnimatedImageDecoder
+import coil3.gif.GifDecoder
+import coil3.memory.MemoryCache
+import coil3.network.cachecontrol.CacheControlCacheStrategy
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.allowRgb565
+import coil3.request.crossfade
+import coil3.svg.SvgDecoder
+import io.pebbletemplates.pebble.PebbleEngine
+import okhttp3.OkHttpClient
 
 private const val TAG = "RikkihubApp"
+private const val COIL_MEMORY_CACHE_BYTES = 40L * 1024 * 1024
+private const val COIL_DISK_CACHE_BYTES = 128L * 1024 * 1024
 
 const val CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID = "chat_completed"
 const val CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID = "chat_live_update"
 const val WEB_SERVER_NOTIFICATION_CHANNEL_ID = "web_server"
 const val MEDIA_CREATION_NOTIFICATION_CHANNEL_ID = "media_creation"
+const val ASSISTIVE_KEEP_ALIVE_NOTIFICATION_CHANNEL_ID = "assistive_keep_alive"
 const val MEMORY_DREAM_NOTIFICATION_CHANNEL_ID = "memory_dream"
 
-class RikkihubApp : Application() {
+class RikkihubApp : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         // 关闭 Compose 智能选择：ColorOS 的 TextClassifier 会把长按的词异步扩成整句，
@@ -102,6 +125,7 @@ class RikkihubApp : Application() {
         // Pending restore is installed before Koin or this asynchronous package prewarm.
         prewarmBuiltinSkills()
         this.createNotificationChannel()
+        get<AssistiveKeepAliveCoordinator>()
 
         // set cursor window size to 32MB
         DatabaseUtil.setCursorWindowSize(32 * 1024 * 1024)
@@ -176,8 +200,6 @@ class RikkihubApp : Application() {
         // Increment launch count
         incrementLaunchCount()
 
-        // 预热 emoji 数据，避免首次打开表情选择器时在调用线程解析大 JSON
-        warmupEmojiData()
         get<AppScope>().launch(Dispatchers.Default) { ModelRegistry.MODEL_CONTEXT_LENGTH.getData("warm-up") }
 
         // 自动本地快照调度（仅在前台窗口延迟触发）
@@ -220,6 +242,12 @@ class RikkihubApp : Application() {
                 // The mutation base is open only once fences are restored and every
                 // interrupted proposal has been reconciled from the stores' receipts.
                 me.rerere.rikkihub.data.management.runtime.ManagementReadiness.mutationBaseAccepted = true
+                runCatching {
+                    me.rerere.rikkihub.data.db.StorageMaintenanceCoordinator.runPostRecoveryPruners(getKoin())
+                }.onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    Log.w(TAG, "Post-recovery storage pruners failed", it)
+                }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -237,16 +265,6 @@ class RikkihubApp : Application() {
                 throw cancelled
             } catch (failure: Exception) {
                 Log.w(TAG, "Builtin skill publication failed; lazy reads will retry", failure)
-            }
-        }
-    }
-
-    private fun warmupEmojiData() {
-        get<AppScope>().launch(Dispatchers.IO) {
-            runCatching {
-                get<EmojiData>()
-            }.onFailure {
-                Log.e(TAG, "warmupEmojiData failed", it)
             }
         }
     }
@@ -304,11 +322,18 @@ class RikkihubApp : Application() {
     }
 
     private fun cleanupToolOutputs() {
+        val processStartedAt = System.currentTimeMillis()
         get<AppScope>().launch(Dispatchers.IO) {
             runCatching {
                 val dir = File(filesDir, FileFolders.TOOL_OUTPUTS)
-                if (dir.exists()) {
-                    dir.deleteRecursively()
+                if (Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    dir.listFiles()?.forEach { file ->
+                        if (Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                            file.lastModified() < processStartedAt
+                        ) {
+                            file.delete()
+                        }
+                    }
                 }
             }
         }
@@ -321,9 +346,17 @@ class RikkihubApp : Application() {
                 val dir = File(filesDir, FileFolders.SUBAGENT_RUNS)
                 if (dir.exists()) {
                     markStaleRunningSubagentLogs(dir, nowMillis = processStartedAt)
+                    me.rerere.rikkihub.data.ai.tools.pruneStaleSubagentLogs(dir, nowMillis = processStartedAt)
                 }
             }.onFailure {
                 Log.e(TAG, "markStaleSubagentLogs failed", it)
+            }
+            runCatching {
+                me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceEditorDraftStore(
+                    File(noBackupFilesDir, me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceEditorDraftStore.DIR_NAME)
+                ).pruneStaleDrafts(nowMillis = processStartedAt)
+            }.onFailure {
+                Log.w(TAG, "pruneStaleDrafts failed", it)
             }
         }
     }
@@ -362,6 +395,10 @@ class RikkihubApp : Application() {
                 me.rerere.rikkihub.web.routes.collectSettingsFileRefs(
                     settings.settingsFlow.value.takeUnless { it.init } ?: error("settings not loaded"))
             },
+            dbCollectReferencedUploadPaths = { candidates ->
+                conversations.collectReferencedUploadPaths(candidates)
+            },
+            restoreGeneration = { conversations.getRestoreGenerationStamp() },
         )
         return me.rerere.rikkihub.data.files.AttachmentRetentionSweeper(
             expired = { now -> database.attachmentRetentionDao().expired(now) },
@@ -403,29 +440,89 @@ class RikkihubApp : Application() {
                 ?: get<me.rerere.rikkihub.data.repository.ConversationRepository>().messagePresence(conversation, ids)
             found.mapKeys { it.key.toString() }
         }
-        val manager = get<WorkspaceManager>()
         get<WorkspaceRepository>().listFlow()
-            .map { list -> list.filter { it.bookMode }.associate { it.id to manager.filesDir(it.root) } }
+            .map { list ->
+                val manager = get<WorkspaceManager>()
+                list.filter { it.bookMode }.associate { it.id to manager.filesDir(it.root) }
+            }
             .distinctUntilChanged()
             .onEach { books ->
-                history.setBooks(books)
-                history.scanAll()
+                val added = history.setBooks(books)
+                if (added.isNotEmpty()) history.scanBooks(added)
             }
             .flowOn(Dispatchers.IO)
             .launchIn(get<AppScope>())
-        // 回到前台：外部可能改过（终端里跑着的命令、别的 App）
+        var wasStopped = false
+        // 回到前台：外部可能改过（终端里跑着的命令、别的 App）；切到后台：刷写防抖中的历史索引
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_START) get<AppScope>().launch { history.scanAll() }
+                when (event) {
+                    Lifecycle.Event.ON_STOP -> {
+                        wasStopped = true
+                        get<AppScope>().launch(Dispatchers.IO) {
+                            runCatching { history.flushAll() }
+                        }
+                    }
+                    Lifecycle.Event.ON_START -> {
+                        if (wasStopped) {
+                            get<AppScope>().launch(Dispatchers.IO) {
+                                runCatching { history.scanAll() }
+                            }
+                        }
+                    }
+                    else -> {}
+                }
             }
         )
     }
 
     private fun resumeMemoryConsolidation() {
+        var idleWalCheckpointJob: Job? = null
         // 应用被切走后进程随时可能被冻结，等不到空闲计时结束，这时直接开始整理
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_STOP) get<MemoryConsolidationScheduler>().onAppHidden()
+                when (event) {
+                    Lifecycle.Event.ON_START -> {
+                        idleWalCheckpointJob?.cancel()
+                        idleWalCheckpointJob = null
+                        get<MemoryConsolidationScheduler>().onAppShown()
+                        get<me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager>()
+                            .onAppBackgroundChanged(false)
+                        get<me.rerere.rikkihub.data.cli.AcpSessionManager>()
+                            .onAppBackgroundChanged(false)
+                        get<me.rerere.rikkihub.data.ai.mcp.McpManager>()
+                            .onAppForegroundChanged(true)
+                    }
+                    Lifecycle.Event.ON_STOP -> {
+                        get<MemoryConsolidationScheduler>().onAppHidden()
+                        get<me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager>()
+                            .onAppBackgroundChanged(true)
+                        get<me.rerere.rikkihub.data.cli.AcpSessionManager>()
+                            .onAppBackgroundChanged(true)
+                        get<me.rerere.rikkihub.data.ai.mcp.McpManager>()
+                            .onAppForegroundChanged(false)
+                        idleWalCheckpointJob?.cancel()
+                        idleWalCheckpointJob = get<AppScope>().launch(Dispatchers.IO) {
+                            delay(10_000L)
+                            runCatching {
+                                me.rerere.rikkihub.data.db.StorageMaintenanceCoordinator
+                                    .runPassiveWalCheckpoint(this@RikkihubApp, getKoin())
+                            }.onFailure {
+                                if (it is kotlinx.coroutines.CancellationException) throw it
+                                Log.w(TAG, "Passive WAL checkpoint failed", it)
+                            }
+                            delay(20_000L)
+                            runCatching {
+                                me.rerere.rikkihub.data.db.StorageMaintenanceCoordinator
+                                    .runTruncateWalCheckpointIfEligible(this@RikkihubApp, getKoin())
+                            }.onFailure {
+                                if (it is kotlinx.coroutines.CancellationException) throw it
+                                Log.w(TAG, "Truncate WAL checkpoint failed", it)
+                            }
+                        }
+                    }
+                    else -> {}
+                }
             }
         )
         get<AppScope>().launch(Dispatchers.IO) {
@@ -439,40 +536,10 @@ class RikkihubApp : Application() {
 
     private fun startWebServerIfEnabled() {
         get<AppScope>().launch {
-            runCatching {
-                delay(500)
-                // Reuse the materialized settings flow instead of collecting settingsFlowRaw;
-                // skip the initial dummy emission before DataStore has loaded.
-                val settings = get<SettingsStore>().settingsFlow.first { !it.init }
-                if (settings.webServerEnabled) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        ContextCompat.checkSelfPermission(
-                            this@RikkihubApp,
-                            android.Manifest.permission.POST_NOTIFICATIONS
-                        ) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        Log.w(TAG, "startWebServerIfEnabled: notification permission not granted, skipping")
-                        return@launch
-                    }
-                    if (Build.VERSION.SDK_INT >= 37 &&
-                        !settings.webServerLocalhostOnly &&
-                        ContextCompat.checkSelfPermission(
-                            this@RikkihubApp,
-                            android.Manifest.permission.ACCESS_LOCAL_NETWORK
-                        ) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        Log.w(TAG, "startWebServerIfEnabled: local network permission not granted, skipping")
-                        return@launch
-                    }
-                    val intent = Intent(this@RikkihubApp, WebServerService::class.java).apply {
-                        action = WebServerService.ACTION_START
-                        putExtra(WebServerService.EXTRA_PORT, settings.webServerPort)
-                        putExtra(WebServerService.EXTRA_LOCALHOST_ONLY, settings.webServerLocalhostOnly)
-                    }
-                    startForegroundService(intent)
-                }
-            }.onFailure {
-                Log.e(TAG, "startWebServerIfEnabled failed", it)
+            delay(500)
+            val result = get<WebServerController>().startIfEnabled()
+            if (result is WebServerController.Result.Failed) {
+                Log.w(TAG, "Web server startup failed: ${result.reason}")
             }
         }
     }
@@ -519,6 +586,110 @@ class RikkihubApp : Application() {
             .setShowBadge(false)
             .build()
         notificationManager.createNotificationChannel(memoryDreamChannel)
+
+        val assistiveKeepAliveChannel = NotificationChannelCompat
+            .Builder(ASSISTIVE_KEEP_ALIVE_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_LOW)
+            .setName(getString(R.string.assistive_keep_alive_title))
+            .setVibrationEnabled(false)
+            .setShowBadge(false)
+            .build()
+        notificationManager.createNotificationChannel(assistiveKeepAliveChannel)
+    }
+
+    override fun newImageLoader(context: PlatformContext): ImageLoader {
+        return ImageLoader.Builder(context)
+            .crossfade(true)
+            .allowRgb565(true)
+            .memoryCache {
+                MemoryCache.Builder()
+                    .maxSizeBytes(COIL_MEMORY_CACHE_BYTES)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(cacheDir.resolve("image_cache"))
+                    .maxSizeBytes(COIL_DISK_CACHE_BYTES)
+                    .build()
+            }
+            .components {
+                add(
+                    OkHttpNetworkFetcherFactory(
+                        callFactory = { get<OkHttpClient>() },
+                        cacheStrategy = { CacheControlCacheStrategy() },
+                    )
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    add(AnimatedImageDecoder.Factory())
+                } else {
+                    add(GifDecoder.Factory())
+                }
+                add(SvgDecoder.Factory(scaleToDensity = true))
+            }
+            .build()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        val koin = GlobalContext.getOrNull() ?: return
+        runCatching {
+            val imageLoader = SingletonImageLoader.get(this)
+            val memCache = imageLoader.memoryCache
+            if (memCache != null) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+                    memCache.clear()
+                } else if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                    level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                    level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                ) {
+                    memCache.trimToSize(memCache.maxSize / 2)
+                }
+            }
+        }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            me.rerere.rikkihub.ui.floating.clearFloatingMarkdownCache()
+        }
+        val scope = koin.getOrNull<AppScope>() ?: return
+        koin.getOrNull<me.rerere.rikkihub.data.cli.AcpSessionManager>()?.onSystemTrimMemory(level)
+
+        @Suppress("DEPRECATION")
+        val isBackground = level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        @Suppress("DEPRECATION")
+        val isRunningLow = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        if (isBackground || isRunningLow) {
+            koin.getOrNull<PebbleEngine>()?.templateCache?.invalidateAll()
+            me.rerere.rikkihub.ui.components.richtext.SettledMarkdownAstCache.clear()
+            me.rerere.rikkihub.ui.components.richtext.CodeHighlightCache.clear()
+            me.rerere.rikkihub.ui.components.richtext.MermaidSnapshotCache.clear()
+            koin.getOrNull<me.rerere.rikkihub.web.dto.WebDisplayProjector>()?.clearCache()
+            scope.launch(Dispatchers.Default) {
+                val minIdleMs = if (isBackground) 5_000L else 30_000L
+                runCatching {
+                    koin.getOrNull<me.rerere.rikkihub.data.ai.tavern.TavernRuntime>()?.trimMemory(minIdleMs)
+                }
+                val chatBusy = koin.getOrNull<me.rerere.rikkihub.service.ChatService>()
+                    ?.hasActiveGenerationOrCompression() == true
+                if (!chatBusy) {
+                    runCatching {
+                        koin.getOrNull<me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager>()
+                            ?.retireIdle(60_000L)
+                    }
+                }
+                if (isBackground) {
+                    runCatching {
+                        koin.getOrNull<me.rerere.rikkihub.data.privilege.PrivilegeService>()
+                            ?.trimIdleRoot(15 * 60_000L)
+                    }
+                }
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onLowMemory() {
+        @Suppress("DEPRECATION")
+        super.onLowMemory()
+        onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
     }
 
     override fun onTerminate() {

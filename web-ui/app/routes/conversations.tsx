@@ -79,7 +79,6 @@ import { createConversationStream } from "~/lib/conversation-stream";
 import { useChatInputStore, useAppStore, useSettingsStore } from "~/stores";
 import { displayScriptsSignature } from "@overlay/lib/tavern";
 import { ActiveCharacterContext, useActiveCharacter } from "@overlay/hooks/use-active-character";
-import { WorkbenchHost } from "~/components/workbench/workbench-host";
 import {
   useWorkbench,
   useWorkbenchController,
@@ -115,6 +114,12 @@ const SPLIT_WORKSPACE_SIZE = 65;
 const WorkspaceChatPanel = React.lazy(() =>
   import("@overlay/components/workspace/workspace-chat-panel").then((module) => ({
     default: module.WorkspaceChatPanel,
+  })),
+);
+
+const WorkbenchHost = React.lazy(() =>
+  import("~/components/workbench/workbench-host").then((module) => ({
+    default: module.WorkbenchHost,
   })),
 );
 
@@ -2345,7 +2350,9 @@ function ConversationsPageInner() {
                   minSize="20%"
                   className="flex min-h-0 flex-col"
                 >
-                  <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
+                  <React.Suspense fallback={null}>
+                    <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
+                  </React.Suspense>
                 </ResizablePanel>
               </>
             ) : null}
@@ -2405,7 +2412,9 @@ function ConversationsPageInner() {
           >
             <SheetContent side="right" showCloseButton={false} className="w-[min(760px,90vw)] p-0 sm:max-w-none">
               <SheetTitle className="sr-only">{t("conversations.header.open_workspace")}</SheetTitle>
-              <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
+              <React.Suspense fallback={null}>
+                <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
+              </React.Suspense>
             </SheetContent>
           </Sheet>
         ) : null}
@@ -2421,7 +2430,9 @@ function ConversationsPageInner() {
             direction="bottom"
           >
             <DrawerContent className="h-[85vh] max-h-[85vh]">
-              <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
+              <React.Suspense fallback={null}>
+                <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
+              </React.Suspense>
             </DrawerContent>
           </Drawer>
         ) : null}

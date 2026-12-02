@@ -21,6 +21,7 @@ class MacroEngine(registry: MacroRegistry? = null) {
      */
     fun evaluate(input: String, env: MacroEnv, contextOffset: Int = 0): String {
         if (input.isEmpty()) return ""
+        if (!hasMacroSyntaxOrMarker(input)) return input
 
         // {{original}} 一次性：env 层包成 first-call-only（上游 MacroEnvBuilder 建 env 时做）
         val origFn = env.original
@@ -111,33 +112,60 @@ class MacroEngine(registry: MacroRegistry? = null) {
     // ST:MacroEngine.js:273 #registerCorePreProcessors
     private fun runPreProcessors(text: String, env: MacroEnv): String {
         var result = text
-        // {{time_UTC-10}} => {{time::UTC-10}}（legacy 语法，新语法树不认，先正则改写）
-        result = Regex("\\{\\{time_(UTC[+-]\\d+)\\}\\}", RegexOption.IGNORE_CASE)
-            .replace(result) { "{{time::${it.groupValues[1]}}}" }
-        // <USER> <BOT> <CHAR> <GROUP> <CHARIFNOTGROUP> => 对应宏
-        result = Regex("<USER>", RegexOption.IGNORE_CASE).replace(result, "{{user}}")
-        result = Regex("<BOT>", RegexOption.IGNORE_CASE).replace(result, "{{char}}")
-        result = Regex("<CHAR>", RegexOption.IGNORE_CASE).replace(result, "{{char}}")
-        result = Regex("<GROUP>", RegexOption.IGNORE_CASE).replace(result, "{{group}}")
-        result = Regex("<CHARIFNOTGROUP>", RegexOption.IGNORE_CASE).replace(result, "{{charIfNotGroup}}")
+        if ('{' in result) {
+            // {{time_UTC-10}} => {{time::UTC-10}}（legacy 语法，新语法树不认，先正则改写）
+            result = LEGACY_TIME_UTC_REGEX.replace(result) { "{{time::${it.groupValues[1]}}}" }
+        }
+        if ('<' in result) {
+            // <USER> <BOT> <CHAR> <GROUP> <CHARIFNOTGROUP> => 对应宏
+            result = LEGACY_USER_TAG_REGEX.replace(result, "{{user}}")
+            result = LEGACY_BOT_TAG_REGEX.replace(result, "{{char}}")
+            result = LEGACY_CHAR_TAG_REGEX.replace(result, "{{char}}")
+            result = LEGACY_GROUP_TAG_REGEX.replace(result, "{{group}}")
+            result = LEGACY_CHAR_IF_NOT_GROUP_TAG_REGEX.replace(result, "{{charIfNotGroup}}")
+        }
         return result
     }
 
     // ST:MacroEngine.js:299 #registerCorePostProcessors
     private fun runPostProcessors(text: String, env: MacroEnv): String {
         var result = text
-        // \{ => {、\} => }（\{\{ 走不进宏，后处理反转义）
-        result = Regex("\\\\([{}])").replace(result, "$1")
-        // {{trim}} 吞周围换行（legacy trim 语义，引擎不管）
-        result = Regex("(?:\\r?\\n)*\\{\\{trim\\}\\}(?:\\r?\\n)*", RegexOption.IGNORE_CASE).replace(result, "")
-        // 清理可能残留的 ELSE_MARKER
-        result = result.replace(ELSE_MARKER, "")
+        if ('\\' in result) {
+            // \{ => {、\} => }（\{\{ 走不进宏，后处理反转义）
+            result = ESCAPED_BRACE_REGEX.replace(result, "$1")
+        }
+        if ('{' in result) {
+            // {{trim}} 吞周围换行（legacy trim 语义，引擎不管）
+            result = LEGACY_TRIM_MACRO_REGEX.replace(result, "")
+        }
+        if ('\u0000' in result) {
+            // 清理可能残留的 ELSE_MARKER
+            result = result.replace(ELSE_MARKER, "")
+        }
         return result
     }
 
     companion object {
         /** `{{else}}` 在 `{{if}}` 里做分支切分的内部标记（永不进入输出，后处理器兜底清理）。 */
         val ELSE_MARKER = "\u0000\u001FELSE\u001F\u0000"
+
+        private val LEGACY_TIME_UTC_REGEX = Regex("\\{\\{time_(UTC[+-]\\d+)\\}\\}", RegexOption.IGNORE_CASE)
+        private val LEGACY_USER_TAG_REGEX = Regex("<USER>", RegexOption.IGNORE_CASE)
+        private val LEGACY_BOT_TAG_REGEX = Regex("<BOT>", RegexOption.IGNORE_CASE)
+        private val LEGACY_CHAR_TAG_REGEX = Regex("<CHAR>", RegexOption.IGNORE_CASE)
+        private val LEGACY_GROUP_TAG_REGEX = Regex("<GROUP>", RegexOption.IGNORE_CASE)
+        private val LEGACY_CHAR_IF_NOT_GROUP_TAG_REGEX = Regex("<CHARIFNOTGROUP>", RegexOption.IGNORE_CASE)
+        private val ESCAPED_BRACE_REGEX = Regex("\\\\([{}])")
+        private val LEGACY_TRIM_MACRO_REGEX = Regex("(?:\\r?\\n)*\\{\\{trim\\}\\}(?:\\r?\\n)*", RegexOption.IGNORE_CASE)
+        private val LEADING_INDENT_REGEX = Regex("^[ \t]*")
+
+        private fun hasMacroSyntaxOrMarker(s: String): Boolean {
+            for (i in 0 until s.length) {
+                val c = s[i]
+                if (c == '{' || c == '<' || c == '\\' || c == '\u0000') return true
+            }
+            return false
+        }
 
         // ST:MacroEngine.js:332 normalizeMacroResult
         fun normalizeMacroResult(value: Any?): String = when (value) {
@@ -157,14 +185,14 @@ class MacroEngine(registry: MacroRegistry? = null) {
             var baseIndent = 0
             for (line in lines) {
                 if (line.trim() != "") {
-                    baseIndent = Regex("^[ \t]*").find(line)?.value?.length ?: 0
+                    baseIndent = LEADING_INDENT_REGEX.find(line)?.value?.length ?: 0
                     break
                 }
             }
             if (baseIndent == 0) return Js.trim(content)
 
             val dedented = lines.map { line ->
-                val lineIndent = Regex("^[ \t]*").find(line)?.value?.length ?: 0
+                val lineIndent = LEADING_INDENT_REGEX.find(line)?.value?.length ?: 0
                 if (lineIndent >= baseIndent) line.substring(baseIndent) else Js.trimStart(line)
             }
             return Js.trim(dedented.joinToString("\n"))

@@ -25,6 +25,7 @@ import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.book.BookVolume
 import me.rerere.rikkihub.data.book.ChapterStatus
 import me.rerere.rikkihub.data.book.ReplacePair
+import me.rerere.rikkihub.data.book.history.BookBranchActions
 import me.rerere.rikkihub.data.book.history.BookHistory
 import me.rerere.rikkihub.data.book.history.BookHistoryActions
 import me.rerere.rikkihub.data.book.history.FileLocks
@@ -273,6 +274,7 @@ class WebBookServices(
     val history: BookHistory,
     val historyActions: BookHistoryActions,
     val turnActions: me.rerere.rikkihub.data.book.history.TurnReviewActions,
+    val branchActions: BookBranchActions,
     val conversationTitle: suspend (String) -> String?,
 )
 
@@ -322,6 +324,7 @@ fun Route.bookRoutes(repository: WorkspaceRepository, services: WebBookServices)
         bookHistoryRoutes(repository, services)
         bookLockRoutes(repository, services)
         bookTurnRoutes(repository, services)
+        bookBranchRoutes(repository, services)
         route("/replace") {
             post("/preview") {
                 val id = bookWorkspaceId(call, repository)

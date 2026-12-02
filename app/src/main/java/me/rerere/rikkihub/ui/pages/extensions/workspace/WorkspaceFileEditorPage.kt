@@ -5,36 +5,43 @@ import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.FolderOpen
 import me.rerere.hugeicons.stroke.Layout2Column
 import me.rerere.hugeicons.HugeIcons
-import androidx.lifecycle.repeatOnLifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.Lifecycle
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Icon
 import android.content.ClipData
 import android.util.Log
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -47,8 +54,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -59,17 +69,18 @@ import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookChapterNav
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.bookChapterNav
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.rememberWorkspaceBook
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
-import android.net.Uri
-import android.webkit.MimeTypeMap
-import android.webkit.WebResourceResponse
-import kotlinx.coroutines.runBlocking
-import java.io.ByteArrayInputStream
 import java.io.File
 import androidx.compose.ui.platform.testTag
 import me.rerere.hugeicons.stroke.BookOpen01
-import me.rerere.workspace.WorkspaceManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
@@ -81,8 +92,6 @@ import me.rerere.rikkihub.data.ai.zaizao.ZaizaoException
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.ui.context.LocalSettings
-import me.rerere.rikkihub.ui.components.webview.WebView
-import me.rerere.rikkihub.ui.components.webview.rememberWebViewState
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.CustomColors
@@ -93,7 +102,11 @@ import me.rerere.workspace.WorkspaceTextWriteResult
 import org.koin.compose.koinInject
 import me.rerere.rikkihub.data.ai.UsageRecorder
 import me.rerere.rikkihub.data.book.QuoteLocator
+import me.rerere.rikkihub.data.book.history.BookBranchActions
 import me.rerere.rikkihub.data.book.history.BookHistory
+import me.rerere.rikkihub.data.book.history.BranchRecord
+import me.rerere.rikkihub.data.book.history.BranchReplacePreviewDto
+import me.rerere.rikkihub.data.book.history.BranchWriteOutcome
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.rememberLockedRanges
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.normalizedOffset
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.LockedDraftBar
@@ -101,7 +114,11 @@ import me.rerere.rikkihub.ui.pages.extensions.workspace.book.LockUndoBar
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.LockUndo
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.EditorLockIcon
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.ChapterLockSheet
+import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BranchReplaceDialog
+import me.rerere.rikkihub.ui.pages.extensions.workspace.book.branchFailureResource
+import me.rerere.rikkihub.ui.pages.extensions.workspace.book.rememberBranchWriteToast
 import androidx.compose.foundation.clickable
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.flowOf
 import me.rerere.rikkihub.data.book.history.FileLocks
@@ -112,6 +129,9 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.rikkihub.data.ai.tavern.TavernRuntime
 import me.rerere.rikkihub.data.ai.qubagu.QubaguRefiner
 import me.rerere.rikkihub.data.ai.qubagu.Qubagu
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.theme.AppSpacing
 
 /**
  * The editor page: the file being written, and a reference side the user swipes to (or opens with the
@@ -126,26 +146,100 @@ fun WorkspaceFileEditorPage(id: String, area: WorkspaceStorageArea, path: String
     // "AREA\u0000path" of the reference file; null = its side shows the file list.
     var referenceTarget by rememberSaveable(id, area, path) { mutableStateOf<String?>(null) }
     var showReference by rememberSaveable(id, area, path) { mutableStateOf(false) }
+    val mainHandle = remember(id, area, path) { WorkspaceEditorPaneHandle() }
     val referenceHandle = remember(id, area, path) { WorkspaceEditorPaneHandle() }
-    val book = rememberWorkspaceBook(id, area)
+    val bookHistory = koinInject<BookHistory>()
+    val repository = koinInject<WorkspaceRepository>()
+    var bookLoaded by remember(id, area) { mutableStateOf(false) }
+    val book = rememberWorkspaceBook(id, area) { bookLoaded = true }
+    val isBranchFile = area == WorkspaceStorageArea.FILES && bookHistory.isBranchPath(path)
+    val branchContext = if (isBranchFile && book != null) {
+        val context by produceState<WorkspaceBranchContext?>(null, id, path, book) {
+            bookHistory.branchFlow(id).collectLatest { branches ->
+                val branch = branches.firstOrNull { it.active && it.path == path }
+                val chapterPath = branch?.let { bookHistory.pathOf(id, it.chapterKey) }
+                val chapterExists = chapterPath != null && repository.withFilesRoot(id) { File(it, chapterPath).isFile }
+                val siblings = if (branch == null) emptyList() else
+                    branches.filter { it.active && it.chapterKey == branch.chapterKey && it.id != branch.id }
+                value = WorkspaceBranchContext(branch, siblings, chapterPath, chapterExists)
+            }
+        }
+        context
+    } else null
+    val branch = branchContext?.branch
+    val chapterPath = branchContext?.takeIf { it.chapterExists }?.chapterPath
+    val chapter = if (isBranchFile) {
+        chapterPath?.let { book?.entryByPath(it) }?.let { BookChapterRef(id, it.id, branchMode = true) }
+    } else book?.entryByPath(path)?.let { BookChapterRef(id, it.id) }
+    val branchWrites = remember(id) { MutableSharedFlow<Unit>(extraBufferCapacity = 1) }
+    val diskChanges = remember(id, bookHistory) {
+        merge(bookHistory.branchChanges.filter { it == id }.map { Unit }, branchWrites)
+    }
     val reference = referenceTarget?.let { target ->
         val (targetArea, targetPath) = target.split('\u0000', limit = 2)
         WorkspaceStorageArea.valueOf(targetArea) to targetPath
     }
+
+    fun openFile(target: String) {
+        mainHandle.discardCleanDraft()
+        referenceHandle.discardCleanDraft()
+        bookHistory.flush(id)
+        nav.popBackStack()
+        nav.navigate(Screen.WorkspaceFileEditor(id, area.name, target))
+    }
+
+    suspend fun flushPanes(): Boolean {
+        do {
+            if (!mainHandle.flush()) {
+                showReference = false
+                return false
+            }
+            if (!referenceHandle.flush()) {
+                showReference = true
+                return false
+            }
+        } while (mainHandle.blocksLeave() || referenceHandle.blocksLeave())
+        bookHistory.flush(id)
+        return true
+    }
+
     WorkspaceEditorPanes(
         showSecond = showReference,
         onShowSecondChange = { showReference = it },
         first = { active ->
             WorkspaceFileEditorPane(
                 rememberWorkspaceEditorDocument(id, area, path, inBook = book != null), WorkspaceEditorPaneRole.MAIN, active,
-                onExit = { nav.popBackStack() },
+                onExit = {
+                    referenceHandle.discardCleanDraft()
+                    bookHistory.flush(id)
+                    nav.popBackStack()
+                },
                 onSwitch = { showReference = true },
                 reveal = reveal,
-                chapter = book?.entryByPath(path)?.let { BookChapterRef(id, it.id) },
-                chapterNav = bookChapterNav(book, path) { target ->
-                    nav.popBackStack()
-                    nav.navigate(Screen.WorkspaceFileEditor(id, area.name, target))
-                },
+                chapter = chapter,
+                chapterNav = bookChapterNav(book, path, ::openFile),
+                onOpenFile = ::openFile,
+                handle = mainHandle,
+                diskChanges = diskChanges,
+                branchBar = if (branchContext == null || branch == null) null else ({
+                    WorkspaceBranchEditorBar(
+                        workspaceId = id,
+                        branch = branch,
+                        siblings = branchContext.siblings,
+                        chapterPath = chapterPath,
+                        beforeAction = ::flushPanes,
+                        onOpenFile = ::openFile,
+                        onOpenReference = { target ->
+                            val nextTarget = "${WorkspaceStorageArea.FILES.name}\u0000$target"
+                            if (referenceTarget != null && referenceTarget != nextTarget) {
+                                referenceHandle.discardCleanDraft()
+                            }
+                            referenceTarget = nextTarget
+                            showReference = true
+                        },
+                        onMainWritten = { branchWrites.tryEmit(Unit) },
+                    )
+                }),
                 // Unsaved reference edits keep the page open: that side asks first.
                 beforeLeave = {
                     if (!referenceHandle.blocksLeave()) true else {
@@ -158,10 +252,13 @@ fun WorkspaceFileEditorPage(id: String, area: WorkspaceStorageArea, path: String
         },
         second = { active ->
             if (reference == null) {
+                // The browser applies its starting directory once, after the source chapter is known.
+                if (isBranchFile && (!bookLoaded || book != null && branchContext == null)) return@WorkspaceEditorPanes
                 WorkspaceReferenceBrowser(
                     workspaceId = id,
                     startArea = area,
-                    startDirectory = path.substringBeforeLast('/', missingDelimiterValue = ""),
+                    startDirectory = if (isBranchFile) branchContext?.chapterPath?.substringBeforeLast('/', "") ?: ""
+                    else path.substringBeforeLast('/', missingDelimiterValue = ""),
                     active = active,
                     onOpen = { openedArea, openedPath ->
                         if (openedArea == area && openedPath == path) {
@@ -174,13 +271,168 @@ fun WorkspaceFileEditorPage(id: String, area: WorkspaceStorageArea, path: String
             } else {
                 WorkspaceFileEditorPane(
                     rememberWorkspaceEditorDocument(id, reference.first, reference.second), WorkspaceEditorPaneRole.REFERENCE, active,
-                    onExit = { referenceTarget = null },
+                    onExit = {
+                        referenceHandle.discardCleanDraft()
+                        bookHistory.flush(id)
+                        referenceTarget = null
+                    },
                     onSwitch = { showReference = false },
                     handle = referenceHandle,
+                    diskChanges = diskChanges,
                 )
             }
         },
     )
+}
+
+private data class WorkspaceBranchContext(
+    val branch: BranchRecord?,
+    val siblings: List<BranchRecord>,
+    val chapterPath: String?,
+    val chapterExists: Boolean,
+)
+
+@Composable
+private fun WorkspaceBranchEditorBar(
+    workspaceId: String,
+    branch: BranchRecord,
+    siblings: List<BranchRecord>,
+    chapterPath: String?,
+    beforeAction: suspend () -> Boolean,
+    onOpenFile: (String) -> Unit,
+    onOpenReference: (String) -> Unit,
+    onMainWritten: () -> Unit,
+) {
+    val actions = koinInject<BookBranchActions>()
+    val nav = LocalNavController.current
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val focus = LocalFocusManager.current
+    val toaster = LocalToaster.current
+    val showWrite = rememberBranchWriteToast()
+    var menuOpen by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var replacing by remember { mutableStateOf<BranchReplacePreviewDto?>(null) }
+
+    fun work(block: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        focus.clearFocus()
+        scope.launch {
+            try {
+                val ready = beforeAction()
+                menuOpen = false
+                replacing = null
+                if (ready) block()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                toaster.show(context.getString(branchFailureResource(error)), type = ToastType.Error)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    val label = stringResource(R.string.book_branch_label, branch.name)
+    val backToMain = stringResource(R.string.book_branch_back_to_main)
+    Row(
+        Modifier.fillMaxWidth().height(28.dp).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .clickable(enabled = !busy, role = Role.Button) { menuOpen = true }
+            .padding(horizontal = AppSpacing.sm),
+        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            Modifier.weight(1f),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (chapterPath != null) Text(
+            backToMain,
+            Modifier.clickable(enabled = !busy, role = Role.Button) { work { onOpenFile(chapterPath) } }
+                .padding(vertical = AppSpacing.xxs),
+            color = MaterialTheme.colorScheme.primary,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            softWrap = false,
+        )
+        Icon(HugeIcons.ArrowDown01, contentDescription = null, modifier = Modifier.size(16.dp))
+    }
+
+    if (menuOpen) ModalBottomSheet(
+        onDismissRequest = { if (!busy) menuOpen = false },
+        sheetGesturesEnabled = !busy,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        LazyColumn(contentPadding = PaddingValues(bottom = AppSpacing.sm)) {
+            item {
+                Text(label, Modifier.padding(horizontal = AppSpacing.sm), style = MaterialTheme.typography.titleMedium)
+            }
+            if (chapterPath != null) {
+                item {
+                    DropdownMenuItem(text = { Text(backToMain) }, enabled = !busy, onClick = { work { onOpenFile(chapterPath) } })
+                }
+                item {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.book_branch_open_main_reference)) },
+                        enabled = !busy,
+                        onClick = { work { onOpenReference(chapterPath) } },
+                    )
+                }
+            }
+            if (siblings.isNotEmpty()) item {
+                Text(
+                    stringResource(R.string.book_branch_switch_draft),
+                    Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+            items(siblings, key = { it.id }) { draft ->
+                DropdownMenuItem(text = { Text(draft.name) }, enabled = !busy, onClick = { work { onOpenFile(draft.path) } })
+            }
+            if (chapterPath != null) {
+                item {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.book_branch_merge_title)) },
+                        enabled = !busy,
+                        onClick = { work { nav.navigate(Screen.BookBranchMerge(workspaceId, branch.id)) } },
+                    )
+                }
+                item {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.book_branch_replace_main)) },
+                        enabled = !busy,
+                        onClick = {
+                            work {
+                                val preview = actions.previewReplace(workspaceId, branch.id)
+                                if (preview.chapterLocked) {
+                                    toaster.show(context.getString(R.string.book_branch_chapter_locked), type = ToastType.Warning)
+                                } else replacing = preview
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+    replacing?.let { preview ->
+        BranchReplaceDialog(preview, onDismiss = { if (!busy) replacing = null }) {
+            work {
+                val result = actions.replaceMain(workspaceId, preview.branchId, preview.chapterRevision, preview.branchRevision)
+                if (result.outcome == BranchWriteOutcome.OK) onMainWritten()
+                showWrite(result, R.string.book_branch_replaced) { sha, revision ->
+                    actions.undoMainWrite(workspaceId, preview.branchId, sha, revision).also {
+                        if (it.outcome == BranchWriteOutcome.OK) onMainWritten()
+                    }
+                }
+            }
+        }
+    }
 }
 
 internal enum class WorkspaceEditorPaneRole { MAIN, REFERENCE }
@@ -195,8 +447,6 @@ internal class WorkspaceEditorDocument(
     val editable: Boolean,
     val read: suspend () -> WorkspaceTextSnapshot,
     val write: suspend (text: String, expectedRevision: String) -> WorkspaceTextWriteResult,
-    /** Where an HTML preview reads its relative URLs from; null = the page stands alone. */
-    val webResources: WorkspaceWebResources? = null,
     /** Opens the paged reading mode on this file (workspace Markdown / text files); null = not offered. */
     val openReader: (() -> Unit)? = null,
     /** Keeps the given text as a version of a book chapter before an assistant edit lands; a no-op outside books. */
@@ -205,14 +455,6 @@ internal class WorkspaceEditorDocument(
     val openHistory: (() -> Unit)? = null,
     /** (workspace id, path) when the file is in a book: the editor shows and follows its final locks. */
     val lockTarget: Pair<String, String>? = null,
-)
-
-/** Relative URLs (stylesheets, scripts, images) of an HTML/SVG preview, served from local files. */
-internal class WorkspaceWebResources(
-    /** URL path of the previewed file, e.g. `/workspace/site/index.html`; its folder is the base. */
-    val filePath: String,
-    /** File for a requested URL path, or null when it is missing or outside what this preview may read. */
-    val resolve: suspend (urlPath: String) -> File?,
 )
 
 @Composable
@@ -233,26 +475,22 @@ private fun rememberWorkspaceEditorDocument(id: String, area: WorkspaceStorageAr
                     repository.writeTextWithRevision(id, path, text, revision)
                 }
             },
-            webResources = workspaceGuestPath(area, path).let { guestPath ->
-                // A FILES page may use anything in the files area; a rootfs page only its own folder tree.
-                val readable = if (area == WorkspaceStorageArea.FILES) "${WorkspaceManager.ROOTFS_WORKSPACE_DIR}/"
-                else guestPath.substringBeforeLast('/') + "/"
-                WorkspaceWebResources(guestPath) { urlPath ->
-                    if (urlPath.startsWith(readable)) repository.resolveRootfsFile(id, urlPath) else null
-                }
-            },
             openReader = { nav.navigate(Screen.WorkspaceReader(id, area.name, path)) }.takeIf { isReadableName(path) },
             keepVersion = if (area == WorkspaceStorageArea.FILES) ({ text -> history.checkpoint(id, path, text) }) else null,
             openHistory = { nav.navigate(Screen.BookHistory(id, path)) }.takeIf { inBook && area == WorkspaceStorageArea.FILES },
-            lockTarget = (id to path).takeIf { area == WorkspaceStorageArea.FILES && history.isBook(id) },
+            lockTarget = (id to path).takeIf { area == WorkspaceStorageArea.FILES && history.isBook(id) && !history.isBranchPath(path) },
         )
     }
 }
 
-/** What the page needs from the reference editor before leaving: whether it still holds unsaved text, and its leave flow. */
+/** Saves or prompts for this pane before a page-level action. */
 internal class WorkspaceEditorPaneHandle {
     var blocksLeave: () -> Boolean = { false }
     var requestLeave: () -> Unit = {}
+    var flushEdits: suspend () -> Boolean = { true }
+    var discardCleanDraft: () -> Unit = {}
+
+    suspend fun flush(): Boolean = flushEdits()
 }
 
 /** Source is the only editable state. VM retains state across configuration changes; Bundle
@@ -280,6 +518,9 @@ internal fun WorkspaceFileEditorPane(
     chapter: BookChapterRef? = null,
     /** Text to select and scroll to once, when the file first opens; empty = none. */
     reveal: String = "",
+    onOpenFile: ((String) -> Unit)? = null,
+    diskChanges: Flow<Unit> = emptyFlow(),
+    branchBar: (@Composable () -> Unit)? = null,
 ) {
     val tuiqiaoCache = koinInject<WorkspaceTuiqiaoCache>()
     val zaizaoCache = koinInject<WorkspaceZaizaoCache>()
@@ -292,47 +533,55 @@ internal fun WorkspaceFileEditorPane(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val draftStore = remember {
-        WorkspaceEditorDraftStore(File(context.noBackupFilesDir, "workspace_editor_drafts"),
+        WorkspaceEditorDraftStore(File(context.noBackupFilesDir, WorkspaceEditorDraftStore.DIR_NAME),
             onError = { Log.w(DRAFT_LOG_TAG, "workspace editor draft io failure", it) })
-    }
-    // The chapter to open instead of closing the page, once this file can be left.
-    var leaveTarget by remember(document.key) { mutableStateOf<String?>(null) }
-    fun exit() {
-        val target = leaveTarget
-        if (target != null && chapterNav != null) chapterNav.open(target) else onExit()
     }
     // 定稿锁：整章锁定时只读；段落锁画竖条、挡住会改到它的推敲、再造、节拍换稿
     val bookHistory = koinInject<BookHistory>()
     val historyActions = koinInject<BookHistoryActions>()
     val lockTarget = document.lockTarget
+    // The chapter to open instead of closing the page, once this file can be left.
+    var leaveTarget by remember(document.key) { mutableStateOf<String?>(null) }
+    fun exit() {
+        lockTarget?.first?.let { bookHistory.flush(it) }
+        val target = leaveTarget
+        val open = onOpenFile ?: chapterNav?.open
+        if (target != null && open != null) open(target) else onExit()
+    }
     val fileLocks by remember(lockTarget) { lockTarget?.let { (ws, p) -> bookHistory.lockFlow(ws, p) } ?: flowOf(null) }
         .collectAsStateWithLifecycle(null)
     val chapterLocked = fileLocks?.chapter != null
     val editable = document.editable
     val fileName = document.fileName
-    val previewKind = workspaceFilePreviewKind(fileName)
+    val isMarkdown = isWorkspaceMarkdownFile(fileName)
     val fileKey = document.key
-    // HTML/SVG open as the rendered page; the source is one tap away.
-    var showPreview by rememberSaveable(fileKey) { mutableStateOf(previewKind == WorkspaceFilePreviewKind.WEB) }
     val draftVm: WorkspaceEditorDraftViewModel = viewModel(key = "workspace-editor:$fileKey") {
         WorkspaceEditorDraftViewModel()
     }.also { it.draftStore = draftStore }
     val textState = draftVm.textState
+    val tableFlush = remember(fileKey) { WorkspaceEditorFlushController() }
     rememberSaveable(fileKey, saver = Saver<WorkspaceEditorDraftViewModel, String>(
         save = { current ->
+            tableFlush.flushNow()
             if (!current.hasLiveDraft(fileKey)) null else {
                 val text = current.textState.text
-                val selection = current.textState.selection
-                val fingerprint = workspaceEditorDraftFingerprint(text)
-                if (current.persistedDraftFingerprint == fingerprint && current.persistedSelection == selection &&
-                    current.persistedBaselineRevision == current.baselineRevision && draftStore.hasDraft(current.draftToken)) current.draftToken
-                else {
-                    val token = draftStore.save(fileKey, text, selection.start, selection.end, current.draftToken,
-                        current.originalText, current.baselineRevision, current.openedText)
-                    if (token != null) {
-                        current.bindDraftToken(token, fingerprint, selection)
-                        token
-                    } else current.draftToken?.takeIf { draftStore.hasDraft(it) }
+                val original = current.originalText
+                if (original != null && text.sameTextAs(original) && current.openedText == original) {
+                    if (current.draftToken != null) current.discardBoundDraft()
+                    null
+                } else {
+                    val selection = current.textState.selection
+                    val fingerprint = workspaceEditorDraftFingerprint(text)
+                    if (current.persistedDraftFingerprint == fingerprint && current.persistedSelection == selection &&
+                        current.persistedBaselineRevision == current.baselineRevision && draftStore.hasDraft(current.draftToken)) current.draftToken
+                    else {
+                        val token = draftStore.save(fileKey, text, selection.start, selection.end, current.draftToken,
+                            current.originalText, current.baselineRevision, current.openedText)
+                        if (token != null) {
+                            current.bindDraftToken(token, fingerprint, selection)
+                            token
+                        } else current.draftToken?.takeIf { draftStore.hasDraft(it) }
+                    }
                 }
             }
         },
@@ -347,14 +596,25 @@ internal fun WorkspaceFileEditorPane(
     var loadError by remember(fileKey) { mutableStateOf(false) }
     var saving by remember(fileKey) { mutableStateOf(false) }
     var leaveConfirm by rememberSaveable(fileKey) { mutableStateOf(false) }
+    var flushConfirm by rememberSaveable(fileKey) { mutableStateOf(false) }
     var reloadConfirm by rememberSaveable(fileKey) { mutableStateOf(false) }
     var loadRetry by rememberSaveable(fileKey) { mutableStateOf(0) }
     var closeWhenSaved by remember(fileKey) { mutableStateOf(false) }
     // Read fresh by save/leave: they also run from effects, after the composition that built them.
-    fun isDirty() = draftVm.originalText == null || textState.text.toString() != draftVm.originalText
+    fun isDirty() = tableFlush.hasPendingEdits || draftVm.originalText == null || !textState.text.sameTextAs(draftVm.originalText)
     fun hasValidBaseline() = draftVm.originalText != null && draftVm.baselineRevision?.matches(Regex("[0-9a-f]{64}")) == true
     fun canAutoSave() = editable && !chapterLocked && !loading && !loadError && hasValidBaseline() && draftVm.autoSavePause == null
-    val dirty = isDirty()
+    val dirtyState = remember(draftVm, textState, tableFlush) {
+        derivedStateOf {
+            tableFlush.hasPendingEdits || draftVm.originalText == null || !textState.text.sameTextAs(draftVm.originalText)
+        }
+    }
+    val canRevertState = remember(draftVm, textState, tableFlush) {
+        derivedStateOf {
+            val opened = draftVm.openedText
+            opened != null && (tableFlush.hasPendingEdits || !textState.text.sameTextAs(opened))
+        }
+    }
     val validBaseline = hasValidBaseline()
     val savedMessage = stringResource(R.string.workspace_editor_saved)
     val lockedSaveMessage = stringResource(R.string.book_lock_save_refused)
@@ -379,7 +639,7 @@ internal fun WorkspaceFileEditorPane(
     val tuiqiaoConfig = LocalSettings.current.tuiqiao
     val canTuiqiao = editable && !chapterLocked && tuiqiaoConfig.enabledFor(fileName) && !loading && !loadError &&
         validBaseline && draftVm.autoSavePause == null
-    val lockedRanges = rememberLockedRanges(textState, fileLocks.takeUnless { chapterLocked })
+    val lockedRanges = if (lockTarget == null) emptyMap() else rememberLockedRanges(textState, fileLocks.takeUnless { chapterLocked })
     val lockBlockedMessage = stringResource(R.string.book_lock_apply_blocked)
     /** 推敲、再造、节拍换稿、八股：改动范围碰到锁定段落就不应用。 */
     fun touchesLock(start: Int, end: Int): Boolean =
@@ -393,6 +653,7 @@ internal fun WorkspaceFileEditorPane(
         if (tuiqiaoTurnedOff && zaizaoVm.shown != null) zaizaoVm.close()
     }
     val onTuiqiao: ((Int, Int) -> Unit)? = if (!canTuiqiao) null else { start, end ->
+        tableFlush.flushNow()
         when (tuiqiaoVm.open(fileName, textState.text.toString(), start, end)) {
             null -> Unit
             TuiqiaoException.Reason.SELECTION_TOO_LONG -> toaster.show(tuiqiaoTooLongMessage, type = ToastType.Info)
@@ -401,6 +662,7 @@ internal fun WorkspaceFileEditorPane(
     }
     // 再造 works wherever 推敲 does (same file types and the same need for a working autosave).
     val onZaizao: ((Int, Int) -> Unit)? = if (!canTuiqiao) null else { start, end ->
+        tableFlush.flushNow()
         when (zaizaoVm.open(fileName, textState.text.toString(), start, end)) {
             null -> Unit
             ZaizaoException.Reason.SELECTION_TOO_LONG -> toaster.show(zaizaoTooLongMessage, type = ToastType.Info)
@@ -413,8 +675,8 @@ internal fun WorkspaceFileEditorPane(
         val engine = Qubagu(tavernRuntime.regexFactory)
         WorkspaceQubaguViewModel(engine, QubaguRefiner(engine, providerManager, usageRecorder), settingsStore)
     }
-    LaunchedEffect(canQubagu, showPreview) {
-        if ((!canQubagu || showPreview) && qubaguVm.active) qubaguVm.stop()
+    LaunchedEffect(canQubagu) {
+        if (!canQubagu && qubaguVm.active) qubaguVm.stop()
     }
     val qubaguMessages = mapOf(
         WorkspaceQubaguScan.NO_RULES to stringResource(R.string.qubagu_scan_no_rules),
@@ -424,6 +686,7 @@ internal fun WorkspaceFileEditorPane(
     val qubaguChangedMessage = stringResource(R.string.qubagu_scan_changed)
     /** Book chapters: keep the text as it is now as a version, then run [apply] (an assistant edit). */
     fun keepVersionThen(apply: () -> Unit) {
+        tableFlush.flushNow()
         val keep = document.keepVersion ?: return apply()
         val before = textState.text.toString()
         scope.launch {
@@ -524,10 +787,14 @@ internal fun WorkspaceFileEditorPane(
     }
 
     fun requestLeave(target: String? = null) {
+        tableFlush.flushNow()
         if (!beforeLeave()) return
         leaveTarget = target
         when {
-            !saving && !(editable && draftVm.loadedFileKey == fileKey && isDirty()) -> exit()
+            !saving && !(editable && draftVm.loadedFileKey == fileKey && isDirty()) -> {
+                draftVm.discardBoundDraft()
+                exit()
+            }
             canAutoSave() -> closeWhenSaved = true // flush autosave, then close without asking
             else -> leaveConfirm = true
         }
@@ -540,17 +807,20 @@ internal fun WorkspaceFileEditorPane(
         val found = QuoteLocator.locate(textState.text.toString(), reveal)
         if (found == null) toaster.show(revealMissingMessage, type = ToastType.Info)
         else {
-            showPreview = false
             revealRange = TextRange(found.first, found.last + 1)
         }
     }
     var beatsOpen by rememberSaveable(fileKey) { mutableStateOf(false) }
     // Writing drafts into the text needs what autosave needs, like 推敲.
     val canEditText = editable && !chapterLocked && !loading && !loadError && validBaseline && draftVm.autoSavePause == null && !qubaguVm.active
-    val onBeats: (() -> Unit)? = if (chapter == null || !editable || chapterLocked || loading || loadError) null else ({ beatsOpen = true })
+    val onBeats: (() -> Unit)? = if (chapter == null || !editable || chapterLocked || loading || loadError) null else ({
+        tableFlush.flushNow()
+        beatsOpen = true
+    })
     if (beatsOpen && chapter != null) BeatBoardSheet(
         workspaceId = chapter.workspaceId,
         chapterId = chapter.chapterId,
+        branchMode = chapter.branchMode,
         editor = BeatBoardEditor(
             path = document.displayPath,
             text = textState.text.toString(),
@@ -587,6 +857,7 @@ internal fun WorkspaceFileEditorPane(
     )
     /** [auto]: background save — silent on success, skipped when clean or paused; failure pauses it. */
     fun save(closeAfter: Boolean = false, auto: Boolean = false) {
+        tableFlush.flushNow()
         if (saving || loading || loadError || !editable || chapterLocked || !hasValidBaseline()) return
         if (auto && (draftVm.autoSavePause != null || !isDirty())) return
         val frozenText = textState.text.toString()
@@ -602,8 +873,9 @@ internal fun WorkspaceFileEditorPane(
                 if (!auto) {
                     toaster.show(savedMessage, type = ToastType.Success)
                     leaveConfirm = false
+                    if (!isDirty()) flushConfirm = false
                 }
-                if (closeAfter && textState.text.toString() == frozenText) {
+                if (closeAfter && textState.text.sameTextAs(frozenText)) {
                     draftVm.discardBoundDraft()
                     exit()
                 }
@@ -642,26 +914,64 @@ internal fun WorkspaceFileEditorPane(
     }
     // The reference side's back key slides home; leaving it (for the file list) is its folder button.
     BackHandler(enabled = active) { if (role == WorkspaceEditorPaneRole.MAIN) requestLeave() else onSwitch?.invoke() }
-    // The side that slides away writes its text at once instead of after the usual pause.
-    LaunchedEffect(active) { if (!active) latestSave(false, true) }
+    val refreshRequests = remember(fileKey) { MutableSharedFlow<Unit>(replay = 1) }
+    LaunchedEffect(fileKey, active) {
+        if (active) refreshRequests.tryEmit(Unit)
+        else latestSave(false, true) // The side that slides away saves at once.
+    }
     // Back in front with nothing unsaved: show what is on disk now, or the next key would end in a conflict.
-    val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(lifecycleOwner, document.key) {
-        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            if (loading || loadError || saving || draftVm.loadedFileKey != fileKey || !hasValidBaseline() || isDirty()) return@repeatOnLifecycle
-            val disk = runCatching { document.read() }.getOrNull() ?: return@repeatOnLifecycle
-            if (!saving && !isDirty() && disk.revision != draftVm.baselineRevision) draftVm.adoptDiskText(disk.content, disk.revision)
+    LifecycleResumeEffect(fileKey) {
+        refreshRequests.tryEmit(Unit)
+        onPauseOrDispose { }
+    }
+    fun canRefresh() = !loading && !loadError && !saving && draftVm.loadedFileKey == fileKey && hasValidBaseline() && !isDirty()
+    LaunchedEffect(fileKey, diskChanges) {
+        merge(refreshRequests, diskChanges).collectLatest {
+            if (!canRefresh()) return@collectLatest
+            val revision = draftVm.baselineRevision
+            val disk = try {
+                document.read()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return@collectLatest
+            }
+            if (canRefresh() && draftVm.baselineRevision == revision && disk.revision != revision) {
+                draftVm.adoptDiskText(disk.content, disk.revision)
+            }
         }
     }
     if (handle != null) {
+        suspend fun flush(): Boolean {
+            tableFlush.flushNow()
+            snapshotFlow { saving }.first { !it }
+            if (draftVm.autoSavePause == null) {
+                if (!editable || draftVm.loadedFileKey != fileKey || !isDirty()) return true
+                if (canAutoSave()) {
+                    latestSave(false, true)
+                    snapshotFlow { saving }.first { !it }
+                    if (draftVm.autoSavePause == null && !isDirty()) return true
+                }
+            }
+            flushConfirm = true
+            return false
+        }
         SideEffect {
             handle.blocksLeave = { saving || editable && draftVm.loadedFileKey == fileKey && isDirty() }
             handle.requestLeave = { requestLeave() }
+            handle.flushEdits = ::flush
+            handle.discardCleanDraft = {
+                if (!saving && !(editable && draftVm.loadedFileKey == fileKey && isDirty())) {
+                    draftVm.discardBoundDraft()
+                }
+            }
         }
         DisposableEffect(handle) {
             onDispose {
                 handle.blocksLeave = { false }
                 handle.requestLeave = {}
+                handle.flushEdits = { true }
+                handle.discardCleanDraft = {}
             }
         }
     }
@@ -669,6 +979,7 @@ internal fun WorkspaceFileEditorPane(
         if (draftVm.loadedFileKey == fileKey) {
             loading = false
             loadError = false
+            refreshRequests.tryEmit(Unit)
             return@LaunchedEffect
         }
         loading = true
@@ -688,15 +999,16 @@ internal fun WorkspaceFileEditorPane(
             loadError = true // Binary / invalid UTF-8 / permission / I/O: generic unavailable, no conversion.
         } finally { loading = false }
     }
-    if (leaveConfirm || reloadConfirm) WorkspaceEditorLeaveDialog(
+    if (leaveConfirm || reloadConfirm || flushConfirm) WorkspaceEditorLeaveDialog(
         saving = saving,
         canSave = validBaseline && !reloadConfirm && !chapterLocked,
-        onSave = { save(closeAfter = true) },
+        onSave = { save(closeAfter = !flushConfirm) },
         onDiscard = {
             draftVm.discardBoundDraft()
             leaveConfirm = false
-            if (reloadConfirm) {
+            if (reloadConfirm || flushConfirm) {
                 reloadConfirm = false
+                flushConfirm = false
                 draftVm.loadedFileKey = null
                 loadRetry++
             } else exit()
@@ -704,6 +1016,7 @@ internal fun WorkspaceFileEditorPane(
         onContinue = {
             leaveConfirm = false
             reloadConfirm = false
+            flushConfirm = false
             leaveTarget = null
         },
     )
@@ -787,6 +1100,7 @@ internal fun WorkspaceFileEditorPane(
     val lockUndoFailed = stringResource(R.string.book_lock_undo_failed)
     /** 加锁对着磁盘上的稿子：有没保存的修改先存，存好了再加。 */
     fun lockWork(locked: Boolean, run: suspend (ws: String, path: String, revision: String) -> FileLocks?) {
+        tableFlush.flushNow()
         val (ws, lockPath) = lockTarget ?: return
         if (lockBusy) return
         lockBusy = true
@@ -833,7 +1147,6 @@ internal fun WorkspaceFileEditorPane(
             onJump = { passage ->
                 lockedRanges[passage.id]?.let { range ->
                     lockPanelOpen = false
-                    showPreview = false
                     revealRange = TextRange(range.first, range.last + 1)
                 }
             },
@@ -856,7 +1169,13 @@ internal fun WorkspaceFileEditorPane(
     }
     // The history compares with the file on disk, so unsaved edits are saved first.
     val onHistory: (() -> Unit)? = document.openHistory?.takeIf { role == WorkspaceEditorPaneRole.MAIN && !loading && !loadError }
-        ?.let { open -> { if (editable && isDirty()) save(); open() } }
+        ?.let { open ->
+            {
+                tableFlush.flushNow()
+                if (editable && isDirty()) save()
+                open()
+            }
+        }
     Scaffold(
         topBar = {
             WorkspaceEditorTopBar(
@@ -878,6 +1197,7 @@ internal fun WorkspaceFileEditorPane(
                         document.openReader?.let { openReader ->
                             IconButton(
                                 onClick = {
+                                    tableFlush.flushNow()
                                     if (editable && isDirty()) {
                                         save()
                                         readerAfterSave = true
@@ -892,22 +1212,17 @@ internal fun WorkspaceFileEditorPane(
                             Icon(HugeIcons.TextFont, contentDescription = stringResource(R.string.editor_typography_title))
                         }
                     }
-                    if (previewKind != WorkspaceFilePreviewKind.NONE && !loading && !loadError) {
-                        TextButton(onClick = { showPreview = !showPreview }) {
-                            Text(stringResource(if (showPreview) R.string.workspace_editor_source else R.string.workspace_editor_preview))
-                        }
-                    }
                     val opened = draftVm.openedText
                     // 整章锁定后正文只读，“还原”也是一次改动，不给
-                    if (editable && !chapterLocked && !loading && !loadError && validBaseline && opened != null &&
-                        workspaceEditorCanRevert(opened, textState.text)) {
+                    if (editable && !chapterLocked && !loading && !loadError && validBaseline && canRevertState.value && opened != null) {
                         TextButton(onClick = {
+                            tableFlush.flushNow()
                             textState.revertWorkspaceEditorTo(opened)
                             toaster.show(revertedMessage, type = ToastType.Info)
                         }) { Text(stringResource(R.string.workspace_editor_revert)) }
                     }
                     if (editable && !loading && !loadError) {
-                        TextButton(onClick = { save() }, enabled = !saving && validBaseline && dirty) {
+                        TextButton(onClick = { save() }, enabled = !saving && validBaseline && dirtyState.value) {
                             Text(stringResource(if (saving) R.string.workspace_editor_saving else R.string.common_save))
                         }
                     }
@@ -915,9 +1230,9 @@ internal fun WorkspaceFileEditorPane(
             )
         }, containerColor = CustomColors.topBarColors.containerColor,
     ) { innerPadding ->
-        val webPreview = showPreview && previewKind == WorkspaceFilePreviewKind.WEB
         // innerPadding already holds the navigation bar; consumed, imePadding adds only the keyboard above it.
         Column(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding).imePadding()) {
+            if (role == WorkspaceEditorPaneRole.MAIN) branchBar?.invoke()
             when {
                 loading -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 loadError -> Column(Modifier.fillMaxWidth().weight(1f).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -936,46 +1251,27 @@ internal fun WorkspaceFileEditorPane(
                             TextButton(onClick = { reloadConfirm = true }) { Text(stringResource(R.string.workspace_editor_reload_discard)) }
                         }
                     }
-                    if (showPreview && previewKind == WorkspaceFilePreviewKind.MARKDOWN) {
-                        // The source editor has Undo/Redo in its toolbar; the preview gets the same pair (the way
-                        // back from a 推敲 replacement), on the same native history, at the toolbar's size and place.
-                        val display = LocalSettings.current.displaySetting
-                        val undoRedo: @Composable () -> Unit = {
-                            if (canTuiqiao) Row {
-                                val size = WorkspaceEditorToolbarSize.of(display.workspaceEditorToolbarSize)
-                                WorkspaceEditorToolbarTextButton(onClick = { textState.undoState.undo() }, size, enabled = textState.undoState.canUndo) {
-                                    Text(stringResource(R.string.workspace_editor_undo))
-                                }
-                                WorkspaceEditorToolbarTextButton(onClick = { textState.undoState.redo() }, size, enabled = textState.undoState.canRedo) {
-                                    Text(stringResource(R.string.workspace_editor_redo))
-                                }
-                            }
-                        }
-                        if (!display.workspaceEditorToolbarAtBottom) undoRedo()
-                        WorkspaceMarkdownPreview(textState.text.toString(), Modifier.weight(1f), onTuiqiao = onTuiqiao, onZaizao = onZaizao)
-                        if (display.workspaceEditorToolbarAtBottom) undoRedo()
-                    } else if (webPreview) {
-                        WorkspaceWebPreview(textState.text.toString(), fileName.substringAfterLast('.', "").lowercase() == "svg",
-                            document.webResources, Modifier.weight(1f))
-                    } else {
-                        WorkspaceMarkdownEditor(textState, previewKind == WorkspaceFilePreviewKind.MARKDOWN,
-                            Modifier.weight(1f), readOnly = !editable || !validBaseline || chapterLocked, formatKind = workspaceFormatKind(fileName),
-                            onTuiqiao = onTuiqiao, onZaizao = onZaizao, active = active, qubagu = qubagu, onBeats = onBeats, onHistory = onHistory,
-                            reveal = revealRange, onRevealed = { revealRange = null },
-                            chapterLocked = chapterLocked,
-                            lockedRanges = lockedRanges.values,
-                            lockMenu = lockMenu,
-                            findLock = lockTarget?.let { { EditorLockIcon(fileLocks, Modifier.clickable { lockPanelOpen = true }.padding(horizontal = 8.dp)) } },
-                            // 只读时第一次点按正文：提示怎么解锁（每章一次）
-                            onReadOnlyTap = lockTarget?.takeIf { chapterLocked }?.let { (ws, lockPath) ->
-                                { scope.launch { if (!bookHistory.tipShown(ws, lockPath)) toaster.show(lockTip, type = ToastType.Info) } }
-                            })
-                    }
+                    WorkspaceMarkdownEditor(textState, isMarkdown,
+                        Modifier.weight(1f), readOnly = !editable || !validBaseline || chapterLocked, formatKind = workspaceFormatKind(fileName),
+                        onTuiqiao = onTuiqiao, onZaizao = onZaizao, active = active, qubagu = qubagu, onBeats = onBeats, onHistory = onHistory,
+                        reveal = revealRange, onRevealed = { revealRange = null },
+                        chapterLocked = chapterLocked,
+                        lockedRanges = lockedRanges.values,
+                        lockMenu = lockMenu,
+                        findLock = lockTarget?.let {
+                            { EditorLockIcon(fileLocks, Modifier.clickable { tableFlush.flushNow(); lockPanelOpen = true }.padding(horizontal = 8.dp)) }
+                        },
+                        // 只读时第一次点按正文：提示怎么解锁（每章一次）
+                        onReadOnlyTap = lockTarget?.takeIf { chapterLocked }?.let { (ws, lockPath) ->
+                            { scope.launch { if (!bookHistory.tipShown(ws, lockPath)) toaster.show(lockTip, type = ToastType.Info) } }
+                        },
+                        flushController = tableFlush)
                 }
             }
-            if (chapterLocked && editable && !loading && draftVm.loadedFileKey == fileKey && isDirty()) {
+            if (chapterLocked && editable && !loading && draftVm.loadedFileKey == fileKey && dirtyState.value) {
                 LockedDraftBar(
                     onUnlockAndSave = {
+                        tableFlush.flushNow()
                         val (ws, lockPath) = lockTarget ?: return@LockedDraftBar
                         scope.launch {
                             val previous = bookHistory.unlock(ws, lockPath, chapter = true, passageIds = emptySet())
@@ -985,12 +1281,14 @@ internal fun WorkspaceFileEditorPane(
                         }
                     },
                     onCopy = {
+                        tableFlush.flushNow()
                         scope.launch {
                             clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("draft", textState.text.toString())))
                             toaster.show(tuiqiaoCopiedMessage, type = ToastType.Success)
                         }
                     },
                     onDiscard = {
+                        tableFlush.flushNow()
                         draftVm.discardBoundDraft()
                         draftVm.loadedFileKey = null
                         loadRetry++
@@ -1012,12 +1310,12 @@ internal fun WorkspaceFileEditorPane(
             WorkspaceEditorStatusBar(
                 fileName = fileName,
                 path = document.displayPath,
-                state = textState.takeIf { !loading && !loadError && !webPreview },
-                withSelection = !showPreview,
+                state = textState.takeIf { !loading && !loadError },
+                withSelection = true,
                 chapterNav = chapterNav,
                 onChapter = { requestLeave(it) },
                 lock = lockTarget?.let { { EditorLockIcon(fileLocks, Modifier.testTag("book-lock-status")) } },
-                onLock = { lockPanelOpen = true },
+                onLock = { tableFlush.flushNow(); lockPanelOpen = true },
             )
         }
     }
@@ -1089,35 +1387,7 @@ internal class WorkspaceEditorDraftViewModel : ViewModel() {
     // Do not delete onCleared: the system may still restore its saved-state UUID.
 }
 
+internal fun CharSequence.sameTextAs(other: String?): Boolean =
+    other != null && length == other.length && contentEquals(other)
+
 private const val DRAFT_LOG_TAG = "WorkspaceFileEditor"
-
-private const val WEB_PREVIEW_HOST = "workspace-preview.invalid"
-
-@Composable
-private fun WorkspaceWebPreview(content: String, isSvg: Boolean, resources: WorkspaceWebResources?, modifier: Modifier = Modifier) {
-    val basePath = resources?.filePath?.split('/')?.joinToString("/") { Uri.encode(it) } ?: "/"
-    val state = rememberWebViewState(data = content, baseUrl = "https://$WEB_PREVIEW_HOST$basePath",
-        mimeType = if (isSvg) "image/svg+xml" else "text/html",
-        interceptRequest = resources?.let { { uri -> serveWorkspaceWebResource(uri, it) } },
-        settings = {
-            allowFileAccess = false
-            allowContentAccess = false
-            builtInZoomControls = true
-            displayZoomControls = false
-            useWideViewPort = true
-            loadWithOverviewMode = true
-        })
-    WebView(state = state, modifier = modifier)
-}
-
-/** Runs on a WebView IO thread. Requests to the preview host never reach the network: a miss is a 404. */
-private fun serveWorkspaceWebResource(uri: Uri, resources: WorkspaceWebResources): WebResourceResponse? {
-    if (!uri.host.equals(WEB_PREVIEW_HOST, ignoreCase = true)) return null
-    val file = uri.path?.let { path -> runCatching { runBlocking { resources.resolve(path) } }.getOrNull() }
-        ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
-    val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())
-        ?: if (file.extension.equals("js", ignoreCase = true) || file.extension.equals("mjs", ignoreCase = true)) "text/javascript"
-        else "application/octet-stream"
-    val textual = mimeType.startsWith("text/") || mimeType.endsWith("json") || mimeType.endsWith("xml") || mimeType.endsWith("javascript")
-    return WebResourceResponse(mimeType, if (textual) "utf-8" else null, file.inputStream())
-}

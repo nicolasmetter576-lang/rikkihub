@@ -8,7 +8,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToStream
 import me.rerere.rikkihub.BuildConfig
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
@@ -19,6 +21,9 @@ import me.rerere.rikkihub.data.db.AppDatabaseFactory
 import me.rerere.rikkihub.data.db.SQLiteConfiguration
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.MediaCreationFiles
+import me.rerere.rikkihub.data.repository.ConversationRepository
+import org.koin.core.context.GlobalContext
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
@@ -26,7 +31,9 @@ import java.nio.file.Files
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -39,6 +46,7 @@ data class PreparedSnapshotArchive(
     val appVersionName: String,
     val appVersionCode: Int,
     val databaseSchemaVersion: Int,
+    val noteCount: Int = 0,
 )
 
 /** Shared archive format and restore lifecycle for local, WebDAV and S3 backups. */
@@ -54,7 +62,8 @@ class BackupManager(
     val isBusy: Boolean get() = activeOperations.get() > 0
 
     suspend fun hasLiveData(): Boolean = withContext(Dispatchers.IO) {
-        database.conversationDao().countAll() > 0 || database.messageNodeDao().countAll() > 0
+        database.conversationDao().countAll() > 0 || database.messageNodeDao().countAll() > 0 ||
+            database.noteDao().countAll() > 0
     }
 
     fun hasPendingRestore(): Boolean = pendingRestore(context).hasPending()
@@ -126,6 +135,7 @@ class BackupManager(
                     file = archive,
                     conversationCount = stats.conversationCount,
                     messageNodeCount = stats.messageNodeCount,
+                    noteCount = stats.noteCount,
                     databaseBytes = stats.databaseBytes,
                     appVersionName = BuildConfig.VERSION_NAME,
                     appVersionCode = BuildConfig.VERSION_CODE.toIntOrNull() ?: 0,
@@ -142,6 +152,7 @@ class BackupManager(
         }
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     private suspend fun writeArchiveContents(
         archive: File,
         staging: File,
@@ -151,21 +162,27 @@ class BackupManager(
         val settings = settingsStore.settingsFlowRaw.first()
         var conversationCount = 0
         var messageNodeCount = 0
+        var noteCount = 0
         var databaseBytes = 0L
         var attachmentFileCount = 0
 
-        ZipOutputStream(FileOutputStream(archive)).use { zip ->
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(archive), 64 * 1024)).use { zip ->
             zip.putNextEntry(ZipEntry("settings.json"))
-            zip.write(json.encodeToString(settings).toByteArray(Charsets.UTF_8))
+            json.encodeToStream(Settings.serializer(), settings, zip)
             zip.closeEntry()
 
             if (includeDatabase) {
                 val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
-                DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
-                databaseBytes = snapshot.length()
-                conversationCount = database.conversationDao().countAll()
-                messageNodeCount = database.messageNodeDao().countAll()
-                addFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE)
+                try {
+                    DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
+                    databaseBytes = snapshot.length()
+                    conversationCount = database.conversationDao().countAll()
+                    messageNodeCount = database.messageNodeDao().countAll()
+                    noteCount = database.noteDao().countAll()
+                    addFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE)
+                } finally {
+                    snapshot.delete()
+                }
             }
 
             if (includeFiles) {
@@ -190,6 +207,7 @@ class BackupManager(
             val stats = BackupManifestStats(
                 conversationCount = conversationCount,
                 messageNodeCount = messageNodeCount,
+                noteCount = noteCount,
                 attachmentFileCount = attachmentFileCount,
                 databaseBytes = databaseBytes,
             )
@@ -206,7 +224,7 @@ class BackupManager(
                 stats = stats,
             )
             zip.putNextEntry(ZipEntry(BackupManifest.ENTRY_NAME))
-            zip.write(json.encodeToString(manifest).toByteArray(Charsets.UTF_8))
+            json.encodeToStream(BackupManifest.serializer(), manifest, zip)
             zip.closeEntry()
             return stats
         }
@@ -269,7 +287,7 @@ class BackupManager(
                     if (stagedDatabase.exists()) {
                         DatabaseBackup.normalize(context, stagedDatabase)
                         // Reject unsupported schemas before publishing; run supported old migrations on the copy.
-                        val room = AppDatabaseFactory.create(context, stagedDatabase.absolutePath)
+                        val room = AppDatabaseFactory.create(context, stagedDatabase.absolutePath, initFts = false)
                         try {
                             DatabaseBackup.checkpoint(room.openHelper.writableDatabase)
                             tavernAssistantIds = runCatching {
@@ -318,13 +336,19 @@ class BackupManager(
     }
 
     private fun addFile(zip: ZipOutputStream, file: File, name: String) {
-        zip.putNextEntry(ZipEntry(name))
-        file.inputStream().use { it.copyTo(zip) }
-        zip.closeEntry()
+        addArchiveFile(zip, file, name)
     }
 
     companion object {
         private const val TEMP_DIR_NAME = "backup-tmp"
+        private const val IO_BUFFER_BYTES = 64 * 1024
+
+        private val STORED_EXTENSIONS = setOf(
+            "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif",
+            "mp4", "mkv", "webm", "mov",
+            "mp3", "m4a", "aac", "ogg", "opus", "flac",
+            "zip", "charx", "gz", "zst", "woff2",
+        )
 
         private val ATTACHMENT_FOLDERS = listOf(
             FileFolders.UPLOAD, FileFolders.SKILLS, FileFolders.FONTS, FileFolders.MEDIA_CREATION,
@@ -334,6 +358,57 @@ class BackupManager(
         /** 连同子目录一起备份；其余目录只有顶层文件。 */
         private val NESTED_ATTACHMENT_FOLDERS =
             setOf(FileFolders.SKILLS, FileFolders.MEDIA_CREATION, FileFolders.CHARACTERS, FileFolders.LIBRARY)
+
+        internal fun shouldStoreUncompressed(entryName: String): Boolean {
+            val ext = entryName.substringAfterLast('.', missingDelimiterValue = "").lowercase(Locale.ROOT)
+            return ext in STORED_EXTENSIONS
+        }
+
+        internal fun addArchiveFile(zip: ZipOutputStream, file: File, name: String) {
+            val buffer = ByteArray(IO_BUFFER_BYTES)
+            if (shouldStoreUncompressed(name)) {
+                val crc = CRC32()
+                var size = 0L
+                file.inputStream().use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read > 0) {
+                            crc.update(buffer, 0, read)
+                            size += read
+                        }
+                    }
+                }
+                val entry = ZipEntry(name).apply {
+                    method = ZipEntry.STORED
+                    this.size = size
+                    compressedSize = size
+                    this.crc = crc.value
+                }
+                zip.putNextEntry(entry)
+                var written = 0L
+                file.inputStream().use { input ->
+                    while (written < size) {
+                        val toRead = minOf(buffer.size.toLong(), size - written).toInt()
+                        val read = input.read(buffer, 0, toRead)
+                        check(read > 0) { "Concurrent truncation while archiving $name" }
+                        zip.write(buffer, 0, read)
+                        written += read
+                    }
+                }
+                zip.closeEntry()
+            } else {
+                zip.putNextEntry(ZipEntry(name))
+                file.inputStream().use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read > 0) zip.write(buffer, 0, read)
+                    }
+                }
+                zip.closeEntry()
+            }
+        }
 
         internal fun isManagedAttachmentPath(name: String): Boolean {
             val folder = name.substringBefore('/')
@@ -368,6 +443,7 @@ class BackupManager(
 
         /** Must finish before Koin, Room, SettingsStore or any background consumers are initialized. */
         suspend fun applyPendingRestore(context: Context, json: Json): Boolean = withContext(Dispatchers.IO) {
+            GlobalContext.getOrNull()?.getOrNull<ConversationRepository>()?.clearBaselines()
             pendingRestore(context).apply { settingsJson ->
                 SettingsStore.restoreBeforeInitialization(
                     context,

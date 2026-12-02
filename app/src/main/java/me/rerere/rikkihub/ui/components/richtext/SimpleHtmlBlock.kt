@@ -19,6 +19,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -35,23 +36,64 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.toColorInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.ui.components.table.DataTable
+import me.rerere.rikkihub.ui.components.ui.LocalExportContext
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.nodes.Node
 import org.jsoup.nodes.TextNode
+
+private const val SYNC_SIMPLE_HTML_LIMIT = 2_000
+private const val SIMPLE_HTML_CACHE_MAX_ENTRIES = 32
+private val simpleHtmlCacheLock = Any()
+private val simpleHtmlCache = object : LinkedHashMap<String, Document>(SIMPLE_HTML_CACHE_MAX_ENTRIES, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Document>?): Boolean =
+        size > SIMPLE_HTML_CACHE_MAX_ENTRIES
+}
+
+private fun parseSimpleHtmlDocument(html: String): Document {
+    synchronized(simpleHtmlCacheLock) {
+        simpleHtmlCache[html]?.let { return it }
+    }
+    val doc = runCatching { Jsoup.parse(html) }.getOrElse {
+        Jsoup.parse("<p>Error parsing HTML: ${it.message}</p>")
+    }
+    if (html.length <= 16_000) {
+        synchronized(simpleHtmlCacheLock) {
+            simpleHtmlCache[html] = doc
+        }
+    }
+    return doc
+}
 
 @Composable
 fun SimpleHtmlBlock(
     html: String,
     modifier: Modifier = Modifier
 ) {
-    val document = remember(html) {
-        runCatching { Jsoup.parse(html) }.getOrElse {
-            Jsoup.parse("<p>Error parsing HTML: ${it.message}</p>")
+    val exporting = LocalExportContext.current
+    val syncDoc = remember(html, exporting) {
+        synchronized(simpleHtmlCacheLock) { simpleHtmlCache[html] }
+            ?: if (exporting || html.length <= SYNC_SIMPLE_HTML_LIMIT) {
+                parseSimpleHtmlDocument(html)
+            } else {
+                null
+            }
+    }
+    val asyncDoc by produceState<Document?>(initialValue = syncDoc, key1 = html, key2 = exporting) {
+        if (syncDoc != null) {
+            value = syncDoc
+        } else {
+            value = withContext(Dispatchers.Default) {
+                parseSimpleHtmlDocument(html)
+            }
         }
     }
 
+    val document = syncDoc ?: asyncDoc ?: return
     val uriHandler = LocalUriHandler.current
 
     Column(modifier = modifier) {

@@ -17,7 +17,10 @@ import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.svg.css
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.ui.hooks.rememberAvatarShape
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.RectangleShape
+import me.rerere.rikkihub.ui.hooks.avatarOutlineClip
+import me.rerere.rikkihub.ui.hooks.rememberAvatarRotation
 import me.rerere.rikkihub.ui.theme.LocalDarkMode
 import me.rerere.rikkihub.utils.computeAIIconByName
 import me.rerere.rikkihub.utils.toCssHex
@@ -44,9 +47,14 @@ private fun AIIcon(
             )
             .build()
     }
+    val rotationState = rememberAvatarRotation(loading)
     Surface(
-        modifier = modifier.size(24.dp),
-        shape = rememberAvatarShape(loading),
+        modifier = if (rotationState == null) {
+            modifier.size(24.dp)
+        } else {
+            modifier.size(24.dp).avatarOutlineClip(rotationState)
+        },
+        shape = if (rotationState == null) CircleShape else RectangleShape,
         color = color,
     ) {
         AsyncImage(

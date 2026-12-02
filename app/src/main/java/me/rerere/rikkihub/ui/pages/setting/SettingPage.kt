@@ -79,6 +79,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.AiEditing
 import me.rerere.hugeicons.stroke.AiMagic
 import me.rerere.hugeicons.stroke.Clean
@@ -229,6 +230,8 @@ internal val settingBlocks = listOf(
             SettingEntry(R.string.setting_page_preferences_ui, HugeIcons.PaintBoard, Screen.SettingPreferencesUI),
             SettingEntry(R.string.setting_page_preferences_general, HugeIcons.Settings03, Screen.SettingPreferencesGeneral),
             SettingEntry(R.string.setting_page_preferences_notification, HugeIcons.Notification01, Screen.SettingPreferencesNotification),
+            SettingEntry(R.string.setting_page_assistive_ball, HugeIcons.Sparkles, Screen.SettingAssistiveBall),
+            SettingEntry(R.string.setting_page_root_privilege, HugeIcons.Tools, Screen.SettingRootPrivilege),
             SettingEntry(R.string.setting_page_preferences_workspace, HugeIcons.TextFont, Screen.SettingPreferencesWorkspace),
             SettingEntry(R.string.setting_page_preferences_network, HugeIcons.Internet, Screen.SettingPreferencesNetwork),
         )

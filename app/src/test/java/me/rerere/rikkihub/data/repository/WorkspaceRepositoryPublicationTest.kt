@@ -1,6 +1,14 @@
 package me.rerere.rikkihub.data.repository
 
 import me.rerere.workspace.LocalWorkspaceBackend
+import me.rerere.workspace.WorkspaceBackend
+import me.rerere.workspace.WorkspaceChanges
+import me.rerere.workspace.WorkspaceFileOperationException
+import me.rerere.workspace.WorkspaceFileRevisionConflictException
+import me.rerere.workspace.WorkspaceTextWriteResult
+import me.rerere.rikkihub.data.book.history.BookHistory
+import me.rerere.rikkihub.data.book.history.BookLockedException
+import me.rerere.rikkihub.data.book.history.HistorySource
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -335,6 +343,92 @@ class WorkspaceRepositoryPublicationTest {
         stableIds = setOf(stableId),
         expectedToolEpochs = expectedToolEpochs,
     ) { epochs -> body(epochs) }
+
+    @Test
+    fun `note append registers a book before it checks a chapter lock`() = runBlocking {
+        newHarness().use { h ->
+            val workspace = newWorkspace("book").copy(bookMode = true)
+            h.dao.insert(workspace)
+            val manager = WorkspaceManager(h.baseDir)
+            manager.ensureWorkspace(workspace.root)
+            val files = manager.filesDir(workspace.root)
+            val chapter = files.resolve("chapter.md").apply { writeText("Final chapter") }
+            val history = BookHistory(this, freeSpace = { Long.MAX_VALUE })
+            history.setBooks(mapOf(workspace.id to files))
+            history.lockChapter(workspace.id, chapter.name, chapter.readBytes(), web = false)
+            history.setBooks(emptyMap())
+
+            val repository = WorkspaceRepository(
+                h.dao, LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null),
+                detachedSettingsStore(), bookHistory = history,
+            )
+            val previous = WorkspaceChanges.observer
+            var source: HistorySource? = null
+            WorkspaceChanges.observer = {
+                source = BookHistory.currentSource()
+                history.onChange(it)
+            }
+            try {
+                val error = runCatching {
+                    repository.appendNoteToFile(workspace.id, chapter.name, "More", create = false)
+                }.exceptionOrNull() as BookLockedException
+                assertEquals(BookLockedException.Reason.CHAPTER, error.reason)
+                assertEquals(HistorySource.Manual, source)
+                assertEquals("Final chapter", chapter.readText())
+                assertTrue(history.isBook(workspace.id))
+            } finally {
+                WorkspaceChanges.observer = previous
+            }
+        }
+    }
+
+    @Test
+    fun `note append never repeats a write after the target revision changes`() = runBlocking {
+        newHarness().use { h ->
+            val workspace = newWorkspace("writing")
+            h.dao.insert(workspace)
+            val manager = WorkspaceManager(h.baseDir)
+            manager.ensureWorkspace(workspace.root)
+            val file = manager.filesDir(workspace.root).resolve("draft.md").apply { writeText("Before") }
+            val backend = LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null)
+            var writes = 0
+            val racingBackend = object : WorkspaceBackend by backend {
+                override fun writeTextWithRevision(root: String, path: String, text: String, expectedRevision: String): WorkspaceTextWriteResult {
+                    writes++
+                    assertEquals("Before\nExtra", text)
+                    file.writeText("External edit")
+                    return backend.writeTextWithRevision(root, path, text, expectedRevision)
+                }
+            }
+            val repo = WorkspaceRepository(h.dao, racingBackend, detachedSettingsStore())
+            val error = runCatching { repo.appendNoteToFile(workspace.id, file.name, "Extra", create = false) }
+            assertTrue(error.exceptionOrNull() is WorkspaceFileRevisionConflictException)
+            assertEquals(1, writes)
+            assertEquals("External edit", file.readText())
+        }
+    }
+
+    @Test
+    fun `note destinations exclude metadata traversal and symlink aliases`() = runBlocking {
+        newHarness().use { h ->
+            val workspace = newWorkspace("writing")
+            h.dao.insert(workspace)
+            val manager = WorkspaceManager(h.baseDir)
+            manager.ensureWorkspace(workspace.root)
+            val files = manager.filesDir(workspace.root)
+            val metadata = files.resolve(".book").apply { mkdirs() }.resolve("private.md").apply { writeText("Private") }
+            Files.createSymbolicLink(files.resolve("alias.md").toPath(), metadata.toPath())
+            for (path in listOf(".book/private.md", "../outside.md", "alias.md")) {
+                val failure = runCatching { h.repo.appendNoteToFile(workspace.id, path, "Extra", create = false) }
+                    .exceptionOrNull() as WorkspaceFileOperationException
+                assertEquals(WorkspaceFileOperationException.INVALID_PATH, failure.code)
+            }
+            assertEquals("Private", metadata.readText())
+            h.repo.appendNoteToFile(workspace.id, "new.md", "# One", create = true)
+            h.repo.appendNoteToFile(workspace.id, "new.md", "# Two", create = false)
+            assertEquals("# One\n# Two", files.resolve("new.md").readText())
+        }
+    }
 
     // --------------------------------------------------------- 构造与读路径
 

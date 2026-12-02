@@ -63,7 +63,6 @@ import me.rerere.search.SearchServiceOptions
 import org.koin.androidx.compose.koinViewModel
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
-import kotlin.reflect.full.primaryConstructor
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.ui.graphics.Shape
@@ -209,7 +208,7 @@ private fun AddProviderDialog(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 items(SearchServiceOptions.TYPES.keys.toList()) { type ->
-                    val name = SearchServiceOptions.TYPES[type] ?: "Unknown"
+                    val name = SearchServiceOptions.TYPES.getValue(type).displayName
                     val isSelected = selectedType == type
                     Card(
                         onClick = { selectedType = type },
@@ -249,8 +248,7 @@ private fun AddProviderDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    val instance = selectedType.primaryConstructor!!.callBy(mapOf())
-                    onConfirm(instance)
+                    onConfirm(SearchServiceOptions.TYPES.getValue(selectedType).create())
                 }
             ) {
                 Text(stringResource(R.string.confirm))

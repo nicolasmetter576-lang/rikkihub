@@ -36,6 +36,41 @@ class BookToolPromptsTest {
     }
 
     @Test
+    fun `book reminders allow edits to listed parallel branches in both languages`() {
+        val zh = requireNotNull(BookToolPrompts.reminder(BookPromptLanguage.ZH).defaultSystemPrompt)
+        val en = requireNotNull(BookToolPrompts.reminder(BookPromptLanguage.EN).defaultSystemPrompt)
+        assertTrue(zh.contains("`/workspace/.book/` 由应用维护，不要直接改（`book_contents` 列出的 `/workspace/.book/branches/` 下的平行稿除外）。"))
+        assertTrue(en.contains("`/workspace/.book/` is maintained by the app; never edit it directly (except parallel branch files under `/workspace/.book/branches/` listed by `book_contents`)."))
+    }
+
+    @Test
+    fun `Chinese output mount guidance refers to the path in the tool result`() {
+        val mounts = setOf("/tool_outputs")
+        val guidance = BookToolPrompts.zhMountLines(mounts, canReadFiles = true)
+        assertEquals(
+            "- 过长的工具结果会被截断；如果结果里给出了 `/tool_outputs` 路径，可按结果中的说明去读取。",
+            guidance.trimEnd().lineSequence().last(),
+        )
+        assertFalse(BookToolPrompts.zhMountLines(mounts, canReadFiles = false).contains("/tool_outputs"))
+    }
+
+    @Test
+    fun `file read descriptions explain paging with an unchanged file in both languages`() {
+        val id = BuiltinToolIds.WORKSPACE_READ_FILE
+        val zh = requireNotNull(BookToolPrompts.variant(BookPromptLanguage.ZH, id)).defaultDescription
+        val en = requireNotNull(BookToolPrompts.variant(BookPromptLanguage.EN, id)).defaultDescription
+        val standard = BuiltinToolCatalog.require(id).defaultDescription
+        listOf(zh, en, standard).forEach {
+            assertTrue(it.contains("offset"))
+            assertTrue(it.contains("max_chars"))
+            assertTrue(it.contains("nextOffset"))
+        }
+        assertTrue(zh.contains("文件在读取期间保持不变"))
+        assertTrue(en.contains("unchanged between reads"))
+        assertTrue(standard.contains("unchanged between reads"))
+    }
+
+    @Test
     fun `editing one language leaves the other and the standard mode alone`() {
         val id = BuiltinToolIds.WORKSPACE_READ_FILE
         val overrides = mapOf(BookToolPrompts.variantId(BookPromptLanguage.ZH, id) to ToolOverride(description = "我改的"))

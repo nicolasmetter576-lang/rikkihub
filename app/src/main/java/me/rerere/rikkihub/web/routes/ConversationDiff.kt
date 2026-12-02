@@ -21,8 +21,7 @@ internal fun Conversation.sameMetadataAs(other: Conversation): Boolean {
             characterId == other.characterId &&
             cliSession == other.cliSession &&
             compression == other.compression &&
-            createAt == other.createAt &&
-            updateAt == other.updateAt
+            createAt == other.createAt
 }
 
 /**

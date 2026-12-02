@@ -16,23 +16,48 @@ private const val TAG = "ImageEncodeCache"
 object ImageEncodeCache {
     // 压缩逻辑变化时递增，让旧缓存失效
     private const val VERSION = 1
-    private const val MAX_TOTAL_BYTES = 256L * 1024 * 1024
+    internal const val MAX_TOTAL_BYTES = 64L * 1024 * 1024
 
     @Volatile
     private var dir: File? = null
 
+    private var ledgerDir: File? = null
+    private val sizesByName = HashMap<String, Long>()
+    private var totalBytes: Long = 0L
+
+    @Synchronized
     fun init(cacheDir: File) {
-        dir = cacheDir.resolve("encoded_images")
+        val nextDir = cacheDir.resolve("encoded_images")
+        dir = nextDir
+        if (ledgerDir != nextDir) {
+            ledgerDir = null
+            sizesByName.clear()
+            totalBytes = 0L
+        }
     }
+
+    @Synchronized
+    internal fun resetForTesting() {
+        dir = null
+        ledgerDir = null
+        sizesByName.clear()
+        totalBytes = 0L
+    }
+
+    @Synchronized
+    internal fun ledgerSnapshotForTesting(): Pair<Int, Long> = sizesByName.size to totalBytes
 
     internal fun get(key: String): File? {
         val file = fileOf(key) ?: return null
-        if (!file.isFile || file.length() == 0L) return null
+        if (!file.isFile || file.length() == 0L) {
+            onMissingOrEmpty(file)
+            return null
+        }
         file.setLastModified(System.currentTimeMillis())
         return file
     }
 
-    internal fun put(key: String, bytes: ByteArray) {
+    internal fun put(key: String, bytes: ByteArray, maxBytes: Long = MAX_TOTAL_BYTES) {
         val target = fileOf(key) ?: return
         runCatching {
             val parent = target.parentFile ?: return
@@ -48,7 +73,7 @@ object ImageEncodeCache {
             } finally {
                 temp.delete()
             }
-            trim(parent)
+            recordPutAndTrim(parent, target.name, bytes.size.toLong(), maxBytes)
         }.onFailure {
             Log.w(TAG, "Failed to write encoded image cache", it)
         }
@@ -60,17 +85,58 @@ object ImageEncodeCache {
     }
 
     @Synchronized
-    private fun trim(dir: File) {
+    private fun onMissingOrEmpty(file: File) {
+        val parent = file.parentFile ?: return
+        if (ledgerDir != parent) return
+        val removed = sizesByName.remove(file.name) ?: return
+        totalBytes = (totalBytes - removed).coerceAtLeast(0L)
+    }
+
+    @Synchronized
+    private fun ensureLedgerLocked(dir: File) {
+        if (ledgerDir == dir) return
+        sizesByName.clear()
+        var sum = 0L
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.extension == "jpg") {
+                val len = f.length()
+                sizesByName[f.name] = len
+                sum += len
+            }
+        }
+        totalBytes = sum
+        ledgerDir = dir
+    }
+
+    @Synchronized
+    private fun recordPutAndTrim(dir: File, fileName: String, newSize: Long, maxBytes: Long) {
+        ensureLedgerLocked(dir)
+        val oldSize = sizesByName.put(fileName, newSize) ?: 0L
+        totalBytes = (totalBytes + newSize - oldSize).coerceAtLeast(0L)
+        if (totalBytes <= maxBytes) return
+
         val files = dir.listFiles()?.filter { it.isFile && it.extension == "jpg" } ?: return
-        var total = files.sumOf { it.length() }
-        if (total <= MAX_TOTAL_BYTES) return
+        sizesByName.clear()
+        var total = 0L
+        for (f in files) {
+            val len = f.length()
+            sizesByName[f.name] = len
+            total += len
+        }
+        totalBytes = total
+        if (total <= maxBytes) return
+
         // 先取一次修改时间再排序：get() 会并发刷新它，排序中途变化会让 TimSort 抛异常
         val byLastUsed = files.map { it to it.lastModified() }.sortedBy { it.second }
         for ((file, _) in byLastUsed) {
-            if (total <= MAX_TOTAL_BYTES) break
-            val size = file.length()
-            if (file.delete()) total -= size
+            if (total <= maxBytes) break
+            val size = sizesByName[file.name] ?: file.length()
+            if (file.delete()) {
+                sizesByName.remove(file.name)
+                total = (total - size).coerceAtLeast(0L)
+            }
         }
+        totalBytes = total
     }
 
     private fun sha256(input: String): String =

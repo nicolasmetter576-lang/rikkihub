@@ -50,7 +50,7 @@ import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.mainPromptText
 import me.rerere.rikkihub.utils.JsonInstant
-import me.rerere.rikkihub.utils.JsonInstantPretty
+import kotlinx.serialization.json.JsonArray
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -62,10 +62,12 @@ private const val TAG = "WorkspaceSubagentRunner"
 const val SUBAGENT_LOG_VERSION = 3
 
 /** 运行中写日志/发 metadata 的最小间隔, 避免每个流式 chunk 都整文件重写 */
-internal const val SUBAGENT_PROGRESS_FLUSH_INTERVAL_MS = 400L
+internal const val SUBAGENT_PROGRESS_FLUSH_INTERVAL_MS = 1500L
 
 /** 子代理运行日志保留时长 (30 天), 写新日志时顺手按 mtime 清理 */
 internal const val SUBAGENT_RUN_TTL_MILLIS = 30L * 24 * 60 * 60 * 1000
+
+private const val SUBAGENT_ACTIVE_PROTECT_MILLIS = 5L * 60 * 1000
 
 class WorkspaceSubagentRunner(
     private val generationHandler: GenerationLoop,
@@ -435,7 +437,7 @@ internal fun writeSubagentLogFile(
     modelConfigId: String? = null,
 ) {
     dir.mkdirs()
-    val content = JsonInstantPretty.encodeToString(subagentLogObject(request, transcript, result,
+    val content = JsonInstant.encodeToString(subagentLogObject(request, transcript, result,
         workerSystemPrompt, generationConfig, modelConfigId))
     val target = File(dir, "$logId.json")
     val tmp = File(dir, "$logId.json.tmp")
@@ -445,20 +447,53 @@ internal fun writeSubagentLogFile(
         throw IOException("Could not atomically replace subagent log")
     }
     // 清理不在流式热路径中进行。
-    if (result.status != "running") pruneStaleSubagentLogs(dir)
+    if (result.status != "running") pruneStaleSubagentLogs(dir, protectFileName = target.name)
 }
 
-/** 按 mtime 清理过期运行日志; 当前文件刚写完, mtime 是新的不会被误删 */
+/** 按 mtime 清理过期运行日志与孤儿 .tmp, 并执行目录容量 LRU 淘汰 */
 internal fun pruneStaleSubagentLogs(
     dir: File,
     nowMillis: Long = System.currentTimeMillis(),
     ttlMillis: Long = SUBAGENT_RUN_TTL_MILLIS,
+    maxTotalBytes: Long = 64L * 1024 * 1024,
+    protectFileName: String? = null,
 ) {
     val cutoff = nowMillis - ttlMillis
+    val activeCutoff = nowMillis - SUBAGENT_ACTIVE_PROTECT_MILLIS
     runCatching {
-        dir.listFiles()?.forEach { file ->
-            if (file.isFile && file.lastModified() < cutoff && !file.delete()) {
-                Log.w(TAG, "pruneStaleSubagentLogs: failed to delete ${file.name}")
+        val entries = dir.listFiles() ?: return@runCatching
+        val remaining = ArrayList<Triple<File, Long, Long>>(entries.size)
+        for (file in entries) {
+            if (!file.isFile) continue
+            val mtime = file.lastModified()
+            if (file.name.endsWith(".tmp")) {
+                val staleTmp = (protectFileName == null && mtime < nowMillis) || mtime < activeCutoff || mtime < cutoff
+                if (staleTmp && !file.delete()) {
+                    Log.w(TAG, "pruneStaleSubagentLogs: failed to delete ${file.name}")
+                }
+                continue
+            }
+            if (file.name != protectFileName && mtime < cutoff) {
+                if (!file.delete()) {
+                    Log.w(TAG, "pruneStaleSubagentLogs: failed to delete ${file.name}")
+                }
+                continue
+            }
+            if (file.extension == "json") {
+                remaining += Triple(file, mtime, file.length())
+            }
+        }
+        var totalBytes = remaining.sumOf { it.third }
+        if (totalBytes > maxTotalBytes) {
+            remaining.sortWith(compareBy<Triple<File, Long, Long>> { it.second }.thenBy { it.first.name })
+            for ((file, mtime, size) in remaining) {
+                if (totalBytes <= maxTotalBytes) break
+                if (file.name == protectFileName || mtime >= activeCutoff) continue
+                if (file.delete()) {
+                    totalBytes -= size
+                } else {
+                    Log.w(TAG, "pruneStaleSubagentLogs: failed to evict ${file.name}")
+                }
             }
         }
     }.onFailure { Log.w(TAG, "pruneStaleSubagentLogs failed", it) }
@@ -477,6 +512,11 @@ internal fun markSubagentLogInterrupted(
         JsonInstant.parseToJsonElement(file.readText()) as? JsonObject
     }.getOrNull() ?: return false
     if (obj["status"]?.jsonPrimitive?.content != "running") return false
+    val backfilledTranscript = if ("transcript" !in obj) {
+        obj["messages"]?.let { rawMessages ->
+            runCatching { JsonInstant.decodeFromJsonElement<List<UIMessage>>(rawMessages) }.getOrNull()
+        }?.let(::buildLegacyTranscriptJson)
+    } else null
     val patched = JsonObject(
         obj + buildJsonObject {
             put("status", status)
@@ -485,10 +525,11 @@ internal fun markSubagentLogInterrupted(
             obj["started_at_epoch_ms"]?.jsonPrimitive?.longOrNull?.let { started ->
                 put("elapsed_ms", (nowMillis - started).coerceAtLeast(0))
             }
+            backfilledTranscript?.let { put("transcript", it) }
         }
     )
     val tmp = File(file.parentFile, "${file.name}.tmp")
-    tmp.writeText(JsonInstantPretty.encodeToString(patched))
+    tmp.writeText(JsonInstant.encodeToString(patched))
     if (!tmp.renameTo(file)) {
         tmp.delete()
         throw IOException("Could not atomically finalize subagent log")
@@ -610,45 +651,47 @@ private fun subagentLogObject(
     result.startedAtEpochMs?.let { put("started_at_epoch_ms", it) }
     result.completedAtEpochMs?.let { put("completed_at_epoch_ms", it) }
     result.completionReason?.let { put("completion_reason", it) }
-    put("tools_used", encodeSubagentResult(result)["tools_used"]!!)
-    put("edited_paths", encodeSubagentResult(result)["edited_paths"]!!)
+    val encodedResult = encodeSubagentResult(result)
+    put("tools_used", encodedResult["tools_used"]!!)
+    put("edited_paths", encodedResult["edited_paths"]!!)
     // v2: 完整 UIMessage 列表, 保留 reasoning / 工具输入输出 / usage, 读端可直接渲染
     put("messages", JsonInstant.encodeToJsonElement(transcript))
-    // 保留旧版可读 transcript 结构, 兼容只看 role/text/tools 的读取方
-    put(
-        "transcript",
-        buildJsonArray {
-            transcript.forEach { message ->
-                add(
-                    buildJsonObject {
-                        put("role", message.role.name)
-                        put("text", message.toText())
-                        val reasoning = message.parts.filterIsInstance<UIMessagePart.Reasoning>()
-                            .joinToString("\n") { it.reasoning }
-                        if (reasoning.isNotBlank()) put("reasoning", reasoning)
-                        val tools = message.getTools()
-                        if (tools.isNotEmpty()) {
-                            put(
-                                "tools",
-                                buildJsonArray {
-                                    tools.forEach { tool ->
-                                        add(
-                                            buildJsonObject {
-                                                put("name", tool.toolName)
-                                                put("input", tool.input)
-                                                val output = tool.output
-                                                    .filterIsInstance<UIMessagePart.Text>()
-                                                    .joinToString("\n") { it.text }
-                                                if (output.isNotBlank()) put("output", output)
-                                            }
-                                        )
+    // 保留旧版可读 transcript 结构, 兼容只看 role/text/tools 的读取方; running 热路径省略
+    if (result.status != "running") {
+        put("transcript", buildLegacyTranscriptJson(transcript))
+    }
+}
+
+private fun buildLegacyTranscriptJson(transcript: List<UIMessage>): JsonArray = buildJsonArray {
+    transcript.forEach { message ->
+        add(
+            buildJsonObject {
+                put("role", message.role.name)
+                put("text", message.toText())
+                val reasoning = message.parts.filterIsInstance<UIMessagePart.Reasoning>()
+                    .joinToString("\n") { it.reasoning }
+                if (reasoning.isNotBlank()) put("reasoning", reasoning)
+                val tools = message.getTools()
+                if (tools.isNotEmpty()) {
+                    put(
+                        "tools",
+                        buildJsonArray {
+                            tools.forEach { tool ->
+                                add(
+                                    buildJsonObject {
+                                        put("name", tool.toolName)
+                                        put("input", tool.input)
+                                        val output = tool.output
+                                            .filterIsInstance<UIMessagePart.Text>()
+                                            .joinToString("\n") { it.text }
+                                        if (output.isNotBlank()) put("output", output)
                                     }
-                                }
-                            )
+                                )
+                            }
                         }
-                    }
-                )
+                    )
+                }
             }
-        }
-    )
+        )
+    }
 }

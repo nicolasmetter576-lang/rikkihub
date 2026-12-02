@@ -6,7 +6,12 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 object EmojiUtils {
+    @Volatile
+    internal var loaded: EmojiData? = null
+        private set
+
     fun loadEmoji(context: Context): EmojiData {
+        loaded?.let { return it }
         return context.assets.open("emoji/categories.with.modifiers.min.json")
             .bufferedReader()
             .use { inputStream ->
@@ -44,7 +49,7 @@ object EmojiUtils {
                     )
                 }
 
-                EmojiData(version, categories)
+                EmojiData(version, categories).also { loaded = it }
             }
     }
 

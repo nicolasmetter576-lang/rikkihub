@@ -1,6 +1,5 @@
 package me.rerere.rikkihub.web
 
-import me.rerere.rikkihub.web.routes.entriesJson
 import me.rerere.rikkihub.web.routes.summaryJson
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -19,8 +18,11 @@ import me.rerere.ai.provider.splitLegacyApiKeys
 import me.rerere.rikkihub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.Lorebook
 import me.rerere.rikkihub.utils.JsonInstant
+import java.lang.ref.WeakReference
 import java.net.URI
+import kotlin.uuid.Uuid
 
 /**
  * `WebSettingsProjection` — the ONLY way `Settings` (or any
@@ -96,22 +98,58 @@ private const val CONFIGURED_SUFFIX = "Configured"
  */
 private val WEB_OPEN_CONTENT_KEYS = setOf("promptLibrary", "lorebooks", "tavern", "assistants")
 
+private const val LOREBOOK_SUMMARY_CACHE_SIZE = 64
+
+private class CachedBookSummary(
+    val ref: WeakReference<Lorebook>,
+    val summary: JsonObject,
+)
+
+private val lorebookSummaryCache = object : LinkedHashMap<Uuid, CachedBookSummary>(32, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Uuid, CachedBookSummary>?): Boolean =
+        size > LOREBOOK_SUMMARY_CACHE_SIZE
+}
+
+private fun cachedLorebookSummary(book: Lorebook): JsonObject {
+    synchronized(lorebookSummaryCache) {
+        val cached = lorebookSummaryCache[book.id]
+        if (cached != null && cached.ref.get() === book) {
+            return cached.summary
+        }
+    }
+    val summary = book.summaryJson()
+    synchronized(lorebookSummaryCache) {
+        lorebookSummaryCache[book.id] = CachedBookSummary(WeakReference(book), summary)
+    }
+    return summary
+}
+
 /** Project a full Settings snapshot for events/REST: secret-free. */
 fun projectSettingsForWeb(settings: Settings): JsonObject {
-    val tree = JsonInstant.encodeToJsonElement(Settings.serializer(), settings).jsonObject
-    val projected = projectSettingsTree(JsonObject(tree.filterKeys { it !in WEB_OPEN_CONTENT_KEYS }))
+    val stripped = if (settings.lorebooks.isEmpty() && settings.qubagu.packs.isEmpty()) {
+        settings
+    } else {
+        settings.copy(
+            lorebooks = emptyList(),
+            qubagu = if (settings.qubagu.packs.isEmpty()) {
+                settings.qubagu
+            } else {
+                settings.qubagu.copy(packs = emptyList())
+            },
+        )
+    }
+    val tree = JsonInstant.encodeToJsonElement(Settings.serializer(), stripped).jsonObject
+    val projected = projectSettingsTree(JsonObject(tree.filterKeys { it != "assistiveBall" && it !in WEB_OPEN_CONTENT_KEYS }))
     return buildJsonObject {
         for ((key, value) in projected) put(key, value)
         // 助手、提示词库、酒馆设置照原生数据下发（预设 JSON、库条目 JSON）。创造助手和普通助手一样可见。
-        put("assistants", projectAssistantListForWeb(settings.assistants))
+        val projectedAssistants = (tree["assistants"] as? JsonArray)?.let { array ->
+            JsonArray(array.map { element -> projectAssistantTree(element.jsonObject) })
+        } ?: projectAssistantListForWeb(settings.assistants)
+        put("assistants", projectedAssistants)
         tree["promptLibrary"]?.let { put("promptLibrary", it) }
         // 世界书只带摘要（名称、条目数、内容指纹）；整本和条目走 /api/lorebooks/{id}
-        val bookTrees = tree["lorebooks"] as? JsonArray
-        put("lorebooks", JsonArray(settings.lorebooks.mapIndexed { index, book ->
-            // 快照编码时条目已经编过一份，指纹直接用它
-            val encoded = ((bookTrees?.getOrNull(index) as? JsonObject)?.get("entries") as? JsonArray) ?: book.entriesJson()
-            book.summaryJson(encoded)
-        }))
+        put("lorebooks", JsonArray(settings.lorebooks.map(::cachedLorebookSummary)))
         tree["tavern"]?.let { put("tavern", it) }
         // 去八股的规则包可能很大，快照里不带；设置页走 /api/qubagu/config
         (projected["qubagu"] as? JsonObject)?.let { put("qubagu", JsonObject(it - "packs")) }
@@ -127,8 +165,7 @@ fun projectModelForWeb(model: Model): JsonObject =
 fun projectMcpServerForWeb(server: McpServerConfig): JsonObject =
     projectSettingsTree(JsonInstant.encodeToJsonElement(McpServerConfig.serializer(), server).jsonObject)
 
-fun projectAssistantForWeb(assistant: Assistant): JsonObject {
-    val tree = JsonInstant.encodeToJsonElement(Assistant.serializer(), assistant).jsonObject
+private fun projectAssistantTree(tree: JsonObject): JsonObject {
     val projected = projectSettingsTree(JsonObject(tree - "promptPreset"))
     // 预设 JSON（提示词、顺序、选项、助手正则、导入时带进来的字段）是用户内容，不按键名遍历
     return buildJsonObject {
@@ -136,6 +173,9 @@ fun projectAssistantForWeb(assistant: Assistant): JsonObject {
         tree["promptPreset"]?.let { put("promptPreset", it) }
     }
 }
+
+fun projectAssistantForWeb(assistant: Assistant): JsonObject =
+    projectAssistantTree(JsonInstant.encodeToJsonElement(Assistant.serializer(), assistant).jsonObject)
 
 fun projectAssistantListForWeb(assistants: List<Assistant>): JsonArray =
     JsonArray(assistants.map { projectAssistantForWeb(it) })

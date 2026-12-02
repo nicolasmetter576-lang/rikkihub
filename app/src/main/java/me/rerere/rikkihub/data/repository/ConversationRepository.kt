@@ -18,21 +18,26 @@ import me.rerere.rikkihub.data.datastore.ConversationSortOrder
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
+import me.rerere.rikkihub.data.db.fts.PersistedFtsEntry
 import me.rerere.rikkihub.data.db.dao.ConversationDAO
+import me.rerere.rikkihub.data.db.dao.ConversationInvalidationRow
 import me.rerere.rikkihub.data.db.dao.FavoriteDAO
 import me.rerere.rikkihub.data.favorite.NodeFavoriteAdapter
 import me.rerere.rikkihub.data.book.history.MessagePresence
+import me.rerere.rikkihub.data.db.dao.ActiveMessageNodeRow
 import me.rerere.rikkihub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkihub.data.db.entity.AttachmentRetentionEntity
 import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.db.entity.MessageNodeEntity
 import me.rerere.rikkihub.data.db.entity.OperationReceiptEntity
+import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.mutation.ConversationVersion
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.utils.JsonInstant
+import java.io.File
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
@@ -51,6 +56,91 @@ class ConversationRepository(
         private const val INITIAL_LOAD_SIZE = 40
         const val RETENTION_TTL_MILLIS: Long = 24L * 60 * 60 * 1000
         private const val SQL_IN_CHUNK = 500
+        private const val MAX_PERSISTED_BASELINES = 8
+    }
+
+    private class PersistedNodeSig(
+        val nodeIndex: Int,
+        val selectIndex: Int,
+        val messages: List<UIMessage>,
+    )
+
+    private class PersistedConversationBaseline(
+        val generation: Long,
+        val nodes: Map<String, PersistedNodeSig>,
+        val ftsByNode: Map<String, Map<String, PersistedFtsEntry>>?,
+    )
+
+    private val baselineLock = Any()
+    private var mutationSeq: Long = 0L
+    private var lastGlobalClearSeq: Long = 0L
+    private val lastWriteSeq = HashMap<String, Long>()
+    private val inFlightWrites = HashMap<String, Int>()
+    private val persistedBaselines = object : LinkedHashMap<String, PersistedConversationBaseline>(16, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, PersistedConversationBaseline>?,
+        ): Boolean = size > MAX_PERSISTED_BASELINES
+    }
+
+    fun clearBaselines() {
+        synchronized(baselineLock) {
+            val seq = ++mutationSeq
+            lastGlobalClearSeq = seq
+            persistedBaselines.clear()
+        }
+    }
+
+    internal fun hasCachedBaselineForTest(conversationId: Uuid): Boolean =
+        synchronized(baselineLock) { conversationId.toString() in persistedBaselines }
+
+    internal fun cachedBaselineCountForTest(): Int =
+        synchronized(baselineLock) { persistedBaselines.size }
+
+    private fun beginBaselineWrite(conversationId: String): Pair<PersistedConversationBaseline?, Long> =
+        synchronized(baselineLock) {
+            val seq = ++mutationSeq
+            lastWriteSeq[conversationId] = seq
+            inFlightWrites[conversationId] = (inFlightWrites[conversationId] ?: 0) + 1
+            persistedBaselines.remove(conversationId) to seq
+        }
+
+    private fun finishBaselineWrite(
+        conversationId: String,
+        mySeq: Long,
+        committed: Boolean,
+        nextBaseline: PersistedConversationBaseline?,
+    ) {
+        val inOuterTx = database.inTransaction()
+        synchronized(baselineLock) {
+            val remaining = (inFlightWrites[conversationId] ?: 1) - 1
+            if (remaining <= 0) {
+                inFlightWrites.remove(conversationId)
+            } else {
+                inFlightWrites[conversationId] = remaining
+            }
+            if (
+                committed &&
+                !inOuterTx &&
+                nextBaseline != null &&
+                mySeq > lastGlobalClearSeq &&
+                lastWriteSeq[conversationId] == mySeq
+            ) {
+                persistedBaselines[conversationId] = nextBaseline
+            }
+        }
+    }
+
+    private fun buildNodeSigMap(nodes: List<MessageNode>): Map<String, PersistedNodeSig> {
+        if (nodes.isEmpty()) return emptyMap()
+        val map = LinkedHashMap<String, PersistedNodeSig>(nodes.size * 2)
+        nodes.forEachIndexed { index, node ->
+            map[node.id.toString()] = PersistedNodeSig(
+                nodeIndex = index,
+                selectIndex = node.selectIndex,
+                messages = node.messages,
+            )
+        }
+        return map
     }
 
     private val _deletedConversationIds = kotlinx.coroutines.flow.MutableSharedFlow<Uuid>(
@@ -210,6 +300,14 @@ class ConversationRepository(
     suspend fun isRetained(relativePath: String, now: Long = System.currentTimeMillis()): Boolean =
         database.attachmentRetentionDao().isRetained(relativePath, now)
 
+    suspend fun getActiveRetainedPaths(nowMillis: Long = System.currentTimeMillis()): Set<String> =
+        database.attachmentRetentionDao().getActiveRetainedPaths(nowMillis).toHashSet()
+
+    suspend fun getRestoreGenerationStamp(): Long {
+        val stamp = messageNodeDAO.getActiveConversationStamp()
+        return (stamp.generationSum shl 32) xor (stamp.revisionSum * 31L + stamp.activeCount)
+    }
+
     suspend fun openReceiptOperations(): List<String> =
         database.operationReceiptDao().openOperationIds()
 
@@ -219,7 +317,8 @@ class ConversationRepository(
     /**
      * 存储清理专用的多形态引用检查（比 hasFileReference 更保守）：
      * 除 `"file://…"` 精确形态外，还查裸 URL（命中 `Tool.input`/`ServerTool`/
-     * `ToolResult` 等 JSON 串里 `\"file://…\"` 的转义嵌套）和 `upload/<name>` 相对路径。
+     * `ToolResult` 等 JSON 串里 `\"file://…\"` 的转义嵌套）、`upload/<name>` 相对路径、
+     * JSON 转义斜杠 `upload\/<name>` 与特殊字符文件名的百分号编码变体。
      * 任一 needle 命中即视为有引用；只会误报保护，不会漏报导致误删。
      */
     suspend fun hasStorageFileReference(fileUrl: String, relativePath: String): Boolean {
@@ -228,6 +327,25 @@ class ConversationRepository(
         }
         return false
     }
+
+    /**
+     * 单遍分页扫描全部活跃会话中含有 `upload/`（或转义 `upload\/`）的消息节点，
+     * 提取被引用的 `upload/<name>` 集合。
+     *
+     * Fail-closed 铁律：
+     * - 单页（limit=32）若因多行总大小超 CursorWindow 抛 [SQLiteBlobTooBigException]，
+     *   自动降级 `limit=1` 逐行读取健康节点；
+     * - 一旦任一活跃行本身超限无法读出或发生任何其他异常，直接向上重抛（绝不静默跳过），
+     *   由批处理评估器捕获后将候选标为 `CHECK_FAILED`。
+     */
+    suspend fun collectReferencedUploadPaths(
+        candidateRelativePaths: Collection<String> = emptyList(),
+    ): Set<String> = scanActiveUploadMessageRows(
+        candidateRelativePaths = candidateRelativePaths,
+        fetchPage = { afterRowId, limit ->
+            messageNodeDAO.getActiveUploadMessageRowsAfter(afterRowId, limit)
+        },
+    )
 
     /** Metadata-only rescue scan; does not load potentially large message trees. */
     suspend fun countConversationsByAssistant(): List<me.rerere.rikkihub.data.db.dao.ConversationAssistantCount> =
@@ -246,13 +364,19 @@ class ConversationRepository(
     suspend fun getConversationTitlesOfAssistant(assistantId: Uuid): Set<String> =
         conversationDAO.getTitlesOfAssistant(assistantId.toString()).toSet()
 
+    suspend fun getFirstConversationIdOfAssistant(assistantId: Uuid): Uuid? =
+        conversationDAO.getFirstConversationIdOfAssistant(assistantId.toString())
+            ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+
+    fun observeConversationInvalidationRows(assistantId: Uuid): Flow<List<ConversationInvalidationRow>> =
+        conversationDAO.observeConversationInvalidationRows(assistantId.toString())
+
     fun getConversationsOfAssistant(assistantId: Uuid): Flow<List<Conversation>> {
         return conversationDAO
             .getConversationsOfAssistant(assistantId.toString())
-            .map { flow ->
-                flow.map { entity ->
-                    // 列表视图不需要完整的 nodes，使用空列表
-                    conversationEntityToConversation(entity, emptyList())
+            .map { list ->
+                list.map { entity ->
+                    conversationSummaryToConversation(entity)
                 }
             }
     }
@@ -457,9 +581,27 @@ class ConversationRepository(
      * ids). A deleted conversation with that id is replaced by the imported copy; a live one is not.
      */
     suspend fun importConversation(conversation: Conversation) {
-        database.withTransaction {
-            purgeDeletedConversation(conversation.id)
-            insertConversation(conversation)
+        val id = conversation.id.toString()
+        val (_, mySeq) = beginBaselineWrite(id)
+        var candidateLogs: Set<String> = emptySet()
+        try {
+            database.withTransaction {
+                val existing = conversationDAO.getConversationByIdIncludingDeleted(id)
+                if (existing?.deletedAt != null) {
+                    candidateLogs = collectSubagentLogNames(listOf(id))
+                    conversationDAO.delete(existing)
+                    messageFtsManager.deleteConversationSync(id)
+                    favoriteDAO.deleteOrphanNodeFavorites()
+                }
+                insertConversation(conversation)
+            }
+        } finally {
+            finishBaselineWrite(id, mySeq, committed = false, nextBaseline = null)
+        }
+        dirtyConversationIds.remove(id)
+        dirtyNodeSignatures.remove(id)
+        if (!database.inTransaction() && candidateLogs.isNotEmpty()) {
+            cleanupOrphanSubagentLogs(candidateLogs)
         }
     }
 
@@ -471,7 +613,7 @@ class ConversationRepository(
     /** Full tree including a tombstoned row (management read projection only). */
     suspend fun managedTree(conversationId: Uuid): Conversation? =
         conversationDAO.getConversationByIdIncludingDeleted(conversationId.toString())
-            ?.let { conversationEntityToConversation(it, loadMessageNodes(it.id)) }
+            ?.let { conversationEntityToConversation(it, loadMessageNodes(it.id, seedBaseline = it.deletedAt == null)) }
 
     /** Conversation page for the creator's read tools (all assistants except [excludedAssistantId]). */
     suspend fun managedConversationPage(excludedAssistantId: Uuid, filter: String, offset: Int, limit: Int) =
@@ -533,79 +675,163 @@ class ConversationRepository(
     ): Long {
         val conversationId = conversation.id.toString()
         val dirty = conversationId in dirtyConversationIds
+        val (prevBaseline, mySeq) = beginBaselineWrite(conversationId)
         var newRevision = conversation.revision
-        database.withTransaction {
-            val existing = conversationDAO.getConversationByIdIncludingDeleted(conversationId)
-            if (existing == null) {
-                conversationDAO.insert(conversationToConversationEntity(conversation).copy(revision = 1))
-                newRevision = 1
-            } else {
-                if (existing.deletedAt != null) {
-                    throw MutationConflictException(
-                        "conversation $conversationId is soft-deleted; restore it before writing"
-                    )
-                }
-                val entity = conversationToConversationEntity(conversation)
-                val updated = conversationDAO.updateCas(
-                    id = conversationId,
-                    expectedRevision = conversation.revision,
-                    expectedGeneration = conversation.generation,
-                    assistantId = entity.assistantId,
-                    title = entity.title,
-                    nodes = entity.nodes,
-                    createAt = entity.createAt,
-                    updateAt = entity.updateAt,
-                    chatSuggestions = entity.chatSuggestions,
-                    isPinned = entity.isPinned,
-                    customSystemPrompt = entity.customSystemPrompt,
-                    modeInjectionIds = entity.modeInjectionIds,
-                    lorebookIds = entity.lorebookIds,
-                    workspaceCwd = entity.workspaceCwd,
-                    workspaceCwdScoped = entity.workspaceCwdScoped,
-                    folderId = entity.folderId,
-                    tavernMetadata = entity.tavernMetadata,
-                    characterId = entity.characterId,
-                    cliSession = entity.cliSession,
-                    compression = entity.compression,
-                )
-                if (updated == 0) {
-                    throw MutationConflictException(
-                        "conversation $conversationId CAS failed: expected revision=" +
-                            "${conversation.revision}/generation=${conversation.generation}"
-                    )
-                }
-                newRevision = conversation.revision + 1
-            }
-            if (dirty) {
-                // 增量写回——签名基线内未变节点跳过；不删除库内已有节点。
-                val signatures = dirtyNodeSignatures.getOrPut(conversationId) { mutableMapOf() }
-                val changed = conversation.messageNodes.filter { node ->
-                    signatures[node.id.toString()] != nodeSignature(node)
-                }
-                if (changed.isNotEmpty()) {
-                    messageNodeDAO.upsertChangedNodes(nodeEntities(conversationId, changed))
-                    changed.forEach { signatures[it.id.toString()] = nodeSignature(it) }
-                    messageFtsManager.indexConversationSync(conversation)
+        var committed = false
+        var nextBaseline: PersistedConversationBaseline? = null
+        try {
+            database.withTransaction {
+                val existing = conversationDAO.getConversationByIdIncludingDeleted(conversationId)
+                val durableGeneration: Long
+                if (existing == null) {
+                    conversationDAO.insert(conversationToConversationEntity(conversation).copy(revision = 1))
+                    newRevision = 1
+                    durableGeneration = 0L
                 } else {
-                    Log.d(TAG, "dirty conversation $conversationId: no node changes to persist")
+                    if (existing.deletedAt != null) {
+                        throw MutationConflictException(
+                            "conversation $conversationId is soft-deleted; restore it before writing"
+                        )
+                    }
+                    val entity = conversationToConversationEntity(conversation)
+                    val updated = conversationDAO.updateCas(
+                        id = conversationId,
+                        expectedRevision = conversation.revision,
+                        expectedGeneration = conversation.generation,
+                        assistantId = entity.assistantId,
+                        title = entity.title,
+                        nodes = entity.nodes,
+                        createAt = entity.createAt,
+                        updateAt = entity.updateAt,
+                        chatSuggestions = entity.chatSuggestions,
+                        isPinned = entity.isPinned,
+                        customSystemPrompt = entity.customSystemPrompt,
+                        modeInjectionIds = entity.modeInjectionIds,
+                        lorebookIds = entity.lorebookIds,
+                        workspaceCwd = entity.workspaceCwd,
+                        workspaceCwdScoped = entity.workspaceCwdScoped,
+                        folderId = entity.folderId,
+                        tavernMetadata = entity.tavernMetadata,
+                        characterId = entity.characterId,
+                        cliSession = entity.cliSession,
+                        compression = entity.compression,
+                    )
+                    if (updated == 0) {
+                        throw MutationConflictException(
+                            "conversation $conversationId CAS failed: expected revision=" +
+                                "${conversation.revision}/generation=${conversation.generation}"
+                        )
+                    }
+                    newRevision = conversation.revision + 1
+                    durableGeneration = existing.generation
                 }
-            } else {
-                // 删除旧的节点，插入新的节点
-                messageNodeDAO.deleteByConversation(conversationId)
-                saveMessageNodes(conversationId, conversation.messageNodes)
-                deleteFavoritesOfRemovedNodes(conversationId, conversation.messageNodes)
-                // FTS 索引并入同一事务，消除每行自动提交
-                messageFtsManager.indexConversationSync(conversation)
+                if (dirty) {
+                    // 增量写回——签名基线内未变节点跳过；不删除库内已有节点。
+                    val signatures = dirtyNodeSignatures.getOrPut(conversationId) { mutableMapOf() }
+                    val changed = conversation.messageNodes.filter { node ->
+                        signatures[node.id.toString()] != nodeSignature(node)
+                    }
+                    if (changed.isNotEmpty()) {
+                        messageNodeDAO.upsertChangedNodes(nodeEntities(conversationId, changed))
+                        changed.forEach { signatures[it.id.toString()] = nodeSignature(it) }
+                        messageFtsManager.indexConversationSync(conversation)
+                    } else {
+                        Log.d(TAG, "dirty conversation $conversationId: no node changes to persist")
+                    }
+                } else if (existing == null) {
+                    if (conversation.messageNodes.isNotEmpty()) {
+                        saveMessageNodes(conversationId, conversation.messageNodes)
+                    }
+                    val nextFts = messageFtsManager.insertNewConversationSync(conversation)
+                    nextBaseline = PersistedConversationBaseline(
+                        generation = durableGeneration,
+                        nodes = buildNodeSigMap(conversation.messageNodes),
+                        ftsByNode = nextFts,
+                    )
+                } else if (prevBaseline != null && prevBaseline.generation == existing.generation) {
+                    val currentNodeIds = HashSet<String>(conversation.messageNodes.size * 2)
+                    conversation.messageNodes.forEach { currentNodeIds.add(it.id.toString()) }
+                    val removedNodeIds = prevBaseline.nodes.keys.filter { it !in currentNodeIds }
+                    if (removedNodeIds.isNotEmpty()) {
+                        removedNodeIds.chunked(SQL_IN_CHUNK).forEach { chunk ->
+                            messageNodeDAO.deleteByIds(conversationId, chunk)
+                        }
+                        removedNodeIds
+                            .map { NodeFavoriteAdapter.buildRefKey(conversationId, it) }
+                            .chunked(SQL_IN_CHUNK)
+                            .forEach { chunk -> favoriteDAO.deleteByRefKeys(chunk) }
+                    }
+
+                    val contentUpsertEntities = mutableListOf<MessageNodeEntity>()
+                    val contentUpsertNodes = mutableListOf<MessageNode>()
+                    val metaOnlyUpdates = mutableListOf<Triple<String, Int, Int>>()
+
+                    conversation.messageNodes.forEachIndexed { index, node ->
+                        val nodeId = node.id.toString()
+                        val prev = prevBaseline.nodes[nodeId]
+                        val sameMessages = prev != null &&
+                            (prev.messages === node.messages || prev.messages == node.messages)
+                        if (!sameMessages) {
+                            contentUpsertEntities.add(
+                                MessageNodeEntity(
+                                    id = nodeId,
+                                    conversationId = conversationId,
+                                    nodeIndex = index,
+                                    messages = JsonInstant.encodeToString(node.messages),
+                                    selectIndex = node.selectIndex,
+                                )
+                            )
+                            contentUpsertNodes.add(node)
+                        } else if (prev.nodeIndex != index || prev.selectIndex != node.selectIndex) {
+                            metaOnlyUpdates.add(Triple(nodeId, index, node.selectIndex))
+                        }
+                    }
+
+                    if (contentUpsertEntities.isNotEmpty()) {
+                        messageNodeDAO.insertAll(contentUpsertEntities)
+                    }
+                    for ((nodeId, nodeIndex, selectIndex) in metaOnlyUpdates) {
+                        messageNodeDAO.updatePositionAndSelection(conversationId, nodeId, nodeIndex, selectIndex)
+                    }
+
+                    val nextFts = messageFtsManager.indexConversationDeltaSync(
+                        conversationId = conversationId,
+                        changedNodes = contentUpsertNodes,
+                        removedNodeIds = removedNodeIds,
+                        currentFtsByNode = prevBaseline.ftsByNode,
+                        validNodeIds = currentNodeIds,
+                    )
+                    nextBaseline = PersistedConversationBaseline(
+                        generation = durableGeneration,
+                        nodes = buildNodeSigMap(conversation.messageNodes),
+                        ftsByNode = nextFts,
+                    )
+                } else {
+                    messageNodeDAO.deleteByConversation(conversationId)
+                    if (conversation.messageNodes.isNotEmpty()) {
+                        saveMessageNodes(conversationId, conversation.messageNodes)
+                    }
+                    deleteFavoritesOfRemovedNodes(conversationId, conversation.messageNodes)
+                    val nextFts = messageFtsManager.indexConversationSync(conversation)
+                    nextBaseline = PersistedConversationBaseline(
+                        generation = durableGeneration,
+                        nodes = buildNodeSigMap(conversation.messageNodes),
+                        ftsByNode = nextFts,
+                    )
+                }
+                writeRetentionSync(retainedFiles)
+                if (operationId.isNotBlank()) {
+                    writeReceipt(
+                        operationId = operationId,
+                        conversationId = conversationId,
+                        phase = "APPLIED",
+                        after = "${conversation.generation}:$newRevision",
+                    )
+                }
             }
-            writeRetentionSync(retainedFiles)
-            if (operationId.isNotBlank()) {
-                writeReceipt(
-                    operationId = operationId,
-                    conversationId = conversationId,
-                    phase = "APPLIED",
-                    after = "${conversation.generation}:$newRevision",
-                )
-            }
+            committed = true
+        } finally {
+            finishBaselineWrite(conversationId, mySeq, committed, nextBaseline)
         }
         return newRevision
     }
@@ -623,45 +849,50 @@ class ConversationRepository(
         retainSourceUrls: Map<String, String> = emptyMap(),
     ): Conversation = run {
         val id = conversationId.toString()
+        val (_, mySeq) = beginBaselineWrite(id)
         var restored: Conversation? = null
-        database.withTransaction {
-            val existing = conversationDAO.getConversationByIdIncludingDeleted(id)
-                ?: throw MutationConflictException("conversation $id not found")
-            if (existing.deletedAt != null) {
-                throw MutationConflictException("conversation $id already deleted")
-            }
-            if (expected != null &&
-                (existing.revision != expected.revision || existing.generation != expected.generation)
-            ) {
-                throw MutationConflictException(
-                    "conversation $id soft-delete CAS failed (expected rev=${expected.revision}/gen=${expected.generation}, " +
-                        "actual rev=${existing.revision}/gen=${existing.generation})"
+        try {
+            database.withTransaction {
+                val existing = conversationDAO.getConversationByIdIncludingDeleted(id)
+                    ?: throw MutationConflictException("conversation $id not found")
+                if (existing.deletedAt != null) {
+                    throw MutationConflictException("conversation $id already deleted")
+                }
+                if (expected != null &&
+                    (existing.revision != expected.revision || existing.generation != expected.generation)
+                ) {
+                    throw MutationConflictException(
+                        "conversation $id soft-delete CAS failed (expected rev=${expected.revision}/gen=${expected.generation}, " +
+                            "actual rev=${existing.revision}/gen=${existing.generation})"
+                    )
+                }
+                val now = System.currentTimeMillis()
+                check(
+                    conversationDAO.markDeletedCas(
+                        id = id,
+                        expectedRevision = existing.revision,
+                        expectedGeneration = existing.generation,
+                        deletedAt = now,
+                    ) == 1
+                ) { "soft-delete CAS lost the row for $id" }
+                messageFtsManager.deleteConversationSync(id)
+                writeRetentionSync(
+                    retentionEntries(
+                        conversationId = id,
+                        relativePaths = retainRelativePaths,
+                        sourceUrls = retainSourceUrls,
+                        reason = "conversation-soft-delete",
+                        ttlMillis = retentionTtlMillis,
+                    )
                 )
+                val deleted = conversationDAO.getConversationByIdIncludingDeleted(id)!!
+                if (operationId.isNotBlank()) {
+                    writeReceipt(operationId, id, "APPLIED", after = "${deleted.generation}:${deleted.revision}")
+                }
+                restored = conversationEntityToConversation(deleted, emptyList())
             }
-            val now = System.currentTimeMillis()
-            check(
-                conversationDAO.markDeletedCas(
-                    id = id,
-                    expectedRevision = existing.revision,
-                    expectedGeneration = existing.generation,
-                    deletedAt = now,
-                ) == 1
-            ) { "soft-delete CAS lost the row for $id" }
-            messageFtsManager.deleteConversationSync(id)
-            writeRetentionSync(
-                retentionEntries(
-                    conversationId = id,
-                    relativePaths = retainRelativePaths,
-                    sourceUrls = retainSourceUrls,
-                    reason = "conversation-soft-delete",
-                    ttlMillis = retentionTtlMillis,
-                )
-            )
-            val deleted = conversationDAO.getConversationByIdIncludingDeleted(id)!!
-            if (operationId.isNotBlank()) {
-                writeReceipt(operationId, id, "APPLIED", after = "${deleted.generation}:${deleted.revision}")
-            }
-            restored = conversationEntityToConversation(deleted, emptyList())
+        } finally {
+            finishBaselineWrite(id, mySeq, committed = false, nextBaseline = null)
         }
         restored!!
     }
@@ -673,28 +904,33 @@ class ConversationRepository(
         operationId: String = "",
     ): Conversation {
         val id = conversationId.toString()
+        val (_, mySeq) = beginBaselineWrite(id)
         lateinit var restored: Conversation
-        database.withTransaction {
-            val existing = conversationDAO.getConversationByIdIncludingDeleted(id)
-                ?: throw MutationConflictException("conversation $id not found")
-            if (existing.deletedAt == null) {
-                throw MutationConflictException("conversation $id is not deleted")
+        try {
+            database.withTransaction {
+                val existing = conversationDAO.getConversationByIdIncludingDeleted(id)
+                    ?: throw MutationConflictException("conversation $id not found")
+                if (existing.deletedAt == null) {
+                    throw MutationConflictException("conversation $id is not deleted")
+                }
+                if (expectedGeneration != null && existing.generation != expectedGeneration) {
+                    throw MutationConflictException(
+                        "conversation $id restore CAS failed (generation ${existing.generation} != $expectedGeneration)"
+                    )
+                }
+                check(conversationDAO.restoreDeletedCas(id = id, expectedGeneration = existing.generation) == 1) {
+                    "restore CAS lost the row for $id"
+                }
+                val nodes = loadMessageNodes(id, seedBaseline = false)
+                val entity = conversationDAO.getConversationByIdIncludingDeleted(id)!!
+                restored = conversationEntityToConversation(entity, nodes)
+                messageFtsManager.indexConversationSync(restored)
+                if (operationId.isNotBlank()) {
+                    writeReceipt(operationId, id, "APPLIED", after = "${restored.generation}:${restored.revision}")
+                }
             }
-            if (expectedGeneration != null && existing.generation != expectedGeneration) {
-                throw MutationConflictException(
-                    "conversation $id restore CAS failed (generation ${existing.generation} != $expectedGeneration)"
-                )
-            }
-            check(conversationDAO.restoreDeletedCas(id = id, expectedGeneration = existing.generation) == 1) {
-                "restore CAS lost the row for $id"
-            }
-            val nodes = loadMessageNodes(id)
-            val entity = conversationDAO.getConversationByIdIncludingDeleted(id)!!
-            restored = conversationEntityToConversation(entity, nodes)
-            messageFtsManager.indexConversationSync(restored)
-            if (operationId.isNotBlank()) {
-                writeReceipt(operationId, id, "APPLIED", after = "${restored.generation}:${restored.revision}")
-            }
+        } finally {
+            finishBaselineWrite(id, mySeq, committed = false, nextBaseline = null)
         }
         return restored
     }
@@ -703,12 +939,45 @@ class ConversationRepository(
      * 删除的会话在附件保留期（[RETENTION_TTL_MILLIS]）内可撤销恢复；超过保留期的物理删除。
      * 启动维护时调用。
      */
-    suspend fun purgeExpiredDeletedConversations(now: Long = System.currentTimeMillis()): Int =
-        database.withTransaction {
-            conversationDAO.purgeDeletedBefore(now - RETENTION_TTL_MILLIS).also {
+    suspend fun purgeExpiredDeletedConversations(now: Long = System.currentTimeMillis()): Int {
+        val cutoff = now - RETENTION_TTL_MILLIS
+        if (!conversationDAO.hasExpiredDeletedConversations(cutoff)) {
+            if (conversationDAO.hasOrphanNodeFavorites()) {
                 favoriteDAO.deleteOrphanNodeFavorites()
             }
+            return 0
         }
+        var purged = 0
+        var expiredIds: List<String> = emptyList()
+        var candidateLogs: Set<String> = emptySet()
+        val writeTokens = mutableListOf<Pair<String, Long>>()
+        try {
+            database.withTransaction {
+                expiredIds = conversationDAO.getExpiredDeletedConversationIds(cutoff)
+                for (id in expiredIds) {
+                    val (_, seq) = beginBaselineWrite(id)
+                    writeTokens.add(id to seq)
+                }
+                if (expiredIds.isNotEmpty()) {
+                    candidateLogs = collectSubagentLogNames(expiredIds)
+                }
+                purged = conversationDAO.purgeDeletedBefore(cutoff)
+                favoriteDAO.deleteOrphanNodeFavorites()
+            }
+        } finally {
+            for ((id, seq) in writeTokens) {
+                finishBaselineWrite(id, seq, committed = false, nextBaseline = null)
+            }
+        }
+        for (id in expiredIds) {
+            dirtyConversationIds.remove(id)
+            dirtyNodeSignatures.remove(id)
+        }
+        if (!database.inTransaction() && candidateLogs.isNotEmpty()) {
+            cleanupOrphanSubagentLogs(candidateLogs)
+        }
+        return purged
+    }
 
     /** 节点从会话里移除后（删消息、删分支），它们的收藏一并删掉。 */
     private suspend fun deleteFavoritesOfRemovedNodes(conversationId: String, nodes: List<MessageNode>) {
@@ -716,23 +985,95 @@ class ConversationRepository(
         favoriteDAO.getFavoriteNodeIdsOfConversation(conversationId)
             .filterNot { it in kept }
             .map { NodeFavoriteAdapter.buildRefKey(conversationId, it) }
-            .chunked(500)
+            .chunked(SQL_IN_CHUNK)
             .forEach { favoriteDAO.deleteByRefKeys(it) }
     }
 
     /** 物理删除一个已软删除的会话；活跃或不存在的 ID 不受影响。 */
-    private suspend fun purgeDeletedConversation(conversationId: Uuid) {
+    internal suspend fun purgeDeletedConversation(conversationId: Uuid) {
         val id = conversationId.toString()
-        database.withTransaction {
-            val entity = conversationDAO.getConversationByIdIncludingDeleted(id) ?: return@withTransaction
-            if (entity.deletedAt != null) {
-                conversationDAO.delete(entity)
-                messageFtsManager.deleteConversationSync(id)
-                favoriteDAO.deleteOrphanNodeFavorites()
+        val (_, mySeq) = beginBaselineWrite(id)
+        var candidateLogs: Set<String> = emptySet()
+        try {
+            database.withTransaction {
+                val entity = conversationDAO.getConversationByIdIncludingDeleted(id) ?: return@withTransaction
+                if (entity.deletedAt != null) {
+                    candidateLogs = collectSubagentLogNames(listOf(id))
+                    conversationDAO.delete(entity)
+                    messageFtsManager.deleteConversationSync(id)
+                    favoriteDAO.deleteOrphanNodeFavorites()
+                }
             }
+        } finally {
+            finishBaselineWrite(id, mySeq, committed = false, nextBaseline = null)
         }
         dirtyConversationIds.remove(id)
         dirtyNodeSignatures.remove(id)
+        if (!database.inTransaction() && candidateLogs.isNotEmpty()) {
+            cleanupOrphanSubagentLogs(candidateLogs)
+        }
+    }
+
+    private suspend fun collectSubagentLogNames(conversationIds: List<String>): Set<String> {
+        if (conversationIds.isEmpty()) return emptySet()
+        val names = LinkedHashSet<String>()
+        for (chunk in conversationIds.chunked(SQL_IN_CHUNK)) {
+            val messagesList = readNodePageOrSkip(
+                read = { messageNodeDAO.getSubagentReferencingMessages(chunk) },
+                onSkip = { e ->
+                    Log.w(TAG, "collectSubagentLogNames: oversized batch, falling back per node", e)
+                },
+            )
+            if (messagesList != null) {
+                for (messages in messagesList) {
+                    names.addAll(extractSubagentLogNamesFromMessages(messages))
+                }
+            } else {
+                for (conversationId in chunk) {
+                    var offset = 0
+                    val pageSize = 64
+                    while (true) {
+                        val ids = readNodePageOrSkip(
+                            read = { messageNodeDAO.getNodeIdsOfConversationPaged(conversationId, pageSize, offset) },
+                            onSkip = { _ -> },
+                        ) ?: break
+                        if (ids.isEmpty()) break
+                        for (nodeId in ids) {
+                            val node = readSingleNodeOrSkip(
+                                read = { messageNodeDAO.getNodeById(conversationId, nodeId) },
+                                onSkip = { _ -> },
+                            )
+                            if (node != null) {
+                                names.addAll(extractSubagentLogNamesFromMessages(node.messages))
+                            }
+                        }
+                        offset += ids.size
+                        if (ids.size < pageSize) break
+                    }
+                }
+            }
+        }
+        return names
+    }
+
+    private suspend fun cleanupOrphanSubagentLogs(candidateNames: Set<String>) {
+        if (candidateNames.isEmpty()) return
+        val dir = File(filesManager.filesDir(), FileFolders.SUBAGENT_RUNS)
+        if (!dir.isDirectory) return
+        for (name in candidateNames) {
+            if (!SUBAGENT_LOG_NAME_GUARD.matches(name)) continue
+            val stillReferenced = try {
+                messageNodeDAO.hasRawFileReference("/subagent_runs/$name")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "cleanupOrphanSubagentLogs: reference check failed for $name", e)
+                true
+            }
+            if (!stillReferenced) {
+                runCatching { File(dir, name).delete() }
+            }
+        }
     }
 
     /**
@@ -804,16 +1145,18 @@ class ConversationRepository(
         messageFtsManager.search(keyword, MessageSearchSort.RELEVANCE, assistantIds.map { it.toString() })
 
     suspend fun rebuildAllIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }) {
+        clearBaselines()
         messageFtsManager.deleteAll()
         val allIds = conversationDAO.getAllIds()
         val total = allIds.size
         allIds.forEachIndexed { index, id ->
             val entity = conversationDAO.getConversationById(id) ?: return@forEachIndexed
-            val nodes = loadMessageNodes(entity.id)
+            val nodes = loadMessageNodes(entity.id, seedBaseline = false)
             val conversation = conversationEntityToConversation(entity, nodes)
             messageFtsManager.indexConversation(conversation)
             onProgress(index + 1, total)
         }
+        clearBaselines()
     }
 
     suspend fun deleteConversationOfAssistant(assistantId: Uuid) {
@@ -886,9 +1229,9 @@ class ConversationRepository(
     fun getPinnedConversations(): Flow<List<Conversation>> {
         return conversationDAO
             .getPinnedConversations()
-            .map { flow ->
-                flow.map { entity ->
-                    conversationEntityToConversation(entity, emptyList())
+            .map { list ->
+                list.map { entity ->
+                    conversationSummaryToConversation(entity)
                 }
             }
     }
@@ -964,11 +1307,37 @@ class ConversationRepository(
      * 单列更新某个消息节点当前选中的消息分支下标。
      */
     suspend fun updateNodeSelectIndex(conversationId: Uuid, nodeId: Uuid, index: Int) {
-        messageNodeDAO.updateSelectIndex(
-            conversationId = conversationId.toString(),
-            nodeId = nodeId.toString(),
-            selectIndex = index,
-        )
+        val id = conversationId.toString()
+        val targetNodeId = nodeId.toString()
+        val (prevBaseline, mySeq) = beginBaselineWrite(id)
+        var committed = false
+        var nextBaseline: PersistedConversationBaseline? = null
+        try {
+            messageNodeDAO.updateSelectIndex(
+                conversationId = id,
+                nodeId = targetNodeId,
+                selectIndex = index,
+            )
+            if (prevBaseline != null) {
+                val prevSig = prevBaseline.nodes[targetNodeId]
+                if (prevSig != null) {
+                    val updatedNodes = LinkedHashMap(prevBaseline.nodes)
+                    updatedNodes[targetNodeId] = PersistedNodeSig(
+                        nodeIndex = prevSig.nodeIndex,
+                        selectIndex = index,
+                        messages = prevSig.messages,
+                    )
+                    nextBaseline = PersistedConversationBaseline(
+                        generation = prevBaseline.generation,
+                        nodes = updatedNodes,
+                        ftsByNode = prevBaseline.ftsByNode,
+                    )
+                }
+            }
+            committed = true
+        } finally {
+            finishBaselineWrite(id, mySeq, committed, nextBaseline)
+        }
     }
 
     /**
@@ -1035,61 +1404,149 @@ class ConversationRepository(
             updateAt = Instant.ofEpochMilli(entity.updateAt),
             messageNodes = emptyList(),
             folderId = entity.folderId.ifEmpty { null }?.let { Uuid.parse(it) },
+            characterId = entity.characterId.ifEmpty { null }?.let { runCatching { Uuid.parse(it) }.getOrNull() },
         )
     }
 
-    private suspend fun loadMessageNodes(conversationId: String): List<MessageNode> {
+    private suspend fun loadMessageNodes(
+        conversationId: String,
+        seedBaseline: Boolean = true,
+    ): List<MessageNode> {
         val favoriteNodeIds = favoriteDAO
             .getFavoriteNodeIdsOfConversation(conversationId)
             .mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }
             .toSet()
 
-        return database.withTransaction {
-            val nodes = mutableListOf<MessageNode>()
-            var skippedPage = false
+        val (seqBefore, hadInFlight) = if (seedBaseline) {
+            synchronized(baselineLock) {
+                mutationSeq to ((inFlightWrites[conversationId] ?: 0) > 0)
+            }
+        } else {
+            0L to true
+        }
+
+        var baselineGeneration: Long? = null
+        val rawBaselineNodes = if (seedBaseline) LinkedHashMap<String, PersistedNodeSig>() else null
+        var skippedAnyRow = false
+
+        val nodes = database.withTransaction {
+            if (seedBaseline) {
+                baselineGeneration = conversationDAO.getConversationById(conversationId)?.generation
+            }
+            val loaded = mutableListOf<MessageNode>()
             var offset = 0
             val pageSize = 64
+
+            fun acceptEntity(entity: MessageNodeEntity) {
+                val decoded = decodeNodeOrSkip(
+                    entity = entity,
+                    favoriteNodeIds = favoriteNodeIds,
+                    onSkip = { e ->
+                        skippedAnyRow = true
+                        Log.w(TAG, "loadMessageNodes: skip corrupt node ${entity.id} in $conversationId", e)
+                    },
+                ) ?: return
+                rawBaselineNodes?.put(
+                    entity.id,
+                    PersistedNodeSig(
+                        nodeIndex = entity.nodeIndex,
+                        selectIndex = entity.selectIndex,
+                        messages = decoded.messages,
+                    ),
+                )
+                loaded.add(decoded)
+            }
+
             while (true) {
                 val page = readNodePageOrSkip(
                     read = { messageNodeDAO.getNodesOfConversationPaged(conversationId, pageSize, offset) },
                     onSkip = { e ->
                         val kind = if (e is SQLiteBlobTooBigException) "oversized" else "broken"
-                        Log.w(TAG, "loadMessageNodes: skip $kind page for $conversationId", e)
+                        Log.w(
+                            TAG,
+                            "loadMessageNodes: $kind 64-row window at offset=$offset for $conversationId, retrying row-by-row",
+                            e,
+                        )
                     },
                 )
-                if (page == null) {
-                    skippedPage = true
+                if (page != null) {
+                    if (page.isEmpty()) break
+                    page.forEach(::acceptEntity)
+                    offset += page.size
+                    if (page.size < pageSize) break
+                    continue
+                }
+
+                val pageIds = readNodePageOrSkip(
+                    read = { messageNodeDAO.getNodeIdsOfConversationPaged(conversationId, pageSize, offset) },
+                    onSkip = { e ->
+                        skippedAnyRow = true
+                        Log.w(TAG, "loadMessageNodes: failed reading node IDs at offset=$offset for $conversationId", e)
+                    },
+                )
+                if (pageIds == null) {
                     offset += pageSize
                     continue
                 }
-                if (page.isEmpty()) break
-                page.forEach { entity ->
-                    val messages = JsonInstant.decodeFromString<List<UIMessage>>(entity.messages)
-                    val nodeId = Uuid.parse(entity.id)
-                    nodes.add(
-                        MessageNode(
-                            id = nodeId,
-                            messages = messages,
-                            selectIndex = entity.selectIndex.coerceIn(0, (messages.size - 1).coerceAtLeast(0)),
-                            isFavorite = favoriteNodeIds.contains(nodeId)
-                        )
+                if (pageIds.isEmpty()) break
+                for (nodeId in pageIds) {
+                    var readFailed = false
+                    val entity = readSingleNodeOrSkip(
+                        read = { messageNodeDAO.getNodeById(conversationId, nodeId) },
+                        onSkip = { e ->
+                            readFailed = true
+                            skippedAnyRow = true
+                            val kind = if (e is SQLiteBlobTooBigException) "oversized" else "broken"
+                            Log.w(TAG, "loadMessageNodes: skip $kind node $nodeId in $conversationId", e)
+                        },
                     )
+                    if (!readFailed && entity != null) {
+                        acceptEntity(entity)
+                    }
                 }
-                offset += page.size
+                offset += pageIds.size
+                if (pageIds.size < pageSize) break
             }
-            if (skippedPage) {
-                // 节点不完整：记入 dirty + 建立增量写回签名基线。
-                // 之后持久化只 upsert 变化节点，不删未读到的节点。
+
+            if (skippedAnyRow) {
                 dirtyConversationIds.add(conversationId)
-                dirtyNodeSignatures[conversationId] = nodes.associate {
+                dirtyNodeSignatures[conversationId] = loaded.associate {
                     it.id.toString() to nodeSignature(it)
                 }.toMutableMap()
             } else {
                 dirtyConversationIds.remove(conversationId)
                 dirtyNodeSignatures.remove(conversationId)
             }
-            nodes
+            loaded
         }
+
+        if (skippedAnyRow) {
+            synchronized(baselineLock) {
+                persistedBaselines.remove(conversationId)
+            }
+        } else if (seedBaseline && !database.inTransaction()) {
+            val gen = baselineGeneration
+            val sigMap = rawBaselineNodes
+            if (gen != null && sigMap != null) {
+                synchronized(baselineLock) {
+                    if (
+                        !hadInFlight &&
+                        (inFlightWrites[conversationId] ?: 0) == 0 &&
+                        seqBefore >= lastGlobalClearSeq &&
+                        conversationId !in persistedBaselines &&
+                        (lastWriteSeq[conversationId] ?: 0L) <= seqBefore
+                    ) {
+                        persistedBaselines[conversationId] = PersistedConversationBaseline(
+                            generation = gen,
+                            nodes = sigMap,
+                            ftsByNode = null,
+                        )
+                    }
+                }
+            }
+        }
+
+        return nodes
     }
 
     private suspend fun saveMessageNodes(conversationId: String, nodes: List<MessageNode>) {
@@ -1117,6 +1574,7 @@ data class LightConversationEntity(
     val createAt: Long,
     val updateAt: Long,
     val folderId: String = "",
+    val characterId: String = "",
 )
 
 data class ConversationPageResult(
@@ -1126,21 +1584,252 @@ data class ConversationPageResult(
 
 /**
  * 存储清理引用检查的 needle 集合（纯函数，可单测）。
- * 覆盖三种持久化形态：
+ * 覆盖持久化形态：
  * 1. `"file://<abs>"` —— part.url 的 JSON 字符串精确形态（含引号）；
- * 2. `file://<abs>` —— 裸 URL，命中 Tool.input/ServerTool 等 JSON 串内
- *    `\"file://…\"` 转义嵌套（转义符 `\` 出现在 `file` 之前，不影响 instr 匹配）；
- * 3. `upload/<name>` —— 裸相对路径，兜底非标准 URL 形态的引用。
- * 不加引号、不做 URL decode；过短 needle 直接剔除避免误命中。
+ * 2. `file://<abs>` —— 裸 URL，命中 Tool.input/ServerTool 等 JSON 串内 `\"file://…\"` 转义嵌套；
+ * 3. `upload/<name>` 与 `upload\/<name>` / `upload\\/<name>` —— 裸相对路径及 JSON 转义斜杠形态；
+ * 4. 对含非 `[A-Za-z0-9._-]+` 字符的历史文件名，补充 Android `Uri.encode` 与 RFC 3986 百分号编码变体。
  */
-internal fun storageFileReferenceNeedles(fileUrl: String, relativePath: String): List<String> =
-    listOf(
-        JsonInstant.encodeToString(fileUrl), // 形如 "file:///…"（带引号）
-        fileUrl,
-        relativePath,
-    ).map { it.trim() }
+internal fun storageFileReferenceNeedles(fileUrl: String, relativePath: String): List<String> {
+    val trimmedUrl = fileUrl.trim()
+    val trimmedRel = relativePath.trim()
+    return buildList {
+        if (trimmedUrl.isNotEmpty()) {
+            add(JsonInstant.encodeToString(trimmedUrl)) // 形如 "file:///…"（带引号）
+            add(trimmedUrl)
+        }
+        if (trimmedRel.isNotEmpty()) {
+            add(trimmedRel)
+            if (trimmedRel.startsWith("upload/")) {
+                val name = trimmedRel.removePrefix("upload/")
+                if (name.isNotEmpty()) {
+                    add("upload\\/$name")
+                    add("upload\\\\/$name")
+                    add("upload\\\\\\/$name")
+                    addAll(buildUnusualUploadCandidateNeedles(trimmedRel))
+                }
+            }
+        }
+    }.map { it.trim() }
         .filter { it.length >= 6 }
         .distinct()
+}
+
+private const val UPLOAD_SCAN_PAGE_SIZE = 32
+private const val HEX_UPPER = "0123456789ABCDEF"
+private const val ANDROID_URI_SEGMENT_ALLOW = "_-!.~'()*"
+private const val RFC3986_SEGMENT_ALLOW = "_-.~"
+private val STANDARD_UPLOAD_NAME_REGEX = Regex("^[A-Za-z0-9._-]+$")
+
+internal suspend fun scanActiveUploadMessageRows(
+    candidateRelativePaths: Collection<String> = emptyList(),
+    pageSize: Int = UPLOAD_SCAN_PAGE_SIZE,
+    fetchPage: suspend (afterRowId: Long, limit: Int) -> List<ActiveMessageNodeRow>,
+): Set<String> {
+    val unusualCandidates = buildUnusualCandidateNeedleMap(candidateRelativePaths)
+    val referenced = HashSet<String>()
+    var afterRowId = 0L
+    while (true) {
+        val page = try {
+            fetchPage(afterRowId, pageSize)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: SQLiteBlobTooBigException) {
+            null
+        }
+
+        if (page == null) {
+            // 多行总和超出 CursorWindow 时降级 limit=1 读取健康行；
+            // 若单行自身超限或抛任何异常，直接向外重抛触发批处理 CHECK_FAILED（绝不静默跳过）。
+            repeat(pageSize) {
+                val single = fetchPage(afterRowId, 1)
+                if (single.isEmpty()) return referenced
+                val row = single[0]
+                extractReferencedUploadPathsInto(row.messages, unusualCandidates, referenced)
+                afterRowId = row.rowId
+            }
+            continue
+        }
+
+        if (page.isEmpty()) break
+        for (row in page) {
+            extractReferencedUploadPathsInto(row.messages, unusualCandidates, referenced)
+            afterRowId = row.rowId
+        }
+        if (page.size < pageSize) break
+    }
+    return referenced
+}
+
+internal fun extractReferencedUploadPathsFromMessages(
+    messages: String,
+    candidateRelativePaths: Collection<String> = emptyList(),
+): Set<String> {
+    val unusual = buildUnusualCandidateNeedleMap(candidateRelativePaths)
+    return HashSet<String>().also { out ->
+        extractReferencedUploadPathsInto(messages, unusual, out)
+    }
+}
+
+internal fun buildUnusualCandidateNeedleMap(
+    candidateRelativePaths: Collection<String>,
+): Map<String, List<String>> {
+    if (candidateRelativePaths.isEmpty()) return emptyMap()
+    val map = LinkedHashMap<String, List<String>>()
+    for (rawPath in candidateRelativePaths) {
+        val trimmed = rawPath.trim()
+        val needles = buildUnusualUploadCandidateNeedles(trimmed)
+        if (needles.isNotEmpty()) {
+            map[trimmed] = needles
+        }
+    }
+    return map
+}
+
+internal fun buildUnusualUploadCandidateNeedles(relativePath: String): List<String> {
+    val trimmed = relativePath.trim()
+    if (!trimmed.startsWith("upload/")) return emptyList()
+    val name = trimmed.removePrefix("upload/")
+    if (name.isEmpty() || STANDARD_UPLOAD_NAME_REGEX.matches(name)) return emptyList()
+
+    val rawVariants = buildSet {
+        add(name)
+        add(JsonInstant.encodeToString(name).removeSurrounding("\""))
+        add(encodeUploadPercentUtf8(name, ANDROID_URI_SEGMENT_ALLOW))
+        add(encodeUploadPercentUtf8(name, RFC3986_SEGMENT_ALLOW))
+        add(encodeUploadPercentUtf8(name, "$ANDROID_URI_SEGMENT_ALLOW+"))
+    }
+    return buildList {
+        for (variant in rawVariants) {
+            if (variant.isEmpty()) continue
+            add("upload/$variant")
+            add("upload\\/$variant")
+            add("upload\\\\/$variant")
+            add("upload\\\\\\/$variant")
+        }
+    }.filter { it.length >= 6 }.distinct()
+}
+
+internal fun extractReferencedUploadPathsInto(
+    messages: String,
+    unusualCandidates: Map<String, List<String>>,
+    out: MutableSet<String>,
+) {
+    val len = messages.length
+    var fromIndex = 0
+    while (fromIndex < len) {
+        val idx = messages.indexOf("upload", fromIndex)
+        if (idx < 0) break
+        var slashIdx = idx + 6
+        while (slashIdx < len && messages[slashIdx] == '\\') {
+            slashIdx++
+        }
+        if (slashIdx >= len || messages[slashIdx] != '/') {
+            fromIndex = idx + 6
+            continue
+        }
+        val nameStart = slashIdx + 1
+        var end = nameStart
+        while (end < len && !isUploadTokenDelimiter(messages[end])) {
+            end++
+        }
+        if (end > nameStart) {
+            val rawName = messages.substring(nameStart, end)
+            out.add("upload/$rawName")
+            val decoded = decodeUploadPercentUtf8(rawName)
+            if (decoded.isNotEmpty()) {
+                out.add("upload/$decoded")
+            }
+        }
+        fromIndex = nameStart
+    }
+
+    if (unusualCandidates.isNotEmpty()) {
+        for ((candidateRelPath, needles) in unusualCandidates) {
+            if (candidateRelPath in out) continue
+            if (needles.any { messages.contains(it) }) {
+                out.add(candidateRelPath)
+            }
+        }
+    }
+}
+
+private fun isUploadTokenDelimiter(ch: Char): Boolean = when (ch) {
+    '"', '\'', '\\', '/', '<', '>', ')', ']', '}', '?', '#' -> true
+    else -> ch.isWhitespace() || ch.code < 0x20
+}
+
+/**
+ * 纯 Kotlin RFC 3986 UTF-8 百分号解码（保留字面量 `+` 原样，与 `android.net.Uri.decode` 一致，
+ * 绝不使用会把 `+` 篡改为空格的 `URLDecoder`；不依赖 Android framework 以保证 JVM 单测安全）。
+ */
+internal fun decodeUploadPercentUtf8(input: String): String {
+    if ('%' !in input) return input
+    val len = input.length
+    val out = StringBuilder(len)
+    var byteBuf: ByteArray? = null
+    var i = 0
+    while (i < len) {
+        if (input[i] == '%' && i + 2 < len) {
+            val hi = hexDigitValue(input[i + 1])
+            val lo = hexDigitValue(input[i + 2])
+            if (hi >= 0 && lo >= 0) {
+                val buf = byteBuf ?: ByteArray((len - i) / 3).also { byteBuf = it }
+                var byteCount = 0
+                while (i + 2 < len && input[i] == '%') {
+                    val h = hexDigitValue(input[i + 1])
+                    val l = hexDigitValue(input[i + 2])
+                    if (h < 0 || l < 0) break
+                    buf[byteCount++] = ((h shl 4) or l).toByte()
+                    i += 3
+                }
+                out.append(String(buf, 0, byteCount, Charsets.UTF_8))
+                continue
+            }
+        }
+        out.append(input[i])
+        i++
+    }
+    return out.toString()
+}
+
+internal fun encodeUploadPercentUtf8(
+    input: String,
+    allowChars: String = ANDROID_URI_SEGMENT_ALLOW,
+): String {
+    val sb = StringBuilder(input.length + 16)
+    var i = 0
+    while (i < input.length) {
+        val ch = input[i]
+        if ((ch in 'A'..'Z') || (ch in 'a'..'z') || (ch in '0'..'9') || allowChars.indexOf(ch) >= 0) {
+            sb.append(ch)
+            i++
+        } else {
+            val start = i
+            i++
+            while (i < input.length) {
+                val c = input[i]
+                if ((c in 'A'..'Z') || (c in 'a'..'z') || (c in '0'..'9') || allowChars.indexOf(c) >= 0) break
+                i++
+            }
+            val bytes = input.substring(start, i).toByteArray(Charsets.UTF_8)
+            for (b in bytes) {
+                val unsigned = b.toInt() and 0xFF
+                sb.append('%')
+                sb.append(HEX_UPPER[unsigned ushr 4])
+                sb.append(HEX_UPPER[unsigned and 0x0F])
+            }
+        }
+    }
+    return sb.toString()
+}
+
+private fun hexDigitValue(ch: Char): Int = when (ch) {
+    in '0'..'9' -> ch - '0'
+    in 'a'..'f' -> ch - 'a' + 10
+    in 'A'..'F' -> ch - 'A' + 10
+    else -> -1
+}
 
 /**
  * Reads one page of message nodes; null means the page is unreadable (oversized or broken row) and
@@ -1160,4 +1849,51 @@ internal suspend fun <T> readNodePageOrSkip(
 } catch (e: IllegalStateException) {
     onSkip(e)
     null
+}
+
+internal suspend fun <T> readSingleNodeOrSkip(
+    read: suspend () -> T?,
+    onSkip: (Throwable) -> Unit,
+): T? = try {
+    read()
+} catch (e: CancellationException) {
+    throw e
+} catch (e: SQLiteBlobTooBigException) {
+    onSkip(e)
+    null
+} catch (e: IllegalStateException) {
+    onSkip(e)
+    null
+}
+
+internal fun decodeNodeOrSkip(
+    entity: MessageNodeEntity,
+    favoriteNodeIds: Set<Uuid>,
+    onSkip: (Throwable) -> Unit,
+): MessageNode? = try {
+    val messages = JsonInstant.decodeFromString<List<UIMessage>>(entity.messages)
+    val nodeId = Uuid.parse(entity.id)
+    MessageNode(
+        id = nodeId,
+        messages = messages,
+        selectIndex = entity.selectIndex.coerceIn(0, (messages.size - 1).coerceAtLeast(0)),
+        isFavorite = favoriteNodeIds.contains(nodeId),
+    )
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    onSkip(e)
+    null
+}
+
+private val SUBAGENT_RUN_LOG_REGEX = Regex("""/subagent_runs/([A-Za-z0-9_-]+\.json)""")
+private val SUBAGENT_LOG_NAME_GUARD = Regex("""^[A-Za-z0-9_-]+\.json$""")
+
+internal fun extractSubagentLogNamesFromMessages(messages: String): Set<String> {
+    if (!messages.contains("/subagent_runs/")) return emptySet()
+    val result = LinkedHashSet<String>()
+    for (match in SUBAGENT_RUN_LOG_REGEX.findAll(messages)) {
+        result.add(match.groupValues[1])
+    }
+    return result
 }

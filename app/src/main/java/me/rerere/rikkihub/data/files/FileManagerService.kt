@@ -39,6 +39,7 @@ import me.rerere.workspace.WorkspaceTransferResult
 import me.rerere.workspace.WorkspaceTreeImporter
 import java.io.File
 import java.io.InputStream
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.net.URI
 import java.nio.file.Files
@@ -433,7 +434,8 @@ class FileManagerService(
 
     /**
      * Copies attachments from [markChatUploads] into `<chat uploads>/<yyyy-MM-dd>/<original name>`
-     * of the library (" (n)" on clash). Best effort: a failure is logged and never affects sending.
+     * of the library (" (n)" on clash; skipped when an identical-content file already exists in
+     * that day's collision chain). Best effort: a failure is logged and never affects sending.
      */
     suspend fun collectChatUploads(parts: List<UIMessagePart>) = io {
         val upload = uploadDir.canonicalFile
@@ -446,16 +448,44 @@ class FileManagerService(
                     ?: file.name
                 val dir = File(File(libraryRoot, chatUploadsFolder()), today().toString()).apply { mkdirs() }
                 val baseName = runCatching { WorkspaceNames.sanitize(displayName) }.getOrDefault(file.name)
+                val sourceLength = file.length()
+                var sourceDigest: ByteArray? = null
+                var duplicate = false
                 var target = File(dir, baseName)
                 var n = 1
                 while (Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    if (Files.isRegularFile(target.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                        target.length() == sourceLength
+                    ) {
+                        val expected = sourceDigest ?: sha256Of(file).also { sourceDigest = it }
+                        val candidateDigest = runCatching { sha256Of(target) }.getOrNull()
+                        if (candidateDigest != null && MessageDigest.isEqual(expected, candidateDigest)) {
+                            duplicate = true
+                            break
+                        }
+                    }
                     target = File(dir, WorkspaceNames.fitConflictName(baseName, n++, isDirectory = false))
                 }
-                Files.copy(file.toPath(), target.toPath())
+                if (!duplicate) {
+                    Files.copy(file.toPath(), target.toPath())
+                }
             } catch (error: Exception) {
                 Log.w(TAG, "collectChatUploads: could not collect an attachment", error)
             }
         }
+    }
+
+    private fun sha256Of(file: File): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(8192)
+        file.inputStream().use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (read > 0) digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest()
     }
 
     private suspend fun <T> io(block: suspend () -> T): T = withContext(Dispatchers.IO) { block() }

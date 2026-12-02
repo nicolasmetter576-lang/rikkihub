@@ -17,6 +17,7 @@ import me.rerere.rikkihub.data.db.dao.MemoryConsolidationDAO
 import me.rerere.rikkihub.data.db.dao.MemoryDAO
 import me.rerere.rikkihub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkihub.data.db.dao.AttachmentRetentionDAO
+import me.rerere.rikkihub.data.db.dao.NoteDAO
 import me.rerere.rikkihub.data.db.dao.OperationReceiptDAO
 import me.rerere.rikkihub.data.db.dao.SubagentPresetLibraryDAO
 import me.rerere.rikkihub.data.db.dao.TranslationHistoryDAO
@@ -36,6 +37,7 @@ import me.rerere.rikkihub.data.db.entity.MemoryConsolidationEntity
 import me.rerere.rikkihub.data.db.entity.MemoryFileEntity
 import me.rerere.rikkihub.data.db.entity.MessageNodeEntity
 import me.rerere.rikkihub.data.db.entity.AttachmentRetentionEntity
+import me.rerere.rikkihub.data.db.entity.NoteEntity
 import me.rerere.rikkihub.data.db.entity.OperationReceiptEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceDeviceMountEntity
 import me.rerere.rikkihub.data.db.entity.SubagentPresetLibraryEntity
@@ -48,7 +50,7 @@ import me.rerere.rikkihub.data.db.migrations.Migration_22_23
 import me.rerere.rikkihub.data.db.migrations.Migration_8_9
 import me.rerere.rikkihub.utils.JsonInstant
 
-internal const val APP_DATABASE_VERSION = 48
+internal const val APP_DATABASE_VERSION = 49
 
 @Database(
     entities = [
@@ -72,6 +74,7 @@ internal const val APP_DATABASE_VERSION = 48
         CharacterEntity::class,
         UsageRecordEntity::class,
         QuotaSnapshotEntity::class,
+        NoteEntity::class,
     ],
     version = APP_DATABASE_VERSION,
     autoMigrations = [
@@ -115,6 +118,7 @@ internal const val APP_DATABASE_VERSION = 48
         AutoMigration(from = 45, to = 46),
         // 46→47 是手写的 Migration_46_47（memory_consolidation 复合主键，AppDatabaseFactory 注册）
         AutoMigration(from = 47, to = 48),
+        AutoMigration(from = 48, to = 49),
     ]
 )
 @TypeConverters(TokenUsageConverter::class)
@@ -130,6 +134,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun messageNodeDao(): MessageNodeDAO
 
     abstract fun managedFileDao(): ManagedFileDAO
+
+    abstract fun noteDao(): NoteDAO
 
     abstract fun favoriteDao(): FavoriteDAO
 

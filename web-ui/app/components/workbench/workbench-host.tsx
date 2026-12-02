@@ -1,11 +1,15 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 
-import { X } from "lucide-react";
+import { Loader2, X } from "lucide-react";
 
 import Markdown from "~/components/markdown/markdown";
 import { buildCodePreviewSrcDoc, PREVIEW_IFRAME_SANDBOX } from "~/lib/preview-sandbox";
-import { buildMermaidPreviewDoc } from "~/lib/mermaid-renderer";
+import {
+  buildMermaidPreviewDoc,
+  getCachedMermaidRuntime,
+  loadMermaidRuntime,
+} from "~/lib/mermaid-renderer";
 import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
 
@@ -27,13 +31,60 @@ function readStringField(payload: Record<string, unknown>, key: string): string 
   return typeof value === "string" ? value : "";
 }
 
-/** Rendered by the bundled mermaid runtime inside the preview sandbox; errors show in place. */
+/** Rendered by the local mermaid runtime inside the preview sandbox; errors show in place. */
 function MermaidPreview({ code, title }: { code: string; title: string }) {
   const { t } = useTranslation();
+  const [runtime, setRuntime] = React.useState<string | null>(() => getCachedMermaidRuntime());
+  const [loadFailed, setLoadFailed] = React.useState(false);
+
+  React.useEffect(() => {
+    if (runtime !== null) {
+      return;
+    }
+    let cancelled = false;
+    setLoadFailed(false);
+    loadMermaidRuntime()
+      .then((loaded) => {
+        if (!cancelled) {
+          setRuntime(loaded);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLoadFailed(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [runtime]);
+
   const srcDoc = React.useMemo(
-    () => buildMermaidPreviewDoc(code, t("workbench.mermaid_render_failed")),
-    [code, t],
+    () =>
+      runtime !== null
+        ? buildMermaidPreviewDoc(code, t("workbench.mermaid_render_failed"), runtime)
+        : null,
+    [code, runtime, t],
   );
+
+  if (loadFailed) {
+    return (
+      <div className="p-4">
+        <pre className="whitespace-pre-wrap font-mono text-destructive text-xs">
+          {t("workbench.mermaid_render_failed")}
+        </pre>
+      </div>
+    );
+  }
+
+  if (srcDoc === null) {
+    return (
+      <div className="flex h-full w-full items-center justify-center text-muted-foreground text-xs">
+        <Loader2 className="size-4 animate-spin" />
+      </div>
+    );
+  }
+
   return (
     <iframe
       title={title}

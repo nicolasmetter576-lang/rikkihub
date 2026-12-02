@@ -14,7 +14,10 @@ internal class UsageTestDAO : UsageRecordDAO {
     var rows = emptyList<UsageGroupRow>()
     var accountRows: (String, Long, Long) -> List<UsageGroupRow> = { _, _, _ -> rows }
     var since = -1L
-    override fun observeRevision(): Flow<Long> = flowOf(0L)
+    var lastSnapshotSince = -1L
+    override fun observeRevision(): Flow<Long> = flowOf(
+        (records.maxOfOrNull { it.id } ?: 0L) + (snapshots.maxOfOrNull { it.id } ?: 0L)
+    )
     override suspend fun insert(record: UsageRecordEntity) { records += record }
     override suspend fun getGroupedUsage(format: String, since: Long): List<UsageGroupRow> {
         this.since = since
@@ -26,10 +29,32 @@ internal class UsageTestDAO : UsageRecordDAO {
     override suspend fun deleteUsage(providerId: String?, modelId: String?) {
         rows = rows.filterNot { it.providerId == providerId && it.modelId == modelId }
     }
-    override suspend fun deleteSnapshots(prefix: String) { snapshots.removeAll { it.accountKey.startsWith(prefix) } }
+    override suspend fun deleteSnapshots(prefix: String) {
+        val upperBound = prefix + '\uFFFF'
+        snapshots.removeAll { it.accountKey >= prefix && it.accountKey < upperBound }
+    }
     override suspend fun insertSnapshot(snapshot: QuotaSnapshotEntity) { snapshots += snapshot }
     override suspend fun getLatestSnapshot(accountKey: String, window: String) =
         snapshots.filter { it.accountKey == accountKey && it.window == window }.maxByOrNull { it.createdAt }
-    override suspend fun getSnapshots(prefix: String) =
-        snapshots.filter { it.accountKey.startsWith(prefix) }.sortedBy { it.createdAt }
+    override suspend fun getSnapshots(prefix: String, since: Long): List<QuotaSnapshotEntity> {
+        lastSnapshotSince = since
+        val upperBound = prefix + '\uFFFF'
+        return snapshots
+            .filter { it.accountKey >= prefix && it.accountKey < upperBound && it.createdAt >= since }
+            .sortedWith(compareBy({ it.accountKey }, { it.window }, { it.createdAt }))
+    }
+    override suspend fun getLatestSnapshotsByPrefix(prefix: String): List<QuotaSnapshotEntity> {
+        val upperBound = prefix + '\uFFFF'
+        return snapshots
+            .filter { it.accountKey >= prefix && it.accountKey < upperBound }
+            .groupBy { it.accountKey to it.window }
+            .values
+            .map { group -> group.maxWith(compareBy<QuotaSnapshotEntity> { it.createdAt }.thenBy { it.id }) }
+            .sortedWith(compareBy({ it.accountKey }, { it.window }, { it.createdAt }))
+    }
+    override suspend fun pruneSnapshotsBefore(beforeMillis: Long): Int {
+        val beforeSize = snapshots.size
+        snapshots.removeAll { it.createdAt < beforeMillis }
+        return beforeSize - snapshots.size
+    }
 }

@@ -2,10 +2,9 @@ package me.rerere.rikkihub.data.ai.qubagu
 
 import me.rerere.rikkihub.data.model.splitRegexLiteral
 import me.rerere.tavern.core.JsMatch
-import me.rerere.tavern.core.JsRegex
 import me.rerere.tavern.core.JsRegexFactory
+import me.rerere.tavern.core.JsRegexSpec
 import me.rerere.tavern.core.JsRegexSyntaxException
-import me.rerere.tavern.core.JsRegexTimeoutException
 import kotlin.random.Random
 
 /**
@@ -86,9 +85,74 @@ class Qubagu(private val regex: JsRegexFactory) {
 
     private suspend fun run(text: String, config: QubaguConfig, recent: String, alternatives: Boolean): Pass {
         val pass = Pass(text, zones(text, config), recent, alternatives)
-        for ((key, rule) in config.activeRules) when (rule) {
-            is QubaguRule.Replace -> replace(pass, key, rule)
-            is QubaguRule.Quota -> quota(pass, key, rule)
+        val active = config.activeRules
+        if (active.isNotEmpty()) {
+            val atEndScope: String? = if (active.any { (_, rule) -> rule is QubaguRule.Replace && rule.atEnd }) {
+                pass.text.indices.lastOrNull { pass.zones[it] == TEXT && !pass.text[it].isWhitespace() }
+                    ?.let { end -> pass.text.substring(0, end + 1) }
+            } else {
+                null
+            }
+
+            val fullSpecs = ArrayList<JsRegexSpec>()
+            val atEndSpecs = ArrayList<JsRegexSpec>()
+            val batchSlots = IntArray(active.size) { -1 }
+            val quotaWordsByIndex = arrayOfNulls<List<String>>(active.size)
+
+            for (i in active.indices) {
+                when (val rule = active[i].second) {
+                    is QubaguRule.Replace -> {
+                        if (!rule.regex || rule.find.isEmpty()) continue
+                        if (rule.atEnd && atEndScope == null) continue
+                        val (source, flags) = splitRegexLiteral(rule.find) ?: (rule.find to "")
+                        val spec = JsRegexSpec(source, if ('g' in flags) flags else flags + "g")
+                        if (!rule.atEnd) {
+                            batchSlots[i] = fullSpecs.size
+                            fullSpecs.add(spec)
+                        } else {
+                            batchSlots[i] = atEndSpecs.size
+                            atEndSpecs.add(spec)
+                        }
+                    }
+                    is QubaguRule.Quota -> {
+                        val words = rule.words.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sortedByDescending { it.length }
+                        if (words.isEmpty()) continue
+                        quotaWordsByIndex[i] = words
+                        batchSlots[i] = fullSpecs.size
+                        fullSpecs.add(JsRegexSpec("(?:${words.joinToString("|") { escape(it) }})地?", "g"))
+                    }
+                }
+            }
+
+            val fullMatches = if (fullSpecs.isNotEmpty()) regex.matchAllBatch(fullSpecs, pass.text) else emptyList()
+            val atEndMatches = if (atEndScope != null && atEndSpecs.isNotEmpty()) {
+                regex.matchAllBatch(atEndSpecs, atEndScope)
+            } else {
+                emptyList()
+            }
+
+            for (i in active.indices) {
+                val (key, rule) = active[i]
+                when (rule) {
+                    is QubaguRule.Replace -> {
+                        if (!rule.regex) {
+                            replaceLiteral(pass, key, rule, atEndScope)
+                        } else {
+                            val slot = batchSlots[i]
+                            if (slot < 0) continue
+                            val scope = if (!rule.atEnd) pass.text else (atEndScope ?: continue)
+                            val matches = if (!rule.atEnd) fullMatches[slot] else atEndMatches[slot]
+                            applyReplaceMatches(pass, key, rule, scope, matches)
+                        }
+                    }
+                    is QubaguRule.Quota -> {
+                        val slot = batchSlots[i]
+                        val words = quotaWordsByIndex[i]
+                        if (slot < 0 || words == null) continue
+                        applyQuotaMatches(pass, key, rule, words, fullMatches[slot])
+                    }
+                }
+            }
         }
         if (config.merge) merge(pass, config)
         return pass
@@ -164,47 +228,70 @@ class Qubagu(private val regex: JsRegexFactory) {
     /** 每个字符属于哪种区域。先到先得：前面的模式占了的字符，后面的模式不再改。 */
     internal suspend fun zones(text: String, config: QubaguConfig): ByteArray {
         val zones = ByteArray(text.length)
-        suspend fun claim(pattern: String, flags: String, zone: Byte) {
-            for (match in regex.compile(pattern, flags).matchAll(text)) {
+        if (text.isEmpty()) return zones
+        val specs = ArrayList<JsRegexSpec>(7)
+        val zoneTypes = ByteArray(7)
+        fun addZone(pattern: String, flags: String, zone: Byte) {
+            zoneTypes[specs.size] = zone
+            specs.add(JsRegexSpec(pattern, flags))
+        }
+        if (config.protectDetails) addZone("<details\\b[\\s\\S]*?</details>", "gi", PROTECTED)
+        addZone("```[\\s\\S]*?(?:```|$)|`[^`\\n]+`", "g", PROTECTED)
+        addZone("<(pre|code|style|script)\\b[\\s\\S]*?</\\1>", "gi", PROTECTED)
+        addZone("\\]\\([^)\\n]*\\)", "g", PROTECTED)
+        if (config.protectCornerQuotes) addZone("『[^』]*』", "g", PROTECTED)
+        addZone("</?[A-Za-z][^>\\n]*>", "g", PROTECTED)
+        if (config.protectDialogue) addZone("“[^”\\n]*”|「[^」\\n]*」|\"[^\"\\n]*\"", "g", DIALOGUE)
+
+        val batches = regex.matchAllBatch(specs, text)
+        for (idx in batches.indices) {
+            val zone = zoneTypes[idx]
+            for (match in batches[idx]) {
                 val range = match.index until match.index + match.text.length
                 if (range.isEmpty() || range.any { zones[it] != TEXT }) continue
                 for (i in range) zones[i] = zone
             }
         }
-        if (config.protectDetails) claim("<details\\b[\\s\\S]*?</details>", "gi", PROTECTED)
-        claim("```[\\s\\S]*?(?:```|$)|`[^`\\n]+`", "g", PROTECTED)
-        claim("<(pre|code|style|script)\\b[\\s\\S]*?</\\1>", "gi", PROTECTED)
-        claim("\\]\\([^)\\n]*\\)", "g", PROTECTED)
-        if (config.protectCornerQuotes) claim("『[^』]*』", "g", PROTECTED)
-        claim("</?[A-Za-z][^>\\n]*>", "g", PROTECTED)
-        if (config.protectDialogue) claim("“[^”\\n]*”|「[^」\\n]*」|\"[^\"\\n]*\"", "g", DIALOGUE)
         return zones
     }
 
-    private suspend fun compile(source: String, flags: String): JsRegex? = try {
-        regex.compile(source, flags)
-    } catch (e: JsRegexSyntaxException) {
-        null
-    }
-
-    private suspend fun JsRegex.matchesIn(text: String): List<JsMatch> = try {
-        matchAll(text)
-    } catch (e: JsRegexTimeoutException) {
-        emptyList()
-    }
-
-    private suspend fun replace(pass: Pass, key: String, rule: QubaguRule.Replace) {
-        if (rule.find.isEmpty()) return
-        val (source, flags) = if (rule.regex) splitRegexLiteral(rule.find) ?: (rule.find to "") else escape(rule.find) to ""
-        val compiled = compile(source, if ('g' in flags) flags else flags + "g") ?: return
-        val scope = if (!rule.atEnd) pass.text else {
-            val end = pass.text.indices.lastOrNull { pass.zones[it] == TEXT && !pass.text[it].isWhitespace() } ?: return
-            pass.text.substring(0, end + 1)
-        }
+    private fun replaceLiteral(pass: Pass, key: String, rule: QubaguRule.Replace, atEndScope: String?) {
+        val needle = rule.find
+        if (needle.isEmpty()) return
+        val scope = if (!rule.atEnd) pass.text else (atEndScope ?: return)
+        if (needle.length > scope.length) return
         var seen = 0
-        for (match in compiled.matchesIn(scope)) {
+        var searchFrom = 0
+        val limit = scope.length - needle.length
+        while (searchFrom <= limit) {
+            val matchIndex = scope.indexOf(needle, searchFrom)
+            if (matchIndex < 0) break
+            val end = matchIndex + needle.length
+            searchFrom = end
+            if (rule.atEnd && (end until scope.length).any { !scope[it].isWhitespace() }) continue
+            if (!pass.allows(matchIndex, end, rule.dialogue)) continue
+            if (seen++ == 0 && rule.keepFirst) continue
+            fun expand(template: String) = if ('$' in template) GROUP_REFERENCE.replace(template, "") else template
+            val template = if (rule.replacements.isEmpty()) "" else pass.pick(rule.replacements, key, matchIndex)
+            val after = expand(template)
+            if (pass.propose(matchIndex, end, after, key)) {
+                pass.used += template
+                if (pass.collectAlternatives) pass.alternatives[matchIndex] = (listOf(after) + rule.replacements.map(::expand)).distinct()
+            }
+        }
+    }
+
+    private fun applyReplaceMatches(
+        pass: Pass,
+        key: String,
+        rule: QubaguRule.Replace,
+        scope: String,
+        matches: List<JsMatch>,
+    ) {
+        var seen = 0
+        for (match in matches) {
             val end = match.index + match.text.length
-            if (rule.atEnd && scope.substring(end).isNotBlank()) continue
+            if (rule.atEnd && (end until scope.length).any { !scope[it].isWhitespace() }) continue
             if (!pass.allows(match.index, end, rule.dialogue)) continue
             if (seen++ == 0 && rule.keepFirst) continue
             fun expand(template: String) = GROUP_REFERENCE.replace(template) { match.groups.getOrNull(it.groupValues[1].toInt() - 1).orEmpty() }
@@ -218,13 +305,16 @@ class Qubagu(private val regex: JsRegexFactory) {
     }
 
     /** 每个词在一段正文里留前 N 次，之后的删掉（连同后面的「地」）。只算旁白，不算台词。 */
-    private suspend fun quota(pass: Pass, key: String, rule: QubaguRule.Quota) {
-        val words = rule.words.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sortedByDescending { it.length }
-        if (words.isEmpty()) return
+    private fun applyQuotaMatches(
+        pass: Pass,
+        key: String,
+        rule: QubaguRule.Quota,
+        words: List<String>,
+        matches: List<JsMatch>,
+    ) {
         val max = rule.max.coerceIn(QubaguRule.Quota.MAX_RANGE)
-        val compiled = regex.compile("(?:${words.joinToString("|") { escape(it) }})地?", "g")
         val counts = mutableMapOf<String, Int>()
-        for (match in compiled.matchesIn(pass.text)) {
+        for (match in matches) {
             val end = match.index + match.text.length
             if (!pass.allows(match.index, end, dialogue = false)) continue
             val word = words.first { match.text.startsWith(it) }

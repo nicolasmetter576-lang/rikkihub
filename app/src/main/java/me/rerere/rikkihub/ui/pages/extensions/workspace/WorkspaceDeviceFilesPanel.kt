@@ -44,6 +44,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -138,6 +139,7 @@ class WorkspaceDeviceFilesVM(
     private val editorDraftPrefix = "device\u0000$workspaceId\u0000$mountId\u0000"
     // VM-owned, initialized once per document load, never synchronized back on recomposition.
     val editorTextState = TextFieldState()
+    internal val editorFlushController = WorkspaceEditorFlushController()
 
     private var closeAfterSaveJob: Job? = null
 
@@ -148,6 +150,7 @@ class WorkspaceDeviceFilesVM(
     }
 
     internal fun persistEditorDraft(): String? {
+        editorFlushController.flushNow()
         val editing = state.value.editing ?: return null
         val selection = editorTextState.selection
         return editorDraftStore.save(editorDraftPrefix + editing.path, editorTextState.text,
@@ -166,7 +169,9 @@ class WorkspaceDeviceFilesVM(
         editorDraftToken = token
     }
 
-    fun editorDirty(): Boolean = state.value.editing?.let { it.original == null || editorTextState.text.toString() != it.original } == true
+    fun editorDirty(): Boolean = state.value.editing?.let {
+        editorFlushController.hasPendingEdits || it.original == null || !editorTextState.text.sameTextAs(it.original)
+    } == true
     private val access = WorkspaceDeviceFileAccess(
         WorkspaceConfig(
             maxReadBytes = DEVICE_TEXT_MAX_BYTES,
@@ -490,6 +495,7 @@ class WorkspaceDeviceFilesVM(
 
     /** [auto]: background save — silent on success, skipped when clean or paused; failure pauses it. */
     fun saveEditor(closeAfter: Boolean = false, auto: Boolean = false) {
+        editorFlushController.flushNow()
         val editing = state.value.editing ?: return
         val expectedRevision = editing.revision?.takeIf { it.matches(Regex("[0-9a-f]{64}")) } ?: return
         if (editing.original == null || editing.saving) return
@@ -505,7 +511,7 @@ class WorkspaceDeviceFilesVM(
                         autoSavePause = null),
                         transferNotice = if (auto) it.transferNotice else "saved")
                 }
-                if (closeAfter && editorTextState.text.toString() == frozenText) closeEditor()
+                if (closeAfter && editorTextState.text.sameTextAs(frozenText)) closeEditor()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -529,6 +535,7 @@ class WorkspaceDeviceFilesVM(
 
     /** Editor Back: flush a pending autosave, then close. True = caller must show the leave dialog. */
     fun requestCloseEditor(): Boolean {
+        editorFlushController.flushNow()
         val editing = state.value.editing ?: return false
         if (!editing.saving && !editorDirty()) {
             closeEditor()
@@ -552,6 +559,7 @@ class WorkspaceDeviceFilesVM(
 
     /** Back to the disk text from when this file was opened, as one undoable edit; autosave writes it. */
     fun revertEditor() {
+        editorFlushController.flushNow()
         val opened = state.value.editing?.takeIf { it.validBaseline }?.opened ?: return
         editorTextState.revertWorkspaceEditorTo(opened)
     }
@@ -619,6 +627,7 @@ fun WorkspaceDeviceFilesPanel(
     mountId: String,
     modifier: Modifier = Modifier,
     openedViewToken: String? = null,
+    onEditingChanged: (Boolean) -> Unit = {},
     onBack: () -> Unit = {},
 ) {
     val service: WorkspaceDeviceDirectoryService = koinInject()
@@ -638,7 +647,11 @@ fun WorkspaceDeviceFilesPanel(
         save = { it.persistEditorDraft() },
         restore = { token -> vm.restoreEditorDraft(token); vm },
     )) { vm }
-    var showEditorPreview by rememberSaveable(workspaceId, mountId) { mutableStateOf(false) }
+    val editingFile = state.editing != null
+    androidx.compose.runtime.DisposableEffect(editingFile) {
+        onEditingChanged(editingFile)
+        onDispose { onEditingChanged(false) }
+    }
 
     var deleteTarget by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
     var renameTarget by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
@@ -790,13 +803,13 @@ fun WorkspaceDeviceFilesPanel(
             if (editing != null) WorkspaceEditorTopBar(
                 navigation = navigationIcon,
                 actions = {
-                    if (workspaceFilePreviewKind(editing.path) == WorkspaceFilePreviewKind.MARKDOWN) {
-                        TextButton(onClick = { showEditorPreview = !showEditorPreview }) {
-                            Text(stringResource(if (showEditorPreview) R.string.workspace_editor_source else R.string.workspace_editor_preview))
+                    val opened = editing.opened
+                    val canRevert by remember(opened, vm) {
+                        derivedStateOf {
+                            opened != null && (vm.editorFlushController.hasPendingEdits || workspaceEditorCanRevert(opened, vm.editorTextState.text))
                         }
                     }
-                    val opened = editing.opened
-                    if (editing.validBaseline && opened != null && workspaceEditorCanRevert(opened, vm.editorTextState.text)) {
+                    if (editing.validBaseline && canRevert) {
                         TextButton(onClick = {
                             vm.revertEditor()
                             toaster.show(revertedMessage, type = ToastType.Info)
@@ -804,7 +817,7 @@ fun WorkspaceDeviceFilesPanel(
                     }
                     IconButton(
                         onClick = { vm.saveEditor() },
-                        enabled = !editing.saving && editing.validBaseline && editing.dirty,
+                        enabled = !editing.saving && editing.validBaseline && (editing.dirty || vm.editorFlushController.hasPendingEdits),
                     ) {
                         Icon(HugeIcons.FloppyDisk, contentDescription = stringResource(R.string.common_save))
                     }
@@ -845,23 +858,21 @@ fun WorkspaceDeviceFilesPanel(
                         TextButton(onClick = { discardConfirm = true }) { Text(stringResource(R.string.workspace_editor_reload_discard)) }
                     }
                 }
-                val previewing = showEditorPreview && workspaceFilePreviewKind(editing.path) == WorkspaceFilePreviewKind.MARKDOWN
-                if (previewing) {
-                    WorkspaceMarkdownPreview(vm.editorTextState.text.toString(), Modifier.weight(1f))
-                } else WorkspaceMarkdownEditor(
+                WorkspaceMarkdownEditor(
                     state = vm.editorTextState,
-                    markdown = workspaceFilePreviewKind(editing.path) == WorkspaceFilePreviewKind.MARKDOWN,
+                    markdown = isWorkspaceMarkdownFile(editing.path),
                     readOnly = !editing.validBaseline,
                     modifier = Modifier.weight(1f),
                     formatKind = workspaceFormatKind(editing.path),
                     onSourceChange = vm::updateEditorText,
+                    flushController = vm.editorFlushController,
                 )
                 val editingPath = editing.path.trim('/')
                 WorkspaceEditorStatusBar(
                     fileName = deviceFileName(editing.path),
                     path = "${WorkspaceDeviceDirectoryGuard.DEVICE_GUEST_ROOT}/${state.alias}" + if (editingPath.isEmpty()) "" else "/$editingPath",
                     state = vm.editorTextState,
-                    withSelection = !previewing,
+                    withSelection = true,
                 )
             }
         } else {

@@ -54,11 +54,12 @@ class WebApiPolicyTest {
     // ---- public path list ----
 
     @Test
-    fun `public paths limited to status health icon and token`() {
+    fun `public paths limited to status health icon mermaid vendor and token`() {
         assertTrue(isPublicWebApiPath("/api/health"))
         assertTrue(isPublicWebApiPath("/api/auth/status"))
         assertTrue(isPublicWebApiPath("/api/auth/token"))
         assertTrue(isPublicWebApiPath("/api/ai-icon"))
+        assertTrue(isPublicWebApiPath("/api/vendor/mermaid.min.js"))
 
         assertFalse(isPublicWebApiPath("/api/settings"))
         assertFalse(isPublicWebApiPath("/api/conversations"))
@@ -68,6 +69,8 @@ class WebApiPolicyTest {
         assertFalse(isPublicWebApiPath("/api/health/extra"))
         assertFalse(isPublicWebApiPath("/api/auth/statusx"))
         assertFalse(isPublicWebApiPath("/api/ai-icon-x"))
+        assertFalse(isPublicWebApiPath("/api/vendor/mermaid.min.js/extra"))
+        assertFalse(isPublicWebApiPath("/api/vendor/other.js"))
         assertFalse(isPublicWebApiPath("/api"))
         assertFalse(isPublicWebApiPath("/static/index.html"))
     }

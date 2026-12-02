@@ -63,6 +63,9 @@ import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.parseErrorDetail
+import me.rerere.ai.util.releaseOnFirstChunk
+import me.rerere.ai.util.streamingJsonObjectBody
+import okhttp3.RequestBody
 import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.mergeCustomHeaders
@@ -92,14 +95,14 @@ class ResponseAPI(
         messages: List<UIMessage>,
         params: TextGenerationParams
     ): TextGenerationResult = withContext(Dispatchers.IO) {
-        val requestBody = buildRequestBody(
-            providerSetting = providerSetting,
-            messages = messages,
-            params = params,
-            stream = false,
+        val requestBody = json.streamingJsonObjectBody(
+            buildRequestBody(
+                providerSetting = providerSetting,
+                messages = messages,
+                params = params,
+                stream = false,
+            )
         )
-        val encodedBody = json.encodeToString(requestBody)
-        Log.i(TAG, "generateText: $encodedBody")
 
         credentialPool.executeWithFailover(
             providerId = providerSetting.id.toString(),
@@ -116,7 +119,7 @@ class ResponseAPI(
                 }
                 .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
                 .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
-                .post(encodedBody.toRequestBody("application/json".toMediaType()))
+                .post(requestBody)
                 .addHeader("Authorization", "Bearer ${cred.value}")
                 .configureReferHeaders(providerSetting.baseUrl)
                 .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))
@@ -133,7 +136,6 @@ class ResponseAPI(
                 }
 
                 val bodyStr = response.body.string()
-                Log.i(TAG, "generateText: $bodyStr")
                 val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
                 parseResponseOutput(bodyJson)
             }
@@ -145,14 +147,14 @@ class ResponseAPI(
         messages: List<UIMessage>,
         params: TextGenerationParams
     ): Flow<StreamChunk> {
-        val requestBody = buildRequestBody(
-            providerSetting = providerSetting,
-            messages = messages,
-            params = params,
-            stream = true,
+        val requestBody = json.streamingJsonObjectBody(
+            buildRequestBody(
+                providerSetting = providerSetting,
+                messages = messages,
+                params = params,
+                stream = true,
+            )
         )
-        val encodedBody = json.encodeToString(requestBody)
-        Log.i(TAG, "streamText: $encodedBody")
 
         return credentialPool.streamWithFailover(
             providerId = providerSetting.id.toString(),
@@ -160,14 +162,14 @@ class ResponseAPI(
             candidates = providerSetting.apiKeyCandidates(),
             strategy = providerSetting.rotationStrategyOrDefault(),
         ) { cred ->
-            streamSingleRequest(providerSetting, params, encodedBody, cred.value, cred.displayLabel)
-        }
+            streamSingleRequest(providerSetting, params, requestBody, cred.value, cred.displayLabel)
+        }.releaseOnFirstChunk(requestBody)
     }
 
     private fun streamSingleRequest(
         providerSetting: ProviderSetting.OpenAI,
         params: TextGenerationParams,
-        encodedBody: String,
+        requestBody: RequestBody,
         apiKey: String,
         credentialLabel: String,
     ): Flow<StreamChunk> = callbackFlow {
@@ -180,7 +182,7 @@ class ResponseAPI(
             }
             .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
-            .post(encodedBody.toRequestBody("application/json".toMediaType()))
+            .post(requestBody)
             .addHeader("Authorization", "Bearer $apiKey")
             .configureReferHeaders(providerSetting.baseUrl)
             .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))
@@ -603,6 +605,7 @@ class ResponseAPI(
     internal fun parseResponseOutput(jsonObject: JsonObject): TextGenerationResult {
         val outputs = jsonObject["output"]?.jsonArray ?: error("output not found")
         val parts = arrayListOf<UIMessagePart>()
+        var refused = false
 
         outputs.forEach { outputItem ->
             val output = outputItem.jsonObject
@@ -696,6 +699,13 @@ class ResponseAPI(
                                 )
                             }
 
+                            "refusal" -> {
+                                refused = true
+                                part["refusal"]?.jsonPrimitive?.contentOrNull?.let {
+                                    parts.add(UIMessagePart.Text(text = it))
+                                }
+                            }
+
                             else -> error("unknown part type $partType")
                         }
                     }
@@ -708,6 +718,17 @@ class ResponseAPI(
         }
 
         val usage = parseResponsesUsage(jsonObject["usage"] as? JsonObject).accumulateUsage()
+        val status = jsonObject["status"]?.jsonPrimitive?.contentOrNull
+        val finishReason = when {
+            status == "incomplete" -> {
+                val reason = (jsonObject["incomplete_details"] as? JsonObject)
+                    ?.get("reason")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                reason?.let { "$status:$it" } ?: status
+            }
+            status?.startsWith("incomplete:") == true -> status
+            refused -> "refusal"
+            else -> status
+        }
         return TextGenerationResult(
             id = jsonObject["id"]?.jsonPrimitive?.contentOrNull ?: "",
             model = jsonObject["model"]?.jsonPrimitive?.contentOrNull ?: "",
@@ -715,11 +736,7 @@ class ResponseAPI(
                 role = MessageRole.ASSISTANT,
                 parts = parts,
             ),
-            finishReason = jsonObject["status"]?.jsonPrimitive?.contentOrNull?.let { status ->
-                val incompleteReason = (jsonObject["incomplete_details"] as? JsonObject)
-                    ?.get("reason")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                if (status == "incomplete" && incompleteReason != null) "$status:$incompleteReason" else status
-            },
+            finishReason = finishReason,
             usage = usage.snapshot,
             hasCompleteUsage = usage.hasCompleteUsage,
         )

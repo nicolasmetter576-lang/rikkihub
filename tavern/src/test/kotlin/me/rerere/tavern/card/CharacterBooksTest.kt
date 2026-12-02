@@ -17,7 +17,7 @@ class CharacterBooksTest {
     fun entriesComeInUidOrderWithMissingIdsTakenFromTheIndex() {
         assertEquals(listOf(0, 2, 3), book.entries.map { it.uid })
         assertEquals("Coastline Notes", book.name)
-        assertEquals(cardBook, book.extra["originalData"])
+        assertEquals(JsonObject(cardBook - "entries"), book.extra["originalData"])
     }
 
     @Test

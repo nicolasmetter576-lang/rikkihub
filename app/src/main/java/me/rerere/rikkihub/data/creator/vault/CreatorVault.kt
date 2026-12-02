@@ -181,15 +181,18 @@ class CreatorVault(
     }.getOrDefault(false)
 
     /**
-     * 过期清理（回收/审计）。未决恢复（NEEDS_RECOVERY/APPLYING）相关审计受保护；
+     * 过期清理（回收/审计）。未决恢复（NEEDS_RECOVERY/APPLYING）相关审计与回收载荷均受保护；
      * 提案与 ledger 不自动过期（恢复依据不能被默默删除）。
      */
     override suspend fun pruneExpired(protectedAuditRefs: List<String>) {
-        val now = nowMillis()
-        database.creatorRecycleDao().pruneBefore(now)
+        pruneExpiredAt(nowMillis(), protectedAuditRefs)
+    }
+
+    suspend fun pruneExpiredAt(atMillis: Long, protectedRefs: List<String> = emptyList()) {
+        database.creatorRecycleDao().pruneBefore(atMillis, protectedRefs)
         database.creatorAuditDao().pruneBefore(
-            now - CreatorRetentionPolicy.AUDIT_TTL_MILLIS,
-            protectedAuditRefs,
+            atMillis - CreatorRetentionPolicy.AUDIT_TTL_MILLIS,
+            protectedRefs,
         )
     }
 }

@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.petterp.floatingx.app.appHost
+import me.rerere.rikkihub.RouteActivity
+import me.rerere.rikkihub.ui.floating.assistive.ASSISTIVE_OVERLAY_TAG
 import com.petterp.floatingx.compose.compose
 import com.petterp.floatingx.core.FloatingX
 import com.petterp.floatingx.core.FxControl
@@ -25,6 +27,26 @@ class FloatingWindowInstrumentedTest {
     private fun install(tag: String): FxControl = FloatingX.install(tag) {
         appHost(app)
         compose {}
+    }
+
+    @Test
+    fun assistiveFallbackCanHideAndReuseItsControl() {
+        instrumentation.runOnMainSync {
+            val tag = "${ASSISTIVE_OVERLAY_TAG}_probe"
+            val overlay = FloatingX.install(tag) {
+                appHost(app) { whitelist(RouteActivity::class.java) }
+                compose {}
+            }
+            try {
+                overlay.show()
+                overlay.hide()
+                assertTrue(!overlay.isShowing)
+                overlay.show()
+            } finally {
+                overlay.cancel()
+            }
+            assertNull(FloatingX.controlOrNull(tag))
+        }
     }
 
     @Test

@@ -162,8 +162,11 @@ class MediaCreationVM(
     // 输入区最近一次提交，还没有结果时不接受下一次
     private var generateJob: Job? = null
 
-    // 同一个文件连续选用两次时，第二次要等第一次的副本写完
+    // 同一个文件连续选用两次时，第二次要等第一次的副本写完；清理草稿文件也用同一把锁互斥
     private val draftCopyMutex = Mutex()
+    private val submittingDraftLock = Any()
+    private val submittingDraftByToken = HashMap<Uuid, Set<String>>()
+    private val submittingDraftPaths = MutableStateFlow<Set<String>>(emptySet())
 
     init {
         viewModelScope.launch { load() }
@@ -198,11 +201,16 @@ class MediaCreationVM(
         val session = repository.getSession(sessionId) ?: return
         val providers = settingsStore.settingsFlow.first { !it.init }.mediaGenerationProviders
         val assets = withContext(Dispatchers.IO) {
-            val assets = session.draft.assets.filter { repository.resolve(it.path).isFile }
-            // 草稿目录里不再被引用的文件是之前移除的素材
-            val referenced = assets.map { repository.resolve(it.path) }.toSet()
-            repository.draftDir(session.id).listFiles()?.filterNot { it in referenced }?.forEach { it.delete() }
-            assets
+            draftCopyMutex.withLock {
+                val assets = session.draft.assets.filter { repository.resolve(it.path).isFile }
+                // 草稿目录里不再被引用的文件是之前移除或上次异常退出的残留素材
+                val protectedFiles = (assets.map { it.path } + submittingDraftPaths.value)
+                    .mapTo(HashSet()) { repository.resolve(it) }
+                repository.draftDir(session.id).listFiles()
+                    ?.filterNot { it in protectedFiles }
+                    ?.forEach { it.delete() }
+                assets
+            }
         }
         val modelId = session.draft.modelId?.takeIf { providers.findSelection(it) != null }
             ?: providers.firstNotNullOfOrNull { provider ->
@@ -307,6 +315,9 @@ class MediaCreationVM(
                 }
                 draft.withAssets(assets)
             }
+            if (draftState.value?.assets?.none { it.path == asset.path } == true) {
+                cleanupRemovedDraftFiles(setOf(asset.path))
+            }
         }
     }
 
@@ -350,7 +361,10 @@ class MediaCreationVM(
                 )
                 return@launch
             }
-            if (!ensureModel { ImageRole.FIRST_FRAME in it.imageRoles }) return@launch
+            if (!ensureModel { ImageRole.FIRST_FRAME in it.imageRoles }) {
+                cleanupRemovedDraftFiles(setOf(framePath))
+                return@launch
+            }
             addAsset(MediaCreationAsset(framePath, MediaCreationAssetType.IMAGE, ImageRole.FIRST_FRAME))
         }
     }
@@ -382,7 +396,12 @@ class MediaCreationVM(
         }
     }
 
-    private fun addAsset(asset: MediaCreationAsset) = updateDraft { it.withAssets(it.assets + asset) }
+    private fun addAsset(asset: MediaCreationAsset) {
+        updateDraft { it.withAssets(it.assets + asset) }
+        if (draftState.value?.assets?.none { it.path == asset.path } == true) {
+            cleanupRemovedDraftFiles(setOf(asset.path))
+        }
+    }
 
     private fun MediaCreationDraft.withAssets(assets: List<MediaCreationAsset>): MediaCreationDraft {
         val capabilities = currentSelection(this)?.capabilities
@@ -391,8 +410,63 @@ class MediaCreationVM(
     }
 
     private fun updateDraft(transform: (MediaCreationDraft) -> MediaCreationDraft) {
-        val draft = draftState.value ?: return
-        draftState.value = transform(draft)
+        val before = draftState.value ?: return
+        val after = transform(before)
+        draftState.value = after
+        if (before.assets != after.assets) {
+            val afterPaths = after.assets.mapTo(HashSet()) { it.path }
+            val removedDraftPaths = before.assets
+                .asSequence()
+                .map { it.path }
+                .filter { it !in afterPaths && isSessionDraftPath(it) }
+                .toSet()
+            if (removedDraftPaths.isNotEmpty()) {
+                cleanupRemovedDraftFiles(removedDraftPaths)
+            }
+        }
+    }
+
+    private fun isSessionDraftPath(path: String): Boolean {
+        val prefix = repository.relativePath(repository.draftDir(sessionId)) + File.separator
+        return path.startsWith(prefix)
+    }
+
+    private fun registerSubmittingDraftPaths(paths: Set<String>): Uuid? {
+        if (paths.isEmpty()) return null
+        val token = Uuid.random()
+        synchronized(submittingDraftLock) {
+            submittingDraftByToken[token] = paths
+            submittingDraftPaths.value = submittingDraftByToken.values.flatten().toSet()
+        }
+        return token
+    }
+
+    private fun releaseSubmittingDraftPaths(token: Uuid?): Set<String> {
+        if (token == null) return emptySet()
+        return synchronized(submittingDraftLock) {
+            val removed = submittingDraftByToken.remove(token).orEmpty()
+            submittingDraftPaths.value = submittingDraftByToken.values.flatten().toSet()
+            removed
+        }
+    }
+
+    private fun cleanupRemovedDraftFiles(candidatePaths: Set<String>) {
+        val draftCandidates = candidatePaths.filterTo(HashSet(), ::isSessionDraftPath)
+        if (draftCandidates.isEmpty()) return
+        appScope.launch(Dispatchers.IO) {
+            draftCopyMutex.withLock {
+                val activePaths = draftState.value?.assets?.mapTo(HashSet()) { it.path }.orEmpty()
+                val submitting = submittingDraftPaths.value
+                val expectedParent = repository.draftDir(sessionId)
+                for (path in draftCandidates) {
+                    if (path in activePaths || path in submitting) continue
+                    val file = repository.resolve(path)
+                    if (file.parentFile == expectedParent) {
+                        file.delete()
+                    }
+                }
+            }
+        }
     }
 
     private fun currentSelection(draft: MediaCreationDraft? = draftState.value): MediaCreationModelSelection? =
@@ -497,11 +571,18 @@ class MediaCreationVM(
         // 接口必填的参数没有设置时用默认值，记录里保存的就是实际下发的值
         val defaults = submission.provider.presets(submission.model.kind).defaults
         val completed = submission.copy(params = submission.params.withRequired(capabilities, defaults))
+        val lockedToken = registerSubmittingDraftPaths(
+            completed.assets.map { it.path }.filterTo(HashSet(), ::isSessionDraftPath)
+        )
         return viewModelScope.launch {
             try {
                 val record = service.submit(completed)
+                val released = releaseSubmittingDraftPaths(lockedToken)
                 _submitted.tryEmit(MediaCreationSubmitted(record.nodeId, repository.getNodePosition(record.nodeId)))
                 onSubmitted()
+                if (released.isNotEmpty()) {
+                    cleanupRemovedDraftFiles(released)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -509,6 +590,11 @@ class MediaCreationVM(
                 _events.send(
                     MediaCreationEvent.Error(e.message ?: context.getString(R.string.media_creation_page_submit_failed))
                 )
+            } finally {
+                val remaining = releaseSubmittingDraftPaths(lockedToken)
+                if (remaining.isNotEmpty()) {
+                    cleanupRemovedDraftFiles(remaining)
+                }
             }
         }
     }

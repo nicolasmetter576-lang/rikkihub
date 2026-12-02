@@ -19,6 +19,10 @@ object BuiltinSkills {
      */
     private fun filesRoot(context: Context): File = context.filesDir.canonicalFile
 
+    /** Pure path descriptor without main-thread I/O or publication lock; validated when `/skills` is mounted. */
+    fun workspaceMountDescriptor(context: Context): File =
+        File(filesRoot(context), FileFolders.BUILTIN_SKILLS)
+
     /** Defer unsafe/unavailable source rejection to the selected workspace mount table. */
     fun workspaceMountSource(context: Context): File =
         builtinSkillMountDescriptor(filesRoot(context)) { mountDirectory(context) }

@@ -7,6 +7,8 @@ import me.rerere.tavern.macro.MacroRegistry
 import me.rerere.tavern.macro.MacroUnnamedArgDef
 import me.rerere.tavern.macro.Moment
 
+private val UTC_OFFSET_SPEC_REGEX = Regex("^UTC([+-]\\d+)$")
+
 /**
  * 时间宏。ST:public/scripts/macros/definitions/time-macros.js。
  * 时钟与时区由 env.clock 注入；`{{timeDiff}}`/`{{idleDuration}}` 用 Moment.humanize 的 en 输出。
@@ -22,7 +24,7 @@ fun registerTimeMacros(registry: MacroRegistry) {
         exampleUsage = listOf("{{time}}", "{{time::UTC+2}}", "{{time::UTC-7}}"),
         handler = { ctx ->
             val offsetSpec = ctx.unnamedArgs.getOrElse(0) { "" }
-            val match = Regex("^UTC([+-]\\d+)$").find(offsetSpec)
+            val match = UTC_OFFSET_SPEC_REGEX.find(offsetSpec)
             if (offsetSpec.isEmpty() || match == null) {
                 Moment.format(ctx.env.clock.nowMillis(), ctx.env.clock.zone, "LT")
             } else {

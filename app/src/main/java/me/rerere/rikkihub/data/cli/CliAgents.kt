@@ -78,7 +78,7 @@ data class CliAgent(
 
         /** Ubuntu Base has no curl; both official installers are fetched with it. */
         private const val ENSURE_CURL =
-            "command -v curl >/dev/null 2>&1 || { apt-get update && apt-get install -y --no-install-recommends curl ca-certificates; }; "
+            "command -v curl >/dev/null 2>&1 || { apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && apt-get clean && rm -rf /var/lib/apt/lists/*; }; "
 
         val BUILT_IN = listOf(
             CliAgent(

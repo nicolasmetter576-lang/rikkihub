@@ -4,7 +4,11 @@ import me.rerere.rikkihub.data.book.Book
 import me.rerere.rikkihub.data.book.BookChapterEntry
 import me.rerere.rikkihub.data.book.BookVolume
 import me.rerere.rikkihub.data.book.ChapterStatus
+import java.io.BufferedOutputStream
+import java.io.BufferedWriter
+import java.io.InputStream
 import java.io.OutputStream
+import java.io.OutputStreamWriter
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.zip.CRC32
@@ -55,15 +59,34 @@ internal sealed interface Block {
 class BookExporter(
     /** 章节正文。 */
     private val readText: suspend (path: String) -> String,
-    /** 章节引用的图片、封面；没有返回 null。 */
-    private val readImage: suspend (path: String) -> ByteArray?,
+    /** 章节引用的图片或封面是否存在。 */
+    private val hasImage: suspend (path: String) -> Boolean,
+    /** 在门禁作用域内打开图片流供写出（不存在或超限返回 false 且不调 [consumer]）。 */
+    private val streamImage: suspend (path: String, consumer: (InputStream) -> Unit) -> Boolean,
     private val now: () -> Instant = Instant::now,
 ) {
+    constructor(
+        readText: suspend (path: String) -> String,
+        readImage: suspend (path: String) -> ByteArray?,
+        now: () -> Instant = Instant::now,
+    ) : this(
+        readText = readText,
+        hasImage = { path -> readImage(path) != null },
+        streamImage = { path, consumer ->
+            val bytes = readImage(path)
+            if (bytes == null) false else {
+                consumer(bytes.inputStream())
+                true
+            }
+        },
+        now = now,
+    )
+
     suspend fun export(book: Book, options: ExportOptions, output: OutputStream) {
         val chapters = exportPlan(book, options).chapters
         when (options.format) {
-            ExportFormat.TXT -> output.write(txt(book, chapters, options).toByteArray())
-            ExportFormat.MARKDOWN -> output.write(markdown(book, chapters, options).toByteArray())
+            ExportFormat.TXT -> writeTxt(book, chapters, options, output)
+            ExportFormat.MARKDOWN -> writeMarkdown(book, chapters, options, output)
             ExportFormat.EPUB -> epub(book, chapters, options, output)
         }
     }
@@ -73,17 +96,30 @@ class BookExporter(
 
     private suspend fun body(entry: BookChapterEntry): String = stripTitle(readText(entry.path), entry.title)
 
-    private suspend fun txt(book: Book, chapters: List<BookChapterEntry>, options: ExportOptions): String = buildString {
-        append(book.manifest.title).append('\n')
-        if (book.manifest.author.isNotBlank()) append(book.manifest.author).append('\n')
+    private suspend fun writeTxt(book: Book, chapters: List<BookChapterEntry>, options: ExportOptions, output: OutputStream) {
+        val writer = BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8), STREAM_BUFFER_BYTES)
+        writer.write(book.manifest.title)
+        writer.write("\n")
+        if (book.manifest.author.isNotBlank()) {
+            writer.write(book.manifest.author)
+            writer.write("\n")
+        }
+        val paragraphSep = if (options.blankLines) "\n\n" else "\n"
         var volume: String? = null
         for (entry in chapters) {
             val title = volumeTitle(book, entry.volumeId)
-            if (options.volumeTitles && title != null && entry.volumeId != volume) append("\n\n").append(title).append('\n')
+            if (options.volumeTitles && title != null && entry.volumeId != volume) {
+                writer.write("\n\n")
+                writer.write(title)
+                writer.write("\n")
+            }
             volume = entry.volumeId
-            append("\n\n").append(entry.title).append("\n\n")
-            val paragraphs = blocks(entry.path, body(entry)).mapNotNull { block ->
-                when (block) {
+            writer.write("\n\n")
+            writer.write(entry.title)
+            writer.write("\n\n")
+            var firstParagraph = true
+            for (block in blocks(entry.path, body(entry))) {
+                val paragraph = when (block) {
                     is Block.Heading -> plain(block.text)
                     is Block.Paragraph -> {
                         val text = if (isMarkdown(entry.path)) plain(block.text) else block.text
@@ -91,83 +127,143 @@ class BookExporter(
                     }
                     is Block.Image -> null
                     Block.Rule -> "＊　＊　＊"
-                }
+                } ?: continue
+                if (!firstParagraph) writer.write(paragraphSep)
+                firstParagraph = false
+                writer.write(paragraph)
             }
-            append(paragraphs.joinToString(if (options.blankLines) "\n\n" else "\n")).append('\n')
+            writer.write("\n")
         }
+        writer.flush()
     }
 
-    private suspend fun markdown(book: Book, chapters: List<BookChapterEntry>, options: ExportOptions): String = buildString {
-        append("# ").append(book.manifest.title).append('\n')
-        if (book.manifest.author.isNotBlank()) append('\n').append(book.manifest.author).append('\n')
+    private suspend fun writeMarkdown(book: Book, chapters: List<BookChapterEntry>, options: ExportOptions, output: OutputStream) {
+        val writer = BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8), STREAM_BUFFER_BYTES)
+        writer.write("# ")
+        writer.write(book.manifest.title)
+        writer.write("\n")
+        if (book.manifest.author.isNotBlank()) {
+            writer.write("\n")
+            writer.write(book.manifest.author)
+            writer.write("\n")
+        }
         var volume: String? = null
         for (entry in chapters) {
             val title = volumeTitle(book, entry.volumeId)
-            if (options.volumeTitles && title != null && entry.volumeId != volume) append("\n# ").append(title).append('\n')
+            if (options.volumeTitles && title != null && entry.volumeId != volume) {
+                writer.write("\n# ")
+                writer.write(title)
+                writer.write("\n")
+            }
             volume = entry.volumeId
-            append("\n## ").append(entry.title).append("\n\n")
+            writer.write("\n## ")
+            writer.write(entry.title)
+            writer.write("\n\n")
             val text = body(entry)
             // 纯文本里一行就是一段：补空行，Markdown 才不会并段
-            append(if (isMarkdown(entry.path)) text.trim() else text.lines().filter { it.isNotBlank() }.joinToString("\n\n") { escapeMarkdown(it.trim()) })
-            append('\n')
+            if (isMarkdown(entry.path)) {
+                writer.write(text.trim())
+            } else {
+                var firstLine = true
+                for (line in text.lineSequence()) {
+                    if (line.isBlank()) continue
+                    if (!firstLine) writer.write("\n\n")
+                    firstLine = false
+                    writer.write(escapeMarkdown(line.trim()))
+                }
+            }
+            writer.write("\n")
         }
+        writer.flush()
     }
 
     // ---- EPUB --------------------------------------------------------------------------------
 
-    private class Page(val file: String, val title: String, val volume: String?, val xhtml: String)
+    private class Page(val file: String, val title: String, val volume: String?, val chapterIndex: Int? = null)
 
     private suspend fun epub(book: Book, chapters: List<BookChapterEntry>, options: ExportOptions, output: OutputStream) {
-        val images = LinkedHashMap<String, Pair<String, ByteArray>>()
-        suspend fun imageName(path: String): String? {
-            images[path]?.let { return it.first }
+        val images = LinkedHashMap<String, String>()
+        suspend fun registerImage(path: String): String? {
+            images[path]?.let { return it }
             val type = path.substringAfterLast('.', "").lowercase()
             if (type !in IMAGE_TYPES) return null
-            val bytes = readImage(path) ?: return null
+            if (!hasImage(path)) return null
             val name = "image${images.size + 1}.$type"
-            images[path] = name to bytes
+            images[path] = name
             return name
         }
-        val cover = book.manifest.cover.takeIf { it.isNotBlank() }?.let { imageName(it) }
-        val pages = ArrayList<Page>()
+        val cover = book.manifest.cover.takeIf { it.isNotBlank() }?.let { registerImage(it) }
+        val pages = ArrayList<Page>(chapters.size + 4)
         var volume: String? = null
         for ((index, entry) in chapters.withIndex()) {
             val volumeName = volumeTitle(book, entry.volumeId).takeIf { options.volumeTitles }
             if (volumeName != null && entry.volumeId != volume) {
-                pages += Page("volume${pages.size + 1}.xhtml", volumeName, null, page(volumeName, "<h1 class=\"volume\">${xml(volumeName)}</h1>"))
+                pages += Page("volume${pages.size + 1}.xhtml", volumeName, null)
             }
             volume = entry.volumeId
-            val folder = entry.path.substringBeforeLast('/', "")
-            val content = buildString {
-                append("<h2>").append(xml(entry.title)).append("</h2>\n")
-                for (block in blocks(entry.path, body(entry))) when (block) {
-                    is Block.Heading -> append("<h${(block.level + 1).coerceIn(3, 6)}>").append(inline(block.text)).append("</h${(block.level + 1).coerceIn(3, 6)}>\n")
-                    is Block.Paragraph -> {
-                        val text = if (isMarkdown(entry.path)) inline(block.text.trim { it == ' ' || it == '　' || it == '\t' })
-                        else xml(block.text.trim { it == ' ' || it == '　' || it == '\t' })
-                        if (block.quote) append("<blockquote><p>").append(text).append("</p></blockquote>\n") else append("<p>").append(text).append("</p>\n")
-                    }
-                    is Block.Image -> imageName(resolveEpubPath(folder, block.path))?.let {
-                        append("<p class=\"image\"><img src=\"../images/").append(it).append("\" alt=\"").append(xml(block.alt)).append("\"/></p>\n")
-                    }
-                    Block.Rule -> append("<hr/>\n")
+            if (isMarkdown(entry.path)) {
+                val folder = entry.path.substringBeforeLast('/', "")
+                for (block in blocks(entry.path, body(entry))) {
+                    if (block is Block.Image) registerImage(resolveEpubPath(folder, block.path))
                 }
             }
-            pages += Page("chapter%04d.xhtml".format(java.util.Locale.ROOT, index + 1), entry.title, volumeName, page(entry.title, content))
+            pages += Page("chapter%04d.xhtml".format(java.util.Locale.ROOT, index + 1), entry.title, volumeName, index)
         }
         val id = "urn:uuid:${book.manifest.id}"
         val language = book.manifest.language.ifBlank { "zh" }
-        ZipOutputStream(output).apply {
-            stored("mimetype", "application/epub+zip")
-            text("META-INF/container.xml", CONTAINER)
-            text("OEBPS/style.css", if (options.indent) CSS + "p{text-indent:2em}\n.image,blockquote p{text-indent:0}\n" else CSS)
-            text("OEBPS/content.opf", opf(book, id, language, pages, images.values.map { it.first }, cover))
-            text("OEBPS/nav.xhtml", nav(book, language, pages))
-            text("OEBPS/toc.ncx", ncx(book, id, pages))
-            pages.forEach { text("OEBPS/text/${it.file}", it.xhtml) }
-            if (cover != null) text("OEBPS/text/cover.xhtml", page(book.manifest.title, "<p class=\"image\"><img src=\"../images/$cover\" alt=\"\"/></p>"))
-            images.values.forEach { (name, bytes) -> entry("OEBPS/images/$name", bytes) }
-            finish()
+        val buffered = BufferedOutputStream(output, STREAM_BUFFER_BYTES)
+        val zip = ZipOutputStream(buffered)
+        zip.stored("mimetype", "application/epub+zip")
+        zip.text("META-INF/container.xml", CONTAINER)
+        zip.text("OEBPS/style.css", if (options.indent) CSS + "p{text-indent:2em}\n.image,blockquote p{text-indent:0}\n" else CSS)
+        zip.text("OEBPS/content.opf", opf(book, id, language, pages, images.values.toList(), cover))
+        zip.text("OEBPS/nav.xhtml", nav(book, language, pages))
+        zip.text("OEBPS/toc.ncx", ncx(book, id, pages))
+        for (p in pages) {
+            val xhtml = if (p.chapterIndex == null) {
+                page(p.title, "<h1 class=\"volume\">${xml(p.title)}</h1>")
+            } else {
+                val entry = chapters[p.chapterIndex]
+                page(entry.title, renderChapterBody(entry, images))
+            }
+            zip.text("OEBPS/text/${p.file}", xhtml)
+        }
+        if (cover != null) {
+            zip.text("OEBPS/text/cover.xhtml", page(book.manifest.title, "<p class=\"image\"><img src=\"../images/$cover\" alt=\"\"/></p>"))
+        }
+        val copyBuf = ByteArray(STREAM_BUFFER_BYTES)
+        for ((sourcePath, name) in images) {
+            streamImage(sourcePath) { input ->
+                zip.putNextEntry(ZipEntry("OEBPS/images/$name"))
+                while (true) {
+                    val n = input.read(copyBuf)
+                    if (n < 0) break
+                    zip.write(copyBuf, 0, n)
+                }
+                zip.closeEntry()
+            }
+        }
+        zip.finish()
+        zip.flush()
+        buffered.flush()
+    }
+
+    private suspend fun renderChapterBody(entry: BookChapterEntry, images: Map<String, String>): String {
+        val folder = entry.path.substringBeforeLast('/', "")
+        return buildString {
+            append("<h2>").append(xml(entry.title)).append("</h2>\n")
+            for (block in blocks(entry.path, body(entry))) when (block) {
+                is Block.Heading -> append("<h${(block.level + 1).coerceIn(3, 6)}>").append(inline(block.text)).append("</h${(block.level + 1).coerceIn(3, 6)}>\n")
+                is Block.Paragraph -> {
+                    val text = if (isMarkdown(entry.path)) inline(block.text.trim { it == ' ' || it == '　' || it == '\t' })
+                    else xml(block.text.trim { it == ' ' || it == '　' || it == '\t' })
+                    if (block.quote) append("<blockquote><p>").append(text).append("</p></blockquote>\n") else append("<p>").append(text).append("</p>\n")
+                }
+                is Block.Image -> images[resolveEpubPath(folder, block.path)]?.let {
+                    append("<p class=\"image\"><img src=\"../images/").append(it).append("\" alt=\"").append(xml(block.alt)).append("\"/></p>\n")
+                }
+                Block.Rule -> append("<hr/>\n")
+            }
         }
     }
 
@@ -270,6 +366,7 @@ class BookExporter(
     }
 
     internal companion object {
+        private const val STREAM_BUFFER_BYTES = 64 * 1024
         private val IMAGE_TYPES = mapOf(
             "png" to "image/png", "jpg" to "image/jpeg", "jpeg" to "image/jpeg", "gif" to "image/gif", "svg" to "image/svg+xml", "webp" to "image/webp",
         )

@@ -51,10 +51,15 @@ internal suspend fun loadCropImage(context: Context, uri: Uri, maxSize: Int): Cr
             val longest = max(bitmap.width, bitmap.height)
             val preview = if (longest > PREVIEW_SIZE) {
                 val ratio = PREVIEW_SIZE.toFloat() / longest
-                bitmap.scale(
+                val scaled = bitmap.scale(
                     (bitmap.width * ratio).roundToInt().coerceAtLeast(1),
                     (bitmap.height * ratio).roundToInt().coerceAtLeast(1),
                 )
+                if (scaled !== bitmap) {
+                    scaled.copy(Bitmap.Config.HARDWARE, false)?.also { scaled.recycle() } ?: scaled
+                } else {
+                    scaled
+                }
             } else {
                 bitmap
             }

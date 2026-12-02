@@ -61,6 +61,7 @@ class AcpClient(
     private val onRequest: suspend (method: String, params: JsonObject) -> JsonElement,
     private val onNotification: (method: String, params: JsonObject) -> Unit,
 ) {
+    private val frameReader = AcpFrameReader(input)
     private val output = output.buffered()
     private val writeMutex = Mutex()
     private val nextId = AtomicLong(1)
@@ -140,7 +141,7 @@ class AcpClient(
         var reason: AcpClosedException
         try {
             while (true) {
-                val line = runInterruptible { readFrame(input) } ?: break
+                val line = runInterruptible { frameReader.readFrame() } ?: break
                 if (line.isBlank()) continue
                 val frame = runCatching { JsonInstant.parseToJsonElement(line).jsonObject }.getOrNull() ?: continue
                 dispatch(frame)
@@ -220,22 +221,92 @@ class AcpClient(
         }
     }
 
-    private class AcpFrameTooLargeException : IOException()
-
     companion object {
         const val MAX_FRAME_BYTES = 16 * 1024 * 1024
         const val STDERR_TAIL_CHARS = 64 * 1024
+    }
+}
 
-        /** One `\n`-terminated UTF-8 frame without the terminator; null at EOF with nothing pending. */
-        private fun readFrame(input: InputStream): String? {
-            val line = ByteArrayOutputStream()
-            while (true) {
-                val b = input.read()
-                if (b < 0) return if (line.size() == 0) null else line.toString(Charsets.UTF_8.name())
-                if (b == '\n'.code) return line.toString(Charsets.UTF_8.name())
-                if (line.size() >= MAX_FRAME_BYTES) throw AcpFrameTooLargeException()
-                line.write(b)
+internal class AcpFrameTooLargeException : IOException()
+
+/**
+ * Stateful 8 KiB block-buffered `\n`-delimited UTF-8 frame reader.
+ * Single-reader (called serially from `readStdout`); preserves unread trailing bytes in [buffer]
+ * across coalesced frames and enforces [maxFrameBytes] before terminating `\n` or EOF.
+ */
+internal class AcpFrameReader(
+    private val input: InputStream,
+    private val maxFrameBytes: Int = AcpClient.MAX_FRAME_BYTES,
+) {
+    private val buffer = ByteArray(BUFFER_SIZE)
+    private var pos = 0
+    private var limit = 0
+    private var carry = ByteArrayOutputStream(INITIAL_CARRY_BYTES)
+
+    fun readFrame(): String? {
+        while (true) {
+            if (pos >= limit) {
+                val n = input.read(buffer)
+                if (n < 0) {
+                    if (carry.size() == 0) return null
+                    val frame = carry.toByteArray().decodeToString()
+                    resetCarry()
+                    return frame
+                }
+                if (n == 0) continue
+                pos = 0
+                limit = n
+            }
+
+            var nl = -1
+            for (i in pos until limit) {
+                if (buffer[i] == '\n'.code.toByte()) {
+                    nl = i
+                    break
+                }
+            }
+
+            if (nl >= 0) {
+                val segLen = nl - pos
+                if (carry.size().toLong() + segLen > maxFrameBytes) {
+                    pos = nl + 1
+                    resetCarry()
+                    throw AcpFrameTooLargeException()
+                }
+                if (carry.size() == 0) {
+                    val frame = String(buffer, pos, segLen, Charsets.UTF_8)
+                    pos = nl + 1
+                    return frame
+                }
+                carry.write(buffer, pos, segLen)
+                pos = nl + 1
+                val frame = carry.toByteArray().decodeToString()
+                resetCarry()
+                return frame
+            } else {
+                val rem = limit - pos
+                if (carry.size().toLong() + rem > maxFrameBytes) {
+                    pos = limit
+                    resetCarry()
+                    throw AcpFrameTooLargeException()
+                }
+                carry.write(buffer, pos, rem)
+                pos = limit
             }
         }
+    }
+
+    private fun resetCarry() {
+        if (carry.size() > SHRINK_CARRY_THRESHOLD) {
+            carry = ByteArrayOutputStream(INITIAL_CARRY_BYTES)
+        } else {
+            carry.reset()
+        }
+    }
+
+    private companion object {
+        const val BUFFER_SIZE = 8192
+        const val INITIAL_CARRY_BYTES = 1024
+        const val SHRINK_CARRY_THRESHOLD = 64 * 1024
     }
 }

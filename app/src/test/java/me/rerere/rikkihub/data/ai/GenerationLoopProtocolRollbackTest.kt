@@ -13,6 +13,8 @@ import me.rerere.ai.provider.stream.ToolStreamProtocolException
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.ai.tools.local.PseudoIo
+import me.rerere.rikkihub.data.ai.tools.local.PseudoIoNames
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.toMessageNode
@@ -20,6 +22,7 @@ import me.rerere.rikkihub.service.ConversationSession
 import me.rerere.rikkihub.service.rollbackProtocolFailedAttempt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -492,5 +495,40 @@ class GenerationLoopProtocolRollbackTest {
         )
         assertFalse(session.rollbackProtocolFailedAttempt(failure))
         assertEquals(1, session.state.value.messageNodes.size)
+    }
+
+    @Test
+    fun `pseudo write preview memoizes by exact tool part identity and refreshes on id or signature update`() {
+        val names = PseudoIoNames(read = "read", write = "write")
+        val writePart = UIMessagePart.Tool(
+            toolCallId = "synthetic-1",
+            toolName = "write",
+            input = """{"content":"streaming text""",
+            metadata = JsonObject(mapOf("thoughtSignature" to JsonPrimitive("sig-1"))),
+        )
+        val msg1 = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Reasoning("thinking"), writePart),
+        )
+        val msg2 = msg1.copy(
+            parts = listOf(UIMessagePart.Reasoning("thinking more"), writePart),
+        )
+
+        val preview1 = PseudoIo.preview(msg1, 0, names)
+        val preview2 = PseudoIo.preview(msg2, 0, names)
+        assertSame(preview1.parts[1], preview2.parts[1])
+
+        // Updating toolCallId or metadata on the same input string invalidates the cached preview.
+        val assignedWritePart = writePart.copy(
+            toolCallId = "real-1",
+            metadata = JsonObject(mapOf("thoughtSignature" to JsonPrimitive("sig-2"))),
+        )
+        val preview3 = PseudoIo.preview(msg2.copy(parts = listOf(msg2.parts[0], assignedWritePart)), 0, names)
+        assertNotSame(preview1.parts[1], preview3.parts[1])
+
+        val replayed = PseudoIo.toWire(listOf(UIMessage.user("hi"), preview3), names)
+        val wireWrite = replayed.last().getTools().first()
+        assertEquals("real-1", wireWrite.toolCallId)
+        assertEquals(JsonPrimitive("sig-2"), wireWrite.metadata?.get("thoughtSignature"))
     }
 }

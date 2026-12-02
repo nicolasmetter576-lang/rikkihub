@@ -239,6 +239,8 @@ object BuiltinToolCatalog {
                 Read a file using the assistant's bound workspace Rootfs. Paths must be absolute inside Rootfs.
                 Use /workspace for the workspace files area.
                 Supports UTF-8 text files and image files (png, jpg, jpeg, gif, webp, bmp, svg, heic, heif, avif, ico).
+                To page through text, use offset (zero-based UTF-16) and optionally max_chars. Pass each returned nextOffset as offset.
+                Pages reconstruct the file exactly if it remains unchanged between reads. Omit both parameters for images.
             """.trimIndent().replace("\n", " "),
         ),
         BuiltinToolSpec(

@@ -4,16 +4,15 @@ import type { ComponentProps, CSSProperties, HTMLAttributes } from "react";
 import { Check, Copy, Download } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
-  bundledLanguages,
-  bundledThemes,
   createHighlighterCore,
-  createOnigurumaEngine,
-  type BundledLanguage,
   type HighlighterCore,
   type LanguageInput,
   type ThemedToken,
   type ThemeInput,
-} from "shiki";
+} from "shiki/core";
+import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
+import catppuccinLatte from "shiki/themes/catppuccin-latte.mjs";
+import catppuccinMocha from "shiki/themes/catppuccin-mocha.mjs";
 
 import { getCodePreviewLanguage } from "~/components/workbench/code-preview-language";
 import { Button } from "~/components/ui/button";
@@ -42,7 +41,7 @@ interface KeyedLine {
   tokens: KeyedToken[];
 }
 
-interface TokenizedCode {
+export interface TokenizedCode {
   bg: string;
   fg: string;
   tokens: ThemedToken[][];
@@ -106,6 +105,120 @@ function toDownloadFileName(language: string): string {
   return `code.${safeExtension}`;
 }
 
+const SHIKI_LANGUAGE_LOADERS = {
+  bat: () => import("shiki/langs/bat.mjs"),
+  c: () => import("shiki/langs/c.mjs"),
+  cpp: () => import("shiki/langs/cpp.mjs"),
+  csharp: () => import("shiki/langs/csharp.mjs"),
+  css: () => import("shiki/langs/css.mjs"),
+  csv: () => import("shiki/langs/csv.mjs"),
+  dart: () => import("shiki/langs/dart.mjs"),
+  diff: () => import("shiki/langs/diff.mjs"),
+  docker: () => import("shiki/langs/docker.mjs"),
+  dotenv: () => import("shiki/langs/dotenv.mjs"),
+  gdscript: () => import("shiki/langs/gdscript.mjs"),
+  go: () => import("shiki/langs/go.mjs"),
+  graphql: () => import("shiki/langs/graphql.mjs"),
+  groovy: () => import("shiki/langs/groovy.mjs"),
+  html: () => import("shiki/langs/html.mjs"),
+  ini: () => import("shiki/langs/ini.mjs"),
+  java: () => import("shiki/langs/java.mjs"),
+  javascript: () => import("shiki/langs/javascript.mjs"),
+  json: () => import("shiki/langs/json.mjs"),
+  jsonc: () => import("shiki/langs/jsonc.mjs"),
+  jsonl: () => import("shiki/langs/jsonl.mjs"),
+  jsx: () => import("shiki/langs/jsx.mjs"),
+  kotlin: () => import("shiki/langs/kotlin.mjs"),
+  latex: () => import("shiki/langs/latex.mjs"),
+  lua: () => import("shiki/langs/lua.mjs"),
+  make: () => import("shiki/langs/make.mjs"),
+  markdown: () => import("shiki/langs/markdown.mjs"),
+  mermaid: () => import("shiki/langs/mermaid.mjs"),
+  nginx: () => import("shiki/langs/nginx.mjs"),
+  nix: () => import("shiki/langs/nix.mjs"),
+  php: () => import("shiki/langs/php.mjs"),
+  powershell: () => import("shiki/langs/powershell.mjs"),
+  proto: () => import("shiki/langs/proto.mjs"),
+  python: () => import("shiki/langs/python.mjs"),
+  ruby: () => import("shiki/langs/ruby.mjs"),
+  rust: () => import("shiki/langs/rust.mjs"),
+  scss: () => import("shiki/langs/scss.mjs"),
+  shellscript: () => import("shiki/langs/shellscript.mjs"),
+  sql: () => import("shiki/langs/sql.mjs"),
+  svelte: () => import("shiki/langs/svelte.mjs"),
+  swift: () => import("shiki/langs/swift.mjs"),
+  toml: () => import("shiki/langs/toml.mjs"),
+  tsx: () => import("shiki/langs/tsx.mjs"),
+  typescript: () => import("shiki/langs/typescript.mjs"),
+  vue: () => import("shiki/langs/vue.mjs"),
+  wgsl: () => import("shiki/langs/wgsl.mjs"),
+  xml: () => import("shiki/langs/xml.mjs"),
+  yaml: () => import("shiki/langs/yaml.mjs"),
+  zig: () => import("shiki/langs/zig.mjs"),
+} as const satisfies Record<string, () => Promise<{ default: LanguageInput }>>;
+
+export type SupportedShikiLanguage = keyof typeof SHIKI_LANGUAGE_LOADERS;
+
+const SHIKI_LANGUAGE_ALIASES: Record<string, SupportedShikiLanguage> = {
+  bash: "shellscript",
+  batch: "bat",
+  "c#": "csharp",
+  "c++": "cpp",
+  cc: "cpp",
+  cfg: "ini",
+  cjs: "javascript",
+  cmd: "bat",
+  conf: "ini",
+  console: "shellscript",
+  cs: "csharp",
+  cts: "typescript",
+  cxx: "cpp",
+  dockerfile: "docker",
+  env: "dotenv",
+  gd: "gdscript",
+  golang: "go",
+  gql: "graphql",
+  gradle: "groovy",
+  h: "c",
+  hh: "cpp",
+  hpp: "cpp",
+  htm: "html",
+  hxx: "cpp",
+  js: "javascript",
+  kt: "kotlin",
+  kts: "kotlin",
+  makefile: "make",
+  md: "markdown",
+  mjs: "javascript",
+  mmd: "mermaid",
+  mts: "typescript",
+  mysql: "sql",
+  ndjson: "jsonl",
+  patch: "diff",
+  plist: "xml",
+  postgres: "sql",
+  postgresql: "sql",
+  properties: "ini",
+  protobuf: "proto",
+  ps: "powershell",
+  ps1: "powershell",
+  pwsh: "powershell",
+  py: "python",
+  python3: "python",
+  rb: "ruby",
+  rs: "rust",
+  sh: "shellscript",
+  shell: "shellscript",
+  sqlite: "sql",
+  svg: "xml",
+  tex: "latex",
+  ts: "typescript",
+  xaml: "xml",
+  xhtml: "html",
+  yml: "yaml",
+  zsh: "shellscript",
+};
+
 // One shared highlighter: themes are preloaded, grammars are lazy-loaded per language.
 let sharedHighlighterPromise: Promise<HighlighterCore> | null = null;
 let sharedHighlighter: HighlighterCore | null = null;
@@ -114,20 +227,24 @@ const languageLoadPromises = new Map<string, Promise<void>>();
 const tokensCache = new Map<string, TokenizedCode>();
 const subscribers = new Map<string, Set<(result: TokenizedCode) => void>>();
 
-function resolveShikiLanguage(language: string): BundledLanguage | null {
+export function resolveShikiLanguage(language: string): SupportedShikiLanguage | null {
   const normalized = language.trim().toLowerCase();
   if (!normalized) {
     return null;
   }
 
-  if (!Object.prototype.hasOwnProperty.call(bundledLanguages, normalized)) {
+  const canonical = Object.prototype.hasOwnProperty.call(SHIKI_LANGUAGE_ALIASES, normalized)
+    ? SHIKI_LANGUAGE_ALIASES[normalized]
+    : normalized;
+
+  if (!Object.prototype.hasOwnProperty.call(SHIKI_LANGUAGE_LOADERS, canonical)) {
     return null;
   }
 
-  return normalized as BundledLanguage;
+  return canonical as SupportedShikiLanguage;
 }
 
-function getTokensCacheKey(code: string, language: BundledLanguage): string {
+function getTokensCacheKey(code: string, language: SupportedShikiLanguage): string {
   return `${language}\u0000${code}`;
 }
 
@@ -160,18 +277,18 @@ function getSharedHighlighter(): Promise<HighlighterCore> {
 
   sharedHighlighterPromise = createHighlighterCore({
     langs: [],
-    themes: [
-      bundledThemes[SHIKI_THEME_LIGHT] as ThemeInput,
-      bundledThemes[SHIKI_THEME_DARK] as ThemeInput,
-    ],
-    engine: createOnigurumaEngine(import("shiki/wasm")),
+    themes: [catppuccinLatte as ThemeInput, catppuccinMocha as ThemeInput],
+    engine: createJavaScriptRegexEngine({ forgiving: true }),
+  }).catch((error) => {
+    sharedHighlighterPromise = null;
+    throw error;
   });
   return sharedHighlighterPromise;
 }
 
 function ensureLanguageLoaded(
   highlighter: HighlighterCore,
-  language: BundledLanguage,
+  language: SupportedShikiLanguage,
 ): Promise<void> {
   if (loadedLanguages.has(language)) {
     return Promise.resolve();
@@ -182,8 +299,8 @@ function ensureLanguageLoaded(
     return pending;
   }
 
-  const loadPromise = Promise.resolve()
-    .then(() => highlighter.loadLanguage(bundledLanguages[language] as LanguageInput))
+  const loadPromise = SHIKI_LANGUAGE_LOADERS[language]()
+    .then((mod) => highlighter.loadLanguage(mod.default as LanguageInput))
     .then(() => {
       loadedLanguages.add(language);
       languageLoadPromises.delete(language);
@@ -197,7 +314,7 @@ function ensureLanguageLoaded(
   return loadPromise;
 }
 
-function createRawTokens(code: string): TokenizedCode {
+export function createRawTokens(code: string): TokenizedCode {
   return {
     bg: "transparent",
     fg: "inherit",
@@ -238,7 +355,7 @@ function isUnderline(fontStyle: number | undefined): boolean {
 
 export function highlightCode(
   code: string,
-  language: BundledLanguage,
+  language: SupportedShikiLanguage,
   callback?: (result: TokenizedCode) => void,
 ): TokenizedCode | null {
   const tokensCacheKey = getTokensCacheKey(code, language);
@@ -464,7 +581,7 @@ export function CodeBlockContent({
   isAnimating = false,
 }: {
   code: string;
-  language: BundledLanguage | null;
+  language: SupportedShikiLanguage | null;
   showLineNumbers?: boolean;
   wrapLines?: boolean;
   isAnimating?: boolean;

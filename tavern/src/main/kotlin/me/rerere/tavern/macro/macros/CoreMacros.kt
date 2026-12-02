@@ -15,6 +15,11 @@ import me.rerere.tavern.macro.SeedRandom
 import me.rerere.tavern.macro.Droll
 import me.rerere.tavern.variable.Js
 
+private val LEADING_BANG_CHECK_REGEX = Regex("^\\s*!")
+private val LEADING_BANG_STRIP_REGEX = Regex("^\\s*!\\s*")
+private val VARIABLE_SHORTHAND_CONDITION_REGEX = Regex("^([.$])(${MACRO_VARIABLE_SHORTHAND_PATTERN.pattern})$")
+private val DIGITS_ONLY_REGEX = Regex("^\\d+$")
+
 /**
  * 内置宏注册入口。ST:public/scripts/macros/macro-system.js initRegisterMacros。
  * 顺序与上游一致：core → env → state → chat → time → variables（instruct 不移植）。
@@ -113,15 +118,15 @@ fun registerCoreMacros(registry: MacroRegistry) {
 
             var inverted = false
             var condition = rawCondition
-            if (Regex("^\\s*!").containsMatchIn(rawCondition)) {
+            if (LEADING_BANG_CHECK_REGEX.containsMatchIn(rawCondition)) {
                 inverted = true
-                condition = rawCondition.replace(Regex("^\\s*!\\s*"), "")
+                condition = rawCondition.replace(LEADING_BANG_STRIP_REGEX, "")
             }
 
             condition = ctx.resolve(condition, 0)
 
             // 变量简写（.x / $x）→ getvar/getglobalvar
-            val shorthandMatch = Regex("^([.$])(${MACRO_VARIABLE_SHORTHAND_PATTERN.pattern})$").find(condition)
+            val shorthandMatch = VARIABLE_SHORTHAND_CONDITION_REGEX.find(condition)
             if (shorthandMatch != null) {
                 val varMacro = if (shorthandMatch.groupValues[1] == ".") "getvar" else "getglobalvar"
                 condition = ctx.resolve("{{${varMacro}::${shorthandMatch.groupValues[2]}}}", 0)
@@ -220,7 +225,7 @@ fun registerCoreMacros(registry: MacroRegistry) {
         exampleUsage = listOf("{{roll::1d20}}", "{{roll::6}}", "{{roll::3d6+4}}"),
         handler = { ctx ->
             var formula = ctx.unnamedArgs[0]
-            if (Regex("^\\d+$").matches(formula)) formula = "1d$formula"
+            if (DIGITS_ONLY_REGEX.matches(formula)) formula = "1d$formula"
             if (!Droll.validate(formula)) {
                 ctx.warn("Invalid roll formula: $formula", null)
                 ""

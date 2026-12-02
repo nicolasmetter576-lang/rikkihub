@@ -53,7 +53,7 @@ class WorkspaceReaderProgressTest {
 
     @Test
     fun verticalScrollFractionReachesZeroTopOneHundredBottomAndOneScreenIsComplete() {
-        val weights = listOf(20, 40, 20, 40, 80)
+        val weights = intArrayOf(20, 40, 20, 40, 80)
         val cum = cumulativeWeights(weights)
         val total = weights.sum()
 
@@ -111,7 +111,7 @@ class WorkspaceReaderProgressTest {
 
     @Test
     fun verticalScrollTargetMapsFractionsIncludingGiantSingleLine() {
-        val weights = listOf(100, 100, 100, 100)
+        val weights = intArrayOf(100, 100, 100, 100)
         val cum = cumulativeWeights(weights)
         assertEquals(0 to 0f, verticalScrollTarget(0f, weights, cum, 400, 100f))
         assertEquals(3 to 1f, verticalScrollTarget(1f, weights, cum, 400, 100f))
@@ -122,7 +122,7 @@ class WorkspaceReaderProgressTest {
         assertEquals(0.5f, mid.second, 1e-4f)
 
         // Single huge 1000-char line with 200 visible chars: scrubbing 0.5 lands at ~0.4 of that line.
-        val singleHuge = listOf(1000)
+        val singleHuge = intArrayOf(1000)
         val hugeMid = verticalScrollTarget(0.5f, singleHuge, cumulativeWeights(singleHuge), 1000, 200f)
         assertEquals(0, hugeMid.first)
         assertEquals(0.4f, hugeMid.second, 1e-4f)
@@ -154,5 +154,77 @@ class WorkspaceReaderProgressTest {
         assertTrue(doc.line(0).spanStyles.any { it.item.fontWeight == FontWeight.Bold && it.end == 2 })
         assertTrue(doc.line(3).spanStyles.any { it.item.color == Color.Red && it.start == 0 && it.end == 4 })
         assertEquals("", buildReaderDocument("", markdown = false, style = TextStyle(), quoted = Color.Unspecified).line(0).text)
+    }
+
+    @Test
+    fun cachedLinesRebuildDocumentIdenticallyOnTypographyChangeAndIgnoreFencedQuotes() {
+        val raw = "# 第一章\r\n\r\n她说：“你好。”\n```\nconst s = \"in_code\"\n```\n### 小节\n「再见」"
+        val cachedLines = readingLines(raw, markdown = true)
+        val fromRaw = buildReaderDocument(raw, markdown = true, style = TextStyle(fontSize = 20.sp), quoted = Color.Cyan)
+        val fromLines = buildReaderDocument(cachedLines, style = TextStyle(fontSize = 20.sp), quoted = Color.Cyan)
+        assertEquals(fromRaw.text.text, fromLines.text.text)
+        assertEquals(fromRaw.text.spanStyles, fromLines.text.spanStyles)
+        assertEquals(fromRaw.lineRanges, fromLines.lineRanges)
+        // Quotes inside fenced code must NOT receive the dialogue color.
+        val codeIdx = fromLines.text.text.indexOf("\"in_code\"")
+        assertTrue(codeIdx >= 0)
+        assertTrue(fromLines.text.spanStyles.none { it.item.color == Color.Cyan && codeIdx in it.start until it.end })
+    }
+
+    @Test
+    fun strictHalfOpenParagraphChunksAndLinePackingMatchSinglePassPagination() {
+        val raw = buildString {
+            append("\n") // leading empty line (IntRange.EMPTY at offset 0)
+            repeat(60) { i ->
+                append("第").append(i).append("段：").append("风雪夜归人，灯火映孤舟。".repeat(30)).append("\n\n")
+            }
+            append("尾段")
+        }
+        val doc = buildReaderDocument(raw, markdown = true, style = TextStyle(fontSize = 16.sp), quoted = Color.Red)
+        assertTrue(doc.text.length > READER_CHUNK_PAGINATION_THRESHOLD)
+
+        val chunks = buildReaderParagraphChunks(doc.lineStarts, doc.lineEnds, targetChunkChars = 4_096)
+        assertTrue(chunks.size >= 4)
+        // Rejoining strict half-open chunk slices with "\n" must reconstruct doc.text.text verbatim (never including trailing '\n' inside a chunk).
+        val reconstructed = chunks.joinToString("\n") { c ->
+            doc.text.subSequence(doc.lineStarts[c.first], doc.lineEnds[c.last]).text
+        }
+        assertEquals(doc.text.text, reconstructed)
+
+        // Simulate visual wrapped lines per chunk vs single full-document layout and verify 100% identical pages and anchors.
+        val singleStarts = ArrayList<Int>()
+        val singleHeights = ArrayList<Float>()
+        val chunkedStarts = ArrayList<Int>()
+        val chunkedHeights = ArrayList<Float>()
+        for (c in chunks) {
+            val chunkOffset = doc.lineStarts[c.first]
+            for (p in c) {
+                val s = doc.lineStarts[p]
+                val e = doc.lineEnds[p]
+                if (s == e) {
+                    singleStarts += s
+                    singleHeights += 24f
+                    chunkedStarts += chunkOffset + (s - chunkOffset)
+                    chunkedHeights += 24f
+                } else {
+                    var pos = s
+                    while (pos < e) {
+                        singleStarts += pos
+                        singleHeights += 24f
+                        chunkedStarts += chunkOffset + (pos - chunkOffset)
+                        chunkedHeights += 24f
+                        pos = (pos + 28).coerceAtMost(e)
+                    }
+                }
+            }
+        }
+        val singlePages = packMeasuredLinesIntoPages(singleStarts.toIntArray(), singleHeights.toFloatArray(), doc.text.length, pageHeightPx = 300)
+        val chunkedPages = packMeasuredLinesIntoPages(chunkedStarts.toIntArray(), chunkedHeights.toFloatArray(), doc.text.length, pageHeightPx = 300)
+        assertEquals(singlePages, chunkedPages)
+        assertEquals(0, singlePages.first().first)
+        assertEquals(doc.text.length, singlePages.last().last + 1)
+        for (probe in listOf(0, 1, 500, doc.text.length / 2, doc.text.length - 1, Int.MAX_VALUE)) {
+            assertEquals(pageForCharOffset(singlePages, probe), pageForCharOffset(chunkedPages, probe))
+        }
     }
 }

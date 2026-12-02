@@ -17,8 +17,15 @@ internal class RawJsonMemo<T : Any>(private val decode: (String) -> T) {
     fun get(raw: String): T {
         val cached = last
         if (cached != null && (cached.raw === raw || cached.raw == raw)) return cached.value
-        val value = decode(raw)
-        last = Entry(raw, value)
-        return value
+        return synchronized(this) {
+            val again = last
+            if (again != null && (again.raw === raw || again.raw == raw)) {
+                again.value
+            } else {
+                val value = decode(raw)
+                last = Entry(raw, value)
+                value
+            }
+        }
     }
 }

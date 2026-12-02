@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.ui.components.ai
 
+import androidx.compose.ui.platform.LocalContext
+import me.rerere.rikkihub.RouteActivity
+import me.rerere.rikkihub.ui.floating.assistive.AssistiveChatCommand
 import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -171,6 +174,7 @@ fun ChatInput(
     onOpenPolishSettings: () -> Unit = {},
     // A CLI chat's own capsule; it replaces the model and search pickers, and polish (HTTP model features) goes away.
     cliCapsule: (@Composable () -> Unit)? = null,
+    assistiveConversationId: Uuid? = null,
 ) {
     val toaster = LocalToaster.current
     val polishing = polishState is PromptPolishState.Running
@@ -222,6 +226,43 @@ fun ChatInput(
     val asrPermission = rememberPermissionState(PermissionRecordAudio)
     PermissionManager(permissionState = asrPermission)
     var asrBaseText by remember { mutableStateOf("") }
+    fun startDictation() {
+        asrBaseText = state.textContent.text.toString()
+        asr.start { transcript ->
+            val spacer = if (asrBaseText.isBlank() || transcript.isBlank()) "" else " "
+            state.setMessageText(asrBaseText + spacer + transcript)
+        }
+    }
+    fun toggleDictation() {
+        if (polishing) return
+        when (asrState.status) {
+            ASRStatus.Listening -> asr.stop()
+            ASRStatus.Idle, ASRStatus.Error -> {
+                if (!asrPermission.allRequiredPermissionsGranted) {
+                    asrPermission.requestPermissions()
+                } else {
+                    startDictation()
+                }
+            }
+            ASRStatus.Connecting, ASRStatus.Stopping -> Unit
+        }
+    }
+    val routeActivity = LocalContext.current as? RouteActivity
+    if (routeActivity != null && assistiveConversationId != null) {
+        val request by routeActivity.assistiveCommands.collectAsStateWithLifecycle()
+        LaunchedEffect(request, assistiveConversationId) {
+            val pending = request ?: return@LaunchedEffect
+            if (pending.conversationId == assistiveConversationId &&
+                pending.command == AssistiveChatCommand.DICTATE && routeActivity.takeAssistiveCommand(pending)
+            ) {
+                if (voiceState.isActive || polishing || !asrState.isAvailable) {
+                    routeActivity.showAssistiveMessage(R.string.assistive_action_unavailable)
+                } else if (!asrState.isRecording) {
+                    toggleDictation()
+                }
+            }
+        }
+    }
     LaunchedEffect(asrState.status) {
         when (asrState.status) {
             ASRStatus.Listening -> {
@@ -407,26 +448,7 @@ fun ChatInput(
                         if (!voiceState.isActive && (asrState.isAvailable || asrState.isRecording)) {
                             AsrButton(
                                 state = asrState,
-                                onClick = onClick@{
-                                    if (polishing) return@onClick
-                                    when (asrState.status) {
-                                        ASRStatus.Listening -> asr.stop()
-                                        ASRStatus.Idle, ASRStatus.Error -> {
-                                            if (!asrPermission.allRequiredPermissionsGranted) {
-                                                asrPermission.requestPermissions()
-                                            } else {
-                                                asrBaseText = state.textContent.text.toString()
-                                                asr.start { transcript ->
-                                                    val spacer =
-                                                        if (asrBaseText.isBlank() || transcript.isBlank()) "" else " "
-                                                    state.setMessageText(asrBaseText + spacer + transcript)
-                                                }
-                                            }
-                                        }
-
-                                        ASRStatus.Connecting, ASRStatus.Stopping -> {}
-                                    }
-                                }
+                                onClick = ::toggleDictation,
                             )
                         }
 

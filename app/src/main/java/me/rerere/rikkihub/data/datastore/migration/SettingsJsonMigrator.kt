@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
+import me.rerere.rikkihub.data.assistive.AssistiveBallConfig
 import me.rerere.rikkihub.utils.JsonInstant
 
 private const val TAG = "SettingsJsonMigrator"
@@ -26,6 +27,20 @@ object SettingsJsonMigrator {
     fun migrate(settingsJson: String, tavernAssistantIds: Set<String> = emptySet()): String {
         return runCatching {
             val root = JsonInstant.parseToJsonElement(settingsJson).jsonObject.toMutableMap()
+
+            // V9 reads the old display JSON before Settings deserialization drops its retired keys.
+            val oldDisplay = root.remove("display_setting") as? JsonObject
+            val display = root["displaySetting"] as? JsonObject
+            val (assistive, cleaned) = migrateAssistiveBallDisplay(
+                JsonObject(oldDisplay.orEmpty() + display.orEmpty()),
+            )
+            if (oldDisplay != null || display != null) root["displaySetting"] = cleaned
+            val existingAssistive = root.remove("assistive_ball_config")
+            if ("assistiveBall" !in root) {
+                root["assistiveBall"] = existingAssistive ?: JsonInstant.encodeToJsonElement(
+                    AssistiveBallConfig.serializer(), assistive,
+                )
+            }
 
             // V1: 修复 mcpServers 中全限定类名的 type 字段
             root["mcpServers"]?.let { element ->

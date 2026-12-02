@@ -520,6 +520,7 @@ private fun MessagePartsBlock(
                                         assistant = assistant,
                                         collapsedAdaptiveWidth = isReasoningOnlyBlock,
                                         isCliSession = isCliSession,
+                                        parentLoading = loading,
                                     )
                                 }
                             }
@@ -538,7 +539,10 @@ private fun MessagePartsBlock(
 
                             is ThinkingStep.ServerToolStep -> {
                                 key(step.tool.toolCallId.ifBlank { "${blockIndex}_${step.tool.toolName}" }) {
-                                    ChatMessageServerToolStep(tool = step.tool)
+                                    ChatMessageServerToolStep(
+                                        tool = step.tool,
+                                        loading = loading,
+                                    )
                                 }
                             }
                         }
@@ -589,6 +593,7 @@ private fun MessagePartsBlock(
                                     }
                                 }
                             } else {
+                                val assistantStreaming = loading && role == MessageRole.ASSISTANT
                                 if (settings.displaySetting.showAssistantBubble) {
                                     Surface(
                                         modifier = if (!loading) Modifier.animateContentSize() else Modifier,
@@ -599,6 +604,7 @@ private fun MessagePartsBlock(
                                             MarkdownBlock(
                                                 content = displayText,
                                                 onClickCitation = handleClickCitation,
+                                                isStreaming = assistantStreaming,
                                             )
                                         }
                                     }
@@ -606,7 +612,8 @@ private fun MessagePartsBlock(
                                     MarkdownBlock(
                                         content = displayText,
                                         onClickCitation = handleClickCitation,
-                                        modifier = if (!loading) Modifier.animateContentSize() else Modifier
+                                        modifier = if (!loading) Modifier.animateContentSize() else Modifier,
+                                        isStreaming = assistantStreaming,
                                     )
                                 }
                             }

@@ -49,6 +49,19 @@ interface MessageNodeDAO {
         offset: Int
     ): List<MessageNodeEntity>
 
+    @Query(
+        "SELECT id FROM message_node WHERE conversation_id = :conversationId " +
+            "ORDER BY node_index ASC LIMIT :limit OFFSET :offset"
+    )
+    suspend fun getNodeIdsOfConversationPaged(
+        conversationId: String,
+        limit: Int,
+        offset: Int,
+    ): List<String>
+
+    @Query("SELECT * FROM message_node WHERE id = :id AND conversation_id = :conversationId")
+    suspend fun getNodeById(conversationId: String, id: String): MessageNodeEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(nodes: List<MessageNodeEntity>)
 
@@ -61,10 +74,68 @@ interface MessageNodeDAO {
     @Query("DELETE FROM message_node WHERE conversation_id = :conversationId")
     suspend fun deleteByConversation(conversationId: String)
 
+    @Query("DELETE FROM message_node WHERE conversation_id = :conversationId AND id IN (:nodeIds)")
+    suspend fun deleteByIds(conversationId: String, nodeIds: List<String>)
+
     @Query("UPDATE message_node SET select_index = :selectIndex WHERE id = :nodeId AND conversation_id = :conversationId")
     suspend fun updateSelectIndex(conversationId: String, nodeId: String, selectIndex: Int)
+
+    @Query("UPDATE message_node SET node_index = :nodeIndex, select_index = :selectIndex WHERE id = :id AND conversation_id = :conversationId")
+    suspend fun updatePositionAndSelection(
+        conversationId: String,
+        id: String,
+        nodeIndex: Int,
+        selectIndex: Int,
+    )
+
+    @Query(
+        "SELECT messages FROM message_node " +
+            "WHERE conversation_id IN (:conversationIds) AND instr(messages, '/subagent_runs/') > 0"
+    )
+    suspend fun getSubagentReferencingMessages(conversationIds: List<String>): List<String>
 
     // 消息节点数（重新生成的分支不另算）
     @Query("SELECT COUNT(*) FROM message_node")
     suspend fun countAll(): Int
+
+    /**
+     * 单遍流式扫描活跃会话中可能包含 `upload/` 引用的消息节点（keyset 分页）。
+     * SQL 层同时覆盖普通斜杠 `upload/`、单层 JSON 转义斜杠 `upload\/` 与嵌套双转义 `upload\\/`，
+     * 纯文本节点在 SQLite C 层直接过滤，不进入 CursorWindow。
+     */
+    @Query(
+        "SELECT mn.rowid AS rowId, mn.messages AS messages FROM message_node mn " +
+            "JOIN conversationentity c ON c.id = mn.conversation_id " +
+            "WHERE c.deleted_at IS NULL AND mn.rowid > :afterRowId " +
+            "AND (instr(mn.messages, 'upload/') > 0 " +
+            "OR instr(mn.messages, 'upload\\/') > 0 " +
+            "OR instr(mn.messages, 'upload\\\\/') > 0) " +
+            "ORDER BY mn.rowid ASC LIMIT :limit"
+    )
+    suspend fun getActiveUploadMessageRowsAfter(
+        afterRowId: Long,
+        limit: Int,
+    ): List<ActiveMessageNodeRow>
+
+    /**
+     * 活跃会话世代/修订戳：用于检测批处理清理期间是否并发发生了软删会话恢复、导入或变更。
+     */
+    @Query(
+        "SELECT COUNT(*) AS activeCount, " +
+            "COALESCE(SUM(generation), 0) AS generationSum, " +
+            "COALESCE(SUM(revision), 0) AS revisionSum " +
+            "FROM conversationentity WHERE deleted_at IS NULL"
+    )
+    suspend fun getActiveConversationStamp(): ActiveConversationStampRow
 }
+
+data class ActiveMessageNodeRow(
+    val rowId: Long,
+    val messages: String,
+)
+
+data class ActiveConversationStampRow(
+    val activeCount: Long,
+    val generationSum: Long,
+    val revisionSum: Long,
+)

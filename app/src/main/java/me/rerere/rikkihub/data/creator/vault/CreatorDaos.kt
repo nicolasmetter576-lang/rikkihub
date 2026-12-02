@@ -4,7 +4,20 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
+
+private const val SQLITE_SAFE_IN_LIMIT = 900
+
+data class CreatorAuditRefRow(
+    val auditId: Long,
+    val refId: String?,
+)
+
+data class CreatorRecycleRefRow(
+    val payloadId: String,
+    val refId: String,
+)
 
 @Dao
 interface CreatorSessionDao {
@@ -103,8 +116,43 @@ interface CreatorAuditDao {
     @Query("SELECT * FROM creator_audit WHERE atMillis >= :since ORDER BY atMillis")
     fun observeSince(since: Long): Flow<List<CreatorAuditEntity>>
 
-    @Query("DELETE FROM creator_audit WHERE atMillis < :beforeMillis AND refId NOT IN (:protectedRefs)")
-    suspend fun pruneBefore(beforeMillis: Long, protectedRefs: List<String>): Int
+    @Query("DELETE FROM creator_audit WHERE atMillis < :beforeMillis")
+    suspend fun pruneAllBefore(beforeMillis: Long): Int
+
+    @Query(
+        "DELETE FROM creator_audit WHERE atMillis < :beforeMillis " +
+            "AND (refId IS NULL OR refId NOT IN (:protectedRefs))"
+    )
+    suspend fun pruneUnprotectedBefore(beforeMillis: Long, protectedRefs: List<String>): Int
+
+    @Query("DELETE FROM creator_audit WHERE atMillis < :beforeMillis AND refId IS NULL")
+    suspend fun pruneNullRefBefore(beforeMillis: Long): Int
+
+    @Query("SELECT auditId, refId FROM creator_audit WHERE atMillis < :beforeMillis AND refId IS NOT NULL")
+    suspend fun listExpiredNonNullRefs(beforeMillis: Long): List<CreatorAuditRefRow>
+
+    @Query("DELETE FROM creator_audit WHERE auditId IN (:auditIds)")
+    suspend fun deleteByIds(auditIds: List<Long>): Int
+
+    @Transaction
+    suspend fun pruneBefore(beforeMillis: Long, protectedRefs: List<String>): Int {
+        val distinctRefs = protectedRefs.distinct()
+        if (distinctRefs.isEmpty()) return pruneAllBefore(beforeMillis)
+        if (distinctRefs.size <= SQLITE_SAFE_IN_LIMIT) {
+            return pruneUnprotectedBefore(beforeMillis, distinctRefs)
+        }
+        val protectedSet = distinctRefs.toHashSet()
+        var deleted = pruneNullRefBefore(beforeMillis)
+        val idsToDelete = listExpiredNonNullRefs(beforeMillis)
+            .asSequence()
+            .filter { it.refId !in protectedSet }
+            .map { it.auditId }
+            .toList()
+        for (chunk in idsToDelete.chunked(SQLITE_SAFE_IN_LIMIT)) {
+            deleted += deleteByIds(chunk)
+        }
+        return deleted
+    }
 }
 
 @Dao
@@ -116,7 +164,39 @@ interface CreatorRecycleDao {
     suspend fun get(id: String): CreatorRecyclePayloadEntity?
 
     @Query("DELETE FROM creator_recycle_payloads WHERE expiresAtMillis < :beforeMillis")
-    suspend fun pruneBefore(beforeMillis: Long): Int
+    suspend fun pruneAllBefore(beforeMillis: Long): Int
+
+    @Query(
+        "DELETE FROM creator_recycle_payloads WHERE expiresAtMillis < :beforeMillis " +
+            "AND payloadId NOT IN (:protectedRefs) AND refId NOT IN (:protectedRefs)"
+    )
+    suspend fun pruneUnprotectedBefore(beforeMillis: Long, protectedRefs: List<String>): Int
+
+    @Query("SELECT payloadId, refId FROM creator_recycle_payloads WHERE expiresAtMillis < :beforeMillis")
+    suspend fun listExpiredRefs(beforeMillis: Long): List<CreatorRecycleRefRow>
+
+    @Query("DELETE FROM creator_recycle_payloads WHERE payloadId IN (:payloadIds)")
+    suspend fun deleteByIds(payloadIds: List<String>): Int
+
+    @Transaction
+    suspend fun pruneBefore(beforeMillis: Long, protectedRefs: List<String> = emptyList()): Int {
+        val distinctRefs = protectedRefs.distinct()
+        if (distinctRefs.isEmpty()) return pruneAllBefore(beforeMillis)
+        if (distinctRefs.size <= SQLITE_SAFE_IN_LIMIT / 2) {
+            return pruneUnprotectedBefore(beforeMillis, distinctRefs)
+        }
+        val protectedSet = distinctRefs.toHashSet()
+        val idsToDelete = listExpiredRefs(beforeMillis)
+            .asSequence()
+            .filter { it.payloadId !in protectedSet && it.refId !in protectedSet }
+            .map { it.payloadId }
+            .toList()
+        var deleted = 0
+        for (chunk in idsToDelete.chunked(SQLITE_SAFE_IN_LIMIT)) {
+            deleted += deleteByIds(chunk)
+        }
+        return deleted
+    }
 }
 
 @Dao

@@ -9,7 +9,6 @@ import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,9 +23,8 @@ import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -210,29 +208,32 @@ internal fun MediaThumbnail(
     poster: File? = null,
     playIconSize: Dp = 20.dp,
 ) {
+    val context = LocalContext.current
     Box(
         modifier = modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest),
         contentAlignment = Alignment.Center,
     ) {
-        if (!isVideo || poster != null) {
+        val modelFile = if (!isVideo || poster != null) {
+            poster ?: file
+        } else {
+            val thumbnailFile by produceState<File?>(
+                initialValue = null,
+                key1 = file.absolutePath,
+                key2 = file.lastModified(),
+            ) {
+                value = withContext(Dispatchers.IO) {
+                    MediaCreationFiles.cachedVideoThumbnail(context.cacheDir, file)
+                }
+            }
+            thumbnailFile
+        }
+        if (modelFile != null) {
             AsyncImage(
-                model = poster ?: file,
+                model = modelFile,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
-        } else {
-            val thumbnail by produceState<ImageBitmap?>(initialValue = null, file) {
-                value = withContext(Dispatchers.IO) { MediaCreationFiles.videoThumbnail(file)?.asImageBitmap() }
-            }
-            thumbnail?.let {
-                Image(
-                    bitmap = it,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
         }
         if (isVideo) {
             Icon(

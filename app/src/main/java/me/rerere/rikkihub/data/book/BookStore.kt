@@ -19,6 +19,7 @@ import me.rerere.workspace.WorkspaceFileSystem
 import me.rerere.workspace.WorkspaceTextSnapshot
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
@@ -43,16 +44,18 @@ class BookStore(
 
     /** 打开作品；还没有结构时按名字像章节的文件建一份。 */
     suspend fun open(workspaceId: String): Book = locked(workspaceId) { workspace, root ->
-        val files = scan(workspaceId, root)
-        assembleBook(workspaceId, loadManifest(workspace, root, files).first, files)
+        val (files, known) = scan(workspaceId, root)
+        val (manifest, _) = loadManifest(workspace, root, files, known)
+        reconcileRemembered(workspaceId, files, known, manifest)
+        assembleBook(workspaceId, manifest, files)
     }
 
     /** 改结构。[transform] 可能因冲突重跑，必须没有副作用；抛异常则不写。 */
     suspend fun edit(workspaceId: String, transform: (Book) -> BookManifest): Book = locked(workspaceId) { workspace, root ->
-        val files = scan(workspaceId, root)
+        val (files, known) = scan(workspaceId, root)
         var result: BookManifest? = null
         for (attempt in 1..WRITE_ATTEMPTS) {
-            val (manifest, revision) = loadManifest(workspace, root, files)
+            val (manifest, revision) = loadManifest(workspace, root, files, known)
             val next = transform(assembleBook(workspaceId, manifest, files))
             if (next == manifest) {
                 result = manifest
@@ -66,8 +69,10 @@ class BookStore(
                 if (attempt == WRITE_ATTEMPTS) throw conflict
             }
         }
+        val finalManifest = checkNotNull(result)
+        reconcileRemembered(workspaceId, files, known, finalManifest)
         _changes.tryEmit(workspaceId)
-        assembleBook(workspaceId, checkNotNull(result), files)
+        assembleBook(workspaceId, finalManifest, files)
     }
 
     /** 结构文件坏了：改名留底，重新建一份。 */
@@ -94,14 +99,34 @@ class BookStore(
 
     /** 根目录下的二进制文件（图片）；不存在、越界或太大返回 null。 */
     suspend fun readBytes(workspaceId: String, path: String): ByteArray? = repository.withFilesRoot(workspaceId) { root ->
+        resolveValidImageFile(root, path)?.readBytes()
+    }
+
+    internal suspend fun hasImage(workspaceId: String, path: String): Boolean = repository.withFilesRoot(workspaceId) { root ->
+        resolveValidImageFile(root, path) != null
+    }
+
+    internal suspend fun streamImage(workspaceId: String, path: String, consumer: (InputStream) -> Unit): Boolean =
+        repository.withFilesRoot(workspaceId) { root ->
+            val file = resolveValidImageFile(root, path) ?: return@withFilesRoot false
+            file.inputStream().use { raw ->
+                consumer(BoundedImageInputStream(raw, MAX_IMAGE_BYTES))
+            }
+            true
+        }
+
+    private fun resolveValidImageFile(root: File, path: String): File? {
         val base = root.canonicalFile
         val file = File(base, path).canonicalFile
-        if (!file.path.startsWith(base.path + File.separator) || !file.isFile || file.length() > MAX_IMAGE_BYTES) null else file.readBytes()
+        return file.takeIf {
+            it.path.startsWith(base.path + File.separator) && it.isFile && it.length() <= MAX_IMAGE_BYTES
+        }
     }
 
     fun exporter(workspaceId: String) = BookExporter(
         readText = { path -> read(workspaceId, path).content },
-        readImage = { path -> readBytes(workspaceId, path) },
+        hasImage = { path -> hasImage(workspaceId, path) },
+        streamImage = { path, consumer -> streamImage(workspaceId, path, consumer) },
     )
 
     /** 导出成作品里的一个文件（同名覆盖，先写临时文件）。这个文件不编入目录。 */
@@ -127,12 +152,20 @@ class BookStore(
     suspend fun write(workspaceId: String, path: String, text: String, expectedRevision: String): String =
         repository.withFilesRoot(workspaceId) { root -> fileSystem.writeTextWithRevision(root, path, text, expectedRevision).revision }
 
-    /** 新建章节文件并编入；[afterId] 见 [BookManifest.addChapters]。 */
-    suspend fun createChapter(workspaceId: String, path: String, text: String, afterId: String?, title: String? = null): Book {
+    suspend fun createFile(workspaceId: String, path: String, text: String) {
         repository.withFilesRoot(workspaceId) { root ->
             path.substringBeforeLast('/', "").takeIf { it.isNotEmpty() }?.let { fileSystem.mkdir(root, it) }
             fileSystem.createFile(root, path, text)
         }
+    }
+
+    suspend fun moveFile(workspaceId: String, from: String, to: String) {
+        repository.withFilesRoot(workspaceId) { root -> fileSystem.move(root, from, to) }
+    }
+
+    /** 新建章节文件并编入；[afterId] 见 [BookManifest.addChapters]。 */
+    suspend fun createChapter(workspaceId: String, path: String, text: String, afterId: String?, title: String? = null): Book {
+        createFile(workspaceId, path, text)
         return edit(workspaceId) { book ->
             book.manifest.addChapters(listOf(BookChapter(BookManifest.newId(), path, title = title)), afterId)
         }
@@ -144,7 +177,7 @@ class BookStore(
         val folder = chapter.path.substringBeforeLast('/', "")
         val target = if (folder.isEmpty()) fileName else "$folder/$fileName"
         if (target == chapter.path) return open(workspaceId)
-        repository.withFilesRoot(workspaceId) { root -> fileSystem.move(root, chapter.path, target) }
+        moveFile(workspaceId, chapter.path, target)
         return edit(workspaceId) { book -> book.manifest.updateChapter(chapterId) { it.copy(path = target) } }
     }
 
@@ -246,7 +279,12 @@ class BookStore(
         }
     }
 
-    private fun loadManifest(workspace: WorkspaceEntity, root: File, files: Map<String, BookFileInfo>): Pair<BookManifest, String> {
+    private fun loadManifest(
+        workspace: WorkspaceEntity,
+        root: File,
+        files: Map<String, BookFileInfo>,
+        known: Map<String, BookFileInfo>,
+    ): Pair<BookManifest, String> {
         if (!File(root, MANIFEST_PATH).exists()) {
             val manifest = initialManifest(workspace.name, workspace.bookPromptLanguage, files)
             fileSystem.mkdir(root, BOOK_DIR)
@@ -254,7 +292,7 @@ class BookStore(
         }
         val snapshot = readManifestText(root)
         val manifest = BookManifest.decode(snapshot.content)
-        val followed = followRenames(manifest, files, remembered(workspace.id))
+        val followed = followRenames(manifest, files, known)
         if (followed == manifest) return manifest to snapshot.revision
         val saved = fileSystem.writeTextWithRevision(root, MANIFEST_PATH, followed.encode(), snapshot.revision)
         return followed to saved.revision
@@ -268,8 +306,8 @@ class BookStore(
 
     // ---- 文件扫描 ----------------------------------------------------------------------------
 
-    /** 根目录下所有可写作的文本文件（跳过点目录和软链），并更新记住的文件信息。 */
-    private fun scan(workspaceId: String, root: File): Map<String, BookFileInfo> {
+    /** 根目录下所有可写作的文本文件（跳过点目录和软链），返回当前发现的文件与上一轮记住的索引。 */
+    private fun scan(workspaceId: String, root: File): Pair<Map<String, BookFileInfo>, Map<String, BookFileInfo>> {
         val known = remembered(workspaceId)
         val found = LinkedHashMap<String, BookFileInfo>()
         root.walkTopDown()
@@ -282,9 +320,25 @@ class BookStore(
                 val modifiedAt = file.lastModified()
                 found[path] = known[path]?.takeIf { it.size == size && it.modifiedAt == modifiedAt } ?: measure(path, file, size, modifiedAt)
             }
-        // 没了的文件也记着：改名认回要用它的哈希
-        if (found.any { known[it.key] != it.value }) remember(workspaceId, known + found)
-        return found
+        return found to known
+    }
+
+    private fun reconcileRemembered(
+        workspaceId: String,
+        found: Map<String, BookFileInfo>,
+        previousKnown: Map<String, BookFileInfo>,
+        manifest: BookManifest,
+    ) {
+        val next = LinkedHashMap<String, BookFileInfo>(found.size + manifest.chapters.size)
+        next.putAll(found)
+        for (chapter in manifest.chapters) {
+            if (chapter.path !in next) {
+                previousKnown[chapter.path]?.let { next[chapter.path] = it }
+            }
+        }
+        if (next != previousKnown) {
+            remember(workspaceId, next)
+        }
     }
 
     private fun measure(path: String, file: File, size: Long, modifiedAt: Long): BookFileInfo {
@@ -334,4 +388,28 @@ class BookStore(
         private const val MAX_FILES = 20_000
         private const val WRITE_ATTEMPTS = 3
     }
+}
+
+private class BoundedImageInputStream(
+    private val delegate: InputStream,
+    private val maxBytes: Long,
+) : InputStream() {
+    private var total = 0L
+
+    override fun read(): Int {
+        val b = delegate.read()
+        if (b >= 0 && ++total > maxBytes) throw IOException("Image exceeds maximum allowed size")
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = delegate.read(b, off, len)
+        if (n > 0) {
+            total += n
+            if (total > maxBytes) throw IOException("Image exceeds maximum allowed size")
+        }
+        return n
+    }
+
+    override fun close() = delegate.close()
 }

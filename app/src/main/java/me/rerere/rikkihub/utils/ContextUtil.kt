@@ -27,6 +27,8 @@ import androidx.core.net.toUri
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.util.Locale
+import me.rerere.rikkihub.data.files.FileUtils
 
 private const val TAG = "ContextUtil"
 
@@ -191,7 +193,7 @@ fun Context.exportImage(
 fun Context.exportImageFile(
     activity: Activity,
     file: File,
-    fileName: String = "Rikkihub_${System.currentTimeMillis()}.png"
+    fileName: String? = null
 ) {
     // 检查存储权限（Android 9及以下需要）
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -207,25 +209,30 @@ fun Context.exportImageFile(
         }
     }
 
+    val (mimeType, ext) = resolveExportImageFormat(file)
+    val resolvedFileName = fileName ?: "Rikkihub_${System.currentTimeMillis()}.$ext"
+
     // 保存到相册
     var outputStream: OutputStream? = null
     try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             // Android 10及以上使用MediaStore API
             val contentValues = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                put(MediaStore.MediaColumns.DISPLAY_NAME, resolvedFileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES)
             }
             val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
             uri?.let {
                 outputStream = contentResolver.openOutputStream(it)
-                file.inputStream().copyTo(outputStream!!)
+                outputStream?.let { out ->
+                    file.inputStream().use { input -> input.copyTo(out) }
+                }
             }
         } else {
             // Android 9及以下直接写入文件
             val imagesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-            val image = File(imagesDir, fileName)
+            val image = File(imagesDir, resolvedFileName)
             file.copyTo(image, overwrite = true)
 
             // 通知图库更新
@@ -233,10 +240,28 @@ fun Context.exportImageFile(
             mediaScanIntent.data = Uri.fromFile(image)
             sendBroadcast(mediaScanIntent)
         }
-        Log.i(TAG, "Image file saved successfully: $fileName")
+        Log.i(TAG, "Image file saved successfully: $resolvedFileName")
     } catch (e: Exception) {
         Log.e(TAG, "Failed to save image file", e)
     } finally {
         outputStream?.close()
     }
+}
+
+private fun resolveExportImageFormat(file: File): Pair<String, String> {
+    FileUtils.sniffImageFormat(file)?.let { return it }
+    val guessedMime = FileUtils.guessMimeType(file, file.name)
+    if (guessedMime.startsWith("image/")) {
+        val ext = when (guessedMime) {
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "image/heic", "image/heif" -> "heic"
+            "image/avif" -> "avif"
+            else -> file.extension.lowercase(Locale.ROOT).ifEmpty { "png" }
+        }
+        return guessedMime to ext
+    }
+    return "image/png" to "png"
 }
