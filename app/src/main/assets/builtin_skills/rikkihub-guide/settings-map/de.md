@@ -139,6 +139,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - Schnellnachrichten
 - Prompt-Bibliothek
 - Lorebook
+- Würfel
 - Feinschliff
   - Konversationskontext einbeziehen [switch]
   - Einzubeziehende Nachrichten

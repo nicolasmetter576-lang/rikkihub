@@ -261,7 +261,8 @@
       "new_conversation": "新建对话"
     },
     "tavern_off": "这个会话绑定了角色，但助手的酒馆模式关着，角色卡不会发送。",
-    "tavern_open_settings": "去助手设置"
+    "tavern_open_settings": "去助手设置",
+    "dice_reroll_failed": "重掷失败"
   },
   "queue_panel": {
     "pending_count": "{{count}} 条消息排队中",

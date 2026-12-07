@@ -55,6 +55,7 @@ import me.rerere.rikkihub.service.ChatErrorSolution
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.MessageQueueState
 import me.rerere.rikkihub.web.BadRequestException
+import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.CodedApiException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.WebAuthConfig
@@ -345,16 +346,19 @@ fun Route.conversationRoutes(
                 throw BadRequestException("Conversation prompt injection is not enabled for this assistant")
             }
 
-            val (modeInjectionIds, lorebookIds) = validateConversationInjectionIds(
+            val (modeInjectionIds, lorebookIds, diceIds) = validateConversationInjectionIds(
                 settings = settings,
                 modeInjectionIds = request.modeInjectionIds,
                 lorebookIds = request.lorebookIds,
+                // 旧网页端不发 diceIds：沿用会话现有的（去掉已删除的骰子，免得旧客户端改别的注入时被拒）
+                diceIds = request.diceIds ?: conversation.diceIds.filter { id -> settings.dice.any { it.id == id } }.map { it.toString() },
             )
             val updatedConversation = conversation.copy(
                 modeInjectionIds = modeInjectionIds,
                 lorebookIds = lorebookIds,
+                diceIds = diceIds,
             )
-            chatService.updateConversationInjections(uuid, modeInjectionIds, lorebookIds)
+            chatService.updateConversationInjections(uuid, modeInjectionIds, lorebookIds, diceIds)
 
             val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
             val queueState = chatService.getMessageQueueStateIfLoaded(uuid)
@@ -420,6 +424,7 @@ fun Route.conversationRoutes(
                 conversationId = uuid,
                 modeInjectionIds = request.modeInjectionIds,
                 lorebookIds = request.lorebookIds,
+                diceIds = request.diceIds,
             )
             chatService.sendMessage(uuid, request.parts, answer = request.answer)
 
@@ -519,6 +524,23 @@ fun Route.conversationRoutes(
 
             chatService.initializeConversation(uuid)
             chatService.editMessage(uuid, messageId, request.parts)
+
+            call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+        }
+
+        // POST /api/conversations/{id}/messages/{messageId}/reroll-dice - 重掷最新一条用户消息的骰子并重新生成
+        post("/{id}/messages/{messageId}/reroll-dice") {
+            val uuid = call.parameters["id"].toUuid("conversation id")
+            val messageId = call.parameters["messageId"].toUuid("message id")
+
+            chatService.initializeConversation(uuid)
+            try {
+                chatService.rerollDice(uuid, messageId)
+            } catch (e: IllegalArgumentException) {
+                throw BadRequestException(e.message ?: "Cannot reroll this message")
+            } catch (e: IllegalStateException) {
+                throw ConflictException(e.message ?: "Cannot reroll now")
+            }
 
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
@@ -1291,12 +1313,14 @@ internal suspend fun emitConversationStream(
 private data class ConversationInjectionIds(
     val modeInjectionIds: Set<Uuid>,
     val lorebookIds: Set<Uuid>,
+    val diceIds: Set<Uuid>,
 )
 
 private fun validateConversationInjectionIds(
     settings: me.rerere.rikkihub.data.datastore.Settings,
     modeInjectionIds: List<String>,
     lorebookIds: List<String>,
+    diceIds: List<String>,
 ): ConversationInjectionIds {
     val validModeInjectionIds = settings.promptLibraryIds()
     val requestedModeInjectionIds = modeInjectionIds.map { it.toUuid("modeInjectionIds") }.toSet()
@@ -1310,9 +1334,16 @@ private fun validateConversationInjectionIds(
         throw BadRequestException("lorebookIds contains unknown lorebook id")
     }
 
+    val validDiceIds = settings.dice.map { it.id }.toSet()
+    val requestedDiceIds = diceIds.map { it.toUuid("diceIds") }.toSet()
+    if (!validDiceIds.containsAll(requestedDiceIds)) {
+        throw BadRequestException("diceIds contains unknown dice id")
+    }
+
     return ConversationInjectionIds(
         modeInjectionIds = requestedModeInjectionIds,
         lorebookIds = requestedLorebookIds,
+        diceIds = requestedDiceIds,
     )
 }
 
@@ -1322,8 +1353,9 @@ private suspend fun applyInitialConversationInjections(
     conversationId: Uuid,
     modeInjectionIds: List<String>?,
     lorebookIds: List<String>?,
+    diceIds: List<String>?,
 ) {
-    if (modeInjectionIds == null && lorebookIds == null) {
+    if (modeInjectionIds == null && lorebookIds == null && diceIds == null) {
         return
     }
 
@@ -1332,22 +1364,24 @@ private suspend fun applyInitialConversationInjections(
     val assistant = settings.assistants.firstOrNull { it.id == conversation.assistantId }
         ?: throw NotFoundException("Assistant not found")
     if (!assistant.allowConversationPromptInjection) {
-        if (modeInjectionIds.orEmpty().isNotEmpty() || lorebookIds.orEmpty().isNotEmpty()) {
+        if (modeInjectionIds.orEmpty().isNotEmpty() || lorebookIds.orEmpty().isNotEmpty() || diceIds.orEmpty().isNotEmpty()) {
             throw BadRequestException("Conversation prompt injection is not enabled for this assistant")
         }
         return
     }
 
-    val (requestedModeInjectionIds, requestedLorebookIds) = validateConversationInjectionIds(
+    val (requestedModeInjectionIds, requestedLorebookIds, requestedDiceIds) = validateConversationInjectionIds(
         settings = settings,
         modeInjectionIds = modeInjectionIds ?: conversation.modeInjectionIds.map { it.toString() },
         lorebookIds = lorebookIds ?: conversation.lorebookIds.map { it.toString() },
+        diceIds = diceIds ?: conversation.diceIds.filter { id -> settings.dice.any { it.id == id } }.map { it.toString() },
     )
 
     chatService.updateConversationState(conversationId) {
         it.copy(
             modeInjectionIds = requestedModeInjectionIds,
             lorebookIds = requestedLorebookIds,
+            diceIds = requestedDiceIds,
         )
     }
 }

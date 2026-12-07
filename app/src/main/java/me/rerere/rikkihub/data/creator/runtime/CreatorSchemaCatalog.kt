@@ -26,6 +26,8 @@ import me.rerere.rikkihub.data.management.adapters.skills.SkillCommand
 import me.rerere.rikkihub.data.management.adapters.subagent.SubagentPresetDraft
 import me.rerere.rikkihub.data.management.adapters.subagent.SubagentPresetPatch
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.Dice
+import me.rerere.rikkihub.data.model.DiceRules
 import me.rerere.rikkihub.data.model.QuickMessage
 import me.rerere.rikkihub.data.model.Tag
 import me.rerere.rikkihub.data.mutation.ConversationMutationCommand
@@ -141,6 +143,8 @@ object CreatorSchemaCatalog {
             "tags" to "ASSISTANT_TAG ids; replaces the whole list",
             "lorebookIds" to "LOREBOOK ids bound to this assistant; replaces the whole list (Bind/Unbind on LOREBOOK adds/removes one)",
             "quickMessageIds" to "QUICK_MESSAGE ids shown above the input box; replaces the whole list",
+            "diceIds" to "DICE ids rolled before each message in this assistant's chats; replaces the whole list (Bind/Unbind on DICE adds/removes one). " +
+                "When allowConversationPromptInjection is true, each chat picks its own dice instead (CONVERSATION diceIds)",
             "mcpServers" to "MCP_SERVER ids enabled for this assistant",
             "enabled" to "false hides the assistant wherever an assistant is picked (chat drawer, move to assistant, share); " +
                 "it still works while it is the current assistant",
@@ -239,6 +243,37 @@ object CreatorSchemaCatalog {
                 "Relative entry (injection_position 0): libraryAnchor says where it goes — before_system, after_system or before_history. " +
                     "Absolute entry (injection_position 1): inserted into the chat injection_depth messages from the newest, with role; libraryAnchor null.",
                 "The id is the entry's identifier; assistants and conversations select entries by it (modeInjectionIds).",
+            ),
+        ),
+        CreatorObjectKind.DICE to Doc(
+            summary = "A dice (骰子): rolled once before every message the user sends in the chats it is selected for. " +
+                "The value it rolls falls into one outcome; that outcome's prompt, wrapped in <tag>…</tag>, is added to the request " +
+                "at the dice's position. A value in no outcome, or an outcome with an empty prompt, adds nothing that turn. " +
+                "The order of the dice list is their priority (Reorder); a chip under the user's message shows each result.",
+            fields = fieldLines(Dice.serializer(), Dice(Uuid.parse("00000000-0000-0000-0000-000000000000")), me.rerere.rikkihub.data.management.adapters.SettingsCollectionInterpreter.diceFields,
+                notes = mapOf(
+                    "name" to "shown on the result chip",
+                    "enabled" to "false = never rolled, even where it is selected",
+                    "roll" to "{\"type\":\"range\",\"min\":1,\"max\":20}: every whole number from min to max equally likely " +
+                        "(at most ${DiceRules.MAX_RANGE_SPAN} apart, within ±${DiceRules.MAX_RANGE_VALUE}); " +
+                        "{\"type\":\"expression\",\"count\":2,\"sides\":6,\"modifier\":3}: the sum of count dice with sides faces, plus modifier " +
+                        "(count 1..${DiceRules.MAX_COUNT}, sides ${DiceRules.MIN_SIDES}..${DiceRules.MAX_SIDES}, modifier within ±${DiceRules.MAX_MODIFIER})",
+                    "position" to "USER_BOTTOM (end of the user's message), USER_TOP (start of it) or SYSTEM_END (end of the system prompt; " +
+                        "the system prompt then changes every turn, which defeats prompt caching)",
+                    "tag" to "XML tag name: letters, digits, _ - . ; starts with a letter or _; at most ${DiceRules.MAX_TAG_LENGTH} characters. " +
+                        "When several selected dice share a tag, they are numbered by priority: dice_1, dice_2",
+                    "outcomes" to "up to ${DiceRules.MAX_OUTCOMES} items {from, to, label, prompt}: from..to is an inclusive range of rolled values " +
+                        "inside what the roll can produce; ranges must not overlap, gaps are allowed. label is shown to the user, " +
+                        "prompt is the text sent (macros such as {{user}} work). Patch replaces the whole list",
+                ),
+                typeOverrides = mapOf("roll" to "object", "position" to "string")),
+            commands = settingsCommands("DICE", "dice",
+                """{"name":"Fate","roll":{"type":"expression","count":1,"sides":20},"outcomes":[{"from":1,"to":5,"label":"Bad luck","prompt":"Something goes wrong for {{user}} in this scene."},{"from":16,"to":20,"label":"Good luck","prompt":"Something unexpectedly goes right for {{user}}."}]}""",
+                """{"position":"USER_TOP"}"""),
+            notes = listOf(
+                "An assistant uses the dice in its diceIds (Bind adds one). If the assistant has allowConversationPromptInjection, " +
+                    "each chat chooses instead: CONVERSATION PatchMetadata diceIds.",
+                "Deleting a dice unbinds it from every assistant.",
             ),
         ),
         CreatorObjectKind.LOREBOOK to Doc(

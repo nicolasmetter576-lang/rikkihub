@@ -725,6 +725,7 @@ class ConversationRepository(
                         customSystemPrompt = entity.customSystemPrompt,
                         modeInjectionIds = entity.modeInjectionIds,
                         lorebookIds = entity.lorebookIds,
+                        diceIds = entity.diceIds,
                         workspaceCwd = entity.workspaceCwd,
                         workspaceCwdScoped = entity.workspaceCwdScoped,
                         folderId = entity.folderId,
@@ -1277,6 +1278,7 @@ class ConversationRepository(
             customSystemPrompt = conversation.customSystemPrompt ?: "",
             modeInjectionIds = JsonInstant.encodeToString(conversation.modeInjectionIds),
             lorebookIds = JsonInstant.encodeToString(conversation.lorebookIds),
+            diceIds = JsonInstant.encodeToString(conversation.diceIds),
             workspaceCwd = conversation.workspaceCwd ?: "",
             workspaceCwdScoped = conversation.workspaceCwdScoped,
             folderId = conversation.folderId?.toString() ?: "",
@@ -1303,6 +1305,7 @@ class ConversationRepository(
             customSystemPrompt = conversationEntity.customSystemPrompt.ifEmpty { null },
             modeInjectionIds = JsonInstant.decodeFromString(conversationEntity.modeInjectionIds),
             lorebookIds = JsonInstant.decodeFromString(conversationEntity.lorebookIds),
+            diceIds = JsonInstant.decodeFromString(conversationEntity.diceIds),
             workspaceCwd = conversationEntity.workspaceCwd.ifEmpty { null },
             workspaceCwdScoped = conversationEntity.workspaceCwdScoped,
             folderId = conversationEntity.folderId.ifEmpty { null }?.let { Uuid.parse(it) },
@@ -1404,11 +1407,13 @@ class ConversationRepository(
         conversationId: Uuid,
         modeInjectionIds: Set<Uuid>,
         lorebookIds: Set<Uuid>,
+        diceIds: Set<Uuid>,
     ) {
         conversationDAO.updateInjectionIds(
             id = conversationId.toString(),
             modeInjectionIds = JsonInstant.encodeToString(modeInjectionIds),
             lorebookIds = JsonInstant.encodeToString(lorebookIds),
+            diceIds = JsonInstant.encodeToString(diceIds),
         )
     }
 

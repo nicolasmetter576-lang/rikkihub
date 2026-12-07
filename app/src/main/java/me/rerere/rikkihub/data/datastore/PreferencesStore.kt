@@ -103,6 +103,7 @@ import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV3Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV4Migration
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Avatar
+import me.rerere.rikkihub.data.model.Dice
 import me.rerere.rikkihub.data.model.Lorebook
 import me.rerere.rikkihub.data.model.QuickMessage
 import me.rerere.rikkihub.data.model.Tag
@@ -328,6 +329,7 @@ class SettingsStore private constructor(
         val TAVERN_SETTINGS = stringPreferencesKey("tavern_settings")
         val LOREBOOKS = stringPreferencesKey("lorebooks")
         val QUICK_MESSAGES = stringPreferencesKey("quick_messages")
+        val DICE = stringPreferencesKey("dice")
 
         // 备份提醒
         val BACKUP_REMINDER_CONFIG = stringPreferencesKey("backup_reminder_config")
@@ -507,6 +509,8 @@ class SettingsStore private constructor(
                     preferences[LOREBOOKS] = JsonInstant.encodeToString(settings.lorebooks)
                 if (old == null || old.quickMessages != settings.quickMessages)
                     preferences[QUICK_MESSAGES] = JsonInstant.encodeToString(settings.quickMessages)
+                if (old == null || old.dice != settings.dice)
+                    preferences[DICE] = JsonInstant.encodeToString(settings.dice)
                 if (old == null || old.webServerEnabled != settings.webServerEnabled)
                     preferences[WEB_SERVER_ENABLED] = settings.webServerEnabled
                 if (old == null || old.webServerPort != settings.webServerPort)
@@ -1074,6 +1078,7 @@ class SettingsStore private constructor(
                 quickMessages = preferences[QUICK_MESSAGES]?.let {
                     JsonInstant.decodeFromString(it)
                 } ?: emptyList(),
+                dice = preferences[DICE]?.let { JsonInstant.decodeFromString(it) } ?: emptyList(),
                 webServerEnabled = preferences[WEB_SERVER_ENABLED] == true,
                 webServerPort = preferences[WEB_SERVER_PORT] ?: 8080,
                 webServerJwtEnabled = preferences[WEB_SERVER_JWT_ENABLED] == true,
@@ -1209,6 +1214,7 @@ class SettingsStore private constructor(
         }
         val validLorebookIds = settings.lorebooks.mapTo(HashSet()) { it.id }
         val validQuickMessageIds = settings.quickMessages.mapTo(HashSet()) { it.id }
+        val validDiceIds = settings.dice.mapTo(HashSet()) { it.id }
         val asrProviders = settings.asrProviders.distinctByPreservingIdentity { it.id }
 
         val providers = settings.providers
@@ -1264,11 +1270,13 @@ class SettingsStore private constructor(
                 val libraryEntryIds = assistant.libraryEntryIds.retainAllPreservingIdentity(validLibraryEntryIds)
                 val lorebookIds = assistant.lorebookIds.retainAllPreservingIdentity(validLorebookIds)
                 val quickMessageIds = assistant.quickMessageIds.retainAllPreservingIdentity(validQuickMessageIds)
+                val diceIds = assistant.diceIds.retainAllPreservingIdentity(validDiceIds)
                 if (workspaceId == assistant.workspaceId &&
                     mcpServers === assistant.mcpServers &&
                     libraryEntryIds === assistant.libraryEntryIds &&
                     lorebookIds === assistant.lorebookIds &&
-                    quickMessageIds === assistant.quickMessageIds
+                    quickMessageIds === assistant.quickMessageIds &&
+                    diceIds === assistant.diceIds
                 ) {
                     assistant
                 } else {
@@ -1278,6 +1286,7 @@ class SettingsStore private constructor(
                         libraryEntryIds = libraryEntryIds,
                         lorebookIds = lorebookIds,
                         quickMessageIds = quickMessageIds,
+                        diceIds = diceIds,
                     )
                 }
             }
@@ -1301,6 +1310,7 @@ class SettingsStore private constructor(
         val promptLibrary = settings.promptLibrary.distinctByPreservingIdentity { it.identifier }
         val lorebooks = settings.lorebooks.distinctByPreservingIdentity { it.id }
         val quickMessages = settings.quickMessages.distinctByPreservingIdentity { it.id }
+        val dice = settings.dice.distinctByPreservingIdentity { it.id }
         val normalizedBall = settings.assistiveBall.normalized()
         val assistiveBall = if (normalizedBall == settings.assistiveBall) settings.assistiveBall else normalizedBall
         val searchServiceSelected = settings.searchServiceSelected
@@ -1320,6 +1330,7 @@ class SettingsStore private constructor(
             promptLibrary === settings.promptLibrary &&
             lorebooks === settings.lorebooks &&
             quickMessages === settings.quickMessages &&
+            dice === settings.dice &&
             assistiveBall === settings.assistiveBall &&
             searchServiceSelected == settings.searchServiceSelected &&
             defaultTTSPlaybackSpeed == settings.defaultTTSPlaybackSpeed
@@ -1337,6 +1348,7 @@ class SettingsStore private constructor(
             promptLibrary = promptLibrary,
             lorebooks = lorebooks,
             quickMessages = quickMessages,
+            dice = dice,
             assistiveBall = assistiveBall,
             searchServiceSelected = searchServiceSelected,
             defaultTTSPlaybackSpeed = defaultTTSPlaybackSpeed,
@@ -1415,6 +1427,8 @@ class SettingsStore private constructor(
         libraryEntryIds: Set<Uuid>,
         lorebookIds: Set<Uuid>,
         quickMessageIds: Set<Uuid> = emptySet(),
+        /** null = 不改（旧网页端不发这个字段）。 */
+        diceIds: Set<Uuid>? = null,
     ) {
         update { settings ->
             settings.copy(
@@ -1424,6 +1438,7 @@ class SettingsStore private constructor(
                             libraryEntryIds = libraryEntryIds,
                             lorebookIds = lorebookIds,
                             quickMessageIds = quickMessageIds,
+                            diceIds = diceIds ?: assistant.diceIds,
                         )
                     } else {
                         assistant
@@ -1502,6 +1517,8 @@ data class Settings(
     val tavern: TavernSettings = TavernSettings(),
     val lorebooks: List<Lorebook> = emptyList(),
     val quickMessages: List<QuickMessage> = emptyList(),
+    // 骰子库：列表顺序即优先级，助手/会话按 id 选用（规则同提示词库）
+    val dice: List<Dice> = emptyList(),
     val webServerEnabled: Boolean = false,
     val webServerPort: Int = 8080,
     val webServerJwtEnabled: Boolean = false,

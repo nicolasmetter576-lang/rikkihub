@@ -31,6 +31,7 @@ data class ConversationCommandContext(
     val lorebookIds: Set<Uuid>,
     /** 现有的角色；改绑角色只认这些。 */
     val characterIds: Set<Uuid> = emptySet(),
+    val diceIds: Set<Uuid> = emptySet(),
 )
 
 data class ConversationCommandResult(
@@ -84,6 +85,7 @@ object ConversationCommandApplier {
             customSystemPrompt = command.customSystemPrompt?.let(::boundedPrompt),
             modeInjectionIds = validatedIds(command.modeInjectionIds, context.modeInjectionIds, "mode injection"),
             lorebookIds = validatedIds(command.lorebookIds, context.lorebookIds, "lorebook"),
+            diceIds = validatedIds(command.diceIds, context.diceIds, "dice"),
             workspaceCwd = command.workspaceCwd?.let(::boundedCwd),
             folderId = folderId,
         )
@@ -198,6 +200,7 @@ object ConversationCommandApplier {
                 validatedIds(it, context.modeInjectionIds, "mode injection")
             } ?: current.modeInjectionIds,
             lorebookIds = command.lorebookIds?.let { validatedIds(it, context.lorebookIds, "lorebook") } ?: current.lorebookIds,
+            diceIds = command.diceIds?.let { validatedIds(it, context.diceIds, "dice") } ?: current.diceIds,
             tavernMetadata = command.tavernMetadata?.let {
                 me.rerere.rikkihub.data.ai.tavern.TavernConversationState.mergeMetadata(current.tavernMetadata, it)
             } ?: current.tavernMetadata,

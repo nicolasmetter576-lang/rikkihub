@@ -28,6 +28,8 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Link01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.files.SkillMetadata
+import me.rerere.rikkihub.data.model.Dice
+import me.rerere.rikkihub.data.model.DiceRules
 import me.rerere.rikkihub.data.model.EntryPlacement
 import me.rerere.rikkihub.data.model.LibraryEntryMeta
 import me.rerere.rikkihub.data.model.Lorebook
@@ -38,6 +40,7 @@ import me.rerere.rikkihub.data.model.libraryEnabled
 import me.rerere.rikkihub.data.model.placement
 import me.rerere.tavern.prompt.PromptEntry
 import me.rerere.rikkihub.ui.components.ui.CompactListItem
+import me.rerere.rikkihub.ui.components.message.dicePositionLabel
 
 /** 提示词库条目的选用列表：库条目的标识符是 UUID（原模式注入的 id），不是 UUID 的（不应出现在库里）跳过。 */
 @Composable
@@ -135,6 +138,52 @@ fun LorebooksContent(
                     Switch(
                         checked = selectedIds.contains(lorebook.id),
                         onCheckedChange = { checked -> onToggle(lorebook.id, checked) }
+                    )
+                },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            )
+        }
+        if (onManage != null) {
+            item {
+                ManageButton(onClick = onManage)
+            }
+        }
+    }
+}
+
+/** 骰子的选用列表，按骰子库顺序（即优先级）排列；这里只勾选，排序在骰子库里改。 */
+@Composable
+fun DiceContent(
+    dice: List<Dice>,
+    selectedIds: Set<kotlin.uuid.Uuid>,
+    onToggle: (kotlin.uuid.Uuid, Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    onManage: (() -> Unit)? = null,
+) {
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        items(dice, key = { it.id }, contentType = { "dice" }) { die ->
+            CompactListItem(
+                headlineContent = { Text(die.name.ifBlank { stringResource(R.string.dice_unnamed) }) },
+                supportingContent = {
+                    val detail = buildString {
+                        append(DiceRules.format(die.roll))
+                        append(" · ").append(stringResource(dicePositionLabel(die.position)))
+                        if (!die.enabled) append(" · ").append(stringResource(R.string.prompt_page_disabled))
+                    }
+                    Text(
+                        text = detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                        maxLines = 2,
+                    )
+                },
+                trailingContent = {
+                    Switch(
+                        checked = selectedIds.contains(die.id),
+                        onCheckedChange = { checked -> onToggle(die.id, checked) }
                     )
                 },
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),

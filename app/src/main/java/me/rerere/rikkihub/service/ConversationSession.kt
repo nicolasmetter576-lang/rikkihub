@@ -109,6 +109,7 @@ class ConversationSession(
             workspaceCwdScoped = current.workspaceCwdScoped,
             modeInjectionIds = current.modeInjectionIds,
             lorebookIds = current.lorebookIds,
+            diceIds = current.diceIds,
             cliSession = current.cliSession,
             compression = current.compression,
         ) else conversation

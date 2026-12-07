@@ -120,7 +120,7 @@ class ManagementRuntime(
 
     private val adapters: Map<ManagementDomain, ManagementDomainAdapter> = buildMap {
         listOf(ManagementDomain.QUICK_MESSAGE, ManagementDomain.MODE_INJECTION, ManagementDomain.WORLD_BOOK,
-            ManagementDomain.ASSISTANT, ManagementDomain.MODEL_AND_PROMPT_DEFAULTS).forEach { put(it, SettingsDomainAdapter(it)) }
+            ManagementDomain.ASSISTANT, ManagementDomain.MODEL_AND_PROMPT_DEFAULTS, ManagementDomain.DICE).forEach { put(it, SettingsDomainAdapter(it)) }
         put(ManagementDomain.SUBAGENT_PRESET, SubagentPresetAdapter())
         put(ManagementDomain.USER_SKILL, SkillAdapter())
         put(ManagementDomain.CONVERSATION, ConversationDomainAdapter())
@@ -223,6 +223,7 @@ class ManagementRuntime(
         "settings.quickMessages" -> "quickMessage:"
         "settings.modeInjections" -> "modeInjection:"
         "settings.lorebooks" -> "lorebook:"
+        "settings.dice" -> "dice:"
         "settings.assistants" -> "assistant:"
         "settings.assistantTags" -> "assistantTag:"
         "settings.providers" -> "provider:"
@@ -350,7 +351,8 @@ class ManagementRuntime(
         val raw = json.encodeToJsonElement(me.rerere.rikkihub.data.datastore.Settings.serializer(), current)
             as kotlinx.serialization.json.JsonObject
         val keyOf = mapOf("settings.quickMessages" to "quickMessages", "settings.modeInjections" to "promptLibrary",
-            "settings.lorebooks" to "lorebooks", "settings.assistants" to "assistants", "settings.assistantTags" to "assistantTags")
+            "settings.lorebooks" to "lorebooks", "settings.assistants" to "assistants", "settings.assistantTags" to "assistantTags",
+            "settings.dice" to "dice")
         return snapshot.flatMap { (target, value) ->
             val key = keyOf[target]
             if (key == null) listOf(me.rerere.rikkihub.data.management.common.DiffLine(target, "current", "restore previous value"))

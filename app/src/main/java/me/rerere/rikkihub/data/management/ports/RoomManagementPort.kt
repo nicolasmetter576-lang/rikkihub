@@ -143,6 +143,7 @@ class RoomManagementPort(
         "workspaceCwd" to (c.workspaceCwd?.let(::JsonPrimitive) ?: JsonNull),
         "modeInjectionIds" to JsonArray(c.modeInjectionIds.map { JsonPrimitive(it.toString()) }.sortedBy { it.content }),
         "lorebookIds" to JsonArray(c.lorebookIds.map { JsonPrimitive(it.toString()) }.sortedBy { it.content }),
+        "diceIds" to JsonArray(c.diceIds.map { JsonPrimitive(it.toString()) }.sortedBy { it.content }),
         "tavernMetadata" to c.tavernMetadata,
         "characterId" to (c.characterId?.let { JsonPrimitive(it.toString()) } ?: JsonNull),
         "deleted" to JsonPrimitive(c.deletedAt != null),

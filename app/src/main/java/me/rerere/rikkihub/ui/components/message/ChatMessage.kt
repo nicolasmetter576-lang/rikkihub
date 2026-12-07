@@ -93,6 +93,7 @@ import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.ai.dice.DiceRecord
 import me.rerere.rikkihub.data.ai.qubagu.qubaguRecords
 import me.rerere.rikkihub.data.ai.tavern.ActivationRecord
 import me.rerere.rikkihub.Screen
@@ -173,6 +174,9 @@ fun ChatMessage(
     val qubaguActions = LocalQubaguActions.current
     val qubaguRecords = remember(message.parts) { message.qubaguRecords() }
     var showQubagu by remember { mutableStateOf(false) }
+    val diceResults = remember(message.parts, message.role) { DiceRecord.of(message) }
+    val diceActions = LocalDiceActions.current
+    var showDice by remember { mutableStateOf(false) }
     var showTitleEditor by remember { mutableStateOf(false) }
     val navController = LocalNavController.current
     val context = LocalContext.current
@@ -230,6 +234,10 @@ fun ChatMessage(
             message.stopReason?.let { stopReason ->
                 MessageStopReasonNotice(stopReason = stopReason)
             }
+        }
+
+        if (!diceResults.isNullOrEmpty()) {
+            DiceBar(results = diceResults, onClick = { showDice = true })
         }
 
         if (qubaguActions != null && qubaguRecords.isNotEmpty() && !loading) {
@@ -339,6 +347,15 @@ fun ChatMessage(
 
     if (showQubagu && qubaguActions != null) {
         QubaguSheet(message = message, records = qubaguRecords, actions = qubaguActions, onDismiss = { showQubagu = false })
+    }
+
+    if (showDice && diceResults != null) {
+        val reroll = diceActions?.takeIf { it.latestUserMessageId == message.id && !isCliSession }
+        DiceResultSheet(
+            results = diceResults,
+            onReroll = reroll?.let { actions -> { showDice = false; actions.reroll(message.id) } },
+            onDismiss = { showDice = false },
+        )
     }
 
     if (showActivations && activations != null) {

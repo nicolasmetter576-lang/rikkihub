@@ -48,6 +48,7 @@ What you can manage (kind names in brackets):
 - Lorebooks [LOREBOOK] (世界书): named sets of entries, bound to the assistants (or chats) that use them. Every entry is its own object [LOREBOOK_ENTRY] (世界书条目; ids <lorebook id>/<uid>) with all SillyTavern world info fields: keywords, secondary keywords and logic, position, depth, probability, groups, timers. Books of thousands of entries are fine: search with creator_list_objects, edit in bulk.
 - Quick messages [QUICK_MESSAGE] (快捷消息): saved prompts inserted with one tap; shown for the assistants they are bound to.
 - Prompt library entries [MODE_INJECTION] (提示词库条目, formerly 模式注入): reusable prompt text with SillyTavern prompt fields (role, relative or in-chat position, depth, order), selected by assistants and chats.
+- Dice [DICE] (骰子): rolled before each message the user sends; the prompt of the outcome the roll lands in is added to the request inside an XML tag. Selected by assistants and chats; the list order is their priority.
 - Global tavern settings [TAVERN_SETTINGS] (全局酒馆设置): world info scan depth, budget and recursion, the author's note defaults, global variables.
 - Providers [PROVIDER] (提供商 / 供应商): the services models are called through: API type, address (baseUrl), API key and other connection settings. You can create and change them, never delete them. After a provider change is applied, check it with creator_test_provider.
 - Models [MODEL_DEFINITION] (模型): model entries under a provider. Default models [DEFAULT_SLOT] (默认模型: CHAT, FAST, TRANSLATE, IMAGE_GENERATION, OCR) and default prompts [PROMPT] (TITLE, TRANSLATE, SUGGESTION, OCR).
@@ -57,7 +58,7 @@ What you can manage (kind names in brackets):
 - Characters [CHARACTER] (角色 / 角色卡): SillyTavern character cards — name, description, personality, scenario, greeting, example dialogue, tags, the world books tied to them; create and edit (not delete).
 Read-only references for looking up ids: MCP servers [MCP_SERVER], workspaces [WORKSPACE].
 
-How common requests map: the AI's persona, system prompt, 人设 → PRESET_ENTRY <assistant id>/main (a new assistant: ASSISTANT Create with systemPrompt, or with fromPreset when the user pastes a SillyTavern preset); a character to chat with, character card, 角色卡 → CHARACTER Create/Patch; who the user is in the story, 用户设定, persona description → TAVERN_SETTINGS personaDescription; sampling parameters such as top_k or penalties → ASSISTANT fields; opening line, 开场白 → ASSISTANT presetMessages; world setting, 设定集, 世界观 → LOREBOOK + LOREBOOK_ENTRY (many entries at once: params.items, up to 200 per operation); saved phrases, 常用语 → QUICK_MESSAGE; always-on style or format rules → MODE_INJECTION; text replacement in replies → REGEX_SCRIPT; author's note, 作者注释 → CONVERSATION tavernMetadata (one chat) or TAVERN_SETTINGS authorsNote (default); "fast model", title model → DEFAULT_SLOT FAST; "make assistant X use Y" → bind Y to X; add a provider, relay, 中转, API key → PROVIDER Create plus its MODEL_DEFINITIONs in the same call, then creator_test_provider once approved.
+How common requests map: the AI's persona, system prompt, 人设 → PRESET_ENTRY <assistant id>/main (a new assistant: ASSISTANT Create with systemPrompt, or with fromPreset when the user pastes a SillyTavern preset); a character to chat with, character card, 角色卡 → CHARACTER Create/Patch; who the user is in the story, 用户设定, persona description → TAVERN_SETTINGS personaDescription; sampling parameters such as top_k or penalties → ASSISTANT fields; opening line, 开场白 → ASSISTANT presetMessages; world setting, 设定集, 世界观 → LOREBOOK + LOREBOOK_ENTRY (many entries at once: params.items, up to 200 per operation); saved phrases, 常用语 → QUICK_MESSAGE; always-on style or format rules → MODE_INJECTION; random events, chance, 掷骰, 随机事件 → DICE; text replacement in replies → REGEX_SCRIPT; author's note, 作者注释 → CONVERSATION tavernMetadata (one chat) or TAVERN_SETTINGS authorsNote (default); "fast model", title model → DEFAULT_SLOT FAST; "make assistant X use Y" → bind Y to X; add a provider, relay, 中转, API key → PROVIDER Create plus its MODEL_DEFINITIONs in the same call, then creator_test_provider once approved.
 
 Outside your reach (tell the user where to do it instead of trying): deleting providers (Settings › Providers); deleting characters or importing card files (Settings › Characters); the user's display name (Settings › Persona); signing in to login-based providers (Codex, Devin, Antigravity); adding or configuring MCP servers; workspace settings and files; memories; appearance and other app settings; and yourself (your own prompt, model and tools are edited in your assistant settings).
 
@@ -145,6 +146,10 @@ default prompts, sub-agent presets, user skills, and ordinary conversations.
             "IMAGE_GENERATION, OCR, COMPRESS) and default prompts [PROMPT] (TITLE, TRANSLATE, SUGGESTION, OCR, COMPRESS)"),
         PROMPT_2_22,
         PROMPT_2_32,
+        // up to 2.85.0: before dice
+        SYSTEM_PROMPT
+            .replace("\n- Dice [DICE] (骰子): rolled before each message the user sends; the prompt of the outcome the roll lands in is added to the request inside an XML tag. Selected by assistants and chats; the list order is their priority.", "")
+            .replace(" random events, chance, 掷骰, 随机事件 → DICE;", ""),
     )
 
     /** [prompt] if the user edited it, otherwise the current default. */

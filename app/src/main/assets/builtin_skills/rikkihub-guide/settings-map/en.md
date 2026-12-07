@@ -139,6 +139,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - Quick Messages
 - Prompt Library
 - Lorebook
+- Dice
 - Polish
   - Include conversation context [switch]
   - Messages to include

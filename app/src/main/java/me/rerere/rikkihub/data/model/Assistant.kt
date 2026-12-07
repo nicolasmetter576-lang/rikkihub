@@ -57,6 +57,7 @@ data class Assistant(
     val useGradientBackground: Boolean = false, // 开启后聊天页使用动态渐变背景
     val libraryEntryIds: Set<Uuid> = emptySet(),        // 启用的提示词库条目 ID（原模式注入）
     val lorebookIds: Set<Uuid> = emptySet(),            // 关联的 Lorebook ID
+    val diceIds: Set<Uuid> = emptySet(),                // 选用的骰子 ID（顺序以骰子库为准）
     val enabledSkills: Set<String> = emptySet(),        // 启用的 skill 名称列表
     val enableTimeReminder: Boolean = false,            // 时间间隔提醒注入
     val timeReminderIntervalMinutes: Int = 60,          // 时间提醒间隔（分钟，至少 1 分钟）

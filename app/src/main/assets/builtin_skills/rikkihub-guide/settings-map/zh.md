@@ -139,6 +139,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 - 快捷消息
 - 提示词库
 - 世界书
+- 骰子
 - 润色
   - 带上对话上下文 [switch]
   - 带上的消息条数

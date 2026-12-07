@@ -37,6 +37,7 @@ import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.ui.components.ai.ExtensionEmptyState
 import me.rerere.rikkihub.ui.components.ai.LorebooksContent
 import me.rerere.rikkihub.ui.components.ai.PromptLibraryContent
+import me.rerere.rikkihub.ui.components.ai.DiceContent
 import me.rerere.rikkihub.ui.components.ai.QuickMessagesContent
 import me.rerere.rikkihub.ui.components.ai.SkillsContent
 import org.koin.compose.koinInject
@@ -46,6 +47,7 @@ private enum class ExtensionTab(@param:StringRes val labelRes: Int) {
     QUICK_MESSAGES(R.string.extension_selector_tab_quick_messages),
     MODE_INJECTIONS(R.string.extension_selector_tab_mode_injections),
     LOREBOOKS(R.string.extension_selector_tab_lorebooks),
+    DICE(R.string.extension_selector_tab_dice),
     SKILLS(R.string.extension_selector_tab_skills),
 }
 
@@ -82,6 +84,7 @@ fun ExtensionSelector(
     } else {
         assistant.lorebookIds
     }
+    val selectedDiceIds = if (useConversationInjections) conversation.diceIds else assistant.diceIds
 
     val isCliSession = conversation?.cliSession != null
     val tabs = remember { ExtensionTab.entries }
@@ -215,6 +218,30 @@ fun ExtensionSelector(
                             message = stringResource(R.string.extension_selector_lorebooks_empty),
                             buttonText = stringResource(R.string.extension_selector_go_to_extensions),
                             onAction = { onNavigateToPrompts(1) },
+                        )
+                    }
+                }
+
+                ExtensionTab.DICE -> {
+                    if (settings.dice.isNotEmpty()) {
+                        DiceContent(
+                            dice = settings.dice,
+                            selectedIds = selectedDiceIds,
+                            onToggle = { id, checked ->
+                                val newIds = if (checked) selectedDiceIds + id else selectedDiceIds - id
+                                if (useConversationInjections) {
+                                    onUpdateConversation(conversation.copy(diceIds = newIds))
+                                } else {
+                                    onUpdate(assistant.copy(diceIds = newIds))
+                                }
+                            },
+                            onManage = { onNavigateToPrompts(2) },
+                        )
+                    } else {
+                        ExtensionEmptyState(
+                            message = stringResource(R.string.extension_selector_dice_empty),
+                            buttonText = stringResource(R.string.extension_selector_go_to_extensions),
+                            onAction = { onNavigateToPrompts(2) },
                         )
                     }
                 }

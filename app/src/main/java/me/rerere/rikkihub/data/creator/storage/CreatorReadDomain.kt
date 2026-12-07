@@ -197,6 +197,7 @@ class CreatorReadDomain(
             CreatorObjectKind.QUICK_MESSAGE -> collectionRows(settings, "settings.quickMessages", "title")
             CreatorObjectKind.MODE_INJECTION -> collectionRows(settings, "settings.modeInjections", "name")
             CreatorObjectKind.LOREBOOK -> collectionRows(settings, "settings.lorebooks", "name")
+            CreatorObjectKind.DICE -> collectionRows(settings, "settings.dice", "name")
             CreatorObjectKind.LOREBOOK_ENTRY -> settings.lorebooks.flatMap { book ->
                 SettingsCollectionInterpreter.collectionJson(settings, "settings.lorebooks.${book.id}.entries").map { entry ->
                     fun list(key: String) = (entry[key] as? JsonArray).orEmpty().map { it.jsonPrimitive.content }
@@ -348,6 +349,7 @@ class CreatorReadDomain(
                 } ?: missing(kind, id)
                 CreatorObjectKind.QUICK_MESSAGE -> readBindable(settings, kind, id, "settings.quickMessages") { it.quickMessageIds.map(Any::toString) }
                 CreatorObjectKind.MODE_INJECTION -> readBindable(settings, kind, id, "settings.modeInjections") { it.libraryEntryIds.map(Any::toString) }
+                CreatorObjectKind.DICE -> readBindable(settings, kind, id, "settings.dice") { it.diceIds.map(Any::toString) }
                 CreatorObjectKind.LOREBOOK -> readBindable(settings, kind, id, "settings.lorebooks",
                     extraReadOnly = settings.lorebooks.firstOrNull { it.id.toString() == id }?.let {
                         mapOf("entryCount" to JsonPrimitive(it.entries.size))
@@ -428,6 +430,7 @@ class CreatorReadDomain(
             assistant.tags.forEach { tag -> put(tag.toString(), settings.assistantTags.firstOrNull { it.id == tag }?.name ?: "?") }
             assistant.lorebookIds.forEach { book -> put(book.toString(), settings.lorebooks.firstOrNull { it.id == book }?.name ?: "?") }
             assistant.libraryEntryIds.forEach { mode -> put(mode.toString(), settings.promptLibrary.firstOrNull { it.identifier == mode.toString() }?.name ?: "?") }
+            assistant.diceIds.forEach { die -> put(die.toString(), settings.dice.firstOrNull { it.id == die }?.name ?: "?") }
             assistant.quickMessageIds.forEach { qm -> put(qm.toString(), settings.quickMessages.firstOrNull { it.id == qm }?.title ?: "?") }
             assistant.mcpServers.forEach { mcp -> put(mcp.toString(), settings.mcpServers.firstOrNull { it.id == mcp }?.commonOptions?.name ?: "?") }
             assistant.chatModelId?.let { put(it.toString(), modelLabel(settings, it) ?: "?") }
@@ -655,7 +658,7 @@ class CreatorReadDomain(
         if (AssistantRegistry.isReservedAssistantId(assistantId.orEmpty())) return DetailResult.Missing("RESERVED",
             "creator conversations cannot be read or managed")
         val content = JsonObject(view.filterKeys { it in setOf("title", "isPinned", "folderId", "customSystemPrompt",
-            "workspaceCwd", "modeInjectionIds", "lorebookIds", "tavernMetadata", "characterId") })
+            "workspaceCwd", "modeInjectionIds", "lorebookIds", "diceIds", "tavernMetadata", "characterId") })
         val nodes = view["nodes"]?.jsonArray.orEmpty().map { it.jsonObject }.map { node ->
             val select = node["selectIndex"]?.jsonPrimitive?.intOrNull ?: 0
             val candidates = node["candidates"]?.jsonArray.orEmpty().map { it.jsonObject }

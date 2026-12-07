@@ -211,6 +211,8 @@ internal fun mergeAssistant(
         enableMessageTitle = if (present("enableMessageTitle")) incoming.enableMessageTitle else existing.enableMessageTitle,
         mcpServers = incoming.mcpServers,
         lorebookIds = incoming.lorebookIds,
+        // 旧版网页不带这个键，不能拿默认值清掉选好的骰子
+        diceIds = if (present("diceIds")) incoming.diceIds else existing.diceIds,
         quickMessageIds = incoming.quickMessageIds,
         enableWebSearch = incoming.enableWebSearch,
         useAssistantAvatar = incoming.useAssistantAvatar,
@@ -265,6 +267,10 @@ internal fun validateAssistantWritable(assistant: Assistant, settings: Settings)
     val lorebookIds = settings.lorebooks.map { it.id }.toSet()
     if (!lorebookIds.containsAll(assistant.lorebookIds)) {
         throw BadRequestException("lorebookIds contains unknown lorebook id")
+    }
+
+    if (!settings.dice.map { it.id }.toSet().containsAll(assistant.diceIds)) {
+        throw BadRequestException("diceIds contains unknown dice id")
     }
 
     val quickMessageIds = settings.quickMessages.map { it.id }.toSet()

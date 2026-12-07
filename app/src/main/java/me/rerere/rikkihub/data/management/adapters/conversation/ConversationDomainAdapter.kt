@@ -91,17 +91,19 @@ class ConversationDomainAdapter : ManagementDomainAdapter {
                 ?: rejectNotFound("Ordinary assistant unavailable")
         }
 
-        fun requireReferences(modes: Set<String>?, books: Set<String>?) {
+        fun requireReferences(modes: Set<String>?, books: Set<String>?, dice: Set<String>?) {
             val knownModes = settings.settings.promptLibrary.map { it.identifier }.toSet()
             val knownBooks = settings.settings.lorebooks.map { it.id.toString() }.toSet()
+            val knownDice = settings.settings.dice.map { it.id.toString() }.toSet()
             if (modes != null && !knownModes.containsAll(modes)) rejectNotFound("Unknown mode injection")
             if (books != null && !knownBooks.containsAll(books)) rejectNotFound("Unknown lorebook")
+            if (dice != null && !knownDice.containsAll(dice)) rejectNotFound("Unknown dice")
         }
 
         if (cmd is ConversationMutationCommand.CreateOrdinaryConversation) {
             if (command.conversationId != null) rejectInvalid("New conversation IDs are host allocated")
             requireOrdinaryAssistant(cmd.assistantId)
-            requireReferences(cmd.modeInjectionIds, cmd.lorebookIds)
+            requireReferences(cmd.modeInjectionIds, cmd.lorebookIds, cmd.diceIds)
             if (cmd.initialPlainMessages.size > ConversationCommandApplier.MAX_INITIAL_MESSAGES)
                 rejectInvalid("Too many initial messages")
             if (cmd.initialPlainMessages.any { it.isEmpty() || it.length > ConversationCommandApplier.MAX_TEXT_CHARS })
@@ -144,7 +146,7 @@ class ConversationDomainAdapter : ManagementDomainAdapter {
         when (cmd) {
             is ConversationMutationCommand.PatchMetadata -> {
                 cmd.moveToAssistantId?.let(::requireOrdinaryAssistant)
-                requireReferences(cmd.modeInjectionIds, cmd.lorebookIds)
+                requireReferences(cmd.modeInjectionIds, cmd.lorebookIds, cmd.diceIds)
                 cmd.title?.let { diff += DiffLine("conversation[$id].title", view["title"]?.jsonPrimitive?.contentOrNull, it) }
                 cmd.isPinned?.let { diff += DiffLine("conversation[$id].isPinned", view["isPinned"].toString(), it.toString()) }
                 cmd.moveToAssistantId?.let { diff += DiffLine("conversation[$id].assistantId", assistantId, it) }
@@ -166,6 +168,7 @@ class ConversationDomainAdapter : ManagementDomainAdapter {
                 }
                 cmd.modeInjectionIds?.let { diff += DiffLine("conversation[$id].modeInjectionIds", view["modeInjectionIds"].toString(), it.sorted().toString()) }
                 cmd.lorebookIds?.let { diff += DiffLine("conversation[$id].lorebookIds", view["lorebookIds"].toString(), it.sorted().toString()) }
+                cmd.diceIds?.let { diff += DiffLine("conversation[$id].diceIds", view["diceIds"].toString(), it.sorted().toString()) }
                 cmd.tavernMetadata?.let { patch ->
                     val current = view["tavernMetadata"] as? JsonObject ?: JsonObject(emptyMap())
                     // the same check the commit makes, so a bad value is refused at proposal time

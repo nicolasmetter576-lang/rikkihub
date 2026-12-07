@@ -139,6 +139,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - 快速訊息
 - 提示詞庫
 - Lorebook
+- 骰子
 - 潤色
   - 帶上對話上下文 [switch]
   - 帶上的訊息條數

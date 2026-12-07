@@ -139,6 +139,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - クイックメッセージ
 - プロンプトライブラリ
 - ロアブック
+- ダイス
 - プロンプト整形
   - 会話のコンテキストを含める [switch]
   - 含めるメッセージ数

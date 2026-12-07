@@ -8,6 +8,7 @@ const EMPTY_DRAFT: Draft = {
   parts: [],
   modeInjectionIds: [],
   lorebookIds: [],
+  diceIds: [],
 };
 
 function getDraft(drafts: Record<string, Draft>, conversationId: string): Draft {
@@ -76,6 +77,7 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
             ...draft,
             modeInjectionIds: ids.modeInjectionIds,
             lorebookIds: ids.lorebookIds,
+            diceIds: ids.diceIds,
           },
         },
       };
@@ -86,6 +88,7 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
     return {
       modeInjectionIds: draft?.modeInjectionIds ?? [],
       lorebookIds: draft?.lorebookIds ?? [],
+      diceIds: draft?.diceIds ?? [],
     };
   },
   clearDraft: (conversationId) => {

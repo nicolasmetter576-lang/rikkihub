@@ -9,6 +9,8 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import me.rerere.rikkihub.data.datastore.migration.TavernSettingsMigration
+import me.rerere.rikkihub.data.model.Dice
+import me.rerere.rikkihub.data.model.DiceRules
 import me.rerere.rikkihub.data.model.Lorebook
 import me.rerere.rikkihub.data.model.withLibraryMeta
 import me.rerere.tavern.prompt.PromptEntry
@@ -170,4 +172,32 @@ object SillyTavernLorebookSerializer : ExportSerializer<Lorebook> {
     override fun exportToJson(data: Lorebook, json: Json): String = LorebookSerializer.exportSillyTavern(data)
 
     override fun import(context: Context, uri: Uri): Result<Lorebook> = LorebookSerializer.import(context, uri)
+}
+
+/**
+ * 骰子的导出文件（`version = 1`）：数据是骰子数组，可以是一个也可以是多个。
+ * 导入一律换成新 id，不合规则的骰子（见 [DiceRules.validate]）让整个文件导入失败。
+ */
+object DiceSerializer : ExportSerializer<List<Dice>> {
+    override val type = "dice"
+
+    override fun getExportFileName(data: List<Dice>): String =
+        "${data.singleOrNull()?.name?.ifEmpty { null } ?: type}.json"
+
+    override fun export(data: List<Dice>): ExportData =
+        ExportData(version = 1, type = type, data = ExportSerializer.DefaultJson.encodeToJsonElement(data))
+
+    override fun import(context: Context, uri: Uri): Result<List<Dice>> = runCatching { decode(readUri(context, uri)) }
+
+    fun decode(json: String): List<Dice> {
+        val exportData = ExportSerializer.DefaultJson.decodeFromString(ExportData.serializer(), json)
+        require(exportData.type == type) { "Not a dice file" }
+        val dice = when (val data = exportData.data) {
+            is JsonObject -> listOf(ExportSerializer.DefaultJson.decodeFromJsonElement<Dice>(data))
+            else -> ExportSerializer.DefaultJson.decodeFromJsonElement<List<Dice>>(data)
+        }
+        require(dice.isNotEmpty()) { "The file has no dice" }
+        dice.forEach { require(DiceRules.validate(it).isEmpty()) { "Invalid dice: ${it.name}" } }
+        return dice.map { it.copy(id = Uuid.random()) }
+    }
 }

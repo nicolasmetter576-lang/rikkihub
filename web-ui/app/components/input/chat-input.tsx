@@ -1210,6 +1210,7 @@ function ChatInputInner({
                 conversationId={conversation?.id ?? null}
                 conversationModeInjectionIds={conversation?.modeInjectionIds}
                 conversationLorebookIds={conversation?.lorebookIds}
+                conversationDiceIds={conversation?.diceIds}
                 draftKey={draftKey}
                 isCliSession={isCliSession}
                 disabled={!canSwitchModel}

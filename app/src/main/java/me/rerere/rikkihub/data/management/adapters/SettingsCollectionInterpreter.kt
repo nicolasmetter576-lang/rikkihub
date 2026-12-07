@@ -22,7 +22,7 @@ object SettingsCollectionInterpreter {
         "messageTemplate", "presetMessages", "temperature", "topP", "topK", "frequencyPenalty", "presencePenalty",
         "repetitionPenalty", "minP", "topA", "seed", "maxTokens", "reasoningLevel",
         "contextMessageLimit", "streamOutput", "chatModelId", "workspaceId", "localTools",
-        "mcpServers", "enabledSkills", "modeInjectionIds", "lorebookIds", "quickMessageIds",
+        "mcpServers", "enabledSkills", "modeInjectionIds", "lorebookIds", "diceIds", "quickMessageIds",
         "enableMemory", "useGlobalMemory", "autoConsolidateMemory", "enableRecentChatsReference", "enableWebSearch",
         "background", "backgroundOpacity", "useGradientBackground", "enableTimeReminder",
         "timeReminderIntervalMinutes", "allowConversationSystemPrompt", "allowConversationPromptInjection", "tavernMode", "enableMessageTitle",
@@ -32,6 +32,30 @@ object SettingsCollectionInterpreter {
         "systemPrompt", "copyFrom", "fromPreset")
     val modelFields = setOf("modelId", "displayName", "type", "inputModalities", "outputModalities",
         "abilities", "tools", "ccDisguise", "contextLength", "pricing")
+
+    const val DICE = "settings.dice"
+    val diceFields = setOf("name", "enabled", "roll", "position", "tag", "outcomes")
+
+    /** The checks the dice editor makes, worded for the model. */
+    private fun validateDice(dice: Dice) {
+        require(dice.name.length <= 1024) { "name must be at most 1024 characters" }
+        require(dice.outcomes.all { it.label.length <= 1024 && it.prompt.length <= 64 * 1024 }) {
+            "an outcome label must be at most 1024 characters and a prompt at most 65536"
+        }
+        val bounds = if (DiceRules.isValidRoll(dice.roll)) DiceRules.bounds(dice.roll).let { "${it.first}..${it.last}" } else null
+        val problems = DiceRules.validate(dice).map { problem ->
+            when (problem) {
+                DiceProblem.InvalidTag -> "tag '${dice.tag}' is not a valid XML tag name (letters, digits, _ - .; starts with a letter or _; at most ${DiceRules.MAX_TAG_LENGTH} characters)"
+                DiceProblem.InvalidRoll -> "roll is out of range (range: min <= max, both within ±${DiceRules.MAX_RANGE_VALUE}, " +
+                    "at most ${DiceRules.MAX_RANGE_SPAN} apart; expression: count 1..${DiceRules.MAX_COUNT}, " +
+                    "sides ${DiceRules.MIN_SIDES}..${DiceRules.MAX_SIDES}, modifier within ±${DiceRules.MAX_MODIFIER})"
+                DiceProblem.TooManyOutcomes -> "at most ${DiceRules.MAX_OUTCOMES} outcomes"
+                is DiceProblem.OutcomeOutOfRange -> "outcomes[${problem.index}]: from must not exceed to, and both must be within the roll's values ($bounds)"
+                is DiceProblem.OutcomeOverlap -> "outcomes[${problem.index}] overlaps outcomes[${problem.other}]"
+            }
+        }
+        if (problems.isNotEmpty()) rejectInvalid(problems.joinToString("; "))
+    }
 
     /** Most object patches one Batch op may hold (bulk create / patch of lorebook entries). */
     const val MAX_BATCH_PATCHES = 500
@@ -83,6 +107,7 @@ object SettingsCollectionInterpreter {
 
     fun collectionJson(settings: Settings, collectionId: String): List<JsonObject> = when (collectionId) {
         "settings.quickMessages" -> settings.quickMessages.map { objectJson(QuickMessage.serializer(), it) }
+        DICE -> settings.dice.map { objectJson(Dice.serializer(), it) }
         "settings.assistants" -> settings.assistants.map { assistant ->
             JsonObject(assistantView(assistant).filterKeys { it == "id" || it in assistantFields })
         }
@@ -137,6 +162,7 @@ object SettingsCollectionInterpreter {
         }
         val descriptor = when {
             collectionId == "settings.quickMessages" -> QuickMessage.serializer().descriptor
+            collectionId == DICE -> Dice.serializer().descriptor
             collectionId == "settings.assistants" -> Assistant.serializer().descriptor
             collectionId == "settings.assistantTags" -> Tag.serializer().descriptor
             collectionId.startsWith("settings.providers.") -> Model.serializer().descriptor
@@ -154,6 +180,8 @@ object SettingsCollectionInterpreter {
                 require(it.title.length <= 1024) { "title must be at most 1024 characters" }
                 require(it.content.length <= 64 * 1024) { "content must be at most 65536 characters" }
             })
+        DICE -> settings.copy(dice = patchList(settings.dice, Dice.serializer(), diceFields, op.patch,
+            { Dice(id = Uuid.parse(it)) }, validate = ::validateDice))
         "settings.assistants" -> settings.copy(assistants = patchList(settings.assistants,
             Assistant.serializer(), assistantFields, op.patch, { Assistant(id = Uuid.parse(it)) },
             validate = { validateAssistant(it, settings, authorizedImageUris) },
@@ -503,6 +531,7 @@ object SettingsCollectionInterpreter {
         missingRefs("tags", a.tags, s.assistantTags.map { it.id }, "ASSISTANT_TAG")
         missingRefs("quickMessageIds", a.quickMessageIds, s.quickMessages.map { it.id }, "QUICK_MESSAGE")
         missingRefs("lorebookIds", a.lorebookIds, s.lorebooks.map { it.id }, "LOREBOOK")
+        missingRefs("diceIds", a.diceIds, s.dice.map { it.id }, "DICE")
         missingRefs("modeInjectionIds", a.libraryEntryIds, s.promptLibraryIds().toList(), "MODE_INJECTION")
         missingRefs("mcpServers", a.mcpServers, s.mcpServers.map { it.id }, "MCP_SERVER")
         require(a.chatModelId == null || s.providers.flatMap { it.models }.any { it.id == a.chatModelId && it.type == ModelType.CHAT }) {

@@ -66,6 +66,7 @@ enum class CreatorObjectKind(val writable: Boolean = true) {
     LOREBOOK_ENTRY,
     QUICK_MESSAGE,
     MODE_INJECTION,
+    DICE,
     ASSISTANT,
     PRESET_ENTRY,
     REGEX_SCRIPT,
@@ -104,7 +105,7 @@ enum class CreatorObjectKind(val writable: Boolean = true) {
             "MODEL" to MODEL_DEFINITION, "MODELS" to MODEL_DEFINITION, "MODEL_DEFINITIONS" to MODEL_DEFINITION,
             "DEFAULT_SLOTS" to DEFAULT_SLOT, "DEFAULT_MODEL" to DEFAULT_SLOT, "PROMPTS" to PROMPT,
             "CONVERSATIONS" to CONVERSATION, "CHARACTERS" to CHARACTER, "CHARACTER_CARD" to CHARACTER, "CHARACTER_CARDS" to CHARACTER,
-            "PROVIDERS" to PROVIDER, "MCP_SERVERS" to MCP_SERVER, "MCP" to MCP_SERVER,
+            "DIE" to DICE, "DICES" to DICE, "PROVIDERS" to PROVIDER, "MCP_SERVERS" to MCP_SERVER, "MCP" to MCP_SERVER,
             "WORKSPACES" to WORKSPACE,
         )
 

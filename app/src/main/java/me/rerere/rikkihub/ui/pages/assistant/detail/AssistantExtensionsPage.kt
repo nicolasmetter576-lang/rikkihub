@@ -24,6 +24,7 @@ import me.rerere.rikkihub.R
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.ui.components.ai.ExtensionEmptyState
+import me.rerere.rikkihub.ui.components.ai.DiceContent
 import me.rerere.rikkihub.ui.components.ai.LorebooksContent
 import me.rerere.rikkihub.ui.components.ai.PromptLibraryContent
 import me.rerere.rikkihub.ui.components.ai.QuickMessagesContent
@@ -42,7 +43,7 @@ fun AssistantExtensionsPage(id: String) {
     val skills by vm.skills.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
     val scope = rememberCoroutineScope()
-    val pagerState = rememberPagerState { 4 }
+    val pagerState = rememberPagerState { 5 }
 
     Scaffold(
         topBar = {
@@ -82,6 +83,11 @@ fun AssistantExtensionsPage(id: String) {
                 Tab(
                     selected = pagerState.currentPage == 3,
                     onClick = { scope.launch { pagerState.animateScrollToPage(3) } },
+                    text = { Text(stringResource(R.string.extension_selector_tab_dice)) }
+                )
+                Tab(
+                    selected = pagerState.currentPage == 4,
+                    onClick = { scope.launch { pagerState.animateScrollToPage(4) } },
                     text = { Text(stringResource(R.string.assistant_extensions_page_tab_skills)) }
                 )
             }
@@ -181,6 +187,34 @@ fun AssistantExtensionsPage(id: String) {
                     }
 
                     3 -> {
+                        if (settings.dice.isEmpty()) {
+                            ExtensionEmptyState(
+                                message = stringResource(R.string.extension_selector_dice_empty),
+                                buttonText = stringResource(R.string.assistant_extensions_page_goto_prompts),
+                                onAction = { navController.navigate(Screen.Prompts(tab = 2)) },
+                            )
+                        } else {
+                            Column {
+                                DiceContent(
+                                    modifier = Modifier.weight(1f),
+                                    dice = settings.dice,
+                                    selectedIds = assistant.diceIds,
+                                    onToggle = { id, checked ->
+                                        val newIds = if (checked) assistant.diceIds + id else assistant.diceIds - id
+                                        vm.update(assistant.copy(diceIds = newIds))
+                                    },
+                                )
+                                TextButton(
+                                    onClick = { navController.navigate(Screen.Prompts(tab = 2)) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.assistant_extensions_page_goto_prompts))
+                                }
+                            }
+                        }
+                    }
+
+                    4 -> {
                         if (skills.isEmpty()) {
                             ExtensionEmptyState(
                                 message = stringResource(R.string.assistant_extensions_page_empty_skills),

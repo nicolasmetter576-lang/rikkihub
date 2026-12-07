@@ -46,6 +46,8 @@ import { activationsOfParts } from "@overlay/lib/tavern";
 
 import { ActivationsButton } from "./chat-message-activations";
 import { QubaguButton } from "./chat-message-qubagu";
+import { DiceBar } from "./chat-message-dice";
+import { diceResultsOfParts } from "@overlay/lib/dice";
 import { ChatMessageAnnotationsRow } from "./chat-message-annotations";
 import { ChatMessageAvatarRow } from "./chat-message-avatar-row";
 import { ChatMessageCheckpoint } from "./chat-message-checkpoint";
@@ -72,6 +74,8 @@ interface ChatMessageProps {
   onToggleFavorite?: (nodeId: string) => void | Promise<void>;
   onTranslate?: (messageId: string, language: string) => void | Promise<void>;
   onClearTranslation?: (messageId: string) => void | Promise<void>;
+  /** Given only for the latest user message: rolls its dice again and regenerates the reply. */
+  onRerollDice?: (messageId: string) => Promise<void>;
   onToolApproval?: (
     toolCallId: string,
     approved: boolean,
@@ -695,10 +699,12 @@ export const ChatMessage = React.memo(
     onToggleFavorite,
     onTranslate,
     onClearTranslation,
+    onRerollDice,
     onToolApproval,
   }: ChatMessageProps) => {
     const { t } = useTranslation("message");
     const isUser = message.role === "USER";
+    const diceResults = React.useMemo(() => (isUser ? diceResultsOfParts(message.parts) : null), [isUser, message.parts]);
     const hasMessageContent = message.parts.some(hasRenderablePart) || Boolean(message.stopReason);
     const showActions = isLastMessage ? !loading : hasMessageContent;
     const citationUrlMap = React.useMemo(() => buildCitationUrlMap(message.parts), [message.parts]);
@@ -776,6 +782,13 @@ export const ChatMessage = React.memo(
             </div>
           </div>
         </div>
+
+        {diceResults && diceResults.length > 0 ? (
+          <DiceBar
+            results={diceResults}
+            onReroll={onRerollDice && !loading ? () => onRerollDice(message.id) : undefined}
+          />
+        ) : null}
 
         {showActions && (
           // Offset half the difference between the 24px button and its 14px icon.

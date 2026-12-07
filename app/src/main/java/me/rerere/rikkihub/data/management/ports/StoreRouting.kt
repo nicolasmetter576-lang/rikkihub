@@ -7,7 +7,7 @@ import me.rerere.rikkihub.data.management.common.ObjectRef
 object StoreRouting {
     fun forObject(ref: ObjectRef): StoreKind = when (ref.domain) {
         ManagementDomain.QUICK_MESSAGE, ManagementDomain.MODE_INJECTION,
-        ManagementDomain.WORLD_BOOK, ManagementDomain.ASSISTANT,
+        ManagementDomain.WORLD_BOOK, ManagementDomain.ASSISTANT, ManagementDomain.DICE,
         ManagementDomain.MODEL_AND_PROMPT_DEFAULTS -> StoreKind.SETTINGS_DATASTORE
         ManagementDomain.SUBAGENT_PRESET, ManagementDomain.CONVERSATION, ManagementDomain.CHARACTER -> StoreKind.MAIN_ROOM
         ManagementDomain.USER_SKILL -> StoreKind.USER_FILES

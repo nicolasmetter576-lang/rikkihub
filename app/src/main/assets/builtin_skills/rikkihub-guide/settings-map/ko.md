@@ -139,6 +139,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 - 빠른 메시지
 - 프롬프트 라이브러리
 - 로어북
+- 주사위
 - 프롬프트 다듬기
   - 대화 맥락 포함 [switch]
   - 포함할 메시지 수

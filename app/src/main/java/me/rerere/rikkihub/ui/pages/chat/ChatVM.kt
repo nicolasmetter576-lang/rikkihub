@@ -394,6 +394,19 @@ class ChatVM(
         runUnlessCompressing { chatService.regenerateAtMessage(_conversationId, message, regenerateAssistantMsg) }
     }
 
+    /** 重掷最新一条用户消息的骰子并重新生成回复。 */
+    fun rerollDice(messageId: Uuid) {
+        viewModelScope.launch {
+            try {
+                chatService.rerollDice(_conversationId, messageId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                chatService.addError(e, conversationId = _conversationId, title = context.getString(R.string.error_title_operation))
+            }
+        }
+    }
+
     fun handleToolApproval(
         toolCallId: String,
         approved: Boolean,

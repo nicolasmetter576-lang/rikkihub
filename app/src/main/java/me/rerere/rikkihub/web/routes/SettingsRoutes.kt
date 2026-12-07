@@ -139,11 +139,17 @@ fun Route.settingsRoutes(
                 throw BadRequestException("quickMessageIds contains unknown quick message id")
             }
 
+            val requestedDiceIds = request.diceIds?.map { it.toUuid("diceIds") }?.toSet()
+            if (requestedDiceIds != null && !settings.dice.map { it.id }.toSet().containsAll(requestedDiceIds)) {
+                throw BadRequestException("diceIds contains unknown dice id")
+            }
+
             settingsStore.updateAssistantInjections(
                 assistantId = assistantId,
                 libraryEntryIds = requestedModeInjectionIds,
                 lorebookIds = requestedLorebookIds,
                 quickMessageIds = requestedQuickMessageIds,
+                diceIds = requestedDiceIds,
             )
             call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
         }

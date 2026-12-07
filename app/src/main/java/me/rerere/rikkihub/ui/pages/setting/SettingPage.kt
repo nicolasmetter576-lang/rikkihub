@@ -89,6 +89,7 @@ import me.rerere.hugeicons.stroke.MaskTheater01
 import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Book01
+import me.rerere.hugeicons.stroke.Dices
 import me.rerere.hugeicons.stroke.Bookshelf01
 import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.Database02
@@ -261,6 +262,7 @@ internal val settingBlocks = listOf(
             SettingEntry(R.string.assistant_page_quick_messages, HugeIcons.Zap, Screen.QuickMessages),
             SettingEntry(R.string.prompt_page_mode_injection_tab, HugeIcons.MagicWand01, Screen.Prompts(tab = 0)),
             SettingEntry(R.string.prompt_page_lorebook_tab, HugeIcons.Book01, Screen.Prompts(tab = 1)),
+            SettingEntry(R.string.prompt_page_dice_tab, HugeIcons.Dices, Screen.Prompts(tab = 2)),
             SettingEntry(R.string.prompt_polish_title, HugeIcons.AiBeautify, Screen.SettingPromptPolish),
             SettingEntry(R.string.global_memory_title, HugeIcons.AiBrain01, Screen.GlobalMemory),
             SettingEntry(R.string.setting_memory_dream_title, HugeIcons.Brain02, Screen.SettingMemoryDream),

@@ -75,6 +75,7 @@ object CreatorCommandDecoder {
             CreatorObjectKind.QUICK_MESSAGE -> settings(kind, "settings.quickMessages", op, p, SETTINGS_COMMANDS)
             CreatorObjectKind.MODE_INJECTION -> settings(kind, "settings.modeInjections", op, p, SETTINGS_COMMANDS)
             CreatorObjectKind.LOREBOOK -> settings(kind, "settings.lorebooks", op, p, SETTINGS_COMMANDS)
+            CreatorObjectKind.DICE -> settings(kind, "settings.dice", op, p, SETTINGS_COMMANDS)
             CreatorObjectKind.ASSISTANT_TAG -> settings(kind, "settings.assistantTags", op, p, TAG_COMMANDS)
             CreatorObjectKind.LOREBOOK_ENTRY -> subobject(kind, "bookId", "lorebooks", "entries", op, p)
             CreatorObjectKind.PRESET_ENTRY -> subobject(kind, "assistantId", "assistants", "presetEntries", op, p)
@@ -495,7 +496,7 @@ object CreatorCommandDecoder {
 
     /** Commands per writable kind (for describe and error messages). */
     fun commandsFor(kind: CreatorObjectKind): List<String> = when (kind) {
-        CreatorObjectKind.QUICK_MESSAGE, CreatorObjectKind.MODE_INJECTION, CreatorObjectKind.LOREBOOK -> SETTINGS_COMMANDS
+        CreatorObjectKind.QUICK_MESSAGE, CreatorObjectKind.MODE_INJECTION, CreatorObjectKind.LOREBOOK, CreatorObjectKind.DICE -> SETTINGS_COMMANDS
         CreatorObjectKind.LOREBOOK_ENTRY, CreatorObjectKind.PRESET_ENTRY, CreatorObjectKind.REGEX_SCRIPT -> SUBOBJECT_COMMANDS
         CreatorObjectKind.TAVERN_SETTINGS -> listOf("Patch")
         CreatorObjectKind.ASSISTANT -> listOf("Create", "Patch", "Delete", "Clone", "Reorder")

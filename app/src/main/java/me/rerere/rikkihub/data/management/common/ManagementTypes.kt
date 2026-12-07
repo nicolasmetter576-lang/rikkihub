@@ -18,6 +18,7 @@ enum class ManagementDomain {
     USER_SKILL,
     CONVERSATION,
     CHARACTER,
+    DICE,
 }
 
 /** 管理目标引用。id 为字符串（适配 Room 主键/文件名等非 UUID 目标）。 */

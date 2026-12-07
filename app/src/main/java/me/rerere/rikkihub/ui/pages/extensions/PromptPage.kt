@@ -20,12 +20,12 @@ import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
 
-/** 提示词页：两个页签，提示词库（原模式注入）和世界书。 */
+/** 提示词页：三个页签，提示词库（原模式注入）、世界书和骰子。 */
 @Composable
 fun PromptPage(initialTab: Int = 0, vm: PromptVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
-    val pagerState = rememberPagerState(initialPage = initialTab.coerceIn(0, 1)) { 2 }
+    val pagerState = rememberPagerState(initialPage = initialTab.coerceIn(0, 2)) { 3 }
 
     Scaffold(
         topBar = {
@@ -34,8 +34,11 @@ fun PromptPage(initialTab: Int = 0, vm: PromptVM = koinViewModel()) {
                 title = {
                     Text(
                         stringResource(
-                            if (pagerState.currentPage == 0) R.string.prompt_page_mode_injection_tab
-                            else R.string.prompt_page_lorebook_tab
+                            when (pagerState.currentPage) {
+                                0 -> R.string.prompt_page_mode_injection_tab
+                                1 -> R.string.prompt_page_lorebook_tab
+                                else -> R.string.prompt_page_dice_tab
+                            }
                         )
                     )
                 },
@@ -62,6 +65,12 @@ fun PromptPage(initialTab: Int = 0, vm: PromptVM = koinViewModel()) {
                     onUpdate = { transform -> vm.updateSettings { latest -> latest.copy(lorebooks = transform(latest.lorebooks)) } },
                     onOpen = { navController.navigate(Screen.Lorebook(it.id.toString())) },
                     onOpenGlobalSettings = { navController.navigate(Screen.SettingWorldInfo) },
+                )
+
+                2 -> DiceTab(
+                    dice = settings.dice,
+                    onUpdate = { transform -> vm.updateSettings { latest -> latest.copy(dice = transform(latest.dice)) } },
+                    onOpen = { navController.navigate(Screen.Dice(it.id.toString())) },
                 )
             }
         }

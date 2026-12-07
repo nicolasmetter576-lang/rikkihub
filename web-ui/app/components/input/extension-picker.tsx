@@ -19,6 +19,8 @@ import { Checkbox } from "~/components/ui/checkbox";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "~/components/ui/popover";
 import { skillsApi, skillsQueryKey, toggleSkillName } from "@overlay/lib/skills";
 import { entryDepth, entryPlacement, isUuid, libraryAnchor, libraryEnabled } from "@overlay/lib/tavern";
+import { diceEnabled, dicePosition, diceRoll, formatRoll } from "@overlay/lib/dice";
+import type { Dice } from "@overlay/types/settings";
 import type { LorebookSummary, PromptEntry } from "@overlay/types/tavern";
 
 import { PickerErrorAlert } from "./picker-error-alert";
@@ -30,6 +32,7 @@ export interface ExtensionPickerButtonProps {
   conversationId?: string | null;
   conversationModeInjectionIds?: string[];
   conversationLorebookIds?: string[];
+  conversationDiceIds?: string[];
   draftKey?: string | null;
 }
 
@@ -71,6 +74,14 @@ function getLorebooks(source: unknown): LorebookSummary[] {
   );
 }
 
+function getDice(source: unknown): Dice[] {
+  if (!Array.isArray(source)) {
+    return [];
+  }
+
+  return source.filter((item): item is Dice => Boolean(item && typeof item === "object" && typeof item.id === "string"));
+}
+
 function getQuickMessages(source: unknown): QuickMessage[] {
   if (!Array.isArray(source)) {
     return [];
@@ -87,10 +98,10 @@ function getQuickMessages(source: unknown): QuickMessage[] {
   );
 }
 
-type ActiveTab = "quickmessages" | "mode" | "lorebook" | "skills";
-/** Same four tabs as the App's ExtensionSelector, always shown (empty ones link to their manager). */
-export const EXTENSION_TABS: ReadonlyArray<ActiveTab> = ["quickmessages", "mode", "lorebook", "skills"];
-/** CLI chats support quick messages, prompt library entries, and lorebooks. */
+type ActiveTab = "quickmessages" | "mode" | "lorebook" | "dice" | "skills";
+/** Same tabs as the App's ExtensionSelector, always shown (empty ones link to their manager). */
+export const EXTENSION_TABS: ReadonlyArray<ActiveTab> = ["quickmessages", "mode", "lorebook", "dice", "skills"];
+/** CLI chats support quick messages, prompt library entries, and lorebooks (dice are not rolled there). */
 export const CLI_EXTENSION_TABS: ReadonlyArray<ActiveTab> = ["quickmessages", "mode", "lorebook"];
 
 export function visibleExtensionTabs(isCliSession: boolean): ReadonlyArray<ActiveTab> {
@@ -101,6 +112,7 @@ export const EXTENSION_MANAGE_LINKS: Record<ActiveTab, string> = {
   quickmessages: "/settings/extensions?tab=quick",
   mode: "/settings/extensions?tab=library",
   lorebook: "/settings/extensions?tab=lorebook",
+  dice: "/settings/extensions?tab=dice",
   skills: "/settings/skills",
 };
 
@@ -132,6 +144,7 @@ export function ExtensionPickerButton({
   conversationId = null,
   conversationModeInjectionIds,
   conversationLorebookIds,
+  conversationDiceIds,
   draftKey = null,
 }: ExtensionPickerButtonProps) {
   const { t } = useTranslation("input");
@@ -147,6 +160,12 @@ export function ExtensionPickerButton({
     React.useCallback(
       (state) =>
         draftKey ? (state.drafts[draftKey]?.lorebookIds ?? EMPTY_ID_LIST) : EMPTY_ID_LIST,
+      [draftKey],
+    ),
+  );
+  const draftDiceIds = useChatInputStore(
+    React.useCallback(
+      (state) => (draftKey ? (state.drafts[draftKey]?.diceIds ?? EMPTY_ID_LIST) : EMPTY_ID_LIST),
       [draftKey],
     ),
   );
@@ -178,6 +197,7 @@ export function ExtensionPickerButton({
     [settings?.promptLibrary],
   );
   const lorebooks = React.useMemo(() => getLorebooks(settings?.lorebooks), [settings?.lorebooks]);
+  const dice = React.useMemo(() => getDice(settings?.dice), [settings?.dice]);
   const quickMessages = React.useMemo(
     () => getQuickMessages(settings?.quickMessages),
     [settings?.quickMessages],
@@ -188,6 +208,7 @@ export function ExtensionPickerButton({
     [modeInjections],
   );
   const lorebookIdSet = React.useMemo(() => new Set(lorebooks.map((item) => item.id)), [lorebooks]);
+  const diceIdSet = React.useMemo(() => new Set(dice.map((item) => item.id)), [dice]);
   const quickMessageIdSet = React.useMemo(
     () => new Set(quickMessages.map((item) => item.id)),
     [quickMessages],
@@ -200,6 +221,10 @@ export function ExtensionPickerButton({
   const assistantLorebookIds = React.useMemo(
     () => safeStringArray(currentAssistant?.lorebookIds),
     [currentAssistant?.lorebookIds],
+  );
+  const assistantDiceIds = React.useMemo(
+    () => safeStringArray(currentAssistant?.diceIds),
+    [currentAssistant?.diceIds],
   );
   const selectedQuickMessageIds = React.useMemo(
     () => safeStringArray(currentAssistant?.quickMessageIds),
@@ -225,12 +250,17 @@ export function ExtensionPickerButton({
         : assistantLorebookIds,
     [assistantLorebookIds, conversationLorebookIds, draftLorebookIds, useConversationInjections],
   );
+  const selectedDiceIds = React.useMemo(
+    () =>
+      useConversationInjections ? safeStringArray(conversationDiceIds ?? draftDiceIds) : assistantDiceIds,
+    [assistantDiceIds, conversationDiceIds, draftDiceIds, useConversationInjections],
+  );
 
   const selectedCount =
     selectedModeInjectionIds.length +
     selectedQuickMessageIds.length +
     selectedLorebookIds.length +
-    (isCliSession ? 0 : selectedSkillNames.length);
+    (isCliSession ? 0 : selectedSkillNames.length + selectedDiceIds.filter((id) => diceIdSet.has(id)).length);
   React.useEffect(() => {
     if (!canUse) {
       popoverProps.onOpenChange(false);
@@ -244,21 +274,25 @@ export function ExtensionPickerButton({
       setActiveTab("mode");
     } else if (lorebooks.length > 0) {
       setActiveTab("lorebook");
+    } else if (!isCliSession && dice.length > 0) {
+      setActiveTab("dice");
     } else if (!isCliSession && skills.length > 0) {
       setActiveTab("skills");
     }
-  }, [isCliSession, quickMessages.length, modeInjections.length, lorebooks.length, skills.length]);
+  }, [isCliSession, quickMessages.length, modeInjections.length, lorebooks.length, dice.length, skills.length]);
 
   const updateAssistantExtensionsMutation = useMutation({
     mutationFn: ({
       assistantId,
       modeInjectionIds,
       lorebookIds,
+      diceIds,
       quickMessageIds,
     }: {
       assistantId: string;
       modeInjectionIds: string[];
       lorebookIds: string[];
+      diceIds: string[];
       quickMessageIds: string[];
       key: string;
     }) =>
@@ -266,6 +300,7 @@ export function ExtensionPickerButton({
         assistantId,
         modeInjectionIds,
         lorebookIds,
+        diceIds,
         quickMessageIds,
       }),
     onError: (updateError) => {
@@ -279,15 +314,18 @@ export function ExtensionPickerButton({
       conversationId,
       modeInjectionIds,
       lorebookIds,
+      diceIds,
     }: {
       conversationId: string;
       modeInjectionIds: string[];
       lorebookIds: string[];
+      diceIds: string[];
       key: string;
     }) =>
       api.post<ConversationDto>(`conversations/${conversationId}/injections`, {
         modeInjectionIds,
         lorebookIds,
+        diceIds,
       }),
     onError: (updateError) => {
       setError(extractErrorMessage(updateError, t("injection.update_failed")));
@@ -322,6 +360,7 @@ export function ExtensionPickerButton({
     (overrides: {
       modeInjectionIds?: string[];
       lorebookIds?: string[];
+      diceIds?: string[];
       quickMessageIds?: string[];
     }) => ({
       assistantId: currentAssistant!.id,
@@ -330,14 +369,17 @@ export function ExtensionPickerButton({
         assistantModeInjectionIds.filter((id) => modeInjectionIdSet.has(id)),
       lorebookIds:
         overrides.lorebookIds ?? assistantLorebookIds.filter((id) => lorebookIdSet.has(id)),
+      diceIds: overrides.diceIds ?? assistantDiceIds.filter((id) => diceIdSet.has(id)),
       quickMessageIds:
         overrides.quickMessageIds ??
         selectedQuickMessageIds.filter((id) => quickMessageIdSet.has(id)),
     }),
     [
+      assistantDiceIds,
       assistantLorebookIds,
       assistantModeInjectionIds,
       currentAssistant,
+      diceIdSet,
       lorebookIdSet,
       modeInjectionIdSet,
       quickMessageIdSet,
@@ -345,35 +387,40 @@ export function ExtensionPickerButton({
     ],
   );
 
+  /** The prompt library entries, lorebooks and dice the chat uses: the conversation's own selection, or the assistant's. */
   const updatePromptInjections = React.useCallback(
-    (key: string, modeInjectionIds: string[], lorebookIds: string[]) => {
+    (key: string, change: { modeInjectionIds?: string[]; lorebookIds?: string[]; diceIds?: string[] }) => {
+      const ids = {
+        modeInjectionIds:
+          change.modeInjectionIds ?? selectedModeInjectionIds.filter((item) => modeInjectionIdSet.has(item)),
+        lorebookIds: change.lorebookIds ?? selectedLorebookIds.filter((item) => lorebookIdSet.has(item)),
+        diceIds: change.diceIds ?? selectedDiceIds.filter((item) => diceIdSet.has(item)),
+      };
       if (useConversationInjections) {
         if (conversationId) {
-          updateConversationInjectionsMutation.mutate({
-            conversationId,
-            modeInjectionIds,
-            lorebookIds,
-            key,
-          });
+          updateConversationInjectionsMutation.mutate({ conversationId, ...ids, key });
         } else if (draftKey) {
-          setDraftPromptInjectionIds(draftKey, {
-            modeInjectionIds,
-            lorebookIds,
-          });
+          setDraftPromptInjectionIds(draftKey, ids);
           setError(null);
         }
         return;
       }
 
       updateAssistantExtensionsMutation.mutate({
-        ...buildAssistantPayload({ modeInjectionIds, lorebookIds }),
+        ...buildAssistantPayload(ids),
         key,
       });
     },
     [
       buildAssistantPayload,
       conversationId,
+      diceIdSet,
       draftKey,
+      lorebookIdSet,
+      modeInjectionIdSet,
+      selectedDiceIds,
+      selectedLorebookIds,
+      selectedModeInjectionIds,
       setDraftPromptInjectionIds,
       setError,
       updateAssistantExtensionsMutation,
@@ -390,21 +437,9 @@ export function ExtensionPickerButton({
       );
       if (checked) nextIds.add(id);
       else nextIds.delete(id);
-      updatePromptInjections(
-        `mode:${id}`,
-        Array.from(nextIds),
-        selectedLorebookIds.filter((item) => lorebookIdSet.has(item)),
-      );
+      updatePromptInjections(`mode:${id}`, { modeInjectionIds: Array.from(nextIds) });
     },
-    [
-      canUse,
-      currentAssistant,
-      lorebookIdSet,
-      modeInjectionIdSet,
-      selectedLorebookIds,
-      selectedModeInjectionIds,
-      updatePromptInjections,
-    ],
+    [canUse, currentAssistant, modeInjectionIdSet, selectedModeInjectionIds, updatePromptInjections],
   );
 
   const handleToggleLorebook = React.useCallback(
@@ -413,21 +448,21 @@ export function ExtensionPickerButton({
       const nextIds = new Set(selectedLorebookIds.filter((item) => lorebookIdSet.has(item)));
       if (checked) nextIds.add(id);
       else nextIds.delete(id);
-      updatePromptInjections(
-        `lorebook:${id}`,
-        selectedModeInjectionIds.filter((item) => modeInjectionIdSet.has(item)),
-        Array.from(nextIds),
-      );
+      updatePromptInjections(`lorebook:${id}`, { lorebookIds: Array.from(nextIds) });
     },
-    [
-      canUse,
-      currentAssistant,
-      lorebookIdSet,
-      modeInjectionIdSet,
-      selectedLorebookIds,
-      selectedModeInjectionIds,
-      updatePromptInjections,
-    ],
+    [canUse, currentAssistant, lorebookIdSet, selectedLorebookIds, updatePromptInjections],
+  );
+
+  const handleToggleDice = React.useCallback(
+    (id: string, checked: boolean) => {
+      if (!canUse || !currentAssistant) return;
+      const nextIds = new Set(selectedDiceIds.filter((item) => diceIdSet.has(item)));
+      if (checked) nextIds.add(id);
+      else nextIds.delete(id);
+      // keep the library order (it is the priority)
+      updatePromptInjections(`dice:${id}`, { diceIds: dice.map((item) => item.id).filter((item) => nextIds.has(item)) });
+    },
+    [canUse, currentAssistant, dice, diceIdSet, selectedDiceIds, updatePromptInjections],
   );
 
   const handleToggleQuickMessage = React.useCallback(
@@ -683,6 +718,57 @@ export function ExtensionPickerButton({
                 />
               )}
               </>
+            ) : currentTab === "dice" ? (
+              dice.length > 0 ? (
+                <div className="space-y-2">
+                  {dice.map((item) => {
+                    const checked = selectedDiceIds.includes(item.id);
+                    const switching =
+                      useConversationInjections && conversationId != null
+                        ? updateConversationInjectionsMutation.isPending &&
+                          updateConversationInjectionsMutation.variables?.key === `dice:${item.id}`
+                        : updateAssistantExtensionsMutation.isPending &&
+                          updateAssistantExtensionsMutation.variables?.key === `dice:${item.id}`;
+
+                    return (
+                      <label
+                        key={item.id}
+                        className={cn(
+                          "flex cursor-pointer items-center gap-2 rounded-lg px-2 py-2 transition hover:bg-muted",
+                          checked && "bg-primary/5",
+                        )}
+                      >
+                        {switching ? (
+                          <LoaderCircle className="size-4 animate-spin" />
+                        ) : (
+                          <Checkbox
+                            checked={checked}
+                            disabled={disabled || isUpdating}
+                            onCheckedChange={(nextChecked) => {
+                              handleToggleDice(item.id, Boolean(nextChecked));
+                            }}
+                          />
+                        )}
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-medium">
+                            {getDisplayName(item.name, t("injection.unnamed_dice"))}
+                          </div>
+                          <div className="text-muted-foreground mt-0.5 line-clamp-1 text-xs">
+                            {formatRoll(diceRoll(item))} · {t(`injection.dice_position_${dicePosition(item)}`)}
+                            {diceEnabled(item) ? "" : ` · ${t("injection.disabled")}`}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              ) : (
+                <ExtensionEmptyState
+                  message={t("injection.empty_dice")}
+                  to={EXTENSION_MANAGE_LINKS.dice}
+                  onNavigate={() => popoverProps.onOpenChange(false)}
+                />
+              )
             ) : lorebooks.length > 0 ? (
               <div className="space-y-2">
                 {lorebooks.map((item) => {

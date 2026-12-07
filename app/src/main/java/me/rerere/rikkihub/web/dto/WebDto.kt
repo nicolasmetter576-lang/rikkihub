@@ -22,6 +22,7 @@ data class SendMessageRequest(
     val folderId: String? = null,
     val modeInjectionIds: List<String>? = null,
     val lorebookIds: List<String>? = null,
+    val diceIds: List<String>? = null,
     val answer: Boolean = true,
 )
 
@@ -70,6 +71,8 @@ data class UpdateConversationTitleRequest(
 data class UpdateConversationInjectionsRequest(
     val modeInjectionIds: List<String>,
     val lorebookIds: List<String>,
+    /** null = 不改（旧网页端不发这个字段）。 */
+    val diceIds: List<String>? = null,
 )
 
 @Serializable
@@ -117,6 +120,8 @@ data class UpdateAssistantInjectionsRequest(
     val modeInjectionIds: List<String>,
     val lorebookIds: List<String>,
     val quickMessageIds: List<String> = emptyList(),
+    /** null = 不改（旧网页端不发这个字段）。 */
+    val diceIds: List<String>? = null,
 )
 
 @Serializable
@@ -231,6 +236,7 @@ data class ConversationDto(
     val customSystemPrompt: String? = null,
     val modeInjectionIds: List<String> = emptyList(),
     val lorebookIds: List<String> = emptyList(),
+    val diceIds: List<String> = emptyList(),
     val workspaceCwd: String? = null,
     val workspaceCwdScoped: Boolean = true,
     val folderId: String? = null,
@@ -465,6 +471,7 @@ fun Conversation.toDto(
     customSystemPrompt = customSystemPrompt,
     modeInjectionIds = modeInjectionIds.map { it.toString() },
     lorebookIds = lorebookIds.map { it.toString() },
+    diceIds = diceIds.map { it.toString() },
     workspaceCwd = workspaceCwd,
     workspaceCwdScoped = workspaceCwdScoped,
     folderId = folderId?.toString(),

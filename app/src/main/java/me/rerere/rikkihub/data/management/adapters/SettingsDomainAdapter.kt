@@ -180,7 +180,7 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                 val old = objectBaseline(action.id)
                 if (action.name.isBlank() || action.name.length > 1024) rejectInvalid("Clone name must be 1..1024 characters")
                 if (NativeCollections.resolve(collection)?.let { it.singleton || it.refPrefix.isNotEmpty() } == true)
-                    rejectInvalid("Clone applies to quick messages, prompt library entries, lorebooks, assistants and models")
+                    rejectInvalid("Clone applies to quick messages, prompt library entries, lorebooks, dice, assistants and models")
                 val fields = old.filterKeys { it != "id" }.toMutableMap()
                 val naming = if (collection == "settings.quickMessages") "title" else if (collection.endsWith(".models")) "displayName" else "name"
                 fields[naming] = JsonPrimitive(action.name)
@@ -218,6 +218,8 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                     ManagementDomain.QUICK_MESSAGE -> "quickMessageIds"
                     ManagementDomain.MODE_INJECTION -> "modeInjectionIds"
                     ManagementDomain.WORLD_BOOK -> "lorebookIds"
+                    // 会话里的骰子 id 不清理：骰子没了自然不会再掷
+                    ManagementDomain.DICE -> "diceIds"
                     ManagementDomain.ASSISTANT -> if (collection == "settings.assistantTags") "tags" else null
                     else -> null
                 }
@@ -270,8 +272,8 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                 acc.diff += DiffLine("$collection[${action.id}]", old.toString(), null)
             }
             is SettingsAction.BindAssistant -> {
-                if (commandDomain !in setOf(ManagementDomain.QUICK_MESSAGE, ManagementDomain.MODE_INJECTION, ManagementDomain.WORLD_BOOK))
-                    rejectInvalid("Bind/Unbind only applies to quick messages, mode injections and lorebooks")
+                if (commandDomain !in setOf(ManagementDomain.QUICK_MESSAGE, ManagementDomain.MODE_INJECTION, ManagementDomain.WORLD_BOOK, ManagementDomain.DICE))
+                    rejectInvalid("Bind/Unbind only applies to quick messages, mode injections, lorebooks and dice")
                 objectBaseline(action.targetId)
                 val assistant = settings.assistants.firstOrNull { it.id.toString() == action.assistantId }
                     ?: rejectNotFound("No assistant with id '${action.assistantId}'")
@@ -279,8 +281,8 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                 collectionBaseline("settings.assistants")
                 val target = ObjectRef(ManagementDomain.ASSISTANT, action.assistantId); acc.refs += target
                 snapshot.objects[SettingsManagementPort.objectKey(target)]?.let { acc.entries += ReadSetEntry.Object(target, it) }
-                val field = when (commandDomain) { ManagementDomain.QUICK_MESSAGE -> "quickMessageIds"; ManagementDomain.WORLD_BOOK -> "lorebookIds"; else -> "modeInjectionIds" }
-                val old = when (commandDomain) { ManagementDomain.QUICK_MESSAGE -> assistant.quickMessageIds; ManagementDomain.WORLD_BOOK -> assistant.lorebookIds; else -> assistant.libraryEntryIds }.map { it.toString() }
+                val field = when (commandDomain) { ManagementDomain.QUICK_MESSAGE -> "quickMessageIds"; ManagementDomain.WORLD_BOOK -> "lorebookIds"; ManagementDomain.DICE -> "diceIds"; else -> "modeInjectionIds" }
+                val old = when (commandDomain) { ManagementDomain.QUICK_MESSAGE -> assistant.quickMessageIds; ManagementDomain.WORLD_BOOK -> assistant.lorebookIds; ManagementDomain.DICE -> assistant.diceIds; else -> assistant.libraryEntryIds }.map { it.toString() }
                 val after = if (action.enabled) (old + action.targetId).distinct() else old - action.targetId
                 if (after == old) rejectInvalid(if (action.enabled) "Already bound to this assistant" else "Not bound to this assistant")
                 addPatch(action.assistantId, mapOf(field to JsonArray(after.map(::JsonPrimitive))), "settings.assistants", ManagementDomain.ASSISTANT)
@@ -333,7 +335,7 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
 
     companion object {
         val SETTINGS_DOMAINS = setOf(ManagementDomain.QUICK_MESSAGE, ManagementDomain.MODE_INJECTION,
-            ManagementDomain.WORLD_BOOK, ManagementDomain.ASSISTANT, ManagementDomain.MODEL_AND_PROMPT_DEFAULTS)
+            ManagementDomain.WORLD_BOOK, ManagementDomain.ASSISTANT, ManagementDomain.MODEL_AND_PROMPT_DEFAULTS, ManagementDomain.DICE)
         const val MAX_TRANSACTION_OPS = 64
         const val MAX_BULK = 200
 
@@ -361,6 +363,7 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
         fun collectionLabel(collection: String): String = when {
             collection == "settings.quickMessages" -> "quick messages"
             collection == "settings.lorebooks" -> "lorebooks"
+            collection == "settings.dice" -> "dice"
             collection == "settings.assistants" -> "assistants"
             collection == "settings.assistantTags" -> "assistant tags"
             collection == SettingsCollectionInterpreter.PROVIDERS -> "providers"

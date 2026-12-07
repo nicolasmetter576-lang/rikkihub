@@ -147,6 +147,8 @@ export interface ConversationDto {
   customSystemPrompt?: string | null;
   modeInjectionIds?: string[];
   lorebookIds?: string[];
+  /** Dice rolled before each message (used when the assistant allows per-chat prompt injection). */
+  diceIds?: string[];
   workspaceCwd?: string | null;
   /** 「仅此目录」：选了工作目录时模型只看得到该目录（服务端默认 true） */
   workspaceCwdScoped?: boolean;
@@ -171,6 +173,7 @@ export interface SendMessageRequest {
   parts: UIMessagePart[];
   modeInjectionIds?: string[];
   lorebookIds?: string[];
+  diceIds?: string[];
   answer?: boolean;
 }
 

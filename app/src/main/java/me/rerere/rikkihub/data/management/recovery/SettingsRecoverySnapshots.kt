@@ -13,7 +13,7 @@ internal object SettingsRecoverySnapshots {
     private val collections = mapOf(
         "settings.quickMessages" to "quickMessages", "settings.modeInjections" to "promptLibrary",
         "settings.lorebooks" to "lorebooks", "settings.assistants" to "assistants",
-        "settings.assistantTags" to "assistantTags")
+        "settings.assistantTags" to "assistantTags", "settings.dice" to "dice")
     private val scalars = mapOf(
         "settings.defaults.slot.CHAT" to "chatModelId", "settings.defaults.slot.FAST" to "fastModelId",
         "settings.defaults.slot.TRANSLATE" to "translateModeId", "settings.defaults.slot.IMAGE_GENERATION" to "imageGenerationModelId",

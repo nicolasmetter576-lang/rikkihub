@@ -131,6 +131,7 @@ import me.rerere.rikkihub.ui.pages.backup.BackupPage
 import me.rerere.rikkihub.ui.pages.chat.ChatPage
 import me.rerere.rikkihub.ui.pages.debug.DebugPage
 import me.rerere.rikkihub.ui.pages.extensions.LorebookDetailPage
+import me.rerere.rikkihub.ui.pages.extensions.DiceDetailPage
 import me.rerere.rikkihub.ui.pages.extensions.PromptPage
 import me.rerere.rikkihub.ui.pages.character.CharacterDetailPage
 import me.rerere.rikkihub.ui.pages.character.CharacterListPage
@@ -971,6 +972,10 @@ class RouteActivity : ComponentActivity() {
                                 LorebookDetailPage(id = key.id)
                             }
 
+                            entry<Screen.Dice> { key ->
+                                DiceDetailPage(id = key.id)
+                            }
+
                             entry<Screen.Characters> {
                                 CharacterListPage()
                             }
@@ -1359,6 +1364,9 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data class Lorebook(val id: String) : Screen
+
+    @Serializable
+    data class Dice(val id: String) : Screen
 
     @Serializable
     data object Characters : Screen

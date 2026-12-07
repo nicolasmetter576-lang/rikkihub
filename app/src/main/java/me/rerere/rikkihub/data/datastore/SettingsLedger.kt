@@ -114,6 +114,7 @@ internal fun settingsObjects(settings: Settings): Map<String, Any?> = buildMap {
     // 内部键名沿用 modeInjection：提示词库就是原来的模式注入，管理链/撤销按这个键找对象
     settings.promptLibrary.forEach { put("modeInjection:${it.identifier}", it) }
     settings.quickMessages.forEach { put("quickMessage:${it.id}", it) }
+    settings.dice.forEach { put("dice:${it.id}", it) }
     settings.mcpServers.forEach { put("mcpServer:${it.id}", it) }
     settings.assistantTags.forEach { put("assistantTag:${it.id}", it) }
     // 创造助手按条目、预设条目、正则脚本逐个管理：它们各有自己的版本号
@@ -158,6 +159,7 @@ internal fun settingsCollections(settings: Settings): Map<String, List<Any?>> = 
     put("lorebooks", settings.lorebooks)
     put("modeInjections", settings.promptLibrary)
     put("quickMessages", settings.quickMessages)
+    put("dice", settings.dice)
     put("mcpServers", settings.mcpServers)
     put("assistantTags", settings.assistantTags)
     put("searchServices", settings.searchServices)
@@ -167,6 +169,7 @@ internal fun settingsCollections(settings: Settings): Map<String, List<Any?>> = 
     put("assistants[].quickMessageIds", settings.assistants.map { it.id to it.quickMessageIds })
     put("assistants[].modeInjectionIds", settings.assistants.map { it.id to it.libraryEntryIds })
     put("assistants[].lorebookIds", settings.assistants.map { it.id to it.lorebookIds })
+    put("assistants[].diceIds", settings.assistants.map { it.id to it.diceIds })
     put("assistants[].enabledSkills", settings.assistants.map { it.id to it.enabledSkills })
     put("assistants[].chatModelId", settings.assistants.map { it.id to it.chatModelId })
     put("assistants[].workspaceId", settings.assistants.map { it.id to it.workspaceId })

@@ -169,6 +169,9 @@ import me.rerere.rikkihub.data.ai.tavern.GreetingBuilder
 import me.rerere.rikkihub.data.ai.tavern.PreparedTurn
 import me.rerere.rikkihub.data.ai.tavern.RikkihubMacros
 import me.rerere.rikkihub.data.ai.tavern.TavernInputProcessor
+import me.rerere.rikkihub.data.ai.dice.DiceRecord
+import me.rerere.rikkihub.data.ai.dice.DiceResult
+import me.rerere.rikkihub.data.ai.dice.DiceTransformer
 import me.rerere.rikkihub.data.ai.qubagu.Qubagu
 import me.rerere.rikkihub.data.ai.qubagu.QubaguOutputTransformer
 import me.rerere.rikkihub.data.ai.qubagu.QubaguRefiner
@@ -334,6 +337,7 @@ internal fun createForkConversation(
     customSystemPrompt = source.customSystemPrompt,
     modeInjectionIds = source.modeInjectionIds,
     lorebookIds = source.lorebookIds,
+    diceIds = source.diceIds,
     workspaceCwd = source.workspaceCwd,
     workspaceCwdScoped = source.workspaceCwdScoped,
     folderId = source.folderId,
@@ -353,6 +357,7 @@ internal fun createCompressedConversation(
     customSystemPrompt = source.customSystemPrompt,
     modeInjectionIds = source.modeInjectionIds,
     lorebookIds = source.lorebookIds,
+    diceIds = source.diceIds,
     workspaceCwd = source.workspaceCwd,
     workspaceCwdScoped = source.workspaceCwdScoped,
     folderId = source.folderId,
@@ -1508,6 +1513,9 @@ class ChatService(
                             history = currentConversation.currentMessages,
                             ownMacros = RikkihubMacros.resolvers(context, settings, model, assistant),
                             character = activeCharacterOf(currentConversation, settings),
+                            // 快捷指令原样发送，不掷骰
+                            dice = if (queued.literalInput) emptyList()
+                            else DiceRecord.selected(assistant, settings, currentConversation.diceIds),
                         )
                     }
                     sent.globalVariables?.let { updated ->
@@ -1673,27 +1681,7 @@ class ChatService(
                     saveConversation(conversationId, conversation.copy(messageNodes = conversation.messageNodes.subList(0, keep)))
                     handleCliMessageComplete(conversationId)
                 } else if (message.role == MessageRole.USER) {
-                    val node = conversation.getMessageNodeByMessage(message)
-                    val indexAt = conversation.messageNodes.indexOf(node)
-                    val hasReply = conversation.messageNodes.getOrNull(indexAt + 1)
-                        ?.currentMessage?.role == MessageRole.ASSISTANT
-                    if (hasReply) {
-                        // 后面已有回复：新回复成为它的另一个分支，旧回复（含已执行的工具结果）留着
-                        handleMessageComplete(
-                            conversationId, messageRange = 0..indexAt, generationType = GenerationType.REGENERATE,
-                            reusePreparedTurn = reusePreparedTurn, dryRunTurnPreparation = dryRunTurnPreparation,
-                        )
-                    } else {
-                        // 后面没有回复：截止到当前消息
-                        val newConversation = conversation.copy(
-                            messageNodes = conversation.messageNodes.subList(0, indexAt + 1)
-                        )
-                        saveConversation(conversationId, newConversation)
-                        handleMessageComplete(
-                            conversationId, reusePreparedTurn = reusePreparedTurn,
-                            dryRunTurnPreparation = dryRunTurnPreparation,
-                        )
-                    }
+                    regenerateAfterUserMessage(conversationId, conversation, message, reusePreparedTurn, dryRunTurnPreparation)
                 } else {
                     if (regenerateAssistantMsg) {
                         val node = conversation.getMessageNodeByMessage(message)
@@ -1713,6 +1701,37 @@ class ChatService(
         }
 
         session.setJob(job)
+    }
+
+    /** 从一条用户消息重新生成回复。 */
+    private suspend fun regenerateAfterUserMessage(
+        conversationId: Uuid,
+        conversation: Conversation,
+        message: UIMessage,
+        reusePreparedTurn: PreparedTurn? = null,
+        dryRunTurnPreparation: Boolean = false,
+    ) {
+        val node = conversation.getMessageNodeByMessage(message)
+        val indexAt = conversation.messageNodes.indexOf(node)
+        val hasReply = conversation.messageNodes.getOrNull(indexAt + 1)
+            ?.currentMessage?.role == MessageRole.ASSISTANT
+        if (hasReply) {
+            // 后面已有回复：新回复成为它的另一个分支，旧回复（含已执行的工具结果）留着
+            handleMessageComplete(
+                conversationId, messageRange = 0..indexAt, generationType = GenerationType.REGENERATE,
+                reusePreparedTurn = reusePreparedTurn, dryRunTurnPreparation = dryRunTurnPreparation,
+            )
+        } else {
+            // 后面没有回复：截止到当前消息
+            val newConversation = conversation.copy(
+                messageNodes = conversation.messageNodes.subList(0, indexAt + 1)
+            )
+            saveConversation(conversationId, newConversation)
+            handleMessageComplete(
+                conversationId, reusePreparedTurn = reusePreparedTurn,
+                dryRunTurnPreparation = dryRunTurnPreparation,
+            )
+        }
     }
 
     // ---- 处理工具调用审批 ----
@@ -2063,6 +2082,8 @@ class ChatService(
         add(workspaceReminderTransformer)
         addAll(chatToolFactory.creatorInputTransformers(assistant, conversationId))
         add(MessageTitleConventionTransformer)
+        // 骰子最后插：用户位置不被消息模板包进去，系统位置排在每轮不变的约定文字之后
+        add(DiceTransformer)
     }
 
     /**
@@ -5941,6 +5962,7 @@ class ChatService(
                 dryRun = true,
             )
             activeLorebookCount = turn.activations.size
+            DiceRecord.systemBlock(activeMessages)?.let { systemPromptTokens += TokenCounter.count(it) }
             val assembled = turn.inspect(activeMessages, rikkihubContext = "")
             assembled.forEach { item ->
                 if (item !is AssembledItem.Generated) return@forEach
@@ -6218,12 +6240,16 @@ class ChatService(
         persist = { conversationRepo.updateConversationFolderId(conversationId, it.folderId) },
     )
 
-    suspend fun updateConversationInjections(conversationId: Uuid, modeInjectionIds: Set<Uuid>, lorebookIds: Set<Uuid>) =
-        updateSessionMetadata(
-            conversationId,
-            update = { it.copy(modeInjectionIds = modeInjectionIds, lorebookIds = lorebookIds) },
-            persist = { conversationRepo.updateInjectionIds(conversationId, it.modeInjectionIds, it.lorebookIds) },
-        )
+    suspend fun updateConversationInjections(
+        conversationId: Uuid,
+        modeInjectionIds: Set<Uuid>,
+        lorebookIds: Set<Uuid>,
+        diceIds: Set<Uuid>,
+    ) = updateSessionMetadata(
+        conversationId,
+        update = { it.copy(modeInjectionIds = modeInjectionIds, lorebookIds = lorebookIds, diceIds = diceIds) },
+        persist = { conversationRepo.updateInjectionIds(conversationId, it.modeInjectionIds, it.lorebookIds, it.diceIds) },
+    )
 
     /**
      * 改会话里的酒馆状态（作者注释、聊天变量）：先把会话载入内存，再在**最新**状态上做变换并只写这一列，
@@ -6293,6 +6319,7 @@ class ChatService(
             }.orEmpty()
             return ConversationCommandContext(ordinary, folderIds,
                 settings.promptLibraryIds(), settings.lorebooks.map { it.id }.toSet(),
+                diceIds = settings.dice.map { it.id }.toSet(),
                 characterIds = characterRepository?.summaries()?.map { it.id }?.toSet().orEmpty())
         }
         return when (command) {
@@ -6585,6 +6612,73 @@ class ChatService(
                 affectedCheckpointsForMessage(latest.messageNodes, messageId).mapTo(HashSet()) { it.id }
             } else emptySet()
             latest.copy(messageNodes = updatedNodes.filterNot { it.id in affected })
+        }
+    }
+
+    /**
+     * 重掷最新一条用户消息的骰子：按会话现在选用的骰子重新掷，结果作为这条用户消息的新分支，
+     * 再像重新生成一样生成回复（后面已有回复时新回复成为另一个分支，旧回复保留）。
+     * 会话必须空闲；重掷、建分支、生成在同一个生成任务里做完。
+     */
+    fun rerollDice(conversationId: Uuid, messageId: Uuid) {
+        val session = getOrCreateSession(conversationId)
+        synchronized(session) {
+            requireIdle(session, conversationId)
+            val conversation = session.state.value
+            check(conversation.cliSession == null) { "Dice are not rolled in CLI conversations" }
+            val messages = conversation.currentMessages
+            val index = messages.indexOfLast { it.role == MessageRole.USER && !it.isContextCheckpoint }
+            val message = messages.getOrNull(index)
+            require(message?.id == messageId && !message.literalInput) { "Only the latest user message can be rerolled" }
+            val settings = settingsStore.settingsFlow.value
+            val assistant = settings.getAssistantById(conversation.assistantId) ?: settings.getCurrentAssistant()
+            val dice = DiceRecord.selected(assistant, settings, conversation.diceIds)
+            check(dice.isNotEmpty()) { "No dice are selected for this conversation" }
+
+            val job = launchGenerationJob(conversationId) {
+                try {
+                    session.discardMessageRun()
+                    clearConversationErrors(conversationId)
+                    session.replyMessageId.value = null
+                    val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId) ?: Model()
+                    val rolled = tavernInput.processReroll(
+                        parts = message.parts,
+                        dice = dice,
+                        assistant = assistant,
+                        settings = settings,
+                        model = model,
+                        conversationId = conversationId,
+                        metadata = conversation.tavernMetadata,
+                        history = messages.subList(0, index),
+                        ownMacros = RikkihubMacros.resolvers(context, settings, model, assistant),
+                        character = activeCharacterOf(conversation, settings),
+                    )
+                    rolled.globalVariables?.let { updated ->
+                        settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updated)) }
+                    }
+                    persistConversationUpdate(conversationId, invalidateOverflow = true) { latest ->
+                        val (nodes, edited) = applyEditedMessageNodes(
+                            latest.messageNodes, messageId, rolled.parts, isCli = false,
+                            dice = DiceRecord.of(rolled.parts).orEmpty(),
+                        )
+                        if (!edited) return@persistConversationUpdate null
+                        latest.copy(messageNodes = nodes, tavernMetadata = rolled.metadata ?: latest.tavernMetadata)
+                    }
+                    val updated = session.state.value
+                    val rerolled = updated.messageNodes
+                        .firstOrNull { node -> node.messages.any { it.id == messageId } }
+                        ?.currentMessage
+                        ?.takeIf { it.id != messageId }
+                        ?: return@launchGenerationJob
+                    regenerateAfterUserMessage(conversationId, updated, rerolled)
+                    _generationDoneFlow.emit(conversationId)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    session.messageQueue.pause()
+                    addError(e, conversationId, title = context.getString(R.string.error_title_regenerate_message))
+                }
+            }
+            session.setJob(job)
         }
     }
 
@@ -7087,12 +7181,18 @@ internal fun applyEditedMessageNodes(
     messageId: Uuid,
     processedParts: List<UIMessagePart>,
     isCli: Boolean,
+    /** 重掷给的新掷骰结果；null = 编辑：不信客户端带来的记录，挂回原消息发送时的结果。 */
+    dice: List<DiceResult>? = null,
 ): Pair<List<MessageNode>, Boolean> {
     var edited = false
     val updated = nodes.map { node ->
         val original = node.messages.firstOrNull { it.id == messageId } ?: return@map node
         edited = true
-        val safeParts = sanitizeEditedCodemodeParts(original.parts, processedParts)
+        val safeParts = sanitizeEditedCodemodeParts(original.parts, processedParts).let { parts ->
+            // 掷骰结果只由服务端写：编辑保留发送时的结果，客户端带来的一律丢掉
+            val record = dice ?: DiceRecord.of(original)
+            if (record == null) DiceRecord.strip(parts) else DiceRecord.attach(parts, record)
+        }
         if (original.isContextCheckpoint) {
             // 摘要原地改写：新建分支会丢掉检查点标记，删除摘要时还会露出旧版本
             return@map node.copy(

@@ -109,7 +109,7 @@ interface ConversationDAO {
         "UPDATE conversationentity SET assistant_id=:assistantId, title=:title, nodes=:nodes, " +
             "create_at=:createAt, update_at=:updateAt, suggestions=:chatSuggestions, is_pinned=:isPinned, " +
             "custom_system_prompt=:customSystemPrompt, mode_injection_ids=:modeInjectionIds, " +
-            "lorebook_ids=:lorebookIds, workspace_cwd=:workspaceCwd, workspace_cwd_scoped=:workspaceCwdScoped, " +
+            "lorebook_ids=:lorebookIds, dice_ids=:diceIds, workspace_cwd=:workspaceCwd, workspace_cwd_scoped=:workspaceCwdScoped, " +
             "folder_id=:folderId, tavern_metadata=:tavernMetadata, character_id=:characterId, " +
             "cli_session=:cliSession, compression=:compression, revision=revision+1 " +
             "WHERE id=:id AND revision=:expectedRevision AND generation=:expectedGeneration AND deleted_at IS NULL"
@@ -128,6 +128,7 @@ interface ConversationDAO {
         customSystemPrompt: String,
         modeInjectionIds: String,
         lorebookIds: String,
+        diceIds: String,
         workspaceCwd: String,
         workspaceCwdScoped: Boolean,
         folderId: String,
@@ -209,8 +210,8 @@ interface ConversationDAO {
     @Query("UPDATE conversationentity SET suggestions = :chatSuggestions, revision=revision+1 WHERE id = :id AND deleted_at IS NULL")
     suspend fun updateChatSuggestions(id: String, chatSuggestions: String)
 
-    @Query("UPDATE conversationentity SET mode_injection_ids = :modeInjectionIds, lorebook_ids = :lorebookIds, revision=revision+1 WHERE id = :id AND deleted_at IS NULL")
-    suspend fun updateInjectionIds(id: String, modeInjectionIds: String, lorebookIds: String)
+    @Query("UPDATE conversationentity SET mode_injection_ids = :modeInjectionIds, lorebook_ids = :lorebookIds, dice_ids = :diceIds, revision=revision+1 WHERE id = :id AND deleted_at IS NULL")
+    suspend fun updateInjectionIds(id: String, modeInjectionIds: String, lorebookIds: String, diceIds: String)
 
     @Query("UPDATE conversationentity SET folder_id = :folderId, revision=revision+1 WHERE id = :id AND deleted_at IS NULL")
     suspend fun updateFolderId(id: String, folderId: String)
@@ -251,7 +252,7 @@ interface ConversationDAO {
     )
     suspend fun getConversationCountPerDay(startMillis: Long): List<ConversationDayCount>
 
-    @Query("SELECT id, mode_injection_ids AS modeInjectionIds, lorebook_ids AS lorebookIds, revision, generation FROM conversationentity WHERE deleted_at IS NULL ORDER BY id")
+    @Query("SELECT id, mode_injection_ids AS modeInjectionIds, lorebook_ids AS lorebookIds, dice_ids AS diceIds, revision, generation FROM conversationentity WHERE deleted_at IS NULL ORDER BY id")
     suspend fun referenceRows(): List<ConversationReferenceRow>
 
     /** Creator listing: conversations of every assistant except [excludedAssistantId], deleted ones last. */
@@ -282,6 +283,7 @@ data class ConversationReferenceRow(
     val id: String,
     val modeInjectionIds: String,
     val lorebookIds: String,
+    val diceIds: String,
     val revision: Long,
     val generation: Long,
 )

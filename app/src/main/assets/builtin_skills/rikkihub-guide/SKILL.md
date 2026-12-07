@@ -4,7 +4,7 @@ description: >-
   rikkihub 使用指南：解释这个 App 本身的功能和设置——在哪里、怎么用、有什么要注意、出了问题怎么排查。
   用户问“怎么…/在哪…/为什么不…/这个开关是干什么的/能不能…”这类关于 rikkihub 的问题时使用。
   How to use and configure the rikkihub app itself: where a setting is, what a feature does, troubleshooting.
-rikkihub-version: "2.85"
+rikkihub-version: "2.86"
 ---
 
 # rikkihub 使用指南
@@ -31,7 +31,7 @@ rikkihub-version: "2.85"
 
 - [第一次用：提供商、模型、默认模型、助手、开始对话](guide/getting-started.md)
 - [对话：消息操作、分支、翻译、朗读、联网搜索、快捷消息、阅读模式、悬浮窗、通知](guide/chat.md)
-- [助手：提示词、提示词库、世界书、正则、记忆、上下文压缩、MCP、本地工具、技能、子代理](guide/assistants.md)
+- [助手：提示词、提示词库、世界书、骰子、正则、记忆、上下文压缩、MCP、本地工具、技能、子代理](guide/assistants.md)
 - [酒馆：角色卡、用户设定、酒馆预设、世界书高级字段、宏、全局正则](guide/tavern.md)
 - [工作区：三种模式、电脑目录直连（SSH / SFTP）、Linux 环境、终端、CLI 持久会话、文件管理器、编辑器](guide/workspace.md)
 - [写作：推敲、再造、去八股、作品模式（目录、全书查找替换、导入导出、反向大纲、节拍写作、版本历史、定稿锁、逐处审阅、平行稿）](guide/writing.md)

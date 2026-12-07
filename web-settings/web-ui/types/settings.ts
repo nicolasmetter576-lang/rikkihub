@@ -71,6 +71,31 @@ export interface QuickMessage {
   content: string;
 }
 
+/** `DiceRoll`: an integer range, or `NdM±K`. */
+export type DiceRoll =
+  | { type: "range"; min: number; max: number }
+  | { type: "expression"; count: number; sides: number; modifier?: number };
+
+export type DicePosition = "SYSTEM_END" | "USER_TOP" | "USER_BOTTOM";
+
+export interface DiceOutcome {
+  from: number;
+  to: number;
+  label?: string;
+  prompt?: string;
+}
+
+/** `Dice`: rolled before each message; the library order is the priority. Rules in `lib/dice.ts`. */
+export interface Dice {
+  id: string;
+  name?: string;
+  enabled?: boolean;
+  roll?: DiceRoll;
+  position?: DicePosition;
+  tag?: string;
+  outcomes?: DiceOutcome[];
+}
+
 export type ReasoningLevel = "off" | "auto" | "low" | "medium" | "high" | "xhigh" | "max";
 
 /**
@@ -102,6 +127,8 @@ export interface AssistantProfile {
   /** Prompt library entries (identifiers) the assistant uses. */
   libraryEntryIds?: string[];
   lorebookIds?: string[];
+  /** Dice rolled before each message (used when per-chat prompt injection is off). */
+  diceIds?: string[];
   allowConversationPromptInjection?: boolean;
   /** SillyTavern mode: the full prompt layout applies; off sends only the main prompt and the user's own entries. */
   tavernMode?: boolean;
@@ -444,6 +471,8 @@ export interface Settings {
   mcpServers: McpServerConfig[];
   searchServices: SearchServiceOption[];
   quickMessages?: QuickMessage[];
+  /** The dice library, in priority order. */
+  dice?: Dice[];
   searchServiceSelected: number;
   cacheKeepAliveConfig?: CacheKeepAliveConfig;
   /** 去八股 settings without the rule packs (those come from /api/qubagu/config). */

@@ -206,5 +206,14 @@
     "category": "类目",
     "x": "X",
     "y": "Y"
+  },
+  "dice": {
+    "title": "掷骰结果",
+    "unnamed": "未命名骰子",
+    "nothing": "无事发生",
+    "reroll": "重掷并重新生成",
+    "position_SYSTEM_END": "插在系统提示词末尾",
+    "position_USER_TOP": "插在用户消息顶部",
+    "position_USER_BOTTOM": "插在用户消息尾部"
   }
 }

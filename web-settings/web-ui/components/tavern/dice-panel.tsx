@@ -1,0 +1,577 @@
+import * as React from "react";
+
+import { ChevronDown, ChevronUp, Dices, Download, Plus, Trash2, Upload } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
+
+import { Button } from "~/components/ui/button";
+import { Checkbox } from "~/components/ui/checkbox";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
+import { Input } from "~/components/ui/input";
+import { Switch } from "~/components/ui/switch";
+import { Textarea } from "~/components/ui/textarea";
+import api from "~/services/api";
+import {
+  DICE_POSITIONS,
+  MAX_COUNT,
+  MAX_MODIFIER,
+  MAX_OUTCOMES,
+  MAX_RANGE_SPAN,
+  MAX_SIDES,
+  diceEnabled,
+  diceExportFileName,
+  diceExportJson,
+  dicePosition,
+  diceRoll,
+  diceTag,
+  canonicalDiceJson,
+  formatRoll,
+  isValidRoll,
+  newDice,
+  nextOutcome,
+  outcomeProbabilities,
+  parseExpression,
+  rollBounds,
+  testRoll,
+  validateDice,
+  type DiceProblem,
+} from "../../lib/dice";
+import { readJsonFile } from "../../lib/lorebook-files";
+import type { Dice, DicePosition, DiceRoll } from "../../types/settings";
+import { ConfirmDeleteDialog, reportSettingsError } from "../settings/settings-ui";
+import { Chip, ChipRow, FieldLabel, Hint } from "./tavern-ui";
+
+type Translate = (key: string, options?: Record<string, unknown>) => string;
+
+/**
+ * The dice library. Each send rolls the selected dice; the list order is their priority. Edits are checked with
+ * the App's rules and saved when the dice is valid, as the App's editor does.
+ */
+export function DicePanel({ dice }: { dice: Dice[] }) {
+  const { t } = useTranslation("tavern");
+  const fileInput = React.useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [deleting, setDeleting] = React.useState<Dice | null>(null);
+  const [deleteBusy, setDeleteBusy] = React.useState(false);
+  const [exporting, setExporting] = React.useState(false);
+
+  const move = async (index: number, offset: number) => {
+    const ids = dice.map((item) => item.id);
+    const [moved] = ids.splice(index, 1);
+    ids.splice(index + offset, 0, moved);
+    try {
+      await api.put("dice/order", { ids });
+    } catch (error) {
+      reportSettingsError(error, t("common.saveFailed"));
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap gap-2">
+        <Button
+          type="button"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await api.post("dice", newDice(t("dice.newName")));
+              toast.success(t("common.created"));
+            } catch (error) {
+              reportSettingsError(error, t("common.createFailed"));
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <Plus className="size-4" />
+          {t("dice.add")}
+        </Button>
+        <Button type="button" variant="outline" disabled={busy} onClick={() => fileInput.current?.click()}>
+          <Upload className="size-4" />
+          {t("dice.import")}
+        </Button>
+        <Button type="button" variant="outline" disabled={dice.length === 0} onClick={() => setExporting(true)}>
+          <Download className="size-4" />
+          {t("dice.export")}
+        </Button>
+        <input
+          ref={fileInput}
+          type="file"
+          accept=".json,application/json"
+          className="hidden"
+          data-testid="dice-import"
+          onChange={async (event) => {
+            const file = event.target.files?.[0];
+            event.target.value = "";
+            if (!file) return;
+            setBusy(true);
+            try {
+              const imported = await api.post<Dice[]>("dice/import", await readJsonFile(file));
+              toast.success(t("dice.imported", { p1: imported.length }));
+            } catch (error) {
+              reportSettingsError(error, t("dice.importFailed"));
+            } finally {
+              setBusy(false);
+            }
+          }}
+        />
+      </div>
+      {dice.length === 0 ? (
+        <p className="rounded-xl border border-dashed px-4 py-8 text-center text-sm text-muted-foreground">{t("dice.empty")}</p>
+      ) : (
+        dice.map((item, index) => (
+          <DiceCard
+            key={item.id}
+            dice={item}
+            onMoveUp={index > 0 ? () => void move(index, -1) : undefined}
+            onMoveDown={index < dice.length - 1 ? () => void move(index, 1) : undefined}
+            onDelete={() => setDeleting(item)}
+          />
+        ))
+      )}
+      <ConfirmDeleteDialog
+        open={deleting !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleting(null);
+        }}
+        title={t("dice.deleteTitle")}
+        description={t("dice.deleteMessage", { p1: deleting?.name || t("dice.unnamed") })}
+        loading={deleteBusy}
+        onConfirm={async () => {
+          if (!deleting) return;
+          setDeleteBusy(true);
+          try {
+            await api.delete(`dice/${deleting.id}`);
+            toast.success(t("common.deleted"));
+            setDeleting(null);
+          } catch (error) {
+            reportSettingsError(error, t("common.deleteFailed"));
+          } finally {
+            setDeleteBusy(false);
+          }
+        }}
+      />
+      {exporting ? <DiceExportDialog dice={dice} onClose={() => setExporting(false)} /> : null}
+    </div>
+  );
+}
+
+function DiceExportDialog({ dice, onClose }: { dice: Dice[]; onClose: () => void }) {
+  const { t } = useTranslation("tavern");
+  const [selected, setSelected] = React.useState<ReadonlySet<string>>(() => new Set(dice.map((item) => item.id)));
+  const chosen = dice.filter((item) => selected.has(item.id));
+  return (
+    <Dialog open onOpenChange={(open) => (open ? undefined : onClose())}>
+      <DialogContent className="max-h-[85vh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>{t("dice.exportTitle")}</DialogTitle>
+        </DialogHeader>
+        <div className="flex flex-col gap-2">
+          {dice.map((item) => (
+            <label key={item.id} className="flex items-center gap-2 text-sm">
+              <Checkbox
+                checked={selected.has(item.id)}
+                onCheckedChange={(checked) =>
+                  setSelected((current) => {
+                    const next = new Set(current);
+                    if (checked === true) next.add(item.id);
+                    else next.delete(item.id);
+                    return next;
+                  })
+                }
+              />
+              <span className="truncate">{item.name || t("dice.unnamed")}</span>
+            </label>
+          ))}
+        </div>
+        <DialogFooter>
+          <Button
+            type="button"
+            disabled={chosen.length === 0}
+            onClick={() => {
+              const blob = new Blob([diceExportJson(chosen)], { type: "application/json" });
+              const url = URL.createObjectURL(blob);
+              const link = document.createElement("a");
+              link.href = url;
+              link.download = diceExportFileName(chosen).replace(/[\\/:*?"<>|]/g, "_");
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+              setTimeout(() => URL.revokeObjectURL(url), 1000);
+              onClose();
+            }}
+          >
+            {t("dice.export")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function DiceCard({
+  dice,
+  onMoveUp,
+  onMoveDown,
+  onDelete,
+}: {
+  dice: Dice;
+  onMoveUp?: () => void;
+  onMoveDown?: () => void;
+  onDelete: () => void;
+}) {
+  const { t } = useTranslation("tavern");
+  const [expanded, setExpanded] = React.useState(false);
+  const title = dice.name?.trim() ? dice.name : t("dice.unnamed");
+  const summary = [
+    formatRoll(diceRoll(dice)),
+    t(positionKey(dicePosition(dice))),
+    t("dice.outcomesCount", { p1: dice.outcomes?.length ?? 0 }),
+  ].join(" · ");
+  return (
+    <div className="rounded-xl border" data-dice={dice.id}>
+      <div className="flex items-center gap-2 px-4 py-3">
+        <button type="button" className="min-w-0 flex-1 text-left" onClick={() => setExpanded((open) => !open)}>
+          <p className="truncate font-medium">{title}</p>
+          <p className="truncate text-xs text-muted-foreground">{summary}</p>
+        </button>
+        <Switch
+          checked={diceEnabled(dice)}
+          aria-label={title}
+          onCheckedChange={async (enabled) => {
+            try {
+              await api.put(`dice/${dice.id}`, { ...dice, enabled });
+            } catch (error) {
+              reportSettingsError(error, t("common.saveFailed"));
+            }
+          }}
+        />
+        <Button type="button" size="icon-sm" variant="ghost" aria-label={t("layout.moveUp")} disabled={!onMoveUp} onClick={onMoveUp}>
+          <ChevronUp className="size-4" />
+        </Button>
+        <Button type="button" size="icon-sm" variant="ghost" aria-label={t("layout.moveDown")} disabled={!onMoveDown} onClick={onMoveDown}>
+          <ChevronDown className="size-4" />
+        </Button>
+      </div>
+      {expanded ? (
+        <div className="flex flex-col gap-4 px-4 pb-4">
+          <DiceEditor dice={dice} />
+          <div>
+            <Button type="button" size="sm" variant="ghost" onClick={onDelete}>
+              <Trash2 className="size-4" />
+              {t("layout.delete")}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+interface OutcomeDraft {
+  key: number;
+  from: string;
+  to: string;
+  label: string;
+  prompt: string;
+}
+
+interface DiceDraft {
+  name: string;
+  type: DiceRoll["type"];
+  expression: string;
+  min: string;
+  max: string;
+  position: DicePosition;
+  tag: string;
+  outcomes: OutcomeDraft[];
+}
+
+function draftOf(dice: Dice): DiceDraft {
+  const roll = diceRoll(dice);
+  return {
+    name: dice.name ?? "",
+    type: roll.type,
+    expression: roll.type === "expression" ? formatRoll(roll) : "1d20",
+    min: roll.type === "range" ? String(roll.min) : "1",
+    max: roll.type === "range" ? String(roll.max) : "20",
+    position: dicePosition(dice),
+    tag: diceTag(dice),
+    outcomes: (dice.outcomes ?? []).map((outcome, index) => ({
+      key: index,
+      from: String(outcome.from),
+      to: String(outcome.to),
+      label: outcome.label ?? "",
+      prompt: outcome.prompt ?? "",
+    })),
+  };
+}
+
+const INTEGER = /^\s*-?\d{1,9}\s*$/;
+
+/** The dice the draft describes; numbers that are not whole numbers come back as NaN and are reported. */
+function diceOf(stored: Dice, draft: DiceDraft): Dice {
+  const number = (text: string) => (INTEGER.test(text) ? Number(text) : Number.NaN);
+  const roll: DiceRoll =
+    draft.type === "expression"
+      ? (parseExpression(draft.expression) ?? { type: "expression", count: Number.NaN, sides: Number.NaN, modifier: 0 })
+      : { type: "range", min: number(draft.min), max: number(draft.max) };
+  return {
+    ...stored,
+    name: draft.name,
+    roll,
+    position: draft.position,
+    tag: draft.tag,
+    outcomes: draft.outcomes.map((outcome) => ({
+      from: number(outcome.from),
+      to: number(outcome.to),
+      label: outcome.label,
+      prompt: outcome.prompt,
+    })),
+  };
+}
+
+/** The rule problems plus outcomes whose numbers are not whole numbers. */
+function problemsOf(dice: Dice): DiceProblem[] {
+  const problems = validateDice(dice);
+  (dice.outcomes ?? []).forEach((outcome, index) => {
+    const broken = !Number.isInteger(outcome.from) || !Number.isInteger(outcome.to);
+    if (broken && !problems.some((problem) => problem.kind === "out_of_range" && problem.index === index)) {
+      problems.push({ kind: "out_of_range", index });
+    }
+  });
+  return problems;
+}
+
+function DiceEditor({ dice }: { dice: Dice }) {
+  const { t } = useTranslation("tavern");
+  const [draft, setDraft] = React.useState(() => draftOf(dice));
+  const parsed = React.useMemo(() => diceOf(dice, draft), [dice, draft]);
+  const problems = React.useMemo(() => problemsOf(parsed), [parsed]);
+  const valid = problems.length === 0;
+  const roll = diceRoll(parsed);
+  const rollValid = isValidRoll(roll);
+  const probabilities = React.useMemo(() => outcomeProbabilities(roll, parsed.outcomes ?? []), [roll, parsed.outcomes]);
+  const [rolled, setRolled] = React.useState<ReturnType<typeof testRoll> | null>(null);
+
+  // Valid edits are saved shortly after the last keystroke. The versions this editor sent are remembered, so the
+  // settings updates they cause are not mistaken for a change made elsewhere (which replaces the draft).
+  const sent = React.useRef<string[]>([canonicalDiceJson(dice)]);
+  React.useEffect(() => {
+    const json = canonicalDiceJson(dice);
+    if (sent.current.includes(json)) return;
+    sent.current = [json];
+    setDraft(draftOf(dice));
+  }, [dice]);
+  React.useEffect(() => {
+    if (!valid) return;
+    const json = canonicalDiceJson(parsed);
+    if (json === sent.current.at(-1)) return;
+    const timer = setTimeout(() => {
+      sent.current = [...sent.current.slice(-7), json];
+      api.put(`dice/${dice.id}`, parsed).catch((error: unknown) => reportSettingsError(error, t("common.saveFailed")));
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [dice.id, parsed, t, valid]);
+
+  const update = (change: Partial<DiceDraft>) => setDraft((current) => ({ ...current, ...change }));
+  const updateOutcome = (key: number, change: Partial<OutcomeDraft>) =>
+    setDraft((current) => ({
+      ...current,
+      outcomes: current.outcomes.map((outcome) => (outcome.key === key ? { ...outcome, ...change } : outcome)),
+    }));
+
+  const rollHint = rollValid
+    ? t("dice.rollBounds", { p1: rollBounds(roll)[0], p2: rollBounds(roll)[1] })
+    : draft.type === "expression"
+      ? t("dice.expressionInvalid", { p1: MAX_COUNT, p2: MAX_SIDES, p3: MAX_MODIFIER })
+      : t("dice.rangeInvalid", { p1: MAX_RANGE_SPAN });
+
+  return (
+    <div className="flex flex-col gap-4">
+      {!valid ? <p className="text-sm text-destructive">{t("dice.unsaved")}</p> : null}
+      <label className="flex flex-col gap-1">
+        <FieldLabel>{t("dice.name")}</FieldLabel>
+        <Input value={draft.name} onChange={(event) => update({ name: event.target.value })} />
+      </label>
+
+      <div className="flex flex-col gap-2">
+        <FieldLabel>{t("dice.type")}</FieldLabel>
+        <ChipRow>
+          <Chip selected={draft.type === "range"} onClick={() => update({ type: "range" })}>
+            {t("dice.typeRange")}
+          </Chip>
+          <Chip selected={draft.type === "expression"} onClick={() => update({ type: "expression" })}>
+            {t("dice.typeExpression")}
+          </Chip>
+        </ChipRow>
+        {draft.type === "expression" ? (
+          <Input
+            value={draft.expression}
+            placeholder="2d6+3"
+            aria-invalid={!rollValid}
+            onChange={(event) => update({ expression: event.target.value })}
+          />
+        ) : (
+          <div className="grid grid-cols-2 gap-2">
+            <label className="flex flex-col gap-1">
+              <FieldLabel>{t("dice.min")}</FieldLabel>
+              <Input inputMode="numeric" value={draft.min} aria-invalid={!rollValid} onChange={(event) => update({ min: event.target.value })} />
+            </label>
+            <label className="flex flex-col gap-1">
+              <FieldLabel>{t("dice.max")}</FieldLabel>
+              <Input inputMode="numeric" value={draft.max} aria-invalid={!rollValid} onChange={(event) => update({ max: event.target.value })} />
+            </label>
+          </div>
+        )}
+        <p className={rollValid ? "text-xs text-muted-foreground" : "text-xs text-destructive"}>{rollHint}</p>
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <FieldLabel>{t("dice.position")}</FieldLabel>
+        <ChipRow>
+          {DICE_POSITIONS.map((position) => (
+            <Chip key={position} selected={draft.position === position} onClick={() => update({ position })}>
+              {t(positionKey(position))}
+            </Chip>
+          ))}
+        </ChipRow>
+        {draft.position === "SYSTEM_END" ? <Hint>{t("dice.systemEndHint")}</Hint> : null}
+      </div>
+
+      <label className="flex flex-col gap-1">
+        <FieldLabel>{t("dice.tag")}</FieldLabel>
+        <Input
+          value={draft.tag}
+          aria-invalid={problems.some((problem) => problem.kind === "invalid_tag")}
+          onChange={(event) => update({ tag: event.target.value })}
+        />
+        <Hint>{t("dice.tagHint")}</Hint>
+      </label>
+
+      <div className="flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <FieldLabel>{t("dice.outcomes")}</FieldLabel>
+          <Button type="button" size="sm" variant="outline" disabled={!valid} onClick={() => setRolled(testRoll(parsed))}>
+            <Dices className="size-4" />
+            {t("dice.testRoll")}
+          </Button>
+        </div>
+        {rolled ? (
+          <p className="rounded-lg bg-muted px-3 py-2 text-sm">
+            {t("dice.testResult", { p1: rolled.value })}
+            {rolled.faces.length > 1 ? ` (${rolled.faces.join(" + ")})` : ""}
+            {" · "}
+            {rolled.outcome && rolled.outcome.prompt?.trim()
+              ? rolled.outcome.label || t("dice.outcomeUnnamed")
+              : t("dice.nothing")}
+          </p>
+        ) : null}
+        {draft.outcomes.length === 0 ? <Hint>{t("dice.outcomesEmpty")}</Hint> : null}
+        {draft.outcomes.map((outcome, index) => (
+          <OutcomeCard
+            key={outcome.key}
+            index={index}
+            outcome={outcome}
+            problem={outcomeProblem(problems, index, t)}
+            probability={probabilities[index] ?? 0}
+            onChange={(change) => updateOutcome(outcome.key, change)}
+            onDelete={() =>
+              setDraft((current) => ({ ...current, outcomes: current.outcomes.filter((item) => item.key !== outcome.key) }))
+            }
+          />
+        ))}
+        {problems.some((problem) => problem.kind === "too_many_outcomes") ? (
+          <p className="text-xs text-destructive">{t("dice.tooManyOutcomes", { p1: MAX_OUTCOMES })}</p>
+        ) : null}
+        <div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              setDraft((current) => {
+                const next = nextOutcome(diceOf(dice, current));
+                const key = Math.max(-1, ...current.outcomes.map((item) => item.key)) + 1;
+                return {
+                  ...current,
+                  outcomes: [...current.outcomes, { key, from: String(next.from), to: String(next.to), label: "", prompt: "" }],
+                };
+              })
+            }
+          >
+            <Plus className="size-4" />
+            {t("dice.addOutcome")}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function OutcomeCard({
+  index,
+  outcome,
+  problem,
+  probability,
+  onChange,
+  onDelete,
+}: {
+  index: number;
+  outcome: OutcomeDraft;
+  problem: string | null;
+  probability: number;
+  onChange: (change: Partial<OutcomeDraft>) => void;
+  onDelete: () => void;
+}) {
+  const { t } = useTranslation("tavern");
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border p-3" data-dice-outcome={index}>
+      <div className="flex items-end gap-2">
+        <label className="flex flex-1 flex-col gap-1">
+          <FieldLabel>{t("dice.from")}</FieldLabel>
+          <Input inputMode="numeric" value={outcome.from} aria-invalid={problem !== null} onChange={(event) => onChange({ from: event.target.value })} />
+        </label>
+        <label className="flex flex-1 flex-col gap-1">
+          <FieldLabel>{t("dice.to")}</FieldLabel>
+          <Input inputMode="numeric" value={outcome.to} aria-invalid={problem !== null} onChange={(event) => onChange({ to: event.target.value })} />
+        </label>
+        <Button type="button" size="icon-sm" variant="ghost" aria-label={t("layout.delete")} onClick={onDelete}>
+          <Trash2 className="size-4" />
+        </Button>
+      </div>
+      {problem ? (
+        <p className="text-xs text-destructive">{problem}</p>
+      ) : (
+        <p className="text-xs text-muted-foreground">{t("dice.probability", { p1: formatPercent(probability) })}</p>
+      )}
+      <Input placeholder={t("dice.outcomeLabel")} value={outcome.label} onChange={(event) => onChange({ label: event.target.value })} />
+      <Textarea
+        rows={3}
+        placeholder={t("dice.outcomePromptHint")}
+        value={outcome.prompt}
+        onChange={(event) => onChange({ prompt: event.target.value })}
+      />
+    </div>
+  );
+}
+
+function outcomeProblem(problems: DiceProblem[], index: number, t: Translate): string | null {
+  for (const problem of problems) {
+    if (problem.kind === "out_of_range" && problem.index === index) return t("dice.outOfRange");
+    if (problem.kind === "overlap" && problem.index === index) return t("dice.overlap", { p1: problem.other + 1 });
+  }
+  return null;
+}
+
+function positionKey(position: DicePosition): string {
+  return position === "SYSTEM_END" ? "dice.positionSystemEnd" : position === "USER_TOP" ? "dice.positionUserTop" : "dice.positionUserBottom";
+}
+
+function formatPercent(value: number): string {
+  const percent = value * 100;
+  if (percent === 0 || percent === 100) return `${percent}%`;
+  if (percent < 0.01) return "<0.01%";
+  return `${percent.toFixed(percent < 1 ? 2 : 1)}%`;
+}

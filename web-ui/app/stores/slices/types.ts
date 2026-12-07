@@ -5,6 +5,7 @@ export interface Draft {
   parts: UIMessagePart[];
   modeInjectionIds?: string[];
   lorebookIds?: string[];
+  diceIds?: string[];
 }
 
 export interface SettingsSlice {
@@ -19,11 +20,12 @@ export interface ChatInputSlice {
   removePartAt: (conversationId: string, index: number) => void;
   setPromptInjectionIds: (
     conversationId: string,
-    ids: { modeInjectionIds: string[]; lorebookIds: string[] },
+    ids: { modeInjectionIds: string[]; lorebookIds: string[]; diceIds: string[] },
   ) => void;
   getPromptInjectionIds: (conversationId: string) => {
     modeInjectionIds: string[];
     lorebookIds: string[];
+    diceIds: string[];
   };
   clearDraft: (conversationId: string) => void;
   isEmpty: (conversationId: string) => boolean;

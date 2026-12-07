@@ -75,6 +75,7 @@ import { convertConversationToMarkdown, downloadMarkdown } from "~/lib/export-ma
 import { readSidebarOpen, writeSidebarOpen } from "~/lib/sidebar-state";
 import { fitPanelLayout, widenPanelLayout } from "~/lib/panel-layout";
 import { cn } from "~/lib/utils";
+import { extractErrorMessage } from "~/lib/error";
 import api, { ApiError, sse } from "~/services/api";
 import { subscribeToEvent } from "~/services/events";
 import { createConversationStream } from "~/lib/conversation-stream";
@@ -506,6 +507,7 @@ function useDraftInputController({
           ? {
               modeInjectionIds: promptInjectionIds.modeInjectionIds,
               lorebookIds: promptInjectionIds.lorebookIds,
+              diceIds: promptInjectionIds.diceIds,
             }
           : {}),
       });
@@ -930,6 +932,7 @@ const ConversationTimeline = React.memo(
     onDelete,
     onFork,
     onRegenerate,
+    onRerollDice,
     onSelectBranch,
     onToggleFavorite,
     onTranslate,
@@ -952,6 +955,7 @@ const ConversationTimeline = React.memo(
     onDelete: (messageId: string) => Promise<void>;
     onFork: (messageId: string) => Promise<void>;
     onRegenerate: (messageId: string) => Promise<void>;
+    onRerollDice: (messageId: string) => Promise<void>;
     onSelectBranch: (nodeId: string, selectIndex: number) => Promise<void>;
     onToggleFavorite: (nodeId: string) => Promise<void>;
     onTranslate: (messageId: string, language: string) => Promise<void>;
@@ -987,6 +991,12 @@ const ConversationTimeline = React.memo(
       return map;
     }, [settings]);
     const timelineNodes = React.useMemo(() => selectedNodeMessages.map((entry) => entry.node), [selectedNodeMessages]);
+    const latestUserMessageId = React.useMemo(
+      () =>
+        [...selectedNodeMessages].reverse().find(({ message }) => message.role === "USER" && !message.isContextCheckpoint)
+          ?.message.id ?? null,
+      [selectedNodeMessages],
+    );
 
     return (
       <Conversation className="flex-1 min-h-0">
@@ -1053,6 +1063,9 @@ const ConversationTimeline = React.memo(
                     onFork={onFork}
                     onOpenContextUsage={isCliSession ? undefined : onOpenContextUsage}
                     onRegenerate={onRegenerate}
+                    onRerollDice={
+                      !isCliSession && !isGenerating && message.id === latestUserMessageId ? onRerollDice : undefined
+                    }
                     onSelectBranch={onSelectBranch}
                     onToggleFavorite={onToggleFavorite}
                     onTranslate={onTranslate}
@@ -1500,6 +1513,22 @@ function ConversationsPageInner() {
       await api.post<{ status: string }>(`conversations/${activeId}/regenerate`, {
         messageId,
       });
+    },
+    [activeId, compressRunning, t],
+  );
+
+  const handleRerollDice = React.useCallback(
+    async (messageId: string) => {
+      if (!activeId) return;
+      if (compressRunning) {
+        toast.info(t("conversations.compress.wait"));
+        return;
+      }
+      try {
+        await api.post<{ status: string }>(`conversations/${activeId}/messages/${messageId}/reroll-dice`);
+      } catch (error) {
+        toast.error(extractErrorMessage(error, t("conversations.dice_reroll_failed")));
+      }
     },
     [activeId, compressRunning, t],
   );
@@ -1993,6 +2022,7 @@ function ConversationsPageInner() {
                 onDelete={handleDeleteMessage}
                 onFork={handleForkMessage}
                 onRegenerate={handleRegenerate}
+                onRerollDice={handleRerollDice}
                 onSelectBranch={handleSelectBranch}
                 onToggleFavorite={handleToggleFavorite}
                 onTranslate={handleTranslateMessage}

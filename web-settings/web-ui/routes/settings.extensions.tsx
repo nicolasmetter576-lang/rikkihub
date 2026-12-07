@@ -21,14 +21,15 @@ import {
 import { getDisplayName } from "~/lib/display";
 import { newMcpServer, newQuickMessage, parseMcpHeaders, serializeMcpHeaders } from "@overlay/lib/settings";
 import { GlobalRegexPanel } from "@overlay/components/tavern/global-regex-panel";
+import { DicePanel } from "@overlay/components/tavern/dice-panel";
 import { LorebooksPanel } from "@overlay/components/tavern/lorebooks-panel";
 import { PromptLibraryPanel } from "@overlay/components/tavern/prompt-library-panel";
 import api from "~/services/api";
 import { useSettingsStore } from "~/stores";
 import type { McpHeaderPair, McpServerConfig, QuickMessage } from "@overlay/types/settings";
 
-type ExtensionTab = "quick" | "library" | "lorebook" | "regex" | "mcp";
-const EXTENSION_TABS: ReadonlyArray<ExtensionTab> = ["quick", "library", "lorebook", "regex", "mcp"];
+type ExtensionTab = "quick" | "library" | "lorebook" | "dice" | "regex" | "mcp";
+const EXTENSION_TABS: ReadonlyArray<ExtensionTab> = ["quick", "library", "lorebook", "dice", "regex", "mcp"];
 
 /** `?tab=` from the chat-bar extension picker's "go manage" links (`mode` is the old name of `library`). */
 export function extensionTabFromSearch(search: string): ExtensionTab {
@@ -54,6 +55,7 @@ export default function SettingsExtensionsPage() {
   const quickMessages = settings?.quickMessages ?? [];
   const promptLibrary = settings?.promptLibrary ?? [];
   const lorebooks = settings?.lorebooks ?? [];
+  const dice = settings?.dice ?? [];
   const globalRegexScripts = settings?.tavern?.regexScripts ?? [];
   const mcpServers = settings?.mcpServers ?? [];
 
@@ -67,6 +69,7 @@ export default function SettingsExtensionsPage() {
           { value: "quick", label: t("extensions.tab_quick") },
           { value: "library", label: tt("library.tab") },
           { value: "lorebook", label: tt("worldinfo.tab") },
+          { value: "dice", label: tt("dice.tab") },
           { value: "regex", label: tt("regex.tab") },
           { value: "mcp", label: t("extensions.tab_mcp") },
         ]}
@@ -82,6 +85,7 @@ export default function SettingsExtensionsPage() {
       ) : null}
       {tab === "library" ? <PromptLibraryPanel entries={promptLibrary} /> : null}
       {tab === "lorebook" ? <LorebooksPanel books={lorebooks} /> : null}
+      {tab === "dice" ? <DicePanel dice={dice} /> : null}
       {tab === "regex" ? <GlobalRegexPanel scripts={globalRegexScripts} /> : null}
       {tab === "mcp" ? (
         <McpPanel

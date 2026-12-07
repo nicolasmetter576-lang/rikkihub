@@ -261,7 +261,8 @@
       "new_conversation": "New conversation"
     },
     "tavern_off": "This chat has a character, but SillyTavern mode is off for this assistant, so the character card is not sent.",
-    "tavern_open_settings": "Assistant settings"
+    "tavern_open_settings": "Assistant settings",
+    "dice_reroll_failed": "Couldn't reroll"
   },
   "queue_panel": {
     "pending_count": "{{count}} message(s) queued",

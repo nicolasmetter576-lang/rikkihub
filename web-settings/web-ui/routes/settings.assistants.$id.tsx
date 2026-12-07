@@ -108,6 +108,7 @@ export default function SettingsAssistantDetailPage() {
       mcpServers: asIdList(assistant.mcpServers),
       libraryEntryIds: asIdList(assistant.libraryEntryIds),
       lorebookIds: asIdList(assistant.lorebookIds),
+      diceIds: asIdList(assistant.diceIds),
       quickMessageIds: asIdList(assistant.quickMessageIds),
       localTools: normalizeLocalTools(assistant.localTools),
       enabledSkills: safeStringArray(assistant.enabledSkills),
@@ -151,6 +152,7 @@ export default function SettingsAssistantDetailPage() {
         mcpServers: asIdList(saved.mcpServers),
         libraryEntryIds: asIdList(saved.libraryEntryIds),
         lorebookIds: asIdList(saved.lorebookIds),
+        diceIds: asIdList(saved.diceIds),
         quickMessageIds: asIdList(saved.quickMessageIds),
         localTools: normalizeLocalTools(saved.localTools),
         enabledSkills: safeStringArray(saved.enabledSkills),
@@ -466,6 +468,15 @@ export default function SettingsAssistantDetailPage() {
         selected={draft.lorebookIds ?? []}
         onChange={(lorebookIds) => updateDraft({ lorebookIds })}
         items={(settings?.lorebooks ?? []).map((item) => ({
+          id: item.id,
+          label: item.name || t("common.unnamed"),
+        }))}
+      />
+      <SettingsCheckboxGroup
+        label={t("assistants.fields.dice")}
+        selected={draft.diceIds ?? []}
+        onChange={(diceIds) => updateDraft({ diceIds })}
+        items={(settings?.dice ?? []).map((item) => ({
           id: item.id,
           label: item.name || t("common.unnamed"),
         }))}

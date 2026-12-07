@@ -88,7 +88,7 @@ class SettingsManagementPort(
             }
         }
         val collectionsAfter = receipt.afterCollections.filterKeys { key ->
-            key in setOf("quickMessages", "modeInjections", "lorebooks", "assistants", "assistantTags", "providers",
+            key in setOf("quickMessages", "modeInjections", "lorebooks", "dice", "assistants", "assistantTags", "providers",
                 "defaults.modelSlots", "defaults.prompts", "tavern", "tavern.regexScripts") ||
                 key.startsWith("providers.") || key.startsWith("assistants[]") ||
                 key.startsWith("lorebooks.") || key.startsWith("assistants.")
@@ -151,6 +151,7 @@ class SettingsManagementPort(
             id == "settings.quickMessages" -> ManagementDomain.QUICK_MESSAGE
             id == "settings.modeInjections" -> ManagementDomain.MODE_INJECTION
             id == "settings.lorebooks" -> ManagementDomain.WORLD_BOOK
+            id == "settings.dice" -> ManagementDomain.DICE
             id == "settings.assistants" || id == "settings.assistantTags" -> ManagementDomain.ASSISTANT
             id.startsWith("settings.lorebooks.") && id.endsWith(".entries") -> ManagementDomain.WORLD_BOOK
             id.startsWith("settings.assistants.") && (id.endsWith(".presetEntries") || id.endsWith(".regexScripts")) ->
@@ -164,6 +165,7 @@ class SettingsManagementPort(
         fun objectKey(ref: ObjectRef): String = when (ref.domain) {
             ManagementDomain.QUICK_MESSAGE -> "quickMessage:${ref.id}"
             ManagementDomain.MODE_INJECTION -> "modeInjection:${ref.id}"
+            ManagementDomain.DICE -> "dice:${ref.id}"
             ManagementDomain.WORLD_BOOK ->
                 if (ref.id.startsWith("entry:")) "lorebookEntry:${ref.id.removePrefix("entry:")}" else "lorebook:${ref.id}"
             ManagementDomain.ASSISTANT -> when {

@@ -369,10 +369,10 @@ class CreatorManagementBridge(
 
         private val LABEL = Regex("^\\$(\\d+)$")
         /** Keys whose string values are object ids (where `"$n"` references are allowed). */
-        private val ID_KEY = Regex("^(assistantId|bookId|modelId|chatModelId|targetId|providerId|tags|lorebookIds|modeInjectionIds|quickMessageIds|mcpServers|orderedIds|moveToAssistantId|workspaceId|workspaceIds|presetId|orderedPresetIds)$")
+        private val ID_KEY = Regex("^(assistantId|bookId|modelId|chatModelId|targetId|providerId|tags|lorebookIds|diceIds|modeInjectionIds|quickMessageIds|mcpServers|orderedIds|moveToAssistantId|workspaceId|workspaceIds|presetId|orderedPresetIds)$")
 
         private val SETTINGS_KINDS = setOf(CreatorObjectKind.ASSISTANT, CreatorObjectKind.ASSISTANT_TAG,
-            CreatorObjectKind.QUICK_MESSAGE, CreatorObjectKind.MODE_INJECTION, CreatorObjectKind.LOREBOOK,
+            CreatorObjectKind.QUICK_MESSAGE, CreatorObjectKind.MODE_INJECTION, CreatorObjectKind.LOREBOOK, CreatorObjectKind.DICE,
             CreatorObjectKind.PROVIDER, CreatorObjectKind.MODEL_DEFINITION, CreatorObjectKind.DEFAULT_SLOT, CreatorObjectKind.PROMPT,
             CreatorObjectKind.LOREBOOK_ENTRY, CreatorObjectKind.PRESET_ENTRY, CreatorObjectKind.REGEX_SCRIPT, CreatorObjectKind.TAVERN_SETTINGS)
         /** Kinds whose Create/Clone can be named by a later operation of the same call (`"$n"`). */

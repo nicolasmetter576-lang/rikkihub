@@ -97,7 +97,7 @@ private const val CONFIGURED_SUFFIX = "Configured"
  * its variables, a preset's imported extras): none of it is a credential, and walking it by key name would mask a
  * variable that happens to be called `password`. They are projected by hand instead.
  */
-private val WEB_OPEN_CONTENT_KEYS = setOf("promptLibrary", "lorebooks", "tavern", "assistants")
+private val WEB_OPEN_CONTENT_KEYS = setOf("promptLibrary", "lorebooks", "tavern", "assistants", "dice")
 
 private const val LOREBOOK_SUMMARY_CACHE_SIZE = 64
 
@@ -151,6 +151,7 @@ fun projectSettingsForWeb(settings: Settings): JsonObject {
         } ?: projectAssistantListForWeb(settings.assistants)
         put("assistants", projectedAssistants)
         tree["promptLibrary"]?.let { put("promptLibrary", it) }
+        tree["dice"]?.let { put("dice", it) }
         // 世界书只带摘要（名称、条目数、内容指纹）；整本和条目走 /api/lorebooks/{id}
         put("lorebooks", JsonArray(settings.lorebooks.map(::cachedLorebookSummary)))
         tree["tavern"]?.let { put("tavern", it) }

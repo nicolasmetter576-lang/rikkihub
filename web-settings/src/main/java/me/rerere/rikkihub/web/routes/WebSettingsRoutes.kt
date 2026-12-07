@@ -57,6 +57,7 @@ fun Route.installWebSettingsRoutes(
     providerRoutes(settingsStore, providerManager)
     extensionRoutes(settingsStore)
     tavernLibraryRoutes(settingsStore)
+    diceRoutes(settingsStore)
     tavernSettingsRoutes(settingsStore, tavernRuntime)
     if (characterRepository != null && characterService != null) {
         characterRoutes(settingsStore, characterRepository, characterService, chatService)

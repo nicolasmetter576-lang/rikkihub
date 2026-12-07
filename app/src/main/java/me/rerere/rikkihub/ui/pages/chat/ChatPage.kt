@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+import me.rerere.ai.core.MessageRole
 import me.rerere.rikkihub.ui.pages.notes.NoteList
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.runtime.DisposableEffect
@@ -96,6 +97,8 @@ import me.rerere.hugeicons.stroke.Package01
 import me.rerere.hugeicons.stroke.TransactionHistory
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.message.LocalActiveCharacter
+import me.rerere.rikkihub.ui.components.message.DiceActions
+import me.rerere.rikkihub.ui.components.message.LocalDiceActions
 import me.rerere.rikkihub.ui.components.message.LocalQubaguActions
 import me.rerere.rikkihub.ui.components.message.QubaguActions
 import me.rerere.rikkihub.ui.components.message.EditedFilePreview
@@ -336,6 +339,9 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                 refine = { vm.refineWithQubagu(it.id) },
             )
         }
+        val latestUserMessageId = conversation.currentMessages.lastOrNull { it.role == MessageRole.USER }
+            ?.takeUnless { it.literalInput }?.id
+        val diceActions = remember(vm, latestUserMessageId) { DiceActions(latestUserMessageId, vm::rerollDice) }
         val handlePreviewFile = remember(previewFilePathState) { { path: String? -> previewFilePathState.value = path } }
         val handleDismissError = remember(vm) { { id: Uuid -> vm.dismissError(id) } }
         val handleClearAllErrors = remember(vm) { { vm.clearAllErrors() } }
@@ -343,6 +349,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
             LocalChatWorkspaceId provides workspaceId,
             LocalActiveCharacter provides activeCharacter,
             LocalQubaguActions provides qubaguActions,
+            LocalDiceActions provides diceActions,
         ) {
             when {
                 isBigScreen -> {

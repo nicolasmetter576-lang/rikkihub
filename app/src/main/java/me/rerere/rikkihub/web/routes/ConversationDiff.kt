@@ -15,6 +15,7 @@ internal fun Conversation.sameMetadataAs(other: Conversation): Boolean {
             customSystemPrompt == other.customSystemPrompt &&
             modeInjectionIds == other.modeInjectionIds &&
             lorebookIds == other.lorebookIds &&
+            diceIds == other.diceIds &&
             workspaceCwd == other.workspaceCwd &&
             workspaceCwdScoped == other.workspaceCwdScoped &&
             folderId == other.folderId &&
