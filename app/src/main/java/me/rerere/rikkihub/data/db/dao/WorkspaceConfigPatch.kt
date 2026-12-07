@@ -29,6 +29,10 @@ data class WorkspaceConfigPatch(
     val toolEnablement: String? = null,
     val bookMode: Boolean? = null,
     val bookPromptLanguage: String? = null,
+    val remoteEnabled: Boolean? = null,
+    val harnessMinimal: Boolean? = null,
+    val codemodeMode: String? = null,
+    val codemodeApproval: String? = null,
 ) {
     /** 是否有任何列差异; 无差异时调用方只需 touch updated_at */
     val hasChanges: Boolean
@@ -37,7 +41,8 @@ data class WorkspaceConfigPatch(
             hasLastAccessAt || shellStatus != null || shellCompatibilityMode != null || firstMessageFileSnapshot != null ||
             firstMessageFileSnapshotDepth != null ||
             toolApprovals != null || toolEnablement != null || subagentPresets != null ||
-            bookMode != null || bookPromptLanguage != null
+            bookMode != null || bookPromptLanguage != null || remoteEnabled != null ||
+            harnessMinimal != null || codemodeMode != null || codemodeApproval != null
 
     companion object {
         /** 计算 [from] → [to] 的列差异 (不校验身份字段, 由调用方 require) */
@@ -61,6 +66,10 @@ data class WorkspaceConfigPatch(
                 toolEnablement = to.toolEnablement.takeIf { it != from.toolEnablement },
                 bookMode = to.bookMode.takeIf { it != from.bookMode },
                 bookPromptLanguage = to.bookPromptLanguage.takeIf { it != from.bookPromptLanguage },
+                remoteEnabled = to.remoteEnabled.takeIf { it != from.remoteEnabled },
+                harnessMinimal = to.harnessMinimal.takeIf { it != from.harnessMinimal },
+                codemodeMode = to.codemodeMode.takeIf { it != from.codemodeMode },
+                codemodeApproval = to.codemodeApproval.takeIf { it != from.codemodeApproval },
             )
     }
 }

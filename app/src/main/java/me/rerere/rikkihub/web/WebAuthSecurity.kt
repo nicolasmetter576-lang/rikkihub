@@ -117,7 +117,6 @@ class WebAuthSecurity(
 
     private val revokedSessionJtis = ExpiringStringSet(REVOKED_SET_MAX, nowMillis)
     private val consumedTicketJtis = ExpiringStringSet(CONSUMED_TICKET_MAX, nowMillis)
-    private var epochConfig: WebAuthConfig? = null
     /** Empty unless revocation capacity overflowed; then live tokens die with the overflowing set. */
     private var epochNonce = ""
 
@@ -172,11 +171,6 @@ class WebAuthSecurity(
      * Never embeds password material (HMAC over the random secret).
      */
     fun currentEpoch(config: WebAuthConfig): String = synchronized(this) {
-        if (epochConfig != config) {
-            epochConfig = config
-            revokedSessionJtis.clear()
-            consumedTicketJtis.clear()
-        }
         hmac("web-epoch|$epochNonce|${config.jwtEnabled}|${config.accessPassword}".toByteArray(Charsets.UTF_8))
             .toHex()
     }

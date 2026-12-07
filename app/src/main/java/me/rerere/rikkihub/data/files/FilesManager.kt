@@ -48,27 +48,34 @@ class FilesManager(
 
     /**
      * Sweep step for one expired retention entry whose references were re-checked by
-     * the caller: deletes the managed row and file (canonical-checked, under the same
+     * the caller: deletes the file and managed row (canonical-checked, under the same
      * mutex as [deleteManagedUpload]); true when nothing is left on disk.
+     *
+     * [stillFree] is the caller's last in-memory reference check. It runs under the lease
+     * lock together with the lease check and the disk delete (as the storage page does),
+     * so a reference or lease added after the caller's batch snapshot keeps the file.
      */
-    suspend fun deleteRetainedUpload(relativePath: String): Boolean = deleteManagedMutex.withLock {
-        withContext(Dispatchers.IO) {
-            if (attachmentLeases.isLeased(relativePath)) return@withContext false
-            val entity = repository.getByPath(relativePath)
-            if (entity != null) {
-                if (entity.folder != FileFolders.UPLOAD) return@withContext false
-                val file = resolveUploadFile(entity) ?: return@withContext false
-                if (file.exists() && !file.delete()) return@withContext false
-                repository.deleteById(entity.id)
+    suspend fun deleteRetainedUpload(relativePath: String, stillFree: () -> Boolean): Boolean =
+        deleteManagedMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val entity = repository.getByPath(relativePath)
+                val file = if (entity != null) {
+                    if (entity.folder != FileFolders.UPLOAD) return@withContext false
+                    resolveUploadFile(entity) ?: return@withContext false
+                } else {
+                    File(context.filesDir, relativePath)
+                        .takeIf { it.canonicalFile.parentFile == uploadDir().canonicalFile }
+                        ?: return@withContext false
+                }
+                val outcome = attachmentLeases.withLeaseLock {
+                    if (stillFree()) attachmentLeases.guardedDeleteIfUnleased(relativePath, file) else null
+                }
+                if (outcome !is LeaseDeleteResult.Deleted) return@withContext false
+                // The file is gone: finish the row even if the sweep is being cancelled.
+                entity?.let { withContext(NonCancellable) { repository.deleteById(it.id) } }
                 true
-            } else {
-                val upload = uploadDir().canonicalFile
-                val file = File(context.filesDir, relativePath)
-                if (file.canonicalFile.parentFile != upload) return@withContext false
-                !file.exists() || file.delete()
             }
         }
-    }
 
     /**
      * UPLOAD 草稿附件租约表（进程内）。所有创建 UPLOAD 文件的入口在
@@ -916,6 +923,9 @@ object FileFolders {
 
     /** 子代理运行日志专用持久目录: 不在启动时清空, 重启后仍可读历史运行过程 */
     const val SUBAGENT_RUNS = "subagent_runs"
+
+    /** Codemode 脚本运行明细与 1.2 MiB 防爆外置正文目录: 不在启动时盲清, 按消息引用计数管理 */
+    const val CODEMODE_RUNS = "codemode_runs"
 }
 
 suspend fun FilesManager.saveUploadFromUri(

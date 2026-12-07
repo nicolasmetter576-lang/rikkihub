@@ -150,7 +150,8 @@ internal class FetchedPage(
 
 internal suspend fun fetchPage(request: Request, timeoutMs: Int): FetchedPage =
     withContext(Dispatchers.IO) {
-        httpClient.newCall(request).apply {
+        val guardedClient = SsrfGuard.buildGuardedClient(httpClient, SsrfPolicy.FULL_PUBLIC_ONLY)
+        guardedClient.newCall(request).apply {
             timeout().timeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
         }.await().use { response ->
             require(response.code in 200..299) {

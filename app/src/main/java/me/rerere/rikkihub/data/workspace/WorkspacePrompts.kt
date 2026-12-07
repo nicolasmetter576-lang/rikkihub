@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.workspace
 
+import me.rerere.common.prompt.PromptTexts
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -27,35 +28,302 @@ import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
 const val WORKSPACE_TOOLS_PLACEHOLDER = "available_tools"
 const val ROOTFS_ENVIRONMENT_PLACEHOLDER = "rootfs_environment"
 
-private fun legacyToolLines(harnessMinimal: Boolean): List<String> = if (harnessMinimal) {
-    listOf(
-        "  - `bash`: a persistent bash shell. Current directory and environment persist across calls.",
-        "  - `str_replace_editor`: view, create, replace, or insert files. Paths must be absolute inside Rootfs (for example `/workspace/notes.md`).",
-        "  - `subagent`: dispatch a nested workspace worker for a bounded task. It cannot call `subagent` itself.",
-    )
-} else {
-    listOf(
-        "  - `workspace_read_file`: read file contents.",
-        "  - `workspace_write_file` / `workspace_edit_file`: create files, or make precise edits to existing files.",
-        "  - `workspace_shell`: run shell commands (the files area is mounted at /workspace).",
-        "  - `subagent`: dispatch a nested workspace worker for a bounded task. It cannot call `subagent` itself.",
+internal enum class RemotePathStyle {
+    POSIX,
+    WINDOWS,
+    UNKNOWN,
+}
+
+internal data class RemotePromptContext(
+    val pathStyle: RemotePathStyle,
+    val safeDisplayPath: String?,
+    val allowRealAbsolutePathInFileTools: Boolean,
+)
+
+/** Strict display safety predicate for echoing a configured remote directory path in prompts/snapshots. */
+internal fun isSafePromptPath(raw: String?): Boolean {
+    if (raw.isNullOrEmpty()) return false
+    if (raw != raw.trim()) return false
+    if (raw.length > 512) return false
+    if ('`' in raw) return false
+    if (raw.any { Character.isISOControl(it) }) return false
+    return true
+}
+
+internal fun inferRemotePathStyle(rawRemotePath: String?): RemotePathStyle {
+    if (rawRemotePath.isNullOrBlank()) return RemotePathStyle.UNKNOWN
+    val unified = rawRemotePath.replace('\\', '/').trim()
+    return when {
+        me.rerere.workspace.ssh.SshRemotePaths.isStrictWindowsAbsolutePath(unified) ||
+            me.rerere.workspace.ssh.SshRemotePaths.isWindowsDrivePath(unified) -> RemotePathStyle.WINDOWS
+        unified.startsWith("/") -> RemotePathStyle.POSIX
+        else -> RemotePathStyle.UNKNOWN
+    }
+}
+
+internal fun buildRemotePromptContext(
+    rawRemotePath: String?,
+    filesScope: String?,
+    hidePath: Boolean = false,
+): RemotePromptContext {
+    val style = inferRemotePathStyle(rawRemotePath)
+    val safeDisplayPath = if (!hidePath && filesScope == null && isSafePromptPath(rawRemotePath)) {
+        rawRemotePath
+    } else {
+        null
+    }
+    val allowReal = safeDisplayPath != null &&
+        !me.rerere.workspace.ssh.SshRemotePaths.hasVirtualNamespaceConflict(safeDisplayPath)
+    return RemotePromptContext(
+        pathStyle = style,
+        safeDisplayPath = safeDisplayPath,
+        allowRealAbsolutePathInFileTools = allowReal,
     )
 }
 
+internal fun remoteEnvironmentPromptLines(
+    context: RemotePromptContext,
+    isBookMode: Boolean = false,
+): String = buildString {
+    if (context.safeDisplayPath != null) {
+        appendLine("- Connected remote directory: `${context.safeDisplayPath}`.")
+    }
+    when (context.pathStyle) {
+        RemotePathStyle.WINDOWS -> appendLine(
+            "- Remote path style is Windows; the remote shell may be `cmd.exe`, PowerShell, or a POSIX shell, so avoid assuming Linux/bash-only syntax.",
+        )
+        RemotePathStyle.POSIX -> appendLine(
+            "- Remote path style is POSIX; shell commands execute directly on the remote computer.",
+        )
+        RemotePathStyle.UNKNOWN -> appendLine(
+            "- Shell commands execute directly on the remote computer; do not assume a specific OS or bash-only syntax.",
+        )
+    }
+    if (isBookMode) {
+        appendLine("- Remote book files are read through a phone-local mirror cache (with best-effort pull sync), and file-tool writes sync through to the remote computer.")
+    }
+}
+
+private val REMOTE_WORKSPACE_REMINDER_TEMPLATE = """
+    <workspace>
+    You have access to a remote computer workspace named "{{workspace_name}}", connected directly over SSH/SFTP (direct access to the remote computer's files and shell, not an isolated local container).
+    - File tools use the virtual prefix `/workspace` to read and write files directly in the connected remote directory (for example `/workspace/notes.md`). Changes immediately modify files on the remote computer.
+    - RikkaHub does not create a `/workspace` mount on the remote computer; shell commands start in the connected remote directory and should use relative paths (or the real remote directory path if provided below).
+    {{rootfs_environment}}{{available_tools}}
+    {{extra_mounts}}{{cwd_line}}</workspace>
+""".trimIndent()
+
+private val REMOTE_HARNESS_MINIMAL_REMINDER_TEMPLATE = """
+    <workspace>
+    You have access to a remote computer workspace named "{{workspace_name}}", connected directly over SSH/SFTP (direct access to the remote computer's files and shell, not an isolated local container).
+    - File tools use the virtual prefix `/workspace` to view, create, and edit files directly in the connected remote directory (for example `/workspace/notes.md`). Changes immediately modify files on the remote computer.
+    - RikkaHub does not create a `/workspace` mount on the remote computer; shell commands start in the connected remote directory and should use relative paths (or the real remote directory path if provided below).
+    - This workspace uses the DeepSeek Harness minimal tool surface. Only call the tools declared for this request.
+    {{rootfs_environment}}{{available_tools}}
+    {{extra_mounts}}{{cwd_line}}</workspace>
+""".trimIndent()
+
+internal fun remoteWorkspaceToolDescription(
+    stableId: String,
+    promptLanguage: BookPromptLanguage?,
+    context: RemotePromptContext,
+    isBookMode: Boolean,
+): String? {
+    val realPathNoteEn = if (context.allowRealAbsolutePathInFileTools) {
+        " You may also pass a real absolute path inside the connected remote directory."
+    } else {
+        ""
+    }
+    val realPathNoteZh = if (context.allowRealAbsolutePathInFileTools) {
+        "也可以传已连接电脑目录内的真实绝对路径。"
+    } else {
+        ""
+    }
+    val syncWriteNoteEn = if (isBookMode) " Changes write through to the remote computer's original manuscript files." else " Changes modify the remote computer's files directly over SSH/SFTP."
+    val syncReadNoteEn = if (isBookMode) " Reads come from the phone-local mirror cache synced with the remote computer over SSH/SFTP." else " Files are read directly from the connected remote computer over SSH/SFTP."
+    val shellHintEn = when (context.pathStyle) {
+        RemotePathStyle.WINDOWS -> " Remote paths use Windows style; the remote shell may be cmd.exe, PowerShell, or a POSIX shell."
+        RemotePathStyle.POSIX -> ""
+        RemotePathStyle.UNKNOWN -> " Do not assume a specific remote OS or bash-only syntax."
+    }
+    val shellHintZh = when (context.pathStyle) {
+        RemotePathStyle.WINDOWS -> "远端为 Windows 路径格式，远端 shell 可能是 cmd.exe、PowerShell 或 POSIX shell，避免假设 Linux/bash 专属语法。"
+        RemotePathStyle.POSIX -> ""
+        RemotePathStyle.UNKNOWN -> "不要假定特定操作系统或 bash 专属语法。"
+    }
+
+    if (promptLanguage == BookPromptLanguage.ZH) {
+        return when (stableId) {
+            BuiltinToolIds.WORKSPACE_READ_FILE ->
+                "读一个远程作品文件：设定、大纲、笔记、正文都可以，也能看图片（png、jpg、jpeg、gif、webp、bmp、svg、heic、heif、avif、ico）。文本须是 UTF-8。\n" +
+                    "书稿通过 SSH/SFTP 与电脑目录同步，读取走手机本地镜像缓存。路径使用虚拟前缀 /workspace（如 /workspace/第1章.md）；${realPathNoteZh}读章节正文用按章读的工具更方便。\n" +
+                    "文本可用 offset（从 0 起算的 UTF-16 偏移量）和 max_chars 分段读取。把返回的 nextOffset 作为下一页的 offset。跨页无损拼接要求文件在读取期间保持不变。读图片时省略这两个参数。"
+            BuiltinToolIds.WORKSPACE_WRITE_FILE ->
+                "写一个 UTF-8 文本文件，用于新建章节、设定、大纲，或整篇重写，改动会写穿同步回电脑原文件。路径使用虚拟前缀 /workspace；$realPathNoteZh\n" +
+                    "只改几处时用编辑工具，不要整篇重写，免得动到作者没让改的地方。\n" +
+                    "text 里只放文件内容本身。新建的章节写完后还要编入目录。"
+            BuiltinToolIds.WORKSPACE_EDIT_FILE ->
+                "修改一个 UTF-8 文本文件里的文字，修稿优先用它，改动会写穿同步回电脑原文件。路径使用虚拟前缀 /workspace；$realPathNoteZh\n" +
+                    "old_text 照抄原文（含标点、全角空格和换行），默认要求在文件里只出现一次，不唯一就多带几个字；replace_all=true 时全部替换。\n" +
+                    "找不到完全一致的原文时，会自动尝试忽略空白差异的整行匹配。\n" +
+                    "只替换需要改的句子，前后文不要带进来重写。"
+            BuiltinToolIds.WORKSPACE_SHELL ->
+                "直接在已连接的远端电脑书稿目录运行命令（SSH），不创建 `/workspace` 挂载；cwd 是相对电脑书稿根目录的路径。{{cwd_clause}}$shellHintZh\n" +
+                    "适合批量处理、统计、格式转换；改正文用编辑工具，不要用批处理整篇替换，除非用户明确要求。"
+            BuiltinToolIds.SUBAGENT ->
+                "派一个子代理在当前远程作品工作区完成边界清楚的活，例如通读几章找前后矛盾、整理人物设定、核对时间线。它用当前工作区的工具（不含本工具），最后交回简短报告和改动过的文件。\n" +
+                    "prompt 写任务本身，要自成一体；description 是卡片标题（可选）；工作区允许时可用 context 附上它需要看到的片段。\n" +
+                    "正文由你自己写，不要让子代理改正文，除非用户这样要求。一步就能查到的事不要派它。"
+            else -> null
+        }
+    }
+
+    if (promptLanguage == BookPromptLanguage.EN) {
+        return when (stableId) {
+            BuiltinToolIds.WORKSPACE_READ_FILE ->
+                "Read a remote manuscript file: setting notes, outlines, drafts, prose, or an image (png, jpg, jpeg, gif, webp, bmp, svg, heic, heif, avif, ico). Text must be UTF-8.$syncReadNoteEn\n" +
+                    "Use virtual paths under /workspace (for example /workspace/Chapter 1.md).$realPathNoteEn For the prose of a chapter, reading by chapter number is easier.\n" +
+                    "To page through text, use offset (zero-based UTF-16) and optionally max_chars. Pass each returned nextOffset as offset.\n" +
+                    "Pages reconstruct the file exactly if it remains unchanged between reads. Omit both parameters for images."
+            BuiltinToolIds.WORKSPACE_WRITE_FILE ->
+                "Write a UTF-8 text file: a new chapter, setting notes, an outline, or a complete rewrite.$syncWriteNoteEn Use virtual paths under /workspace.$realPathNoteEn\n" +
+                    "To change a few passages use the edit tool instead of rewriting the file, so nothing the author did not ask about is altered.\n" +
+                    "text holds only the content of the file. After creating a chapter, add it to the contents."
+            BuiltinToolIds.WORKSPACE_EDIT_FILE ->
+                "Change passages of a UTF-8 text file; preferred for revising.$syncWriteNoteEn Use virtual paths under /workspace.$realPathNoteEn\n" +
+                    "Copy old_text exactly from the file (punctuation, full-width spaces and line breaks included). It must occur exactly once unless replace_all=true; include a few more words if it is not unique.\n" +
+                    "If no exact match is found, whitespace-tolerant line matching is attempted automatically.\n" +
+                    "Replace only the sentences that need to change; do not pull the surrounding text in and rewrite it."
+            BuiltinToolIds.WORKSPACE_SHELL ->
+                "Run a command directly on the connected remote computer over SSH, starting in the remote manuscript directory (no `/workspace` mount is created on the remote computer). cwd is relative to the remote manuscript root.{{cwd_clause}}$shellHintEn\n" +
+                    "Good for batch processing, statistics and conversion. Change prose with the edit tool, not bulk command replacement, unless the user explicitly asks."
+            BuiltinToolIds.SUBAGENT ->
+                "Hand a bounded job on this remote book workspace to a nested worker, such as reading several chapters for contradictions, collecting character facts or checking the timeline. It uses the current workspace tools (except this one) and returns a short report plus the files it changed.\n" +
+                    "Put a self-contained task in prompt; description is an optional card title; if the workspace allows it, context can carry excerpts the worker should see.\n" +
+                    "Write the prose yourself; do not let the worker change prose unless the user asks for that. Do not use it for something one lookup answers."
+            else -> null
+        }
+    }
+
+    return when (stableId) {
+        BuiltinToolIds.WORKSPACE_READ_FILE ->
+            "Read a file from the connected remote computer workspace over SSH/SFTP (or exposed phone-local /tool_outputs and /subagent_runs). Use the virtual prefix /workspace for files in the connected remote directory (for example /workspace/notes.md).$realPathNoteEn Supports UTF-8 text files and image files (png, jpg, jpeg, gif, webp, bmp, svg, heic, heif, avif, ico). To page through text, use offset (zero-based UTF-16) and optionally max_chars. Pass each returned nextOffset as offset. Pages reconstruct the file exactly if it remains unchanged between reads. Omit both parameters for images."
+        BuiltinToolIds.WORKSPACE_WRITE_FILE ->
+            "Write a UTF-8 text file directly on the connected remote computer over SSH/SFTP. Use the virtual prefix /workspace for files in the connected remote directory (for example /workspace/notes.md).$realPathNoteEn"
+        BuiltinToolIds.WORKSPACE_EDIT_FILE ->
+            "Edit a UTF-8 text file directly on the connected remote computer over SSH/SFTP. Use the virtual prefix /workspace for files in the connected remote directory (for example /workspace/notes.md).$realPathNoteEn Provide old_text and new_text. By default old_text must occur exactly once; set replace_all=true to replace every occurrence. If no exact match is found, whitespace-tolerant line matching is attempted automatically."
+        BuiltinToolIds.WORKSPACE_SHELL ->
+            "Run a shell command directly on the connected remote computer over SSH. RikkaHub does not create a `/workspace` mount on the remote computer; use relative paths in commands. Use cwd for a path relative to the connected remote directory.{{cwd_clause}}$shellHintEn"
+        BuiltinToolIds.BASH -> buildString {
+            appendLine("Run shell commands directly on the connected remote computer over SSH.")
+            appendLine("* When invoking this tool, the contents of the \"command\" parameter does NOT need to be XML-escaped.")
+            appendLine("* Commands start in the scoped directory or connected remote directory; RikkaHub does not create a `/workspace` mount on the remote computer, so prefer relative paths.")
+            appendLine("* Persistent working directory and environment across calls apply only when the remote computer runs a POSIX shell; recognized non-POSIX Windows shells (`cmd.exe` / PowerShell) execute each call statelessly and reset working directory and environment.")
+            if (context.pathStyle == RemotePathStyle.WINDOWS) {
+                appendLine("* Remote path style is Windows; the remote shell may be `cmd.exe`, PowerShell, or a POSIX shell, so avoid assuming Linux/bash-only syntax.")
+            } else if (context.pathStyle == RemotePathStyle.UNKNOWN) {
+                appendLine("* Do not assume a specific remote OS or bash-only syntax.")
+            }
+            appendLine("* Commands execute directly under the remote SSH account (not an offline local container). Network and tools depend on the remote computer.")
+            appendLine("* Please avoid commands that may produce a very large amount of output.")
+        }.trimEnd()
+        BuiltinToolIds.STR_REPLACE_EDITOR -> buildString {
+            appendLine("Custom editing tool for viewing, creating and editing files on the connected remote computer over SSH/SFTP (and viewing exposed phone-local `/tool_outputs` or `/subagent_runs`).")
+            appendLine("* Use the virtual prefix `/workspace` for remote workspace files (for example `/workspace/notes.md`).$realPathNoteEn")
+            appendLine("* Changes modify files directly on the remote computer and persist across turns.")
+            appendLine("* If `path` is a file, `view` displays numbered lines. If `path` is a directory, `view` lists non-hidden files and directories up to 2 levels deep.")
+            appendLine("* The `create` command cannot be used if the specified `path` already exists as a file.")
+            appendLine("* If a `command` generates a long output, it will be truncated and marked with `<response clipped>`.")
+            appendLine()
+            appendLine("Notes for using the `str_replace` command:")
+            appendLine("* The `old_str` parameter should match EXACTLY one or more consecutive lines from the original file. Be mindful of whitespaces!")
+            appendLine("* If the `old_str` parameter is not unique in the file, the replacement will not be performed. Make sure to include enough context in `old_str` to make it unique")
+            appendLine("* The `new_str` parameter should contain the edited lines that should replace the `old_str`")
+        }.trimEnd()
+        BuiltinToolIds.SUBAGENT ->
+            "Dispatch a workspace subagent to complete a focused task on this remote SSH workspace. The subagent runs with the current workspace tools (except `subagent`) and returns a short report plus the files it changed. Use `prompt` for the task. Optionally set `description` as a short card title. If the workspace allows it, you may also pass `context` with extra excerpts the subagent should see. Do not use this for trivial one-step reads; prefer the workspace file or shell tools directly."
+        else -> null
+    }
+}
+
+private fun legacyToolLines(harnessMinimal: Boolean, remoteContext: RemotePromptContext? = null): List<String> {
+    if (remoteContext != null) {
+        val realNote = if (remoteContext.allowRealAbsolutePathInFileTools) " or real paths inside the connected remote directory" else ""
+        return if (harnessMinimal) {
+            listOf(
+                "  - `bash`: run shell commands on the remote computer (persistent state applies only on POSIX shells; recognized non-POSIX Windows shells run statelessly).",
+                "  - `str_replace_editor`: view, create, replace, or insert remote files using virtual `/workspace/...` paths$realNote.",
+                "  - `subagent`: dispatch a nested workspace worker for a bounded task on this remote workspace. It cannot call `subagent` itself.",
+            )
+        } else {
+            listOf(
+                "  - `workspace_read_file`: read remote workspace files (using `/workspace/...`$realNote) or exposed phone-local outputs.",
+                "  - `workspace_write_file` / `workspace_edit_file`: create remote files, or make precise edits to existing remote files.",
+                "  - `workspace_shell`: run shell commands directly on the remote computer (accepts `cwd` relative to the connected remote directory).",
+                "  - `subagent`: dispatch a nested workspace worker for a bounded task on this remote workspace. It cannot call `subagent` itself.",
+            )
+        }
+    }
+    return if (harnessMinimal) {
+        listOf(
+            "  - `bash`: a persistent bash shell. Current directory and environment persist across calls.",
+            "  - `str_replace_editor`: view, create, replace, or insert files. Paths must be absolute inside Rootfs (for example `/workspace/notes.md`).",
+            "  - `subagent`: dispatch a nested workspace worker for a bounded task. It cannot call `subagent` itself.",
+        )
+    } else {
+        listOf(
+            "  - `workspace_read_file`: read file contents.",
+            "  - `workspace_write_file` / `workspace_edit_file`: create files, or make precise edits to existing files.",
+            "  - `workspace_shell`: run shell commands (the files area is mounted at /workspace).",
+            "  - `subagent`: dispatch a nested workspace worker for a bounded task. It cannot call `subagent` itself.",
+        )
+    }
+}
+
 /** caps 模式下单个已启用工具的提示行，使用 wire 名（Override 后真实发出的名字）。 */
-private fun capabilityToolLine(stableId: String, wireName: String): String = when (stableId) {
-    BuiltinToolIds.WORKSPACE_READ_FILE -> "  - `$wireName`: read file contents."
-    BuiltinToolIds.WORKSPACE_WRITE_FILE -> "  - `$wireName`: create files."
-    BuiltinToolIds.WORKSPACE_EDIT_FILE -> "  - `$wireName`: make precise edits to existing files."
-    BuiltinToolIds.WORKSPACE_SHELL ->
-        "  - `$wireName`: run shell commands (the files area is mounted at /workspace)."
-    BuiltinToolIds.BASH ->
-        "  - `$wireName`: a persistent bash shell. Current directory and environment persist across calls."
-    BuiltinToolIds.STR_REPLACE_EDITOR ->
-        "  - `$wireName`: view, create, replace, or insert files. Paths must be absolute inside Rootfs (for example `/workspace/notes.md`)."
-    BuiltinToolIds.SUBAGENT ->
-        "  - `$wireName`: dispatch a nested workspace worker for a bounded task. It cannot dispatch further subagents."
-    else -> "  - `$wireName`"
+private fun capabilityToolLine(
+    stableId: String,
+    wireName: String,
+    remoteContext: RemotePromptContext? = null,
+): String {
+    if (remoteContext != null) {
+        val realNote = if (remoteContext.allowRealAbsolutePathInFileTools) " or real paths inside the connected remote directory" else ""
+        return when (stableId) {
+            BuiltinToolIds.WORKSPACE_READ_FILE ->
+                "  - `$wireName`: read remote workspace files (via `/workspace/...`$realNote) or exposed phone-local `/tool_outputs` / `/subagent_runs`."
+            BuiltinToolIds.WORKSPACE_WRITE_FILE ->
+                "  - `$wireName`: create or overwrite files directly on the remote computer."
+            BuiltinToolIds.WORKSPACE_EDIT_FILE ->
+                "  - `$wireName`: make precise edits to existing files directly on the remote computer."
+            BuiltinToolIds.WORKSPACE_SHELL ->
+                "  - `$wireName`: run shell commands directly on the remote computer (accepts `cwd` relative to the connected remote directory; defaults to the session working directory or remote root)."
+            BuiltinToolIds.BASH ->
+                "  - `$wireName`: run shell commands on the remote computer (no `cwd` parameter; starts in the scoped directory or connected remote root). Persistent working directory and environment apply only when the remote host runs a POSIX shell; recognized non-POSIX Windows shells (`cmd.exe` / PowerShell) run statelessly and reset working directory and environment on each call."
+            BuiltinToolIds.STR_REPLACE_EDITOR ->
+                "  - `$wireName`: view, create, replace, or insert remote files using virtual `/workspace/...` paths$realNote."
+            BuiltinToolIds.SUBAGENT ->
+                "  - `$wireName`: dispatch a nested workspace worker for a bounded task on this remote workspace. It cannot dispatch further subagents."
+            BuiltinToolIds.CODEMODE ->
+                "  - `$wireName`: run async JavaScript in QuickJS to orchestrate workspace, memory, search, and MCP tools in one step."
+            else -> "  - `$wireName`"
+        }
+    }
+    return when (stableId) {
+        BuiltinToolIds.WORKSPACE_READ_FILE -> "  - `$wireName`: read file contents."
+        BuiltinToolIds.WORKSPACE_WRITE_FILE -> "  - `$wireName`: create files."
+        BuiltinToolIds.WORKSPACE_EDIT_FILE -> "  - `$wireName`: make precise edits to existing files."
+        BuiltinToolIds.WORKSPACE_SHELL ->
+            "  - `$wireName`: run shell commands (the files area is mounted at /workspace)."
+        BuiltinToolIds.BASH ->
+            "  - `$wireName`: a persistent bash shell. Current directory and environment persist across calls."
+        BuiltinToolIds.STR_REPLACE_EDITOR ->
+            "  - `$wireName`: view, create, replace, or insert files. Paths must be absolute inside Rootfs (for example `/workspace/notes.md`)."
+        BuiltinToolIds.SUBAGENT ->
+            "  - `$wireName`: dispatch a nested workspace worker for a bounded task. It cannot dispatch further subagents."
+        BuiltinToolIds.CODEMODE ->
+            "  - `$wireName`: run async JavaScript in QuickJS to orchestrate workspace, memory, search, and MCP tools in one step."
+        else -> "  - `$wireName`"
+    }
 }
 
 private fun shellWireName(caps: WorkspaceRequestCapabilities): String? =
@@ -64,14 +332,26 @@ private fun shellWireName(caps: WorkspaceRequestCapabilities): String? =
 private fun editorWireName(caps: WorkspaceRequestCapabilities): String? =
     caps.wireNameOf(BuiltinToolIds.WORKSPACE_EDIT_FILE) ?: caps.wireNameOf(BuiltinToolIds.STR_REPLACE_EDITOR)
 
-private fun preferLine(harnessMinimal: Boolean, shell: String?, editor: String?): String = when {
-    shell != null && editor != null ->
-        "- Prefer `$shell` for tasks that standard Unix tools handle well, and prefer `$editor` " +
-            (if (harnessMinimal) "with `str_replace` for targeted edits over rewriting whole files."
-            else "for targeted edits over rewriting whole files.")
-    shell != null -> "- Prefer `$shell` for tasks that standard Unix tools handle well."
-    editor != null -> "- Prefer `$editor` for targeted edits over rewriting whole files."
-    else -> ""
+private fun preferLine(
+    harnessMinimal: Boolean,
+    shell: String?,
+    editor: String?,
+    remoteContext: RemotePromptContext? = null,
+): String {
+    val shellTasks = if (remoteContext != null && remoteContext.pathStyle != RemotePathStyle.POSIX) {
+        "remote shell commands"
+    } else {
+        "standard Unix tools"
+    }
+    return when {
+        shell != null && editor != null ->
+            "- Prefer `$shell` for tasks that $shellTasks handle well, and prefer `$editor` " +
+                (if (harnessMinimal) "with `str_replace` for targeted edits over rewriting whole files."
+                else "for targeted edits over rewriting whole files.")
+        shell != null -> "- Prefer `$shell` for tasks that $shellTasks handle well."
+        editor != null -> "- Prefer `$editor` for targeted edits over rewriting whole files."
+        else -> ""
+    }
 }
 
 /**
@@ -83,13 +363,29 @@ private fun preferLine(harnessMinimal: Boolean, shell: String?, editor: String?)
 fun availableWorkspaceToolsBlock(
     capabilities: WorkspaceRequestCapabilities?,
     harnessMinimalFallback: Boolean = false,
+): String = availableWorkspaceToolsBlockInternal(capabilities, harnessMinimalFallback, null)
+
+internal fun availableWorkspaceToolsBlockInternal(
+    capabilities: WorkspaceRequestCapabilities?,
+    harnessMinimalFallback: Boolean = false,
+    remoteContextOverride: RemotePromptContext? = null,
 ): String {
+    val remoteContext = remoteContextOverride ?: if (capabilities?.remoteEnabled == true) {
+        buildRemotePromptContext(capabilities.remotePath, capabilities.filesScope)
+    } else {
+        null
+    }
     if (capabilities == null) {
+        val shellTasks = if (remoteContext != null && remoteContext.pathStyle != RemotePathStyle.POSIX) {
+            "remote shell commands"
+        } else {
+            "standard Unix tools"
+        }
         return buildString {
             appendLine("- Available tools:")
-            legacyToolLines(harnessMinimalFallback).forEach { appendLine(it) }
+            legacyToolLines(harnessMinimalFallback, remoteContext).forEach { appendLine(it) }
             append("- Prefer `" + (if (harnessMinimalFallback) "bash" else "workspace_shell") +
-                "` for tasks that standard Unix tools handle well, and prefer `" +
+                "` for tasks that $shellTasks handle well, and prefer `" +
                 (if (harnessMinimalFallback) "str_replace_editor` with `str_replace`" else "workspace_edit_file`") +
                 " for targeted edits over rewriting whole files.")
         }
@@ -101,18 +397,23 @@ fun availableWorkspaceToolsBlock(
         addAll(capabilities.availableToolNames.keys)
     }
     val lines = ordered.mapNotNull { stableId ->
-        capabilities.availableToolNames[stableId]?.let { capabilityToolLine(stableId, it) }
+        capabilities.availableToolNames[stableId]?.let { capabilityToolLine(stableId, it, remoteContext) }
     }
+    val codemodeWire = capabilities.codemodeWireName
     return buildString {
-        if (lines.isEmpty()) {
+        if (lines.isEmpty() && codemodeWire == null) {
             append("- Workspace tools are currently unavailable for this workspace.")
         } else {
             appendLine("- Available tools:")
             lines.forEach { appendLine(it) }
+            if (codemodeWire != null && BuiltinToolIds.CODEMODE !in capabilities.availableToolNames) {
+                appendLine("  - `$codemodeWire`: run async JavaScript in QuickJS to orchestrate workspace, memory, search, and MCP tools in one step.")
+            }
             val prefer = preferLine(
                 harnessMinimal = capabilities.harnessMinimal,
                 shell = shellWireName(capabilities),
                 editor = editorWireName(capabilities),
+                remoteContext = remoteContext,
             )
             if (prefer.isNotBlank()) append(prefer)
         }
@@ -130,14 +431,19 @@ fun workspaceMountPromptLines(
     capabilities: WorkspaceRequestCapabilities? = null,
 ): String = buildString {
     append(deviceDirectoryPromptLines(exposedTargets))
+    val skillWireName = if (capabilities != null) capabilities.useSkillWireName else BuiltinToolIds.USE_SKILL
     if ("/skills" in exposedTargets) {
         if (canReadFiles) {
             appendLine("- The skills directory is mounted at `/skills`. Each skill is a subdirectory `/skills/<directory-name>/` containing a `SKILL.md` (with `name` and `description` frontmatter) plus any supporting files. Read a skill's `SKILL.md` before using it, and follow its instructions.")
+        } else if (skillWireName != null) {
+            appendLine("- The skills directory is mounted at `/skills`, but no file-reading tool is enabled; use `$skillWireName` for installed skills.")
         } else {
-            appendLine("- The skills directory is mounted at `/skills`, but no file-reading tool is enabled; use `use_skill` for installed skills.")
+            appendLine("- The skills directory is mounted at `/skills`, but no file-reading tool is enabled.")
         }
+    } else if (skillWireName != null) {
+        appendLine("- This workspace does not mount `/skills`. Use `$skillWireName` for installed skills.")
     } else {
-        appendLine("- This workspace does not mount `/skills`. Use `use_skill` for installed skills.")
+        appendLine("- This workspace does not mount `/skills`.")
     }
     append(builtinSkillsMountGuidance(exposedTargets))
     if ("/upload" in exposedTargets) {
@@ -151,6 +457,8 @@ fun workspaceMountPromptLines(
     }
     val outputDir = WorkspaceRequestCapabilities.TOOL_OUTPUTS_GUEST_PATH
     if (outputDir in exposedTargets) {
+        val isRemote = capabilities?.remoteEnabled == true
+        val hasSubagentRuns = "/subagent_runs" in exposedTargets
         if (capabilities != null && capabilities.readbackStableId != null) {
             val guidance = when (capabilities.readbackStableId) {
                 BuiltinToolIds.WORKSPACE_SHELL, BuiltinToolIds.BASH ->
@@ -161,9 +469,17 @@ fun workspaceMountPromptLines(
                     "Use the file editor tool with `command=\"view\"` and `view_range` as directed in the tool result to read it in chunks."
                 else -> "Follow the instructions in the tool result to read those files."
             }
-            appendLine("- Truncated tool output may be saved at `$outputDir`. $guidance")
+            if (isRemote) {
+                val subagentClause = if (hasSubagentRuns) " (and subagent logs at `/subagent_runs`)" else ""
+                appendLine("- Truncated tool output may be saved on the phone at `$outputDir`$subagentClause. Remote shell commands cannot access these phone-local files. $guidance")
+            } else {
+                appendLine("- Truncated tool output may be saved at `$outputDir`. $guidance")
+            }
         } else if (capabilities == null && canReadFiles) {
             appendLine("- Truncated tool output may be saved at `/tool_outputs`. Use the shell to read those files if a tool result says the full output was saved there.")
+        } else if (isRemote) {
+            val subagentClause = if (hasSubagentRuns) " or `/subagent_runs`" else ""
+            appendLine("- `$outputDir` is mounted on the phone for saved tool outputs, but no local file-reading tool is enabled to read them (remote shell commands cannot access `$outputDir`$subagentClause).")
         } else {
             appendLine("- `/tool_outputs` is mounted for saved tool outputs, but no file-reading or shell tool is enabled to read them.")
         }
@@ -171,8 +487,14 @@ fun workspaceMountPromptLines(
 }
 
 /** Fixed confinement line: only the selected directory exists under `/workspace`. */
-fun workspaceScopePromptLine(filesScope: String): String {
+fun workspaceScopePromptLine(filesScope: String, remoteEnabled: Boolean = false): String {
     val path = me.rerere.workspace.WorkspaceFilesScope.guestPath(filesScope)
+    if (remoteEnabled) {
+        return "- Working-directory confinement is active for `$path`: file tools are restricted to `$path` " +
+            "(exposed phone-local `/tool_outputs` is a separate read-only exception). " +
+            "Remote shell commands start in this subdirectory but execute directly under the remote SSH account " +
+            "without OS-level sandbox isolation; keep all operations within `$path`.\n"
+    }
     return "- You are confined to `$path`. Nothing else under `/workspace` exists for you, " +
         "and there are no other workspace files to look for. Keep all work inside `$path`; " +
         "anything written elsewhere under `/workspace` is not saved.\n"
@@ -209,6 +531,12 @@ fun deviceDirectoryPromptLines(exposedTargets: Set<String>): String {
  */
 fun rootfsEnvironmentPromptLines(environment: me.rerere.workspace.RootfsEnvironment?): String {
     if (environment == null) return ""
+    if (environment.shell == "ssh") {
+        return buildString {
+            appendLine("- Workspace storage is directly linked to a remote computer folder via SSH/SFTP (`/workspace` maps to the computer directory).")
+            appendLine("- Shell commands execute directly on the remote computer.")
+        }
+    }
     return buildString {
         environment.distro?.let {
             appendLine("- The Rootfs distribution is $it. Use its native package manager when you need to install missing tools.")
@@ -232,38 +560,82 @@ fun workspaceReminderPrompt(
     overrides: Map<String, ToolOverride>,
     capabilities: WorkspaceRequestCapabilities?,
     rootfsEnvironment: String = capabilities?.rootfsEnvironment.orEmpty(),
+    remoteEnabled: Boolean = capabilities?.remoteEnabled == true,
+    remotePath: String? = capabilities?.remotePath,
+    hideRemotePath: Boolean = false,
+    texts: PromptTexts = PromptTexts.ORIGINAL_EN,
 ): String {
     if (capabilities?.promptLanguage != null) {
-        return bookReminderPrompt(capabilities.promptLanguage, workspaceName, cwd, overrides, capabilities)
+        return bookReminderPrompt(capabilities.promptLanguage, workspaceName, cwd, overrides, capabilities, texts)
     }
-    val spec = BuiltinToolCatalog.require(
-        if (harnessMinimal) BuiltinToolIds.HARNESS_MINIMAL_REMINDER else BuiltinToolIds.WORKSPACE_REMINDER,
-    )
-    val template = overrides[spec.id]?.systemPrompt?.takeIf { it.isNotBlank() }
-        ?: spec.defaultSystemPrompt.orEmpty()
     val effectiveHarnessMinimal = capabilities?.harnessMinimal ?: harnessMinimal
-    val extraMounts = if (capabilities == null) {
-        extraMountPromptLines(exposedTargets)
+    val spec = BuiltinToolCatalog.require(
+        if (effectiveHarnessMinimal) BuiltinToolIds.HARNESS_MINIMAL_REMINDER else BuiltinToolIds.WORKSPACE_REMINDER,
+    )
+    val remoteContext = if (remoteEnabled) {
+        buildRemotePromptContext(
+            rawRemotePath = remotePath,
+            filesScope = capabilities?.filesScope,
+            hidePath = hideRemotePath,
+        )
     } else {
-        capabilities.filesScope?.let(::workspaceScopePromptLine).orEmpty() +
+        null
+    }
+    val defaultTemplate = if (remoteEnabled) {
+        if (effectiveHarnessMinimal) REMOTE_HARNESS_MINIMAL_REMINDER_TEMPLATE else REMOTE_WORKSPACE_REMINDER_TEMPLATE
+    } else {
+        spec.defaultSystemPrompt.orEmpty()
+    }
+    val customTemplate = overrides[spec.id]?.systemPrompt?.takeIf { it.isNotBlank() }
+    val template = customTemplate ?: defaultTemplate
+    val effectiveEnvironment = if (remoteContext != null) {
+        remoteEnvironmentPromptLines(remoteContext, isBookMode = false)
+    } else {
+        rootfsEnvironment
+    }
+    val codemodeBlock = capabilities?.codemodeCatalogBlock
+        ?.takeIf { capabilities.codemodeMode != me.rerere.rikkihub.data.db.entity.CodemodeMode.OFF && it.isNotBlank() }
+    val rawExtraMounts = if (capabilities == null) {
+        extraMountPromptLines(exposedTargets, remoteEnabled = remoteEnabled)
+    } else {
+        capabilities.filesScope?.let { workspaceScopePromptLine(it, remoteEnabled = remoteEnabled) }.orEmpty() +
             workspaceMountPromptLines(
                 exposedTargets = capabilities.exposedTargets,
                 canReadFiles = capabilities.hasReadbackTool,
                 capabilities = capabilities,
             )
     }
-    return interpolateToolText(
-        text = template,
-        placeholders = builtinToolPlaceholders(
-            cwd = cwd,
-            workspaceName = workspaceName,
-            extraMounts = extraMounts,
-        ) + mapOf(
-            WORKSPACE_TOOLS_PLACEHOLDER to
-                availableWorkspaceToolsBlock(capabilities, effectiveHarnessMinimal),
-            ROOTFS_ENVIRONMENT_PLACEHOLDER to rootfsEnvironment,
-        ),
-    ).trim()
+    val templateHasExtraMounts = "{{extra_mounts}}" in template
+    val extraMounts = if (codemodeBlock != null && templateHasExtraMounts) {
+        codemodeBlock.trimEnd() + "\n" + rawExtraMounts
+    } else {
+        rawExtraMounts
+    }
+    val placeholders = builtinToolPlaceholders(
+        cwd = cwd,
+        workspaceName = workspaceName,
+        extraMounts = extraMounts,
+    ) + mapOf(
+        WORKSPACE_TOOLS_PLACEHOLDER to
+            availableWorkspaceToolsBlockInternal(capabilities, effectiveHarnessMinimal, remoteContext),
+        ROOTFS_ENVIRONMENT_PLACEHOLDER to effectiveEnvironment,
+    )
+    // 本地工作区没有用户覆写时，系统提示取当前模板的文字（远程工作区的模板仍是代码里的常量）
+    val templateKey = "tool.${spec.id}.system_prompt"
+    val rendered = if (customTemplate == null && !remoteEnabled && texts.has(templateKey)) {
+        texts.text(templateKey, placeholders).trim()
+    } else {
+        interpolateToolText(text = template, placeholders = placeholders).trim()
+    }
+    if (codemodeBlock != null && !templateHasExtraMounts) {
+        val endTag = "</workspace>"
+        return if (rendered.endsWith(endTag)) {
+            rendered.removeSuffix(endTag).trimEnd() + "\n" + codemodeBlock.trim() + "\n" + endTag
+        } else {
+            rendered + "\n" + codemodeBlock.trim()
+        }
+    }
+    return rendered
 }
 
 /** 作品模式的系统提示：模板与环境说明都用所选语言。 */
@@ -273,32 +645,72 @@ private fun bookReminderPrompt(
     cwd: String?,
     overrides: Map<String, ToolOverride>,
     capabilities: WorkspaceRequestCapabilities,
+    texts: PromptTexts = PromptTexts.ORIGINAL_EN,
 ): String {
     val spec = BookToolPrompts.reminder(language)
-    val template = overrides[spec.id]?.systemPrompt?.takeIf { it.isNotBlank() } ?: spec.defaultSystemPrompt.orEmpty()
+    val remoteContext = if (capabilities.remoteEnabled) {
+        buildRemotePromptContext(capabilities.remotePath, capabilities.filesScope)
+    } else {
+        null
+    }
+    val defaultTemplate = if (remoteContext != null) {
+        BookToolPrompts.remoteReminderTemplate(language, capabilities.wireNameOf(BuiltinToolIds.BOOK_CONTENTS))
+    } else {
+        spec.defaultSystemPrompt.orEmpty()
+    }
+    val customTemplate = overrides[spec.id]?.systemPrompt?.takeIf { it.isNotBlank() }
+    val template = customTemplate ?: defaultTemplate
     val chinese = language == BookPromptLanguage.ZH
     val scope = capabilities.filesScope?.let { path ->
-        if (chinese) BookToolPrompts.zhScopeLine(me.rerere.workspace.WorkspaceFilesScope.guestPath(path))
-        else workspaceScopePromptLine(path)
+        if (chinese) BookToolPrompts.zhScopeLine(me.rerere.workspace.WorkspaceFilesScope.guestPath(path), capabilities.remoteEnabled)
+        else workspaceScopePromptLine(path, remoteEnabled = capabilities.remoteEnabled)
     }.orEmpty()
     val mounts = if (chinese) {
-        BookToolPrompts.zhMountLines(capabilities.exposedTargets, capabilities.hasReadbackTool)
+        BookToolPrompts.zhMountLines(
+            exposedTargets = capabilities.exposedTargets,
+            canReadFiles = capabilities.hasReadbackTool,
+            remoteEnabled = capabilities.remoteEnabled,
+            useSkillWireName = capabilities.useSkillWireName,
+        )
     } else {
         workspaceMountPromptLines(capabilities.exposedTargets, capabilities.hasReadbackTool, capabilities)
     }
-    val placeholders = builtinToolPlaceholders(cwd = cwd, workspaceName = workspaceName, extraMounts = scope + mounts) + mapOf(
+    val envLines = when {
+        remoteContext != null && chinese -> BookToolPrompts.zhRootfsLines(remoteContext, isBookMode = true)
+        remoteContext != null -> remoteEnvironmentPromptLines(remoteContext, isBookMode = true)
+        chinese -> BookToolPrompts.zhRootfsLines(capabilities.rootfsEnvironment)
+        else -> capabilities.rootfsEnvironment
+    }
+    val codemodeBlock = capabilities.codemodeCatalogBlock
+        .takeIf { capabilities.codemodeMode != me.rerere.rikkihub.data.db.entity.CodemodeMode.OFF && it.isNotBlank() }
+    val templateHasExtraMounts = "{{extra_mounts}}" in template
+    val effectiveExtraMounts = if (codemodeBlock != null && templateHasExtraMounts) {
+        codemodeBlock.trimEnd() + "\n" + scope + mounts
+    } else {
+        scope + mounts
+    }
+    val placeholders = builtinToolPlaceholders(cwd = cwd, workspaceName = workspaceName, extraMounts = effectiveExtraMounts) + mapOf(
         WORKSPACE_TOOLS_PLACEHOLDER to BookToolPrompts.availableTools(language, capabilities),
-        ROOTFS_ENVIRONMENT_PLACEHOLDER to
-            if (chinese) BookToolPrompts.zhRootfsLines(capabilities.rootfsEnvironment) else capabilities.rootfsEnvironment,
+        ROOTFS_ENVIRONMENT_PLACEHOLDER to envLines,
     )
-    val prompt = interpolateToolText(
-        text = template,
-        placeholders = if (chinese) placeholders + ("cwd_line" to BookToolPrompts.zhCwdLine(cwd)) else placeholders,
-    ).trim()
+    val effectivePlaceholders = if (chinese) placeholders + ("cwd_line" to BookToolPrompts.zhCwdLine(cwd)) else placeholders
+    val templateKey = "tool.${spec.id}.system_prompt"
+    var prompt = if (customTemplate == null && remoteContext == null && texts.has(templateKey)) {
+        texts.text(templateKey, effectivePlaceholders).trim()
+    } else {
+        interpolateToolText(text = template, placeholders = effectivePlaceholders).trim()
+    }
+    val end = "</workspace>"
+    if (codemodeBlock != null && !templateHasExtraMounts) {
+        prompt = if (prompt.endsWith(end)) {
+            prompt.removeSuffix(end).trimEnd() + "\n" + codemodeBlock.trim() + "\n" + end
+        } else {
+            prompt + "\n" + codemodeBlock.trim()
+        }
+    }
     if (!capabilities.bookLocked) return prompt
     // 定稿锁的一句加在模板之外（模板可能被用户改过）
     val line = me.rerere.rikkihub.data.ai.tools.BookLockPrompts.reminderLine(language)
-    val end = "</workspace>"
     return if (prompt.endsWith(end)) prompt.removeSuffix(end).trimEnd() + "\n" + line + "\n" + end else prompt + "\n" + line
 }
 
@@ -345,6 +757,7 @@ data class ToolOutputTruncationPlan(
     /** 回读工具的 stableId（决定指引措辞：shell 族 vs 读文件族）。 */
     val readbackStableId: String?,
     val upstreamCaptureTruncation: UpstreamCaptureTruncation? = null,
+    val remoteEnabled: Boolean = false,
 )
 
 /**
@@ -357,11 +770,19 @@ data class ToolOutputTruncationPlan(
  * Built-in tools whose output is never truncated: the search result list and citation links need
  * the complete JSON, and its size is already bounded by the configured result count.
  */
-private val UNTRUNCATED_BUILTIN_TOOLS = setOf(BuiltinToolIds.SEARCH_WEB)
+private val UNTRUNCATED_BUILTIN_TOOLS = setOf(
+    BuiltinToolIds.SEARCH_WEB,
+    BuiltinToolIds.CODEMODE,
+)
 
-/** [toolName] is the wire name of the call; a ToolOverride may have renamed the built-in tool. */
-fun isToolOutputTruncationExempt(toolName: String, overrides: Map<String, ToolOverride>): Boolean =
-    resolveBuiltinToolId(toolName, overrides) in UNTRUNCATED_BUILTIN_TOOLS
+/** [toolName] is the wire name of the call; a ToolOverride or provider rename may have renamed the built-in tool. */
+fun isToolOutputTruncationExempt(
+    toolName: String,
+    overrides: Map<String, ToolOverride>,
+    stableId: String? = null,
+): Boolean =
+    (stableId != null && stableId in UNTRUNCATED_BUILTIN_TOOLS) ||
+        resolveBuiltinToolId(toolName, overrides) in UNTRUNCATED_BUILTIN_TOOLS
 
 fun planToolOutputTruncation(
     totalChars: Int,
@@ -378,21 +799,35 @@ fun planToolOutputTruncation(
         readbackWireName = if (canSave) capabilities?.readbackWireName ?: BuiltinToolIds.WORKSPACE_SHELL else null,
         readbackStableId = if (canSave) capabilities?.readbackStableId ?: BuiltinToolIds.WORKSPACE_SHELL else null,
         upstreamCaptureTruncation = upstreamCaptureTruncation,
+        remoteEnabled = capabilities?.remoteEnabled == true,
     )
 }
 
-private fun toolOutputReadbackGuidance(stableId: String?, wireName: String, path: String): String = when (stableId) {
-    BuiltinToolIds.WORKSPACE_SHELL, BuiltinToolIds.BASH -> {
-        val tool = if (wireName == BuiltinToolIds.BASH) "the bash tool" else "`$wireName`"
-        "Use $tool to read in chunks with `head -n 200 \"$path\"` or `sed -n '1,200p' \"$path\"`, " +
-            "or find matches with `grep -n \"pattern\" \"$path\"`."
+private fun toolOutputReadbackGuidance(stableId: String?, wireName: String, path: String): String {
+    if (wireName.startsWith("tools.")) {
+        return when (stableId) {
+            BuiltinToolIds.WORKSPACE_SHELL, BuiltinToolIds.BASH ->
+                "Use `codemode` with `$wireName` to read in chunks (e.g. `head -n 200 \"$path\"` or `grep -n \"pattern\" \"$path\"`)."
+            BuiltinToolIds.WORKSPACE_READ_FILE ->
+                "Use `codemode` with `$wireName({ path: \"$path\", offset: 0 })` and follow `nextOffset`."
+            BuiltinToolIds.STR_REPLACE_EDITOR ->
+                "Use `codemode` with `$wireName({ path: \"$path\", command: \"view\", view_range: [1, 200] })`."
+            else -> "Use `codemode` with `$wireName` to read `$path`."
+        }
     }
-    BuiltinToolIds.WORKSPACE_READ_FILE ->
-        "Use `$wireName` with `path=\"$path\"` and `offset=0`, then pass each returned `nextOffset` as `offset`."
-    BuiltinToolIds.STR_REPLACE_EDITOR ->
-        "Use `$wireName` with `path=\"$path\"`, `command=\"view\"` and `view_range` to read by line. " +
-            "Lines longer than 16,000 characters are clipped."
-    else -> "Use `$wireName` to read `$path`."
+    return when (stableId) {
+        BuiltinToolIds.WORKSPACE_SHELL, BuiltinToolIds.BASH -> {
+            val tool = if (wireName == BuiltinToolIds.BASH) "the bash tool" else "`$wireName`"
+            "Use $tool to read in chunks with `head -n 200 \"$path\"` or `sed -n '1,200p' \"$path\"`, " +
+                "or find matches with `grep -n \"pattern\" \"$path\"`."
+        }
+        BuiltinToolIds.WORKSPACE_READ_FILE ->
+            "Use `$wireName` with `path=\"$path\"` and `offset=0`, then pass each returned `nextOffset` as `offset`."
+        BuiltinToolIds.STR_REPLACE_EDITOR ->
+            "Use `$wireName` with `path=\"$path\"`, `command=\"view\"` and `view_range` to read by line. " +
+                "Lines longer than 16,000 characters are clipped."
+        else -> "Use `$wireName` to read `$path`."
+    }
 }
 
 /**
@@ -442,6 +877,8 @@ fun ToolOutputTruncationPlan.renderNotice(
         appendLine("The captured prefix was not saved. Output beyond the per-stream capture limit was discarded. Redirect output to a file or narrow it with tail/grep to inspect later output.")
     } else if (persistFullOutput) {
         appendLine("The full output was not saved.")
+    } else if (remoteEnabled) {
+        appendLine("The full output was not saved: remote shell commands cannot access `/tool_outputs` and no local file-reading tool is enabled (or `/tool_outputs` is not mounted).")
     } else {
         appendLine("The full output was not saved: no shell/read tool is enabled or `/tool_outputs` is not mounted for this workspace.")
     }

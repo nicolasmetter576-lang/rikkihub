@@ -61,9 +61,12 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 不透明度
   - 画面端で自動的に半分隠す [switch]
   - 生成中のスクロールバー [switch]
+  - フローティングパネルを固定 [switch]
+  - パネルの外側を覆う [switch]
   - 次の画面で非表示
   - グリッド
   - 長押し
+  - ダブルタップ
   - チャットへのメモの貼り付け方法
   - 他のアプリの上に表示を許可
   - クイック指示
@@ -106,8 +109,15 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 
 - デフォルトモデル
   - 会話タイトルを自動生成する [switch]
+  - DeepSeek ネイティブタイトル [switch]
   - チャット提案を有効にする [switch]
   - 思考バジェット
+- 翻訳
+  - スクショ文字認識
+  - 画像認識モデル
+  - オフライン認識
+  - 画面取得方法
+  - 自動画面翻訳
 - プロバイダー
 - 検索サービス
 - 音声サービス
@@ -156,6 +166,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - エージェントスキル
 - ツール
   - ツール呼び出しを並列実行
+- プロンプトテンプレート
 
 ## 執筆
 
@@ -201,3 +212,6 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - HTTPS 証明書の信頼
   - 公開 CA 証明書をエクスポート
   - ローカル証明書を更新
+- アプリ情報とライセンス
+  - アプリバージョン
+  - オープンソースライセンス

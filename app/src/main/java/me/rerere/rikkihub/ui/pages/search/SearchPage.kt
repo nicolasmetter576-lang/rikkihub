@@ -229,7 +229,8 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
                         ) {
                             items(
                                 items = vm.results,
-                                key = { "${it.conversationId}:${it.nodeId}" },
+                                // 同一节点的多个重新生成分支会分别命中
+                                key = { "${it.conversationId}:${it.nodeId}:${it.messageId}" },
                             ) { result ->
                                 SearchResultItem(
                                     result = result,

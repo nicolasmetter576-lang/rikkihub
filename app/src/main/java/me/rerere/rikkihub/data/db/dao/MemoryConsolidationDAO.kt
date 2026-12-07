@@ -41,7 +41,6 @@ interface MemoryConsolidationDAO {
             "LEFT JOIN memory_consolidation AS m ON m.conversation_id = c.id AND m.memory_id = :memoryId " +
             "WHERE c.assistant_id IN (:assistantIds) " +
             "AND c.deleted_at IS NULL " +
-            "AND c.cli_session = '' " +
             "AND c.update_at >= :since " +
             "AND c.update_at > COALESCE(m.consolidated_at, 0) " +
             "ORDER BY c.update_at DESC LIMIT :limit"
@@ -58,7 +57,6 @@ interface MemoryConsolidationDAO {
             "LEFT JOIN memory_consolidation AS m ON m.conversation_id = c.id AND m.memory_id = :memoryId " +
             "WHERE c.assistant_id IN (:assistantIds) " +
             "AND c.deleted_at IS NULL " +
-            "AND c.cli_session = '' " +
             "AND c.update_at >= :since " +
             "AND c.update_at > COALESCE(m.consolidated_at, 0)"
     )
@@ -74,7 +72,6 @@ interface MemoryConsolidationDAO {
             "LEFT JOIN memory_consolidation AS m ON m.conversation_id = c.id AND m.memory_id = c.assistant_id " +
             "WHERE c.assistant_id IN (:assistantIds) " +
             "AND c.deleted_at IS NULL " +
-            "AND c.cli_session = '' " +
             "AND c.update_at >= :since " +
             "AND c.update_at > COALESCE(m.consolidated_at, 0)"
     )
@@ -86,7 +83,6 @@ interface MemoryConsolidationDAO {
             "LEFT JOIN memory_consolidation AS m ON m.conversation_id = c.id AND m.memory_id = :memoryId " +
             "WHERE c.assistant_id IN (:assistantIds) " +
             "AND c.deleted_at IS NULL " +
-            "AND c.cli_session = '' " +
             "AND c.update_at >= :since " +
             "AND c.update_at > COALESCE(m.consolidated_at, 0)"
     )

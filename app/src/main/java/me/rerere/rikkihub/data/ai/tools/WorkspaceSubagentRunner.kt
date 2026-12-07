@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai.tools
 
+import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.ai.UsageSource
 import me.rerere.rikkihub.data.ai.UsageTag
 import android.content.Context
@@ -120,6 +121,8 @@ class WorkspaceSubagentRunner(
         childToolSnapshotProvider: (suspend () -> WorkspaceToolSnapshot?)? = null,
         /** Frozen, workspace-owned role selected by the request closure; never model-supplied config. */
         preset: WorkspaceSubagentPreset? = null,
+        /** 父生成的提示词模板。 */
+        texts: PromptTexts = PromptTexts.ORIGINAL_EN,
     ): List<UIMessagePart> {
         val parsed = parseSubagentArgs(args, allowContext)
         if (parsed is SubagentParseResult.Fail) {
@@ -267,18 +270,40 @@ class WorkspaceSubagentRunner(
 
         try {
             flushProgress(force = true)
-            // 每个 provider 请求重取 child 快照：免审批 copy 保守卫；
-            // provider 缺席时回落固定 childTools（同样剥审批）。
+            // Codemode 嵌套子代理权限收窄：在剥离审批之前，双路径（动态快照 + 固定回退）均按稳定 ID 过滤，
+            // 并始终剔除 codemode 防止间接递归。
+            val codemodeGrant = kotlinx.coroutines.currentCoroutineContext()[me.rerere.rikkihub.data.ai.tools.codemode.CodemodeSubagentGrantElement]
+            fun filterForCodemodeGrant(tools: List<Tool>): List<Tool> = tools.filter { tool ->
+                val stableId = tool.workspaceIdentity?.stableId ?: tool.name
+                if (stableId == BuiltinToolIds.CODEMODE) return@filter false
+                val allowed = codemodeGrant?.allowedStableIds
+                allowed == null || stableId in allowed
+            }
+            // 每个 provider 请求重取 child 快照：先按 Codemode 授权过滤再免审批 copy 保守卫；
+            // provider 缺席时回落固定 childTools（同样先过滤再剥审批）。
             val perRequestSnapshot: (suspend () -> ChatToolSnapshot)? =
                 childToolSnapshotProvider?.let { provider ->
                     suspend {
                         val slice = provider()
                             ?: error("Workspace is not available for subagent child tools")
-                        slice.toChatToolSnapshot().withoutToolApprovals()
+                        val filteredTools = filterForCodemodeGrant(slice.tools)
+                        val filteredSlice = if (filteredTools.size == slice.tools.size) {
+                            slice
+                        } else {
+                            val keptStableIds = filteredTools.mapNotNullTo(HashSet()) { it.workspaceIdentity?.stableId }
+                            slice.copy(
+                                tools = filteredTools,
+                                capabilities = slice.capabilities.copy(
+                                    availableToolNames = slice.capabilities.availableToolNames.filterKeys { it in keptStableIds },
+                                ),
+                            )
+                        }
+                        filteredSlice.toChatToolSnapshot().withoutToolApprovals()
                             .withBuiltinConcurrency(settingsProvider().toolExecution)
                     }
                 }
             generationHandler.generateTextObserved(
+                promptTexts = texts,
                 settings = settings,
                 model = model,
                 messages = listOf(userMessage),
@@ -289,7 +314,7 @@ class WorkspaceSubagentRunner(
                 tools = if (perRequestSnapshot != null) {
                     emptyList()
                 } else {
-                    childTools.map(::withoutToolApproval).applyBuiltinConcurrency(settings.toolExecution)
+                    filterForCodemodeGrant(childTools).map(::withoutToolApproval).applyBuiltinConcurrency(settings.toolExecution)
                 },
                 toolSnapshotProvider = perRequestSnapshot,
                 maxSteps = runMaxSteps,

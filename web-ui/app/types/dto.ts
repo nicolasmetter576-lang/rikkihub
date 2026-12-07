@@ -341,6 +341,8 @@ export interface ContextUsageBreakdownDto {
   attachmentCount: number;
   activeLorebookCount: number;
   memoryFileCount: number;
+  codemodeManagedToolCount?: number;
+  codemodeDeferredMcpCount?: number;
 }
 
 export type AutoCompressMode = "off" | "notify" | "auto";

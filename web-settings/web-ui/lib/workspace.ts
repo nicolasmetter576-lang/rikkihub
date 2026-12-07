@@ -1,14 +1,19 @@
-import { requestWebAuthTicket } from "~/services/api";
-import api from "~/services/api";
+import api, { ApiError, requestWebAuthTicket } from "~/services/api";
 import type { ToolOverride } from "@overlay/types/settings";
 import type {
   Workspace,
+  WorkspaceApiMode,
+  CodemodeApprovalPolicy,
+  CodemodeMode,
   CreateWorkspaceDirectoryRequest,
   WorkspaceFileContent,
   WorkspaceFileEntry,
   BookPromptLanguage,
   WorkspaceFileKind,
   WorkspaceMode,
+  WorkspaceModeChangeConflict,
+  WorkspaceModeChangePreflightRequest,
+  WorkspaceModeChangePreflightResponse,
   WorkspaceFileListResponse,
   WorkspaceStorageArea,
   WorkspaceTerminalSession,
@@ -20,6 +25,11 @@ import type {
   WorkspaceExtractResult,
   WorkspaceTransferMode,
   WorkspaceTransferResponse,
+  WorkspaceRemoteHostKeyConflict,
+  WorkspaceRemoteProbePayload,
+  WorkspaceRemoteProbeResponse,
+  WorkspaceRemoteStatusResponse,
+  WorkspaceRemoteUpsertPayload,
 } from "@overlay/types/workspace";
 
 /* ------------------------------------------------------------------ */
@@ -56,9 +66,58 @@ export const WORKSPACE_TOOL_ENABLEMENT_BOOK_IDS = [
   ...WORKSPACE_TOOL_ENABLEMENT_NORMAL_IDS,
 ] as const;
 
-export function workspaceMode(workspace: Pick<Workspace, "harnessMinimal" | "bookMode">): WorkspaceMode {
-  if (workspace.harnessMinimal) return "minimal";
-  return workspace.bookMode ? "book" : "normal";
+export function workspaceMode(workspace: Pick<Workspace, "harnessMinimal" | "bookMode" | "mode">): WorkspaceMode {
+  if (workspace.mode === "harness_minimal" || workspace.harnessMinimal) return "minimal";
+  if (workspace.mode === "book" || workspace.bookMode) return "book";
+  return "normal";
+}
+
+export function workspaceApiMode(mode: WorkspaceMode): WorkspaceApiMode {
+  switch (mode) {
+    case "book":
+      return "book";
+    case "minimal":
+      return "harness_minimal";
+    default:
+      return "normal";
+  }
+}
+
+export function workspaceCodemodeMode(workspace: Pick<Workspace, "codemodeMode">): CodemodeMode {
+  if (workspace.codemodeMode === "hybrid" || workspace.codemodeMode === "only") {
+    return workspace.codemodeMode;
+  }
+  return "off";
+}
+
+export function workspaceCodemodeApproval(
+  workspace: Pick<Workspace, "codemodeApproval">,
+): CodemodeApprovalPolicy {
+  if (workspace.codemodeApproval === "always" || workspace.codemodeApproval === "never") {
+    return workspace.codemodeApproval;
+  }
+  return "follow_tools";
+}
+
+/** 识别后端 409 MODE_CHANGE_CONFIRMATION_REQUIRED 冲突（并发新起任务或存在定稿锁）。 */
+export function parseModeChangeConflict(error: unknown): WorkspaceModeChangeConflict | null {
+  if (!(error instanceof ApiError) || error.code !== 409) return null;
+  if (error.errorCode !== "MODE_CHANGE_CONFIRMATION_REQUIRED") return null;
+  const raw = error.details?.preflight;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const p = raw as Record<string, unknown>;
+  return {
+    error: error.message,
+    code: error.code,
+    errorCode: "MODE_CHANGE_CONFIRMATION_REQUIRED",
+    preflight: {
+      hasActiveModelExecution: Boolean(p.hasActiveModelExecution),
+      hasActiveCliGeneration: Boolean(p.hasActiveCliGeneration),
+      hasBookLocks: Boolean(p.hasBookLocks),
+      requiresConfirmation: Boolean(p.requiresConfirmation),
+      reasons: Array.isArray(p.reasons) ? p.reasons.filter((r): r is string => typeof r === "string") : [],
+    },
+  };
 }
 
 export function workspaceToolEnablementIds(mode: WorkspaceMode): readonly string[] {
@@ -70,6 +129,70 @@ export function workspaceToolEnablementIds(mode: WorkspaceMode): readonly string
     case "minimal":
       return WORKSPACE_TOOL_ENABLEMENT_MINIMAL_IDS;
   }
+}
+
+/**
+ * 对照 App `resolveWorkspaceToolApproval`：
+ * 显式 override 优先；未配置时，远程 SSH 工作区的命令类与子代理工具（workspace_shell / bash / subagent）默认需要审批。
+ */
+export function workspaceToolNeedsApproval(
+  toolName: string,
+  overrides?: Record<string, boolean> | null,
+  remoteEnabled = false,
+): boolean {
+  if (overrides && Object.hasOwn(overrides, toolName)) {
+    return Boolean(overrides[toolName]);
+  }
+  if (remoteEnabled && (toolName === "workspace_shell" || toolName === "bash" || toolName === "subagent")) {
+    return true;
+  }
+  return false;
+}
+
+/** 识别后端返回的 409 SSH 主机指纹未信任 / 已变更错误，供弹窗二次确认。 */
+export function parseRemoteHostKeyConflict(error: unknown): WorkspaceRemoteHostKeyConflict | null {
+  if (!(error instanceof ApiError) || error.code !== 409) return null;
+  if (error.errorCode !== "SSH_HOST_KEY_UNTRUSTED" && error.errorCode !== "SSH_HOST_KEY_CHANGED") {
+    return null;
+  }
+  const details = error.details;
+  const fingerprint = typeof details?.fingerprint === "string" ? details.fingerprint : "";
+  const keyType = typeof details?.keyType === "string" ? details.keyType : "";
+  if (!fingerprint) return null;
+  return {
+    error: error.message,
+    code: error.code,
+    errorCode: error.errorCode,
+    fingerprint,
+    keyType,
+    expectedFingerprint: typeof details?.expectedFingerprint === "string" ? details.expectedFingerprint : null,
+  };
+}
+
+/** 列表/选择器的 SSH 徽标文案。 */
+export function remoteHostBadgeText(workspace: Pick<Workspace, "remoteEnabled" | "remote">): string | null {
+  if (!workspace.remoteEnabled) return null;
+  const host = workspace.remote?.host?.trim();
+  return host ? `SSH · ${host}` : "SSH";
+}
+
+/**
+ * 工作区文件浏览器拓扑指纹：在切换远程直连、作品模式或远端连接端点时变化，
+ * 供浏览器重置路径并重拉列表；修改名称、工具审批等无关设置时保持稳定。
+ */
+export function workspaceFileBrowserKey(
+  workspace: Pick<Workspace, "id" | "remoteEnabled" | "bookMode" | "remote">,
+): string {
+  const remote = workspace.remoteEnabled ? workspace.remote : null;
+  return [
+    workspace.id,
+    workspace.remoteEnabled ? "remote" : "local",
+    workspace.bookMode ? "book" : "plain",
+    remote?.host?.trim() ?? "",
+    remote?.port ?? "",
+    remote?.username?.trim() ?? "",
+    remote?.remotePath?.trim() ?? "",
+  ].join("|");
 }
 
 /**
@@ -519,13 +642,50 @@ export const workspaceApi = {
   get(id: string) {
     return api.get<Workspace>(`workspaces/${id}`);
   },
-  create(name?: string, mode: WorkspaceMode = "normal", bookPromptLanguage?: BookPromptLanguage) {
+  create(
+    name?: string,
+    mode: WorkspaceMode = "normal",
+    bookPromptLanguage?: BookPromptLanguage,
+    remote?: WorkspaceRemoteUpsertPayload,
+    codemodeMode?: CodemodeMode,
+  ) {
     return api.post<Workspace>("workspaces", {
       name,
+      mode: workspaceApiMode(mode),
       harnessMinimal: mode === "minimal",
       bookMode: mode === "book",
       ...(mode === "book" ? { bookPromptLanguage } : {}),
+      ...(remote ? { remote } : {}),
+      ...(codemodeMode && codemodeMode !== "off" ? { codemodeMode } : {}),
     });
+  },
+  modeChangePreflight(id: string, payload: WorkspaceModeChangePreflightRequest) {
+    return api.post<WorkspaceModeChangePreflightResponse>(
+      `workspaces/${id}/mode-change-preflight`,
+      payload,
+      { retry: 0 },
+    );
+  },
+  testRemote(payload: WorkspaceRemoteProbePayload) {
+    return api.post<WorkspaceRemoteProbeResponse>("workspaces/remote/test", payload, { retry: 0 });
+  },
+  browseRemote(payload: WorkspaceRemoteProbePayload) {
+    return api.post<WorkspaceRemoteProbeResponse>("workspaces/remote/browse", payload, { retry: 0 });
+  },
+  getWorkspaceRemote(id: string) {
+    return api.get<WorkspaceRemoteStatusResponse>(`workspaces/${id}/remote`);
+  },
+  saveWorkspaceRemote(id: string, payload: WorkspaceRemoteUpsertPayload) {
+    return api.put<WorkspaceRemoteStatusResponse>(`workspaces/${id}/remote`, payload, { retry: 0 });
+  },
+  deleteWorkspaceRemote(id: string, clear = true) {
+    return api.delete<WorkspaceRemoteStatusResponse>(`workspaces/${id}/remote?clear=${clear}`);
+  },
+  testWorkspaceRemote(id: string, payload: WorkspaceRemoteProbePayload) {
+    return api.post<WorkspaceRemoteProbeResponse>(`workspaces/${id}/remote/test`, payload, { retry: 0 });
+  },
+  browseWorkspaceRemote(id: string, payload: WorkspaceRemoteProbePayload) {
+    return api.post<WorkspaceRemoteProbeResponse>(`workspaces/${id}/remote/browse`, payload, { retry: 0 });
   },
   rename(id: string, name: string) {
     return api.put<Workspace>(`workspaces/${id}`, { name });
@@ -545,8 +705,13 @@ export const workspaceApi = {
       toolApprovals?: Record<string, boolean>;
       toolEnablement?: Record<string, boolean>;
       resetToolEnablement?: boolean;
+      mode?: WorkspaceApiMode;
       bookMode?: boolean;
+      harnessMinimal?: boolean;
       bookPromptLanguage?: BookPromptLanguage;
+      codemodeMode?: CodemodeMode;
+      codemodeApproval?: CodemodeApprovalPolicy;
+      confirmModeChange?: boolean;
     },
   ) {
     return api.put<Workspace>(`workspaces/${id}`, patch);

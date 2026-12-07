@@ -18,6 +18,8 @@ internal class PendingRestore(
     private val databaseFile: File,
     private val filesDir: File,
     private val receiptFile: File? = null,
+    /** Same-volume directories stashed before DB install, discarded on commit, restored on rollback. */
+    private val clearDirectoriesOnDatabaseRestore: List<File> = emptyList(),
     /** Idempotent fail-closed hook, before any restored DB can become live (also on retry). */
     private val beforeDatabaseInstall: () -> Unit = {},
 ) {
@@ -89,6 +91,7 @@ internal class PendingRestore(
 
         try {
             if (restoredDatabase) {
+                stashClearedDirectories()
                 beforeDatabaseInstall()
             }
             entries.forEach { entry ->
@@ -195,6 +198,36 @@ internal class PendingRestore(
         return entries
     }
 
+    private fun stashClearedDirectories() {
+        for (dir in clearDirectoriesOnDatabaseRestore) {
+            val stashed = File(pending, "stashed-dirs/${dir.name}")
+            if (dir.exists()) {
+                if (stashed.exists()) {
+                    // Interrupted retry left an earlier stash; remove the re-created live dir so the stash stays authoritative.
+                    check(dir.deleteRecursively()) { "Cannot clear ${dir.name} before database restore" }
+                } else {
+                    move(dir, stashed)
+                }
+            }
+        }
+    }
+
+    private fun restoreStashedDirectories(bestEffort: Boolean = false) {
+        for (dir in clearDirectoriesOnDatabaseRestore) {
+            val stashed = File(pending, "stashed-dirs/${dir.name}")
+            if (!stashed.exists()) continue
+            if (bestEffort) {
+                runCatching {
+                    if (dir.exists()) dir.deleteRecursively()
+                    move(stashed, dir)
+                }
+            } else {
+                if (dir.exists()) check(dir.deleteRecursively()) { "Cannot restore ${dir.name} during rollback" }
+                move(stashed, dir)
+            }
+        }
+    }
+
     private fun rollback(entries: List<RestoreEntry>) {
         entries.asReversed().forEach { entry ->
             val target = targetFile(entry.path)
@@ -203,6 +236,7 @@ internal class PendingRestore(
             if (entry.install && !source.exists() && target.exists()) move(target, source)
             if (original.exists()) move(original, target)
         }
+        restoreStashedDirectories(bestEffort = false)
     }
 
     /**
@@ -216,6 +250,7 @@ internal class PendingRestore(
                 move(original, targetFile(original.relativeTo(originals).invariantSeparatorsPath))
             }
         }
+        restoreStashedDirectories(bestEffort = true)
     }
 
     private fun targetFile(path: String): File {

@@ -439,6 +439,9 @@ class BackupManager(
                     "Cannot invalidate device directory activations before database restore"
                 }
             },
+            clearDirectoriesOnDatabaseRestore = listOf(
+                File(context.noBackupFilesDir, me.rerere.rikkihub.data.workspace.WorkspaceRemoteSecretStore.SECRETS_DIR_NAME),
+            ),
         )
 
         /** Must finish before Koin, Room, SettingsStore or any background consumers are initialized. */

@@ -47,7 +47,7 @@ class AssistiveInstructionTest {
     }
 
     @Test fun deletingAnInstructionRepairsBothProfilesInOneConfig() {
-        val gestures = AssistiveGestureBindings(longPress = ref)
+        val gestures = AssistiveGestureBindings(longPress = ref, doubleTap = ref)
         val original = AssistiveBallConfig(
             quickInstructions = listOf(instruction),
             inAppProfile = AssistiveProfile(
@@ -101,14 +101,16 @@ class AssistiveInstructionTest {
             {"version":2,"config":{
               "quickInstructions":[{"id":"oversized","name":"Too long","template":"$tooLong"}],
               "inAppProfile":{"slots":[{"type":"action","action":{"type":"instruction","id":"oversized"}}],
-                "gestures":{"longPress":{"type":"instruction","id":"missing"},"left":{"type":"instruction","id":"missing"}}}
+                "gestures":{"longPress":{"type":"instruction","id":"missing"},"doubleTap":{"type":"instruction","id":"missing"},
+                  "left":{"type":"instruction","id":"missing"}}}
             }}
         """.trimIndent()
         val imported = AssistiveBallExportBundle.decode(raw.encodeToByteArray())
-        assertEquals(3, imported.skipped)
+        assertEquals(4, imported.skipped)
         assertEquals(1, imported.restoredMenus)
         assertEquals(minimumAssistiveSlots, imported.config.inAppProfile.slots)
         assertNull(imported.config.inAppProfile.gestures.longPress)
+        assertNull(imported.config.inAppProfile.gestures.doubleTap)
         assertTrue(imported.config.quickInstructions.isEmpty())
         assertTrue(runCatching {
             AssistiveBallExportBundle.encode(AssistiveBallConfig(quickInstructions = listOf(instruction.copy(template = tooLong))))

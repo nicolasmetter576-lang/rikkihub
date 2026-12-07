@@ -260,9 +260,28 @@ fun Conversation.lastContextTokens(): Int? {
     return messages[replyIndex].contextTokens()
 }
 
+/** 精确指向某条消息内指定下标的待审批工具卡片，避免重复或空 `toolCallId` 误命中。 */
+data class PendingToolRef(
+    val messageId: Uuid,
+    val partIndex: Int,
+    val tool: UIMessagePart.Tool,
+)
+
+/** 当前分支上等待用户审批的工具调用（带精确 messageId + partIndex）。 */
+internal val Conversation.pendingToolRefs: List<PendingToolRef>
+    get() = currentMessages.flatMap { message ->
+        message.parts.mapIndexedNotNull { idx, part ->
+            if (part is UIMessagePart.Tool && part.isPending) {
+                PendingToolRef(message.id, idx, part)
+            } else {
+                null
+            }
+        }
+    }
+
 /** 当前分支上等待用户审批的工具调用（含 CLI 回合进行中的审批卡） */
 internal val Conversation.pendingToolCalls: List<UIMessagePart.Tool>
-    get() = currentMessages.flatMap { message -> message.getTools().filter { it.isPending } }
+    get() = pendingToolRefs.map { it.tool }
 
 /**
  * 在 [afterNodeId] 节点之后插入压缩检查点（一条带标记的摘要用户消息，或清空上下文空检查点）；

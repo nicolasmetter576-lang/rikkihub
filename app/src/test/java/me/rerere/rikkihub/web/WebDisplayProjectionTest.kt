@@ -206,7 +206,7 @@ class WebDisplayProjectionTest {
     }
 
     @Test
-    fun `cli conversations bypass markdownOnly display scripts for full projection, single nodes and depth checks`() = runBlocking {
+    fun `cli conversations apply markdownOnly display scripts for full projection, single nodes and depth checks`() = runBlocking {
         val assistant = Assistant(name = "a")
         val cli = ConversationCliSession(agentId = "builtin:agy")
         val cliChat = conversation(
@@ -225,14 +225,12 @@ class WebDisplayProjectionTest {
 
         val cliDto = cliChat.toDto()
         val projectedCli = projector.project(cliDto, cliChat)
-        assertTrue(projectedCli === cliDto)
-        assertTrue(projectedCli.messages.all { node -> node.messages.all { it.display == null } })
+        assertTrue(projector.dependsOnDepth(cliChat))
+        assertEquals(mapOf(0 to "dog thought", 1 to "dog in reply"), projectedCli.messages[1].messages.single().display)
 
         val cliNode = cliDto.messages[1]
         val projectedNode = projector.projectNode(cliNode, cliChat, nodeIndex = 1)
-        assertTrue(projectedNode === cliNode)
-        assertNull(projectedNode.messages.single().display)
-        assertFalse(projector.dependsOnDepth(cliChat))
+        assertEquals(mapOf(0 to "dog thought", 1 to "dog in reply"), projectedNode.messages.single().display)
 
         // Same assistant & script still applies to non-CLI conversations.
         assertTrue(projector.dependsOnDepth(normalChat))

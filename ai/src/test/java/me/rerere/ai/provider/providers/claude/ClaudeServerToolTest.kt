@@ -416,21 +416,12 @@ class ClaudeServerToolTest {
             as kotlinx.serialization.json.JsonObject
     }
 
-    private fun buildMessages(messages: List<UIMessage>): JsonArray {
-        val method = ClaudeProvider::class.java.getDeclaredMethod(
-            "buildMessages",
-            List::class.java,
-            Boolean::class.javaPrimitiveType,
-            me.rerere.ai.provider.ClaudePromptCacheTtl::class.java,
-        )
-        method.isAccessible = true
-        return method.invoke(
-            provider,
+    private fun buildMessages(messages: List<UIMessage>): JsonArray =
+        provider.buildMessages(
             messages,
             false,
             me.rerere.ai.provider.ClaudePromptCacheTtl.FIVE_MINUTES,
-        ) as JsonArray
-    }
+        )
 
     private fun serverToolUse(
         id: String = "srvtoolu_1",

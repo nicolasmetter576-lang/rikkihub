@@ -5,6 +5,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.provider.providers.deepseek.extractJsonTitleString
 import me.rerere.ai.provider.stream.DecodeResult
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.provider.stream.StreamChunkDecoder
@@ -26,6 +27,7 @@ internal class ClaudeStreamDecoder : StreamChunkDecoder {
     private var responseId: String? = null
     private var responseModel: String? = null
     private var finishReason: String? = null
+    private var conversationTitle: String? = null
     private var finished = false
 
     override fun accept(event: SseEvent): DecodeResult {
@@ -52,10 +54,16 @@ internal class ClaudeStreamDecoder : StreamChunkDecoder {
             responseId = message["id"]?.jsonPrimitive?.contentOrNull ?: responseId
             responseModel = message["model"]?.jsonPrimitive?.contentOrNull ?: responseModel
         }
-        dataJson["delta"]?.jsonObjectOrNull?.get("stop_reason")?.jsonPrimitiveOrNull?.contentOrNull
+        val deltaObj = dataJson["delta"]?.jsonObjectOrNull
+        deltaObj?.get("stop_reason")?.jsonPrimitiveOrNull?.contentOrNull
             ?.takeIf { it.isNotBlank() }?.let {
                 finishReason = it
             }
+        if (eventType == "message_delta") {
+            extractJsonTitleString(deltaObj?.get("title"))?.let {
+                conversationTitle = it
+            }
+        }
 
         val chunks = buildList {
             usageNormalizer.update(dataJson)?.let { add(StreamChunk.Usage(it)) }
@@ -197,7 +205,7 @@ internal class ClaudeStreamDecoder : StreamChunkDecoder {
         return buildList {
             blocks.values.forEach { addAll(endBlock(it)) }
             blocks.clear()
-            add(StreamChunk.Finish(finishReason, responseId, responseModel))
+            add(StreamChunk.Finish(finishReason, responseId, responseModel, conversationTitle))
         }
     }
 

@@ -90,8 +90,8 @@ function getQuickMessages(source: unknown): QuickMessage[] {
 type ActiveTab = "quickmessages" | "mode" | "lorebook" | "skills";
 /** Same four tabs as the App's ExtensionSelector, always shown (empty ones link to their manager). */
 export const EXTENSION_TABS: ReadonlyArray<ActiveTab> = ["quickmessages", "mode", "lorebook", "skills"];
-/** CLI chats only support quick messages and plain-text prompt library entries. */
-export const CLI_EXTENSION_TABS: ReadonlyArray<ActiveTab> = ["quickmessages", "mode"];
+/** CLI chats support quick messages, prompt library entries, and lorebooks. */
+export const CLI_EXTENSION_TABS: ReadonlyArray<ActiveTab> = ["quickmessages", "mode", "lorebook"];
 
 export function visibleExtensionTabs(isCliSession: boolean): ReadonlyArray<ActiveTab> {
   return isCliSession ? CLI_EXTENSION_TABS : EXTENSION_TABS;
@@ -229,7 +229,8 @@ export function ExtensionPickerButton({
   const selectedCount =
     selectedModeInjectionIds.length +
     selectedQuickMessageIds.length +
-    (isCliSession ? 0 : selectedLorebookIds.length + selectedSkillNames.length);
+    selectedLorebookIds.length +
+    (isCliSession ? 0 : selectedSkillNames.length);
   React.useEffect(() => {
     if (!canUse) {
       popoverProps.onOpenChange(false);
@@ -241,7 +242,7 @@ export function ExtensionPickerButton({
       setActiveTab("quickmessages");
     } else if (modeInjections.length > 0) {
       setActiveTab("mode");
-    } else if (!isCliSession && lorebooks.length > 0) {
+    } else if (lorebooks.length > 0) {
       setActiveTab("lorebook");
     } else if (!isCliSession && skills.length > 0) {
       setActiveTab("skills");

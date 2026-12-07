@@ -12,7 +12,6 @@ import io.ktor.server.engine.connector
 import io.ktor.server.engine.sslConnector
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.http.content.singlePageApplication
 import io.ktor.server.http.content.staticResources
 import io.ktor.server.plugins.cachingheaders.CachingHeaders
 import io.ktor.server.plugins.compression.Compression
@@ -94,6 +93,21 @@ fun Application.installWebSameOriginCors() {
     }
 }
 
+/**
+ * The web UI bundle, with `index.html` as the fallback for client-side routes.
+ *
+ * Extracted (not inline) so app-module route tests can install the exact
+ * production static routes.
+ */
+fun Application.installWebStaticRoutes() {
+    routing {
+        staticResources("/", "static") {
+            default("index.html")
+            enableAutoHeadResponse()
+        }
+    }
+}
+
 fun startWebServer(
     port: Int = 8080,
     host: String = "0.0.0.0",
@@ -131,13 +145,7 @@ fun startWebServer(
             pingPeriod = 15.seconds
         }
         install(DefaultHeaders)
-        routing {
-            staticResources("/", "static") {
-                default("index.html")
-                enableAutoHeadResponse()
-                singlePageApplication()
-            }
-        }
+        installWebStaticRoutes()
         module()
     })
 }

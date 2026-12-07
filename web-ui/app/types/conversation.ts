@@ -7,6 +7,8 @@ import type { UIMessage } from "./message";
  */
 export type CliPermissionMode = "ask" | "auto" | "ASK" | "AUTO";
 
+export type AgyProfileMode = "native_aligned" | "workspace_agent" | "raw_agy";
+
 /**
  * Workspace CLI session state on a conversation.
  * @see app/src/main/java/me/rerere/rikkihub/data/cli/CliAgents.kt - ConversationCliSession
@@ -22,6 +24,11 @@ export interface ConversationCliSession {
   historyFingerprint?: string | null;
   needsHistorySeed?: boolean;
   lastActiveAtMillis?: number | null;
+  profileMode?: AgyProfileMode | null;
+  workspaceAgentName?: string | null;
+  replaceWorkspaceAgentBody?: boolean;
+  agentProfileHash?: string | null;
+  usesSharedWorkspace?: boolean;
 }
 
 /**

@@ -24,6 +24,13 @@ data class WorkspaceSubprocessRequest(
     val mounts: WorkspaceMountSelection = WorkspaceMountSelection(),
     val shellCompatibilityMode: Boolean = false,
     val patchOptions: RootfsPatchOptionsSpec = RootfsPatchOptionsSpec(),
+    /** Binds for this process only (not in the shared mount table), e.g. a conversation's history folder. */
+    val extraBinds: List<WorkspaceBindMount> = emptyList(),
+    /**
+     * When true (shared-container pure-chat mode), mounts an isolated empty directory at `/workspace`
+     * so the host workspace's real `filesDir` is never exposed to the container process.
+     */
+    val isolatedEmptyWorkspace: Boolean = false,
 ) {
     init {
         require(command.isNotEmpty()) { "Subprocess command is required" }
@@ -34,49 +41,23 @@ data class WorkspaceSubprocessRequest(
  * A running [WorkspaceSubprocessRequest]. One waiter thread reaps the process; [close] is the
  * staged shutdown: stdin EOF, then SIGTERM after [TERM_AFTER_MS], then SIGKILL after [KILL_AFTER_MS].
  */
-class WorkspaceSubprocess(private val process: Process) : AutoCloseable {
-    val stdin: OutputStream get() = process.outputStream
-    val stdout: InputStream get() = process.inputStream
-    val stderr: InputStream get() = process.errorStream
+interface WorkspaceSubprocess : AutoCloseable {
+    val stdin: OutputStream
+    val stdout: InputStream
+    val stderr: InputStream
+    val exitCode: Int?
+    val isAlive: Boolean
 
-    private val exitSignal = CompletableDeferred<Int>()
-    private val closing = AtomicBoolean(false)
-
-    @Volatile
-    var exitCode: Int? = null
-        private set
-
-    val isAlive: Boolean get() = exitCode == null
-
-    init {
-        thread(name = "workspace-subprocess-wait", isDaemon = true) {
-            val code = process.waitFor()
-            exitCode = code
-            exitSignal.complete(code)
-        }
-    }
-
-    suspend fun awaitExit(): Int = exitSignal.await()
+    suspend fun awaitExit(): Int
 
     /** True once the process has exited (it is not killed here; call [close] first). */
-    suspend fun awaitClosed(timeoutMillis: Long): Boolean =
-        withTimeoutOrNull(timeoutMillis) { exitSignal.await() } != null
-
-    override fun close() {
-        if (!closing.compareAndSet(false, true)) return
-        runCatching { process.outputStream.close() }
-        if (exitCode != null) return
-        thread(name = "workspace-subprocess-close", isDaemon = true) {
-            if (process.waitFor(TERM_AFTER_MS, TimeUnit.MILLISECONDS)) return@thread
-            process.destroy()
-            if (process.waitFor(KILL_AFTER_MS - TERM_AFTER_MS, TimeUnit.MILLISECONDS)) return@thread
-            process.killForcibly()
-        }
-    }
+    suspend fun awaitClosed(timeoutMillis: Long): Boolean
 
     companion object {
         const val TERM_AFTER_MS = 500L
         const val KILL_AFTER_MS = 3_000L
+
+        operator fun invoke(process: Process): WorkspaceSubprocess = ProcessWorkspaceSubprocess(process)
 
         /**
          * `sh -c` (no profile) parks the clean stdout on fd 3 and points fd 1 at stderr, then
@@ -95,6 +76,41 @@ class WorkspaceSubprocess(private val process: Process) : AutoCloseable {
         // Fixed variables for a program driven over pipes: no colours, pager or prompts.
         private val NON_INTERACTIVE_ENV = listOf("TERM=dumb", "NO_COLOR=1", "PAGER=cat", "CI=true")
 
+        internal fun buildStartCommand(
+            proot: File,
+            filesDir: File,
+            linuxDir: File,
+            tempDir: File,
+            shell: String,
+            bindMounts: List<WorkspaceBindMount>,
+            request: WorkspaceSubprocessRequest,
+        ): Pair<List<String>, File> {
+            val scope = if (request.isolatedEmptyWorkspace) null else request.mounts.filesScope
+            val (workspaceBinds, processWorkingDir) = if (request.isolatedEmptyWorkspace) {
+                val emptyDir = File(tempDir, "cli-empty-workspace").apply { mkdirs() }.canonicalFile
+                listOf(WorkspaceBindMount(emptyDir, WorkspaceManager.ROOTFS_WORKSPACE_DIR, required = true)) to emptyDir
+            } else {
+                scope?.let { WorkspaceFilesScope.workspaceBinds(filesDir, tempDir, it) } to filesDir
+            }
+            val effectiveCwd = if (request.isolatedEmptyWorkspace) {
+                WorkspaceManager.ROOTFS_WORKSPACE_DIR
+            } else {
+                request.cwd ?: scope?.let(WorkspaceFilesScope::guestPath) ?: WorkspaceManager.ROOTFS_WORKSPACE_DIR
+            }
+            val args = ProotLauncher.buildCommand(
+                proot = proot,
+                filesDir = filesDir,
+                linuxDir = linuxDir,
+                cwd = effectiveCwd,
+                bindMounts = bindMounts + request.extraBinds,
+                workspaceBinds = workspaceBinds,
+                innerEnv = listOf("USER=root", "SHELL=$shell") + NON_INTERACTIVE_ENV +
+                    request.env.map { (key, value) -> "$key=$value" },
+                command = launchCommand(shell, request.command),
+            )
+            return args to processWorkingDir
+        }
+
         internal fun start(
             nativeLibraryDir: File,
             filesDir: File,
@@ -110,24 +126,21 @@ class WorkspaceSubprocess(private val process: Process) : AutoCloseable {
             require(proot.isFile) { "proot executable not found: ${proot.absolutePath}" }
             require(loader.isFile) { "proot loader not found: ${loader.absolutePath}" }
 
-            filesDir.mkdirs()
+            if (!request.isolatedEmptyWorkspace) filesDir.mkdirs()
             tempDir.mkdirs()
             patcher.patch(linuxDir, RootfsPatchOptions(nameservers = request.patchOptions.nameservers.take(8)))
             val shell = WorkspaceManager.rootfsShell(linuxDir)
-            val scope = request.mounts.filesScope
-            val args = ProotLauncher.buildCommand(
+            val (args, processWorkingDir) = buildStartCommand(
                 proot = proot,
                 filesDir = filesDir,
                 linuxDir = linuxDir,
-                cwd = request.cwd ?: scope?.let(WorkspaceFilesScope::guestPath) ?: WorkspaceManager.ROOTFS_WORKSPACE_DIR,
+                tempDir = tempDir,
+                shell = shell,
                 bindMounts = bindMounts,
-                workspaceBinds = scope?.let { WorkspaceFilesScope.workspaceBinds(filesDir, tempDir, it) },
-                innerEnv = listOf("USER=root", "SHELL=$shell") + NON_INTERACTIVE_ENV +
-                    request.env.map { (key, value) -> "$key=$value" },
-                command = launchCommand(shell, request.command),
+                request = request,
             )
             val process = ProcessBuilder(args)
-                .directory(filesDir)
+                .directory(processWorkingDir)
                 .redirectErrorStream(false)
                 .apply {
                     if (request.shellCompatibilityMode) {
@@ -141,7 +154,47 @@ class WorkspaceSubprocess(private val process: Process) : AutoCloseable {
                     }
                 }
                 .start()
-            return WorkspaceSubprocess(process)
+            return ProcessWorkspaceSubprocess(process)
+        }
+    }
+}
+
+private class ProcessWorkspaceSubprocess(private val process: Process) : WorkspaceSubprocess {
+    override val stdin: OutputStream get() = process.outputStream
+    override val stdout: InputStream get() = process.inputStream
+    override val stderr: InputStream get() = process.errorStream
+
+    private val exitSignal = CompletableDeferred<Int>()
+    private val closing = AtomicBoolean(false)
+
+    @Volatile
+    override var exitCode: Int? = null
+        private set
+
+    override val isAlive: Boolean get() = exitCode == null
+
+    init {
+        thread(name = "workspace-subprocess-wait", isDaemon = true) {
+            val code = process.waitFor()
+            exitCode = code
+            exitSignal.complete(code)
+        }
+    }
+
+    override suspend fun awaitExit(): Int = exitSignal.await()
+
+    override suspend fun awaitClosed(timeoutMillis: Long): Boolean =
+        withTimeoutOrNull(timeoutMillis) { exitSignal.await() } != null
+
+    override fun close() {
+        if (!closing.compareAndSet(false, true)) return
+        runCatching { process.outputStream.close() }
+        if (exitCode != null) return
+        thread(name = "workspace-subprocess-close", isDaemon = true) {
+            if (process.waitFor(WorkspaceSubprocess.TERM_AFTER_MS, TimeUnit.MILLISECONDS)) return@thread
+            process.destroy()
+            if (process.waitFor(WorkspaceSubprocess.KILL_AFTER_MS - WorkspaceSubprocess.TERM_AFTER_MS, TimeUnit.MILLISECONDS)) return@thread
+            process.killForcibly()
         }
     }
 }

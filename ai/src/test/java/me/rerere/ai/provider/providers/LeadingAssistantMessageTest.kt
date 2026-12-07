@@ -17,11 +17,8 @@ class LeadingAssistantMessageTest {
     private val claude = ClaudeProvider(OkHttpClient())
     private val google = GoogleProvider(OkHttpClient())
 
-    private fun claudeMessages(messages: List<UIMessage>): JsonArray {
-        val m = ClaudeProvider::class.java.getDeclaredMethod("buildMessages", List::class.java, Boolean::class.javaPrimitiveType, ClaudePromptCacheTtl::class.java)
-        m.isAccessible = true
-        return m.invoke(claude, messages, false, ClaudePromptCacheTtl.FIVE_MINUTES) as JsonArray
-    }
+    private fun claudeMessages(messages: List<UIMessage>): JsonArray =
+        claude.buildMessages(messages, false, ClaudePromptCacheTtl.FIVE_MINUTES)
 
     private fun googleContents(messages: List<UIMessage>): JsonArray {
         val m = GoogleProvider::class.java.getDeclaredMethod("buildContents", List::class.java)

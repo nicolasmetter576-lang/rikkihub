@@ -85,4 +85,30 @@ class WorkspaceSubprocessTest {
         assertEquals(0, process.awaitExit())
         assertTrue((System.nanoTime() - started) / 1_000_000 < WorkspaceSubprocess.TERM_AFTER_MS)
     }
+
+    @Test fun isolatedEmptyWorkspaceNeverMountsHostFilesDir() {
+        val proot = File(home, "libproot.so")
+        val filesDir = File(home, "secret-host-workspace").apply { mkdirs() }
+        val linuxDir = File(home, "linux").apply { mkdirs() }
+        val tempDir = File(home, "tmp").apply { mkdirs() }
+        val (args, workingDir) = WorkspaceSubprocess.buildStartCommand(
+            proot = proot,
+            filesDir = filesDir,
+            linuxDir = linuxDir,
+            tempDir = tempDir,
+            shell = "/bin/bash",
+            bindMounts = emptyList(),
+            request = WorkspaceSubprocessRequest(
+                command = listOf("agy", "acp"),
+                cwd = "/workspace/subdir",
+                mounts = WorkspaceMountSelection(filesScope = "subdir"),
+                isolatedEmptyWorkspace = true,
+            ),
+        )
+        val joined = args.joinToString(" ")
+        assertTrue("host filesDir must never appear in proot args: $joined", !joined.contains(filesDir.absolutePath))
+        assertTrue("empty workspace dir must be bound to /workspace: $joined", joined.contains("cli-empty-workspace:/workspace"))
+        assertEquals(File(tempDir, "cli-empty-workspace").canonicalFile, workingDir)
+        assertTrue("cwd must reset to /workspace", args.contains("/workspace"))
+    }
 }

@@ -61,9 +61,12 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 불투명도
   - 화면 가장자리에서 자동 숨기기 [switch]
   - 생성 중 스크롤 표시줄 [switch]
+  - 플로팅 패널 고정 [switch]
+  - 패널 바깥 가리기 [switch]
   - 다음 화면에서 숨기기
   - 격자
   - 길게 누르기
+  - 두 번 탭
   - 채팅에 메모를 붙여넣는 방식
   - 다른 앱 위에 표시 허용
   - 빠른 지시
@@ -106,8 +109,15 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 
 - 기본 모델
   - 대화 제목 자동 생성 [switch]
+  - DeepSeek 네이티브 제목 [switch]
   - 채팅 제안 활성화 [switch]
   - 사고 예산
+- 번역
+  - 스크린샷 문자 인식
+  - 비전 모델
+  - 오프라인 인식
+  - 화면 캡처 경로
+  - 자동 화면 번역
 - 제공업체
 - 검색 서비스
 - 음성 서비스
@@ -156,6 +166,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 - 에이전트 스킬
 - 도구
   - 도구 호출 병렬 실행
+- 프롬프트 템플릿
 
 ## 글쓰기
 
@@ -201,3 +212,6 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - HTTPS 인증서 신뢰
   - 공개 CA 인증서 내보내기
   - 로컬 인증서 교체
+- 정보 및 라이선스
+  - 앱 버전
+  - 오픈소스 라이선스

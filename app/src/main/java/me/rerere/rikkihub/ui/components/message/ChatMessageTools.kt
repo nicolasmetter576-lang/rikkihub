@@ -117,8 +117,8 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         return
     }
 
-    val renderer = remember(tool.toolName, settings.toolOverrides) {
-        ToolUIRegistry.resolve(tool.toolName, settings.toolOverrides)
+    val renderer = remember(tool, settings.toolOverrides) {
+        ToolUIRegistry.resolve(tool, settings.toolOverrides)
     }
     val outputJson = remember(tool) {
         if (tool.isExecuted) {
@@ -131,7 +131,10 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             null
         }
     }
-    val context = remember(tool, loading, memoryId, outputJson) {
+    var showResult by remember { mutableStateOf(false) }
+    var showDenyDialog by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(true) }
+    val context = remember(tool, loading, memoryId, outputJson, onToolApproval) {
         ToolUIContext(
             tool = tool,
             // Arguments still streaming in are a JSON prefix; execution always parses them strictly.
@@ -139,17 +142,17 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             content = outputJson,
             loading = loading,
             memoryId = memoryId,
+            onToolApproval = onToolApproval?.let { cb ->
+                { approved, reason -> cb(tool.toolCallId, approved, reason) }
+            },
+            onOpenPreview = { showResult = true },
         )
     }
-
-    var showResult by remember { mutableStateOf(false) }
-    var showDenyDialog by remember { mutableStateOf(false) }
-    var expanded by remember { mutableStateOf(true) }
     val isPending = tool.isPending
     val isDenied = tool.approvalState is ToolApprovalState.Denied
     val images = tool.output.filterIsInstance<UIMessagePart.Image>()
-    // 子代理的摘要自带耗时，不再重复显示
-    val duration = rememberToolDuration(tool, loading)?.takeIf { toolId != BuiltinToolIds.SUBAGENT }
+    // 渲染器自带耗时（如子代理、脚本编排）时，外层不再重复显示
+    val duration = rememberToolDuration(tool, loading)?.takeIf { !renderer.rendersOwnDuration }
 
     // 摘要由注册的渲染器决定; 图片输出与拒绝原因为所有工具通用
     val hasExtraContent = renderer.hasSummary(context) || isDenied || images.isNotEmpty()
@@ -178,11 +181,11 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                 color = MaterialTheme.colorScheme.secondary,
                 modifier = Modifier.shimmer(isLoading = loading),
                 // 子代理摘要包含模型与统计，允许换行，不能把末尾的耗时/token 隐藏。
-                maxLines = if (toolId == BuiltinToolIds.SUBAGENT) Int.MAX_VALUE else 2,
+                maxLines = if (renderer.rendersOwnDuration) Int.MAX_VALUE else 2,
                 overflow = TextOverflow.Ellipsis,
             )
         },
-        extra = if (isPending && onToolApproval != null) {
+        extra = if (isPending && onToolApproval != null && !renderer.rendersOwnPendingActions) {
             {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

@@ -61,9 +61,12 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 不透明度
   - 貼邊自動隱藏 [switch]
   - 生成時頂部捲動橫條 [switch]
+  - 鎖定懸浮面板 [switch]
+  - 面板外蓋遮罩 [switch]
   - 自動隱藏頁面
   - 九宮格
   - 長按
+  - 雙擊
   - 便籤貼入對話方式
   - 授予懸浮視窗權限
   - 快捷指令
@@ -106,8 +109,15 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 
 - 預設模型
   - 自動生成對話標題 [switch]
+  - DeepSeek 原生標題 [switch]
   - 啟用聊天建議 [switch]
   - 思考預算
+- 翻譯
+  - 截圖辨識方式
+  - 識圖模型
+  - 離線辨識
+  - 截圖途徑
+  - 自動識圖翻譯
 - 提供商
 - 搜尋服務
 - 語音服務
@@ -156,6 +166,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - 代理人技能
 - 工具
   - 並行執行工具呼叫
+- 提示詞範本
 
 ## 寫作
 
@@ -201,3 +212,6 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - HTTPS 憑證信任
   - 匯出公開 CA 憑證
   - 輪替本機憑證
+- 關於與開源授權
+  - 應用程式版本
+  - 開源授權

@@ -8,11 +8,16 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
@@ -21,6 +26,8 @@ import me.rerere.rikkihub.data.event.AppEvent
 import me.rerere.rikkihub.data.event.AppEventBus
 import me.rerere.rikkihub.utils.fileSizeToString
 import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "LocalSnapshotService"
@@ -59,11 +66,13 @@ class LocalSnapshotService(
 
     /**
      * 空闲 `wal_checkpoint(TRUNCATE)` 将 WAL 物理页折叠回主库后调用：
-     * 仅当执行前快照指纹已处于 `UNCHANGED`（与 [expectedLastFingerprint] 一致）且未发生设置变动时，
-     * 将锚点指纹更新为折叠后的新 `stat` 指纹，避免纯 WAL 归并误触发冗余自动快照。
+     * 仅当执行前快照指纹已处于 `UNCHANGED`（与 [expectedLastFingerprint] 一致）、折叠后 WAL 为空、
+     * 未发生设置变动，且调用方的 [verifyUnchangedAfterRead] 确认折叠期间无并发 DB 写入时，
+     * 才将锚点指纹更新为折叠后的新 `stat` 指纹，避免纯 WAL 归并误触发冗余自动快照。
      */
     suspend fun reanchorUnchangedFingerprint(
         expectedLastFingerprint: String? = stateStore.state.value.snapshotRunState.lastFingerprint,
+        verifyUnchangedAfterRead: () -> Boolean = { true },
     ): Boolean {
         if (expectedLastFingerprint.isNullOrBlank()) return false
         if (!mutex.tryLock()) return false
@@ -73,7 +82,7 @@ class LocalSnapshotService(
                 return false
             }
             val refreshed = withContext(Dispatchers.IO) { readLiveFingerprint() }
-            if (refreshed.dbBytes < 0 || refreshed.walBytes < 0 || refreshed.settingsBytes < 0) {
+            if (refreshed.dbBytes < 0 || refreshed.walBytes != 0L || refreshed.settingsBytes < 0) {
                 return false
             }
             if (refreshed.settingsBytes != previousDecoded.settingsBytes ||
@@ -81,6 +90,8 @@ class LocalSnapshotService(
             ) {
                 return false
             }
+            val stillUnchanged = withContext(Dispatchers.IO) { verifyUnchangedAfterRead() }
+            if (!stillUnchanged) return false
             var anchored = false
             stateStore.update { current ->
                 if (current.snapshotRunState.lastFingerprint != expectedLastFingerprint) {
@@ -108,18 +119,35 @@ class LocalSnapshotService(
         store.findById(id)
     }
 
-    suspend fun setPinned(id: String, pinned: Boolean) = withContext(Dispatchers.IO) {
-        store.setPinned(id, pinned)
+    suspend fun setPinned(id: String, pinned: Boolean) = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            store.setPinned(id, pinned)
+        }
     }
 
-    suspend fun delete(id: String) = withContext(Dispatchers.IO) {
-        store.delete(id)
+    suspend fun delete(id: String) = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            store.delete(id)
+        }
     }
 
-    suspend fun pruneNow(nowMillis: Long = System.currentTimeMillis()): List<LocalSnapshotEntry> =
+    suspend fun pruneNow(nowMillis: Long = System.currentTimeMillis()): List<LocalSnapshotEntry> = mutex.withLock {
         withContext(Dispatchers.IO) {
             store.prune(stateStore.state.value.snapshotConfig, nowMillis)
         }
+    }
+
+    /** Opens the snapshot source stream under [mutex] so concurrent delete/prune cannot race before fd acquisition. */
+    suspend fun <T> withOpenSnapshotStream(id: String, block: suspend (InputStream) -> T): T {
+        val stream = mutex.withLock {
+            withContext(Dispatchers.IO) {
+                val entry = store.findById(id)
+                    ?: throw IllegalStateException("Snapshot not found: $id")
+                FileInputStream(entry.file)
+            }
+        }
+        return stream.use { block(it) }
+    }
 
     suspend fun runIfDue(nowMillis: Long = System.currentTimeMillis()): LocalSnapshotRunResult {
         if (!mutex.tryLock()) {
@@ -191,20 +219,8 @@ class LocalSnapshotService(
                     pinned = false,
                     prune = true,
                     nowMillis = nowMillis,
+                    recordedPreFingerprint = preFingerprint,
                 )
-                stateStore.update { current ->
-                    current.copy(
-                        snapshotRunState = current.snapshotRunState.copy(
-                            lastSuccessAtMillis = nowMillis,
-                            lastFailureAtMillis = null,
-                            lastFailureMessage = null,
-                            failureStreak = 0,
-                            lastSkipReason = null,
-                            // 保存拍照前的指纹，拍照期间的新写入下轮仍能被察觉
-                            lastFingerprint = preFingerprint.encode(),
-                        )
-                    )
-                }
                 LocalSnapshotRunResult.Created(entry, pruned.size)
             } catch (c: CancellationException) {
                 throw c
@@ -249,29 +265,20 @@ class LocalSnapshotService(
                 )
             }
 
-            val preFingerprint = withContext(Dispatchers.IO) {
-                SnapshotChangeFingerprint.read(dbFile, liveSettingsFile())
+            val preFingerprint = if (origin != LocalSnapshotOrigin.BEFORE_RESTORE) {
+                withContext(Dispatchers.IO) {
+                    SnapshotChangeFingerprint.read(dbFile, liveSettingsFile())
+                }
+            } else {
+                null
             }
             val (entry, _) = takeLocked(
                 origin = origin,
                 pinned = pinned,
                 prune = prune,
                 nowMillis = nowMillis,
+                recordedPreFingerprint = preFingerprint,
             )
-            if (origin != LocalSnapshotOrigin.BEFORE_RESTORE) {
-                stateStore.update { current ->
-                    current.copy(
-                        snapshotRunState = current.snapshotRunState.copy(
-                            lastSuccessAtMillis = nowMillis,
-                            lastFailureAtMillis = null,
-                            lastFailureMessage = null,
-                            failureStreak = 0,
-                            lastSkipReason = null,
-                            lastFingerprint = preFingerprint.encode(),
-                        )
-                    )
-                }
-            }
             return entry
         } finally {
             mutex.unlock()
@@ -291,8 +298,8 @@ class LocalSnapshotService(
         )
     }
 
-    suspend fun stageUndoRestore(snapshotId: String) {
-        val entry = findById(snapshotId)
+    suspend fun stageUndoRestore(snapshotId: String) = mutex.withLock {
+        val entry = withContext(Dispatchers.IO) { store.findById(snapshotId) }
             ?: throw IllegalStateException("Pre-restore snapshot not found: $snapshotId")
         backupManager.stageRestore(
             archive = entry.file,
@@ -313,26 +320,54 @@ class LocalSnapshotService(
         pinned: Boolean,
         prune: Boolean,
         nowMillis: Long,
+        recordedPreFingerprint: SnapshotChangeFingerprint?,
     ): Pair<LocalSnapshotEntry, List<LocalSnapshotEntry>> = withContext(Dispatchers.IO) {
         store.sweepIncomplete()
         val prepared = backupManager.createSnapshotArchive()
         val entry = try {
-            store.publish(
-                preparedZip = prepared.file,
-                createdAtMillis = nowMillis,
-                origin = origin,
-                pinned = pinned,
-                conversationCount = prepared.conversationCount,
-                messageNodeCount = prepared.messageNodeCount,
-                appVersionName = prepared.appVersionName,
-                appVersionCode = prepared.appVersionCode,
-                databaseSchemaVersion = prepared.databaseSchemaVersion,
-            )
+            currentCoroutineContext().ensureActive()
+            // Once we commit to publishing the archive on disk, publish + run-state bookkeeping must complete
+            // together without skipping stateStore.update on coroutine cancellation.
+            withContext(NonCancellable) {
+                val published = store.publish(
+                    preparedZip = prepared.file,
+                    createdAtMillis = nowMillis,
+                    origin = origin,
+                    pinned = pinned,
+                    conversationCount = prepared.conversationCount,
+                    messageNodeCount = prepared.messageNodeCount,
+                    appVersionName = prepared.appVersionName,
+                    appVersionCode = prepared.appVersionCode,
+                    databaseSchemaVersion = prepared.databaseSchemaVersion,
+                )
+                if (recordedPreFingerprint != null) {
+                    stateStore.update { current ->
+                        current.copy(
+                            snapshotRunState = current.snapshotRunState.copy(
+                                lastSuccessAtMillis = nowMillis,
+                                lastFailureAtMillis = null,
+                                lastFailureMessage = null,
+                                failureStreak = 0,
+                                lastSkipReason = null,
+                                // 保存拍照前的指纹，拍照期间的新写入下轮仍能被察觉
+                                lastFingerprint = recordedPreFingerprint.encode(),
+                            )
+                        )
+                    }
+                }
+                published
+            }
         } finally {
             prepared.file.delete()
         }
         val pruned = if (prune) {
-            store.prune(stateStore.state.value.snapshotConfig, nowMillis)
+            withContext(NonCancellable) {
+                runCatching {
+                    store.prune(stateStore.state.value.snapshotConfig, nowMillis)
+                }.onFailure {
+                    Log.w(TAG, "Local snapshot prune failed after publish", it)
+                }.getOrDefault(emptyList())
+            }
         } else {
             emptyList()
         }
@@ -356,79 +391,146 @@ class LocalSnapshotService(
 
 /**
  * 监听 ProcessLifecycleOwner 在前台窗口期触发自动本地快照：
- * 首次进入延迟 8 秒、热切回前台延迟 3 秒、最短检查间距 60 秒；切到后台立即取消未启动的任务。
+ * 首次进入延迟 8 秒、热切回前台延迟 3 秒、最短检查间距 60 秒；切到后台只取消尚未进入执行阶段的等待任务。
  */
-class LocalSnapshotScheduler(
-    private val appScope: AppScope,
+class LocalSnapshotScheduler internal constructor(
+    private val appScope: CoroutineScope,
     private val service: LocalSnapshotService,
     private val stateStore: BackupDeviceStateStore,
     private val eventBus: AppEventBus,
     private val context: Context,
+    private val launchDelayMs: Long = LAUNCH_DELAY_MS,
+    private val resumeDelayMs: Long = RESUME_DELAY_MS,
+    private val minimumCheckGapMs: Long = MINIMUM_CHECK_GAP_MS,
+    private val elapsedRealtimeMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
 ) {
+    constructor(
+        appScope: AppScope,
+        service: LocalSnapshotService,
+        stateStore: BackupDeviceStateStore,
+        eventBus: AppEventBus,
+        context: Context,
+    ) : this(
+        appScope = appScope as CoroutineScope,
+        service = service,
+        stateStore = stateStore,
+        eventBus = eventBus,
+        context = context,
+        launchDelayMs = LAUNCH_DELAY_MS,
+        resumeDelayMs = RESUME_DELAY_MS,
+        minimumCheckGapMs = MINIMUM_CHECK_GAP_MS,
+        elapsedRealtimeMs = { android.os.SystemClock.elapsedRealtime() },
+    )
+
     private val started = AtomicBoolean(false)
+    private val scheduleLock = Any()
     private var hasLaunchedOnce = false
-    private var scheduledJob: Job? = null
-    private var lastCheckElapsedMillis: Long = -MINIMUM_CHECK_GAP_MS
+    private var inForeground = false
+    private var delayJob: Job? = null
+    private var runJob: Job? = null
+    private var lastCheckElapsedMillis: Long = -minimumCheckGapMs
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
-                val delayMs = if (!hasLaunchedOnce) {
-                    hasLaunchedOnce = true
-                    LAUNCH_DELAY_MS
-                } else {
-                    RESUME_DELAY_MS
-                }
-                schedule(delayMs)
+                onForegroundEntered()
             }
 
             override fun onStop(owner: LifecycleOwner) {
-                scheduledJob?.cancel()
-                scheduledJob = null
+                onBackgroundEntered()
             }
         })
     }
 
-    private fun schedule(delayMs: Long) {
-        scheduledJob?.cancel()
-        scheduledJob = appScope.launch {
-            delay(delayMs)
-            val nowElapsed = android.os.SystemClock.elapsedRealtime()
-            if (nowElapsed - lastCheckElapsedMillis < MINIMUM_CHECK_GAP_MS) {
-                return@launch
+    internal fun onForegroundEntered() {
+        val delayMs = synchronized(scheduleLock) {
+            inForeground = true
+            if (!hasLaunchedOnce) {
+                hasLaunchedOnce = true
+                launchDelayMs
+            } else {
+                resumeDelayMs
             }
-            lastCheckElapsedMillis = nowElapsed
+        }
+        scheduleDelay(delayMs)
+    }
 
-            when (val result = service.runIfDue()) {
-                is LocalSnapshotRunResult.Created -> {
-                    if (stateStore.state.value.snapshotConfig.announceResult) {
-                        eventBus.tryEmit(
-                            AppEvent.BackupNotice(
-                                message = context.getString(
-                                    R.string.backup_snapshot_auto_created,
-                                    result.entry.bytes.fileSizeToString(),
-                                ),
-                                isError = false,
-                            )
-                        )
+    internal fun onBackgroundEntered() {
+        val cancelledDelay = synchronized(scheduleLock) {
+            inForeground = false
+            delayJob.also { delayJob = null }
+        }
+        // Only cancel pending wait; an already-started runJob finishes its snapshot + state update safely.
+        cancelledDelay?.cancel()
+    }
+
+    private fun scheduleDelay(delayMs: Long) {
+        val oldDelay = synchronized(scheduleLock) {
+            val prev = delayJob
+            delayJob = appScope.launch {
+                if (delayMs > 0L) delay(delayMs)
+                val shouldLaunch = synchronized(scheduleLock) {
+                    if (!inForeground || runJob?.isActive == true) {
+                        false
+                    } else {
+                        val nowElapsed = elapsedRealtimeMs()
+                        if (nowElapsed - lastCheckElapsedMillis < minimumCheckGapMs) {
+                            false
+                        } else {
+                            lastCheckElapsedMillis = nowElapsed
+                            true
+                        }
                     }
                 }
-                is LocalSnapshotRunResult.Failed -> {
-                    // 连续失败链只在第一次弹出错误提示，备份页长期展示失败原因，避免每次切回前台反复打扰
-                    if (stateStore.state.value.snapshotRunState.failureStreak == 1) {
-                        eventBus.tryEmit(
-                            AppEvent.BackupNotice(
-                                message = context.getString(
-                                    R.string.backup_snapshot_auto_failed,
-                                    result.message,
-                                ),
-                                isError = true,
+                if (!shouldLaunch) return@launch
+                launchRun()
+            }
+            prev
+        }
+        oldDelay?.cancel()
+    }
+
+    private fun launchRun() {
+        synchronized(scheduleLock) {
+            if (runJob?.isActive == true) return
+            val job = appScope.launch {
+                when (val result = service.runIfDue()) {
+                    is LocalSnapshotRunResult.Created -> {
+                        if (stateStore.state.value.snapshotConfig.announceResult) {
+                            eventBus.tryEmit(
+                                AppEvent.BackupNotice(
+                                    message = context.getString(
+                                        R.string.backup_snapshot_auto_created,
+                                        result.entry.bytes.fileSizeToString(),
+                                    ),
+                                    isError = false,
+                                )
                             )
-                        )
+                        }
                     }
+                    is LocalSnapshotRunResult.Failed -> {
+                        // 连续失败链只在第一次弹出错误提示，备份页长期展示失败原因，避免每次切回前台反复打扰
+                        if (stateStore.state.value.snapshotRunState.failureStreak == 1) {
+                            eventBus.tryEmit(
+                                AppEvent.BackupNotice(
+                                    message = context.getString(
+                                        R.string.backup_snapshot_auto_failed,
+                                        result.message,
+                                    ),
+                                    isError = true,
+                                )
+                            )
+                        }
+                    }
+                    is LocalSnapshotRunResult.Skipped -> Unit
                 }
-                is LocalSnapshotRunResult.Skipped -> Unit
+            }
+            runJob = job
+            job.invokeOnCompletion {
+                synchronized(scheduleLock) {
+                    if (runJob === job) runJob = null
+                }
             }
         }
     }

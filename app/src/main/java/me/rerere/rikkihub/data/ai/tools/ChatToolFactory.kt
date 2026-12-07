@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai.tools
 
+import android.app.ActivityManager
 import android.content.Context
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.Tool
@@ -7,6 +8,14 @@ import me.rerere.ai.core.ToolConcurrency
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.WorkspaceToolWirePolicy
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.common.prompt.PromptTexts
+import me.rerere.rikkihub.data.ai.prompts.promptTexts
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeCallableEntry
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeDeclarationRenderer
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeIdentifier
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeToolRunner
 import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.ai.GenerationLoop
 import me.rerere.rikkihub.data.ai.qubagu.Qubagu
@@ -20,7 +29,9 @@ import me.rerere.rikkihub.data.creator.definition.CreatorToolNamespace
 import me.rerere.rikkihub.data.creator.runtime.CreatorToolSurface
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.repository.ConversationRepository
@@ -30,6 +41,7 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceDeviceConfigException
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import me.rerere.rikkihub.data.workspace.WorkspaceUnavailableException
+import me.rerere.rikkihub.data.workspace.workspaceReminderPrompt
 
 private const val TAG = "ChatToolFactory"
 
@@ -71,6 +83,8 @@ class ChatToolFactory(
     private val creatorToolSurface: CreatorToolSurface? = null,
     /** 作品模式工作区的作品工具；null（测试）时不追加。 */
     private val bookStore: BookStore? = null,
+    /** 文件管理器（供 Codemode 暂存图片提交聊天附件；null 时跳过）。 */
+    private val filesManager: FilesManager? = null,
 ) {
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
 
@@ -125,6 +139,14 @@ class ChatToolFactory(
         conversationId: kotlin.uuid.Uuid? = null,
         /** 会话开关：开且选了非根 cwd 时，模型只看得到该目录。 */
         workspaceCwdScoped: Boolean = false,
+        /** 本次生成用的提示词模板；调用方在生成入口取快照后传入，默认按当前设置解析。 */
+        texts: PromptTexts = settings.promptTexts(assistant),
+        /** 全局模板（搜索工具的文字只跟它），同样在生成入口取。 */
+        globalTexts: PromptTexts = settings.promptTexts(null),
+        /** 可选的活跃分支消息读口（供 Codemode 跨轮 `store()` / `load()` 支线回放）。 */
+        readActiveMessages: (() -> List<UIMessage>)? = null,
+        /** 可选的当前工具卡片读口（供 Codemode 读取落盘 `CodemodeApprovalGrant`）。 */
+        readCurrentToolPart: ((messageId: String?, partIndex: Int) -> UIMessagePart.Tool?)? = null,
     ): ChatToolSnapshot {
         // 技能与 workspace 元数据每轮只取一次（调用方可在构造工具前预取复用）
         val allSkills = skillManager.listSkills()
@@ -132,6 +154,17 @@ class ChatToolFactory(
         // 也绝不绕过锁内最新 DB 读——与助手绑定不符的传入实体得不到工具。
         val boundWorkspaceId = assistant.workspaceId?.toString()
         val overrides = settings.toolOverrides
+        val toolTexts = texts.withToolNames { id -> BuiltinToolCatalog[id]?.resolvedName(overrides) }
+        val availableSkillTools = if (assistant.enabledSkills.isNotEmpty()) {
+            resolveEnabledSkills(assistant.enabledSkills, allSkills)
+        } else {
+            emptyList()
+        }
+        val useSkillWireName = if (availableSkillTools.isNotEmpty()) {
+            BuiltinToolCatalog.require(BuiltinToolIds.USE_SKILL).resolvedName(overrides)
+        } else {
+            null
+        }
         val pseudoIo = PseudoIoNames.of(overrides).takeIf { LocalToolOption.PseudoIo in assistant.localTools }
         val nonWorkspacePlaceholders = builtinToolPlaceholders(
             cwd = workspaceCwd,
@@ -162,6 +195,7 @@ class ChatToolFactory(
                             overrides = overrides,
                             toolRunner = workspaceToolRunner,
                             snapshotEpochs = epochs,
+                            texts = toolTexts,
                         )
                     } else if (scopeResult.isFailure) {
                         // Invalid cwd under the switch fails closed, never widens to the whole workspace.
@@ -170,10 +204,12 @@ class ChatToolFactory(
                             overrides = overrides,
                             toolRunner = workspaceToolRunner,
                             snapshotEpochs = epochs,
+                            texts = toolTexts,
                         )
                     } else {
                         val filesScope = scopeResult.getOrNull()
-                        val targets = workspaceRepository.executionMountTargets(workspaceId, filesScope)
+                        val targets = workspaceRepository.executionMountTargets(entity, filesScope)
+                        val remotePath = if (entity.remoteEnabled) workspaceRepository.remotePath(workspaceId) else null
                         createWorkspaceToolSnapshot(
                             workspace = entity,
                             workspaceRepository = workspaceRepository,
@@ -187,6 +223,7 @@ class ChatToolFactory(
                                 parentAssistant = assistant,
                                 parentModel = model,
                                 cwd = workspaceCwd,
+                                texts = toolTexts,
                             ),
                             includeSubagent = true,
                             toolRunner = workspaceToolRunner,
@@ -197,12 +234,22 @@ class ChatToolFactory(
                                 cwd = workspaceCwd,
                                 skillsXml = nonWorkspacePlaceholders["skills"].orEmpty(),
                                 workspaceName = entity.name,
-                                extraMounts = extraMountPromptLines(targets),
+                                extraMounts = extraMountPromptLines(
+                                    exposedTargets = targets,
+                                    remoteEnabled = entity.remoteEnabled,
+                                    hasLocalFileReader = WorkspaceToolEnablement.tryParse(entity.toolEnablement)?.let { parsed ->
+                                        if (entity.harnessMinimal) parsed.toolEnabled(BuiltinToolIds.STR_REPLACE_EDITOR)
+                                        else parsed.toolEnabled(BuiltinToolIds.WORKSPACE_READ_FILE)
+                                    } ?: false,
+                                ),
                             ),
                             snapshotEpochs = epochs,
                             exposedTargets = targets,
                             filesScope = filesScope,
                             bookStore = bookStore,
+                            remotePath = remotePath,
+                            useSkillWireName = useSkillWireName,
+                            texts = toolTexts,
                         )
                     }
                 }
@@ -212,6 +259,7 @@ class ChatToolFactory(
                     workspaceId = workspaceId,
                     overrides = overrides,
                     toolRunner = workspaceToolRunner,
+                    texts = toolTexts,
                 )
             } catch (closed: WorkspaceUnavailableException) {
                 // closed/quarantined：快照读 fail-fast（quarantine 不无限挂起）→
@@ -221,6 +269,7 @@ class ChatToolFactory(
                     overrides = overrides,
                     toolRunner = workspaceToolRunner,
                     blockedAtCapture = true,
+                    texts = toolTexts,
                 )
             }
         }
@@ -239,7 +288,7 @@ class ChatToolFactory(
                 addAll(createConversationTools(conversationRepository, assistant.id))
             }
         }.applyBuiltinConcurrency(settings.toolExecution)
-            .applyBuiltinOverrides(overrides, nonWorkspacePlaceholders)
+            .applyBuiltinOverrides(overrides, nonWorkspacePlaceholders, texts = toolTexts)
 
         val skillTargets = workspaceSlice?.capabilities?.exposedTargets.orEmpty()
         val effectiveSkillPlaceholders = nonWorkspacePlaceholders + mapOf(
@@ -267,18 +316,19 @@ class ChatToolFactory(
                 )
             }
         }.applyBuiltinConcurrency(settings.toolExecution)
-            .applyBuiltinOverrides(overrides, effectiveSkillPlaceholders)
+            .applyBuiltinOverrides(overrides, effectiveSkillPlaceholders, texts = toolTexts)
 
+        val capturedMcpServers = settings.mcpServers
+        val mcpRawEntries = mcpManager.getAllAvailableTools(assistant)
         val mcpToolList = buildList {
-            val mcpTools = mcpManager.getAllAvailableTools(assistant)
-            val invalidNames = mcpTools
+            val invalidNames = mcpRawEntries
                 .map { it.second }
                 .distinct()
                 .filter { name -> name.isEmpty() || !name.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' } }
             if (invalidNames.isNotEmpty()) {
                 throw InvalidMcpServerNamesException(invalidNames)
             }
-            mcpTools.forEach { (serverId, serverName, tool) ->
+            mcpRawEntries.forEach { (serverId, serverName, tool) ->
                 add(
                     Tool(
                         name = "mcp__${serverName}__${tool.name}",
@@ -291,54 +341,387 @@ class ChatToolFactory(
                 )
             }
         }.applyBuiltinConcurrency(settings.toolExecution)
-            .applyBuiltinOverrides(overrides, effectiveSkillPlaceholders)
+            .applyBuiltinOverrides(overrides, effectiveSkillPlaceholders, texts = toolTexts)
 
         val workspaceTools = (workspaceSlice?.tools ?: emptyList()).applyBuiltinConcurrency(settings.toolExecution)
 
-        // 工作区切片在切片内已改名，按 workspaceIdentity 的稳定 id 识别，改名后照样可写。
-        val ordinaryTools = headTools + workspaceTools + skillTools + mcpToolList
-
-        // T1: 精确 wireName→Tool 映射 + 禁用别名冲突校验。身份不走 Override 反查。
-        // 切片工具名已在切片内 Override 完毕，finalWorkspaceToolNames 直接读最终名。
-        val finalWorkspaceToolNames = ordinaryTools.mapNotNull { tool ->
-            tool.workspaceIdentity?.let { it.stableId to tool.name }
-        }.toMap()
-        // 保留命名空间断言：普通工具最终 wire 面不得出现 `creator_` 前缀
-        // （含 Override 改名后的最终名；伪名占私有空间即显式失败）。
-        ordinaryTools.forEach { tool ->
-            CreatorToolNamespace.requireOrdinaryWireName(tool.name)
-        }
         val creatorTools = creatorToolSurface
             ?.takeIf { conversationId != null && CreatorAssistantDefinition.isCreator(assistant.id) }
             ?.tools(conversationId!!)
             ?.applyBuiltinConcurrency(settings.toolExecution)
-            ?.applyBuiltinOverrides(overrides, nonWorkspacePlaceholders + CreatorToolSurface.placeholders())
+            ?.applyBuiltinOverrides(overrides, nonWorkspacePlaceholders + CreatorToolSurface.placeholders(), texts = toolTexts)
             .orEmpty()
+
+        val wsEntity = workspaceSlice?.workspaceEntity
+        val codemodeMode = wsEntity?.resolvedCodemodeMode ?: CodemodeMode.OFF
+        if (wsEntity == null || codemodeMode == CodemodeMode.OFF) {
+            // OFF 模式保持与旧版逐字节一致（零额外工具、零提示变更）。
+            val ordinaryTools = headTools + workspaceTools + skillTools + mcpToolList
+            val finalWorkspaceToolNames = ordinaryTools.mapNotNull { tool ->
+                tool.workspaceIdentity?.let { it.stableId to tool.name }
+            }.toMap()
+            ordinaryTools.forEach { tool ->
+                CreatorToolNamespace.requireOrdinaryWireName(tool.name)
+            }
+            val tools = ordinaryTools + creatorTools
+            checkForbiddenNameConflicts(tools, workspaceSlice?.forbidden)
+            val toolCategories = buildMap {
+                headTools.forEach { put(it.name, ToolCategory.LOCAL) }
+                workspaceTools.forEach { put(it.name, ToolCategory.WORKSPACE) }
+                skillTools.forEach { put(it.name, ToolCategory.SKILLS) }
+                mcpToolList.forEach { put(it.name, ToolCategory.MCP) }
+                creatorTools.forEach { put(it.name, ToolCategory.LOCAL) }
+            }
+            return ChatToolSnapshot(
+                tools = tools,
+                bindings = buildToolBindings(tools),
+                forbiddenWorkspaceToolNames = workspaceSlice?.forbidden?.keys?.toSet(),
+                pseudoIo = pseudoIo,
+                toolCategories = toolCategories,
+                wirePolicy = workspaceSlice?.wirePolicy?.copy(
+                    toolOverridesFingerprint = toolOverridesFingerprint(overrides),
+                ),
+                workspaceCapabilities = workspaceSlice?.capabilities?.copy(
+                    availableToolNames = finalWorkspaceToolNames,
+                ),
+                isCurrent = {
+                    (workspaceSlice?.isCurrent?.invoke() ?: true) &&
+                        settingsStore.settingsFlow.value.toolOverrides == overrides
+                },
+                texts = toolTexts,
+                globalTexts = globalTexts,
+            )
+        }
+
+        // Codemode（HYBRID / ONLY）装配：严格遵循 A/B/C 三分类冻结矩阵。
+        val isLowRam = runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            am?.isLowRamDevice == true
+        }.getOrDefault(false)
+
+        fun stableIdOf(tool: Tool): String =
+            tool.workspaceIdentity?.stableId
+                ?: resolveBuiltinToolId(tool.name, overrides)
+                ?: tool.name
+
+        fun isBClass(stableId: String): Boolean = stableId in CODEMODE_B_CLASS_IDS ||
+            stableId.startsWith(CreatorToolNamespace.PREFIX)
+
+        fun isCClass(stableId: String): Boolean = stableId == BuiltinToolIds.EVAL_JAVASCRIPT
+
+        // 收集 A 类可编排条目（工作区嵌套版 + 非 B/C headTools + 非 B skillTools + MCP deferred）
+        data class RawCallable(
+            val stableId: String,
+            val originalName: String,
+            val namespace: String,
+            val tool: Tool,
+            val deferred: Boolean,
+            val isMcp: Boolean = false,
+            val mcpServerId: kotlin.uuid.Uuid? = null,
+            val mcpRawToolName: String? = null,
+            val mcpReadOnlyHint: Boolean = false,
+            val isSubagent: Boolean = false,
+        )
+
+        val rawCallables = ArrayList<RawCallable>()
+        workspaceSlice.codemodeNestedTools.forEach { nested ->
+            val sid = nested.workspaceIdentity?.stableId ?: nested.name
+            val ns = if (sid.startsWith("book_")) "book" else "workspace"
+            rawCallables += RawCallable(
+                stableId = sid,
+                originalName = sid,
+                namespace = ns,
+                tool = nested,
+                deferred = false,
+                isSubagent = sid == BuiltinToolIds.SUBAGENT,
+            )
+        }
+        headTools.forEach { t ->
+            val sid = stableIdOf(t)
+            if (isBClass(sid) || isCClass(sid)) return@forEach
+            val ns = when {
+                sid.startsWith("memory_") -> "memory"
+                sid == BuiltinToolIds.SEARCH_WEB || sid == BuiltinToolIds.SCRAPE_WEB -> "search"
+                else -> "local"
+            }
+            rawCallables += RawCallable(stableId = sid, originalName = sid, namespace = ns, tool = t, deferred = false)
+        }
+        skillTools.forEach { t ->
+            val sid = stableIdOf(t)
+            if (isBClass(sid) || isCClass(sid)) return@forEach
+            rawCallables += RawCallable(stableId = sid, originalName = sid, namespace = "qubagu", tool = t, deferred = false)
+        }
+        mcpRawEntries.forEachIndexed { idx, (serverId, serverName, mcpTool) ->
+            val toolObj = mcpToolList.getOrNull(idx) ?: return@forEachIndexed
+            val stableId = "mcp__${serverName}__${mcpTool.name}"
+            rawCallables += RawCallable(
+                stableId = stableId,
+                originalName = stableId,
+                namespace = "mcp_$serverName",
+                tool = toolObj,
+                deferred = true,
+                isMcp = true,
+                mcpServerId = serverId,
+                mcpRawToolName = mcpTool.name,
+                mcpReadOnlyHint = mcpTool.readOnlyHint == true,
+            )
+        }
+
+        val assignedJsIds = CodemodeIdentifier.assignIdentifiers(rawCallables.map { it.originalName to it.stableId })
+        val callableEntries = rawCallables.map { rc ->
+            CodemodeCallableEntry(
+                stableId = rc.stableId,
+                originalName = rc.originalName,
+                jsName = assignedJsIds[rc.stableId] ?: CodemodeIdentifier.sanitizeBase(rc.originalName),
+                namespace = rc.namespace,
+                description = rc.tool.description,
+                parameters = rc.tool.parameters(),
+                tool = rc.tool,
+                deferred = rc.deferred,
+                isMcp = rc.isMcp,
+                mcpServerId = rc.mcpServerId,
+                mcpRawToolName = rc.mcpRawToolName,
+                mcpReadOnlyHint = rc.mcpReadOnlyHint,
+                isSubagent = rc.isSubagent,
+            )
+        }
+
+        val topHeadTools = when (codemodeMode) {
+            CodemodeMode.HYBRID -> headTools.filterNot { isCClass(stableIdOf(it)) }
+            CodemodeMode.ONLY -> headTools.filter { isBClass(stableIdOf(it)) }
+            CodemodeMode.OFF -> headTools
+        }
+        val topWorkspaceTools = when (codemodeMode) {
+            CodemodeMode.HYBRID -> workspaceTools
+            CodemodeMode.ONLY -> emptyList()
+            CodemodeMode.OFF -> workspaceTools
+        }
+        val topSkillTools = when (codemodeMode) {
+            CodemodeMode.HYBRID -> skillTools
+            CodemodeMode.ONLY -> skillTools.filter { isBClass(stableIdOf(it)) }
+            CodemodeMode.OFF -> skillTools
+        }
+        // MCP 在 HYBRID 与 ONLY 均默认走 Codemode deferred 池，免去顶层全量 schema 膨胀
+        val topMcpTools = emptyList<Tool>()
+
+        val callableJsMap = callableEntries.associate { it.stableId to it.jsName }
+        val deferredMcpCount = callableEntries.count { it.deferred }
+        val deferredNamespaces = callableEntries.filter { it.deferred }.map { it.namespace }.distinct().sorted()
+
+        val codemodeTool: Tool? = if (callableEntries.isNotEmpty()) {
+            val codemodeIdentity = workspaceToolIdentity(wsEntity, BuiltinToolIds.CODEMODE, workspaceToolRunner)
+            val runner = CodemodeToolRunner(
+                workspace = wsEntity,
+                filesScope = workspaceSlice.capabilities.filesScope,
+                policyEpoch = workspaceSlice.policyEpoch,
+                entries = callableEntries,
+                workspaceRuntimeGate = workspaceRuntimeGate,
+                loadWorkspace = { id -> workspaceRepository.getById(id) },
+                filesDir = context.filesDir,
+                cacheDir = context.cacheDir,
+                filesManager = filesManager,
+                mcpManager = mcpManager,
+                assistantId = assistant.id,
+                conversationId = conversationId,
+                readActiveMessages = readActiveMessages,
+                readCurrentToolPart = readCurrentToolPart,
+                exposesToolOutputs = workspaceSlice.capabilities.exposesToolOutputs,
+                hasReadbackTool = workspaceSlice.capabilities.copy(
+                    codemodeMode = codemodeMode,
+                    codemodeCallableTools = callableJsMap,
+                    codemodeWireName = BuiltinToolIds.CODEMODE,
+                ).hasReadbackTool,
+                isLowRamDevice = isLowRam,
+            )
+            val guarded = runner.buildTool().withWorkspaceExecutionGuard(
+                identity = codemodeIdentity,
+                loadWorkspace = { id -> workspaceRepository.getById(id) },
+                toolRunner = workspaceToolRunner,
+                caller = WorkspaceToolCaller.PARENT,
+            )
+            listOf(guarded)
+                .applyBuiltinOverrides(overrides, nonWorkspacePlaceholders, texts = toolTexts)
+                .first()
+                .copy(concurrency = ToolConcurrency.Exclusive)
+        } else {
+            null
+        }
+
+        val ordinaryTools = buildList {
+            addAll(topHeadTools)
+            addAll(topWorkspaceTools)
+            addAll(topSkillTools)
+            addAll(topMcpTools)
+            if (codemodeTool != null) add(codemodeTool)
+        }
+        ordinaryTools.forEach { tool ->
+            CreatorToolNamespace.requireOrdinaryWireName(tool.name)
+        }
         val tools = ordinaryTools + creatorTools
-        checkForbiddenNameConflicts(tools, workspaceSlice?.forbidden)
+        checkForbiddenNameConflicts(tools, workspaceSlice.forbidden)
+
+        val finalWorkspaceToolNames = ordinaryTools.mapNotNull { tool ->
+            tool.workspaceIdentity?.let { it.stableId to tool.name }
+        }.toMap()
+
+        val codemodeWireName = codemodeTool?.name
+        val codemodeCatalogBlock = if (codemodeTool != null) {
+            buildCodemodeCatalogBlock(
+                mode = codemodeMode,
+                codemodeWireName = codemodeWireName!!,
+                entries = callableEntries,
+                deferredNamespaces = deferredNamespaces,
+            )
+        } else {
+            ""
+        }
+
+        val updatedCapsBase = workspaceSlice.capabilities.copy(
+            availableToolNames = finalWorkspaceToolNames,
+            codemodeMode = codemodeMode,
+            codemodeCallableTools = callableJsMap,
+            codemodeCatalogBlock = codemodeCatalogBlock,
+            codemodeWireName = codemodeWireName,
+            codemodeManagedToolCount = callableEntries.size,
+            codemodeDeferredMcpCount = deferredMcpCount,
+        )
+        val updatedCaps = updatedCapsBase.copy(
+            reminderPrompt = workspaceReminderPrompt(
+                workspaceName = updatedCapsBase.workspaceName,
+                harnessMinimal = updatedCapsBase.harnessMinimal,
+                exposedTargets = updatedCapsBase.exposedTargets,
+                cwd = updatedCapsBase.instructionsCwd,
+                overrides = updatedCapsBase.effectiveReminderOverrides ?: overrides,
+                capabilities = updatedCapsBase,
+                texts = toolTexts,
+            ),
+        )
+
+        val foldedWorkspaceWireNames = if (codemodeMode == CodemodeMode.ONLY) {
+            workspaceTools.mapTo(LinkedHashSet()) { it.name }
+        } else {
+            emptySet()
+        }
+        val allForbiddenWireNames = workspaceSlice.forbidden.keys + foldedWorkspaceWireNames
+
         val toolCategories = buildMap {
-            headTools.forEach { put(it.name, ToolCategory.LOCAL) }
-            workspaceTools.forEach { put(it.name, ToolCategory.WORKSPACE) }
-            skillTools.forEach { put(it.name, ToolCategory.SKILLS) }
-            mcpToolList.forEach { put(it.name, ToolCategory.MCP) }
+            topHeadTools.forEach { put(it.name, ToolCategory.LOCAL) }
+            topWorkspaceTools.forEach { put(it.name, ToolCategory.WORKSPACE) }
+            topSkillTools.forEach { put(it.name, ToolCategory.SKILLS) }
+            topMcpTools.forEach { put(it.name, ToolCategory.MCP) }
+            if (codemodeTool != null) put(codemodeTool.name, ToolCategory.WORKSPACE)
             creatorTools.forEach { put(it.name, ToolCategory.LOCAL) }
         }
         return ChatToolSnapshot(
             tools = tools,
             bindings = buildToolBindings(tools),
-            forbiddenWorkspaceToolNames = workspaceSlice?.forbidden?.keys?.toSet(),
+            forbiddenWorkspaceToolNames = allForbiddenWireNames,
             pseudoIo = pseudoIo,
             toolCategories = toolCategories,
-            wirePolicy = workspaceSlice?.wirePolicy?.copy(
+            wirePolicy = workspaceSlice.wirePolicy.copy(
+                forbiddenWireNames = allForbiddenWireNames,
                 toolOverridesFingerprint = toolOverridesFingerprint(overrides),
             ),
-            workspaceCapabilities = workspaceSlice?.capabilities?.copy(
-                availableToolNames = finalWorkspaceToolNames,
-            ),
+            workspaceCapabilities = updatedCaps,
             isCurrent = {
-                (workspaceSlice?.isCurrent?.invoke() ?: true) &&
-                    settingsStore.settingsFlow.value.toolOverrides == overrides
+                workspaceSlice.isCurrent() &&
+                    settingsStore.settingsFlow.value.toolOverrides == overrides &&
+                    settingsStore.settingsFlow.value.mcpServers == capturedMcpServers
             },
+            texts = toolTexts,
+            globalTexts = globalTexts,
         )
+    }
+
+    private fun buildCodemodeCatalogBlock(
+        mode: CodemodeMode,
+        codemodeWireName: String,
+        entries: List<CodemodeCallableEntry>,
+        deferredNamespaces: List<String>,
+    ): String = when (mode) {
+        CodemodeMode.OFF -> ""
+        CodemodeMode.HYBRID -> buildString {
+            appendLine("- Codemode (`$codemodeWireName`) is enabled in HYBRID mode: you can call top-level tools directly for single-step actions, or call `$codemodeWireName` to run an async JavaScript script (`await tools.<name>(args)`, `text(...)`, `image(...)`, `store(k, v)`/`load(k)`) when batching multiple reads, edits, searches, or MCP calls in one turn.")
+            if (deferredNamespaces.isNotEmpty()) {
+                appendLine("- Deferred MCP namespaces callable inside `$codemodeWireName` (discover with `searchTools(query)` / `describeNamespace(ns)` / `describeTool(name)`): ${deferredNamespaces.joinToString(", ")}.")
+            }
+        }.trimEnd()
+        CodemodeMode.ONLY -> buildString {
+            appendLine("- Codemode (`$codemodeWireName`) is enabled in ONLY mode: workspace, book, memory, web search, and MCP tools are invoked inside `$codemodeWireName` via `await tools.<name>(args)` (use `text(...)`, `image(...)`, `store(k, v)`/`load(k)`, `searchTools(q)`, `describeTool(name)`).")
+            val tsCatalog = CodemodeDeclarationRenderer.renderCatalogBlock(
+                tools = entries.map { it.toDescriptor() },
+            )
+            if (tsCatalog.isNotBlank()) {
+                appendLine("```ts")
+                appendLine(tsCatalog)
+                appendLine("```")
+            }
+        }.trimEnd()
+    }
+
+    companion object {
+        /** B 类工具：永不进入 Codemode `tools.*` 池，且在 `ONLY` 模式保持顶层直调可用。 */
+        private val CODEMODE_B_CLASS_IDS: Set<String> = setOf(
+            BuiltinToolIds.CODEMODE,
+            BuiltinToolIds.PSEUDO_READ,
+            BuiltinToolIds.PSEUDO_WRITE,
+            BuiltinToolIds.ASK_USER,
+            BuiltinToolIds.CHART_DISPLAY,
+            BuiltinToolIds.TEXT_TO_SPEECH,
+            BuiltinToolIds.USE_SKILL,
+            BuiltinToolIds.CLIPBOARD,
+            BuiltinToolIds.CALENDAR_QUERY,
+            BuiltinToolIds.CALENDAR_CREATE,
+            BuiltinToolIds.GET_SCREEN_TIME,
+            BuiltinToolIds.RECENT_CHATS,
+            BuiltinToolIds.CONVERSATION_SEARCH,
+        )
+    }
+
+    /**
+     * Collects RikkiHub-native tools bridged into `AcpLocalBridge` (`/mcp`) for CLI sessions:
+     * memory, Qubagu rules, recent chats, non-PseudoIo local tools, and (in pure-chat mode without
+     * `read_file`) skill reading tools.
+     */
+    suspend fun buildCliNativeTools(
+        settings: Settings,
+        assistant: Assistant,
+        usesSharedWorkspace: Boolean,
+    ): List<Tool> {
+        val nonPseudoLocal = assistant.localTools.filter { it !is LocalToolOption.PseudoIo }
+        val allSkills = if (usesSharedWorkspace && assistant.enabledSkills.isNotEmpty()) {
+            skillManager.listSkills()
+        } else {
+            emptyList()
+        }
+        return buildList {
+            if (assistant.enableMemory) {
+                addAll(buildMemoryTools(memoryRepository, assistant.memoryId))
+            }
+            if (nonPseudoLocal.isNotEmpty()) {
+                addAll(localTools.getTools(nonPseudoLocal))
+            }
+            if (assistant.enableRecentChatsReference) {
+                addAll(createConversationTools(conversationRepository, assistant.id))
+            }
+            if (QUBAGU_RULES_SKILL in assistant.enabledSkills) {
+                addAll(
+                    createQubaguRuleTools(
+                        engine = qubagu,
+                        config = { settingsStore.settingsFlow.value.qubagu },
+                        savePacks = { packs -> settingsStore.update { it.copy(qubagu = it.qubagu.copy(packs = packs)) } },
+                    ),
+                )
+            }
+            if (usesSharedWorkspace && assistant.enabledSkills.any { it != QUBAGU_RULES_SKILL }) {
+                addAll(
+                    createSkillTools(
+                        enabledSkills = assistant.enabledSkills - QUBAGU_RULES_SKILL,
+                        allSkills = allSkills,
+                        exposedTargets = emptySet(),
+                    ),
+                )
+            }
+        }
     }
 }

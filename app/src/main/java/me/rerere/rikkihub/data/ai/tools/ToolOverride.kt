@@ -2,6 +2,7 @@ package me.rerere.rikkihub.data.ai.tools
 
 import kotlinx.serialization.Serializable
 import me.rerere.ai.core.Tool
+import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.utils.toLocalString
 import java.time.LocalDate
 import java.time.OffsetDateTime
@@ -27,7 +28,11 @@ fun interpolateToolText(text: String, placeholders: Map<String, String>): String
     return result
 }
 
-fun extraMountPromptLines(exposedTargets: Set<String>): String = buildString {
+fun extraMountPromptLines(
+    exposedTargets: Set<String>,
+    remoteEnabled: Boolean = false,
+    hasLocalFileReader: Boolean = true,
+): String = buildString {
     append(me.rerere.rikkihub.data.workspace.deviceDirectoryPromptLines(exposedTargets))
     if ("/skills" in exposedTargets) {
         appendLine("- The skills directory is mounted at `/skills`. Each skill is a subdirectory `/skills/<skill-name>/` containing a `SKILL.md` (with `name` and `description` frontmatter) plus any supporting files. Read a skill's `SKILL.md` before using it, and follow its instructions.")
@@ -41,7 +46,15 @@ fun extraMountPromptLines(exposedTargets: Set<String>): String = buildString {
         appendLine("- This workspace does not mount `/upload`. Chat attachments are provided in the conversation text, not as files under `/upload`.")
     }
     if ("/tool_outputs" in exposedTargets) {
-        appendLine("- Truncated tool output may be saved at `/tool_outputs`. Use the shell to read those files if a tool result says the full output was saved there.")
+        if (remoteEnabled) {
+            if (hasLocalFileReader) {
+                appendLine("- Truncated tool output may be saved on the phone at `/tool_outputs`. Remote shell commands cannot access `/tool_outputs`; use a file-reading tool to read those files if a tool result says the full output was saved there.")
+            } else {
+                appendLine("- `/tool_outputs` is mounted on the phone for saved tool outputs, but no local file-reading tool is enabled to read them (remote shell commands cannot access `/tool_outputs`).")
+            }
+        } else {
+            appendLine("- Truncated tool output may be saved at `/tool_outputs`. Use the shell to read those files if a tool result says the full output was saved there.")
+        }
     }
 }
 
@@ -53,7 +66,7 @@ fun builtinToolPlaceholders(
 ): Map<String, String> {
     val zone = ZoneId.systemDefault()
     val offset = OffsetDateTime.now().offset
-    val cwdValue = cwd?.removePrefix("/workspace/")?.removePrefix("/workspace").orEmpty()
+    val cwdValue = me.rerere.workspace.ssh.SshRemotePaths.stripVirtualWorkspacePrefix(cwd)
     val cwdClause = if (cwdValue.isNotBlank()) " Defaults to '$cwdValue'." else ""
     val cwdLine = if (cwd.isNullOrBlank()) {
         ""
@@ -78,23 +91,56 @@ fun Tool.applyBuiltinOverride(
     overrides: Map<String, ToolOverride>,
     placeholders: Map<String, String> = emptyMap(),
     promptLanguage: BookPromptLanguage? = null,
+    defaultDescriptionOverride: ((String) -> String?)? = null,
+    remoteEnabled: Boolean = false,
+    allowRealAbsolutePath: Boolean = false,
+    texts: PromptTexts = PromptTexts.ORIGINAL_EN,
 ): Tool {
     val base = BuiltinToolCatalog[name] ?: return this
     val spec = promptLanguage?.let { BookToolPrompts.variant(it, base.id) } ?: base
     val override = overrides[spec.id]
     val resolvedName = base.resolvedName(overrides)
-    val descriptionSource = override?.description?.takeIf { it.isNotBlank() } ?: spec.defaultDescription
+    // 用户覆写和远程说明钩子的文字照旧走 interpolateToolText；默认文字来自当前模板，一遍渲染完。
+    val customDescription = override?.description?.takeIf { it.isNotBlank() } ?: defaultDescriptionOverride?.invoke(base.id)
+    // 作品模式按工作区语言取 book_zh / book_en 前缀的键；英文作品工具用基础规格，没有变体规格，但同样有 book_en 键。
+    val textId = if (promptLanguage != null) BookToolPrompts.variantId(promptLanguage, base.id) else spec.id
+    val descriptionKey = "tool.$textId.description"
+    val description = when {
+        customDescription != null -> interpolateToolText(customDescription, placeholders)
+        texts.has(descriptionKey) -> texts.text(descriptionKey, placeholders)
+        else -> interpolateToolText(spec.defaultDescription, placeholders)
+    }
     val originalSystemPrompt = systemPrompt
     val customPrompt = override?.systemPrompt
+    val systemPromptKey = "tool.$textId.system_prompt"
     val originalParameters = parameters
     return copy(
         name = resolvedName,
-        description = interpolateToolText(descriptionSource, placeholders),
+        description = description,
         parameters = if (promptLanguage == null) originalParameters else {
-            { BookToolPrompts.describeParameters(promptLanguage, base.id, originalParameters()) }
+            {
+                BookToolPrompts.describeParameters(
+                    language = promptLanguage,
+                    toolId = base.id,
+                    schema = originalParameters(),
+                    remoteEnabled = remoteEnabled,
+                    allowRealAbsolutePath = allowRealAbsolutePath,
+                )
+            }
         },
         systemPrompt = { model, messages ->
-            val original = interpolateToolText(originalSystemPrompt(model, messages), placeholders)
+            // 工具自己给出了系统提示（默认文字）才换成模板里的；工具自己不给的（例如 subagent）保持不发。
+            val own = originalSystemPrompt(model, messages)
+            val rawOriginal = if (own.isNotEmpty() && texts.has(systemPromptKey)) {
+                texts.text(systemPromptKey, placeholders)
+            } else {
+                interpolateToolText(own, placeholders)
+            }
+            val original = if (base.id == BuiltinToolIds.USE_SKILL && resolvedName != BuiltinToolIds.USE_SKILL) {
+                rewriteUseSkillDefaultPromptWireName(rawOriginal, BuiltinToolIds.USE_SKILL, resolvedName)
+            } else {
+                rawOriginal
+            }
             val custom = customPrompt?.let { interpolateToolText(it, placeholders) }
             when {
                 custom.isNullOrBlank() -> original
@@ -109,7 +155,21 @@ fun Iterable<Tool>.applyBuiltinOverrides(
     overrides: Map<String, ToolOverride>,
     placeholders: Map<String, String> = emptyMap(),
     promptLanguage: BookPromptLanguage? = null,
-): List<Tool> = map { it.applyBuiltinOverride(overrides, placeholders, promptLanguage) }
+    defaultDescriptionOverride: ((String) -> String?)? = null,
+    remoteEnabled: Boolean = false,
+    allowRealAbsolutePath: Boolean = false,
+    texts: PromptTexts = PromptTexts.ORIGINAL_EN,
+): List<Tool> = map {
+    it.applyBuiltinOverride(
+        overrides = overrides,
+        placeholders = placeholders,
+        texts = texts,
+        promptLanguage = promptLanguage,
+        defaultDescriptionOverride = defaultDescriptionOverride,
+        remoteEnabled = remoteEnabled,
+        allowRealAbsolutePath = allowRealAbsolutePath,
+    )
+}
 
 fun resolveBuiltinToolId(
     name: String,

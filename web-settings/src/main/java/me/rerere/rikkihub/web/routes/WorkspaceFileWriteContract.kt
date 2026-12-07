@@ -17,6 +17,10 @@ import me.rerere.rikkihub.web.dto.WriteWorkspaceFileRequest
 import me.rerere.workspace.WorkspaceFileAlreadyExistsException
 import me.rerere.workspace.WorkspaceArchiveException
 import me.rerere.workspace.WorkspaceFileOperationException
+import me.rerere.workspace.ssh.SshAuthenticationException
+import me.rerere.workspace.ssh.SshHostKeyChangedException
+import me.rerere.workspace.ssh.SshHostKeyUntrustedException
+import me.rerere.workspace.ssh.SshOperationException
 import java.io.IOException
 import java.nio.charset.CharacterCodingException
 import java.nio.file.AccessDeniedException
@@ -105,54 +109,86 @@ private fun fileRequestError(
     message: String,
 ) = FileOperationApiException(status, code, message)
 
-/** Never return an IO exception's message, cause or host path to a Web client. */
-internal fun workspaceFileApiError(error: Throwable): ApiException = when (error) {
-    is ApiException -> error
-    is WorkspaceFileAlreadyExistsException, is FileAlreadyExistsException ->
-        fileRequestError("FILE_ALREADY_EXISTS", HttpStatusCode.Conflict, "File already exists")
-    is WorkspaceArchiveException -> when (error.code) {
-        WorkspaceArchiveException.ARCHIVE_PASSWORD_REQUIRED ->
-            fileRequestError(error.code, HttpStatusCode.UnprocessableEntity, "Archive is password protected")
-        WorkspaceArchiveException.ARCHIVE_WRONG_PASSWORD ->
-            fileRequestError(error.code, HttpStatusCode.UnprocessableEntity, "Wrong password")
-        WorkspaceArchiveException.ARCHIVE_UNSUPPORTED ->
-            fileRequestError(error.code, HttpStatusCode.UnsupportedMediaType, "Unsupported archive format")
-        WorkspaceArchiveException.ARCHIVE_ENCODING_UNSUPPORTED ->
-            fileRequestError(error.code, message = "Unsupported file name encoding")
-        else -> fileRequestError(WorkspaceArchiveException.ARCHIVE_CORRUPT, message = "Archive is damaged or incomplete")
-    }
-    is WorkspaceFileOperationException -> when (error.code) {
-        WorkspaceFileOperationException.FILE_LOCKED ->
-            fileRequestError(WorkspaceFileOperationException.FILE_LOCKED, HttpStatusCode.Locked, "This file holds content locked as final; change or unlock it in the app")
-        "FILE_REVISION_CONFLICT" ->
-            fileRequestError("FILE_REVISION_CONFLICT", HttpStatusCode.Conflict, "File changed since it was opened; reload before saving")
-        WorkspaceFileOperationException.FILE_ALREADY_EXISTS ->
-            fileRequestError("FILE_ALREADY_EXISTS", HttpStatusCode.Conflict, "File already exists")
-        WorkspaceFileOperationException.FILE_PERMISSION_DENIED ->
+internal fun sshApiErrorOrNull(error: Throwable): ApiException? = when (error) {
+    is SshHostKeyUntrustedException ->
+        fileRequestError("SSH_HOST_KEY_UNTRUSTED", HttpStatusCode.Conflict, "Remote host key is not trusted")
+    is SshHostKeyChangedException ->
+        fileRequestError("SSH_HOST_KEY_CHANGED", HttpStatusCode.Conflict, "Remote host key changed")
+    is SshAuthenticationException ->
+        fileRequestError("SSH_AUTH_FAILED", HttpStatusCode.BadGateway, "SSH authentication failed")
+    is SshOperationException -> when (error.reason) {
+        SshOperationException.Reason.INVALID_PRIVATE_KEY ->
+            fileRequestError("SSH_INVALID_KEY", HttpStatusCode.BadRequest, "Invalid SSH private key or passphrase")
+        SshOperationException.Reason.PATH_NOT_FOUND ->
+            fileRequestError("FILE_NOT_FOUND", HttpStatusCode.NotFound, "File not found")
+        SshOperationException.Reason.NOT_A_DIRECTORY ->
+            fileRequestError("FILE_INVALID_PATH", HttpStatusCode.BadRequest, "Path is not a directory")
+        SshOperationException.Reason.PERMISSION_DENIED ->
             fileRequestError("FILE_PERMISSION_DENIED", HttpStatusCode.Forbidden, "File access denied")
-        "FILE_NOT_UTF8" -> fileRequestError("FILE_NOT_UTF8", message = "File is not valid UTF-8 text")
-        "FILE_NOT_TEXT" -> fileRequestError("FILE_NOT_TEXT", message = "File is not editable text")
-        "FILE_NOT_FOUND" -> fileRequestError("FILE_NOT_FOUND", HttpStatusCode.NotFound, "File not found")
-        "FILE_NOT_FILE" -> fileRequestError("FILE_INVALID_PATH", message = "Path is not a file")
-        "INVALID_REVISION" -> fileRequestError("FILE_INVALID_REQUEST", message = "Invalid expectedRevision")
-        "FILE_IO_ERROR" -> fileRequestError("FILE_IO_ERROR", HttpStatusCode.InternalServerError, "File operation failed")
-        "ATOMIC_SAVE_UNSUPPORTED" -> fileRequestError("FILE_ATOMIC_SAVE_UNSUPPORTED", HttpStatusCode.InternalServerError, "Atomic file replacement is not supported")
-        WorkspaceFileOperationException.CONTENT_TOO_LARGE ->
-            fileRequestError("FILE_TOO_LARGE", HttpStatusCode.PayloadTooLarge, "File content is too large")
-        WorkspaceFileOperationException.PARENT_NOT_FOUND ->
-            fileRequestError("FILE_PARENT_MISSING", message = "Parent directory is missing")
-        WorkspaceFileOperationException.INVALID_FILE_NAME ->
-            fileRequestError("FILE_INVALID_NAME", message = "Invalid file name")
-        WorkspaceFileOperationException.SYMLINK_NOT_ALLOWED ->
-            fileRequestError("FILE_SYMLINK_NOT_ALLOWED", message = "Symbolic links are not allowed for creation")
-        else -> fileRequestError("FILE_INVALID_PATH", message = "Invalid file path")
+        SshOperationException.Reason.CONNECTION_FAILED,
+        SshOperationException.Reason.CONFIGURATION_CHANGED,
+        SshOperationException.Reason.SFTP_ERROR,
+        -> fileRequestError("SSH_CONNECTION_FAILED", HttpStatusCode.BadGateway, error.message ?: "SSH connection failed")
     }
-    is AccessDeniedException, is SecurityException ->
-        fileRequestError("FILE_PERMISSION_DENIED", HttpStatusCode.Forbidden, "File access denied")
-    is NoSuchFileException -> fileRequestError("FILE_PARENT_MISSING", message = "Parent directory is missing")
-    is IllegalArgumentException -> fileRequestError("FILE_INVALID_PATH", message = "Invalid file path or content")
-    is IOException -> fileRequestError("FILE_IO_ERROR", HttpStatusCode.InternalServerError, "File operation failed")
-    else -> fileRequestError("FILE_IO_ERROR", HttpStatusCode.InternalServerError, "File operation failed")
+    is WorkspaceFileOperationException ->
+        if (error.code == WorkspaceFileOperationException.FILE_IO_ERROR) error.cause?.let(::sshApiErrorOrNull) else null
+    else -> null
+}
+
+/** Never return an IO exception's message, cause or host path to a Web client. */
+internal fun workspaceFileApiError(error: Throwable): ApiException {
+    sshApiErrorOrNull(error)?.let { return it }
+    return when (error) {
+        is ApiException -> error
+        is UnsupportedOperationException ->
+            fileRequestError("FILE_UNSUPPORTED_AREA", HttpStatusCode.BadRequest, "Operation is not supported for this workspace area")
+        is WorkspaceFileAlreadyExistsException, is FileAlreadyExistsException ->
+            fileRequestError("FILE_ALREADY_EXISTS", HttpStatusCode.Conflict, "File already exists")
+        is WorkspaceArchiveException -> when (error.code) {
+            WorkspaceArchiveException.ARCHIVE_PASSWORD_REQUIRED ->
+                fileRequestError(error.code, HttpStatusCode.UnprocessableEntity, "Archive is password protected")
+            WorkspaceArchiveException.ARCHIVE_WRONG_PASSWORD ->
+                fileRequestError(error.code, HttpStatusCode.UnprocessableEntity, "Wrong password")
+            WorkspaceArchiveException.ARCHIVE_UNSUPPORTED ->
+                fileRequestError(error.code, HttpStatusCode.UnsupportedMediaType, "Unsupported archive format")
+            WorkspaceArchiveException.ARCHIVE_ENCODING_UNSUPPORTED ->
+                fileRequestError(error.code, message = "Unsupported file name encoding")
+            else -> fileRequestError(WorkspaceArchiveException.ARCHIVE_CORRUPT, message = "Archive is damaged or incomplete")
+        }
+        is WorkspaceFileOperationException -> when (error.code) {
+            WorkspaceFileOperationException.FILE_LOCKED ->
+                fileRequestError(WorkspaceFileOperationException.FILE_LOCKED, HttpStatusCode.Locked, "This file holds content locked as final; change or unlock it in the app")
+            "FILE_REVISION_CONFLICT" ->
+                fileRequestError("FILE_REVISION_CONFLICT", HttpStatusCode.Conflict, "File changed since it was opened; reload before saving")
+            WorkspaceFileOperationException.FILE_ALREADY_EXISTS ->
+                fileRequestError("FILE_ALREADY_EXISTS", HttpStatusCode.Conflict, "File already exists")
+            WorkspaceFileOperationException.FILE_PERMISSION_DENIED ->
+                fileRequestError("FILE_PERMISSION_DENIED", HttpStatusCode.Forbidden, "File access denied")
+            "FILE_NOT_UTF8" -> fileRequestError("FILE_NOT_UTF8", message = "File is not valid UTF-8 text")
+            "FILE_NOT_TEXT" -> fileRequestError("FILE_NOT_TEXT", message = "File is not editable text")
+            "FILE_NOT_FOUND" -> fileRequestError("FILE_NOT_FOUND", HttpStatusCode.NotFound, "File not found")
+            "FILE_NOT_FILE" -> fileRequestError("FILE_INVALID_PATH", message = "Path is not a file")
+            "INVALID_REVISION" -> fileRequestError("FILE_INVALID_REQUEST", message = "Invalid expectedRevision")
+            "FILE_IO_ERROR" -> error.cause?.let(::sshApiErrorOrNull)
+                ?: fileRequestError("FILE_IO_ERROR", HttpStatusCode.InternalServerError, "File operation failed")
+            "ATOMIC_SAVE_UNSUPPORTED" -> fileRequestError("FILE_ATOMIC_SAVE_UNSUPPORTED", HttpStatusCode.InternalServerError, "Atomic file replacement is not supported")
+            WorkspaceFileOperationException.CONTENT_TOO_LARGE ->
+                fileRequestError("FILE_TOO_LARGE", HttpStatusCode.PayloadTooLarge, "File content is too large")
+            WorkspaceFileOperationException.PARENT_NOT_FOUND ->
+                fileRequestError("FILE_PARENT_MISSING", message = "Parent directory is missing")
+            WorkspaceFileOperationException.INVALID_FILE_NAME ->
+                fileRequestError("FILE_INVALID_NAME", message = "Invalid file name")
+            WorkspaceFileOperationException.SYMLINK_NOT_ALLOWED ->
+                fileRequestError("FILE_SYMLINK_NOT_ALLOWED", message = "Symbolic links are not allowed for creation")
+            else -> fileRequestError("FILE_INVALID_PATH", message = "Invalid file path")
+        }
+        is AccessDeniedException, is SecurityException ->
+            fileRequestError("FILE_PERMISSION_DENIED", HttpStatusCode.Forbidden, "File access denied")
+        is NoSuchFileException -> fileRequestError("FILE_PARENT_MISSING", message = "Parent directory is missing")
+        is IllegalArgumentException -> fileRequestError("FILE_INVALID_PATH", message = "Invalid file path or content")
+        is IOException -> fileRequestError("FILE_IO_ERROR", HttpStatusCode.InternalServerError, "File operation failed")
+        else -> fileRequestError("FILE_IO_ERROR", HttpStatusCode.InternalServerError, "File operation failed")
+    }
 }
 
 internal suspend fun <T> workspaceFileApiOperation(block: suspend () -> T): T = try {

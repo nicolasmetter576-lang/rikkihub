@@ -65,6 +65,25 @@ class WebAuthSecurityTest {
     }
 
     @Test
+    fun `revoked sessions and consumed tickets stay dead across https and auth toggles`() {
+        val security = newSecurity()
+        val target = "/api/terminal"
+        val jwt = security.verify(security.issueSession(active).first)!!
+        val (ticket, _) = security.issueTicket(active, jwt.id!!, WebTicketScope.WS, target)
+        assertTrue(security.consumeTicket(ticket, active, WebTicketScope.WS, target))
+        security.revokeSession(jwt.id!!)
+
+        val https = active.copy(requireHttps = true)
+        assertFalse(security.validateSessionJwt(jwt, https))
+        assertFalse(security.consumeTicket(ticket, https, WebTicketScope.WS, target))
+
+        // Auth off and back on with the same password returns to the same epoch.
+        security.currentEpoch(active.copy(jwtEnabled = false))
+        assertFalse(security.validateSessionJwt(jwt, active))
+        assertFalse(security.consumeTicket(ticket, active, WebTicketScope.WS, target))
+    }
+
+    @Test
     fun `sessions last thirty days`() {
         val security = newSecurity(AtomicLong(1_000_000L))
         val (_, expiresAt) = security.issueSession(active, now = 1_000_000L)

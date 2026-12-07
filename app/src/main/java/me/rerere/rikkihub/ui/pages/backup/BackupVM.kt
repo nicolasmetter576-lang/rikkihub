@@ -558,11 +558,13 @@ class BackupVM(
     }
 
     suspend fun exportSnapshotToUri(entry: LocalSnapshotEntry, targetUri: Uri) =
-        withContext(Dispatchers.IO) {
-            val output = context.contentResolver.openOutputStream(targetUri)
-                ?: throw IllegalStateException(context.getString(R.string.backup_page_cannot_open_file))
-            output.use { out ->
-                entry.file.inputStream().use { ins -> ins.copyTo(out) }
+        localSnapshotService.withOpenSnapshotStream(entry.id) { ins ->
+            withContext(Dispatchers.IO) {
+                val output = context.contentResolver.openOutputStream(targetUri)
+                    ?: throw IllegalStateException(context.getString(R.string.backup_page_cannot_open_file))
+                output.use { out ->
+                    ins.copyTo(out)
+                }
             }
         }
 

@@ -38,6 +38,7 @@ import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.Camera01
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Eye
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.Globe02
 import me.rerere.hugeicons.stroke.ImageToVideo
@@ -71,6 +72,8 @@ internal val AssistiveBuiltInAction.label: Int
         VOICE_INPUT -> R.string.assistive_voice
         CAMERA_SEND -> R.string.assistive_camera
         TRANSLATOR -> R.string.assistive_translate
+        SCREENSHOT_TRANSLATE -> R.string.assistive_screenshot_translate
+        AUTO_SCREEN_TRANSLATE -> R.string.assistive_auto_screen_translate
         MEDIA_CREATION -> R.string.assistive_media
         CAPTURE_APP_SCREEN -> R.string.assistive_capture
         TOGGLE_THEME -> R.string.assistive_toggle_theme
@@ -91,7 +94,8 @@ private val AssistiveBuiltInAction.icon: ImageVector
         STOP_GENERATION -> HugeIcons.Stop
         REGENERATE -> HugeIcons.Refresh01
         VOICE_INPUT -> HugeIcons.Mic01
-        CAMERA_SEND, CAPTURE_APP_SCREEN -> HugeIcons.Camera01
+        CAMERA_SEND, CAPTURE_APP_SCREEN, SCREENSHOT_TRANSLATE -> HugeIcons.Camera01
+        AUTO_SCREEN_TRANSLATE -> HugeIcons.Eye
         TRANSLATOR -> HugeIcons.Translate
         MEDIA_CREATION -> HugeIcons.ImageToVideo
         TOGGLE_THEME -> HugeIcons.Sparkles

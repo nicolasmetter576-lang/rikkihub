@@ -210,9 +210,13 @@
       "history": "History messages ({{count}})",
       "attachments": "Attachments & docs ({{count}})",
       "draft": "Current draft",
+      "codemode_managed": "{{count}} tool(s) managed via Codemode script orchestration",
+      "codemode_deferred_mcp": "{{count}} deferred MCP tool(s) discoverable on demand inside scripts",
       "open_compress": "Compress context",
       "pill": "Context usage"
     },
+    "approval_already_handled": "This approval request was already handled or is no longer pending.",
+    "approval_script_changed": "The script content changed before approval; please refresh and review again.",
     "stale": {
       "edit_title": "Editing message behind checkpoint",
       "edit_message": "This message is covered by {{count}} later compression or clear record(s). Without undoing them, the model will keep seeing the old summary or cleared state.",
@@ -241,7 +245,15 @@
       "restarted": "CLI session restarted",
       "exit": "Exit CLI",
       "exited": "Switched back to standard chat",
-      "control_failed": "CLI control request failed"
+      "control_failed": "CLI control request failed",
+      "profile_mode": "Profile",
+      "profile_native": "Native",
+      "profile_workspace": "Workspace",
+      "profile_raw": "Raw",
+      "preview_toggle": "Context & Trace",
+      "preview_loading": "Loading…",
+      "preview_empty": "Unavailable",
+      "pure_chat_hint": "Isolated pure-chat mode (chat & native tools only; no workspace files accessible)."
     },
     "size_warning": {
       "title": "This conversation is very large",

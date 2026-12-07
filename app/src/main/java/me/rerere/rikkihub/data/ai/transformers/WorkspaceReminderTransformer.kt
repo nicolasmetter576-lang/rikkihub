@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai.transformers
 
+import me.rerere.rikkihub.data.ai.prompts.promptTexts
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -27,13 +28,16 @@ class WorkspaceReminderTransformer internal constructor(
     private val loadWorkspace: suspend (String) -> WorkspaceEntity?,
     /** Rendered shell/distribution lines for the legacy (no snapshot) path. */
     private val rootfsEnvironment: (WorkspaceEntity) -> String = { "" },
+    /** Lightweight remote_path projection for the legacy (no snapshot) path. */
+    private val readRemotePath: suspend (String) -> String? = { null },
     /** (workspaceId, guest path, files scope) → text; the scope confines the read. */
     private val readInstructions: suspend (String, String, String?) -> String,
 ) : InputMessageTransformer {
     constructor(workspaceRepository: WorkspaceRepository) : this(
         loadWorkspace = workspaceRepository::getById,
-        readInstructions = workspaceRepository::readAgentsInstructions,
         rootfsEnvironment = { rootfsEnvironmentPromptLines(workspaceRepository.rootfsEnvironment(it)) },
+        readRemotePath = workspaceRepository::remotePath,
+        readInstructions = workspaceRepository::readAgentsInstructions,
     )
     override suspend fun transform(
         ctx: TransformerContext,
@@ -44,42 +48,99 @@ class WorkspaceReminderTransformer internal constructor(
         val reminder: String
         val instructionsEligible: Boolean
         val instructionsCwd: String?
+        val effectiveFilesScope: String?
+        val includeRootAgents: Boolean
         val caps = ctx.workspaceCapabilities
-        val filesScope = caps?.filesScope
         if (caps != null) {
             // Never fall back to a different/old workspace when a request supplied capabilities.
             if (caps.workspaceId != workspaceId) return messages
             // The snapshot carries overrides from the same settings used to build the wire schema.
             instructionsEligible = caps.instructionsEligible
             instructionsCwd = caps.instructionsCwd
+            effectiveFilesScope = caps.filesScope
+            includeRootAgents = !caps.remoteEnabled
             reminder = caps.reminderPrompt ?: workspaceReminderPrompt(
                 workspaceName = caps.workspaceName,
                 harnessMinimal = caps.harnessMinimal,
                 exposedTargets = caps.exposedTargets,
                 cwd = if (caps.instructionsEligible) caps.instructionsCwd else ctx.workspaceCwd,
-                overrides = ctx.settings.toolOverrides,
+                overrides = caps.effectiveReminderOverrides ?: ctx.settings.toolOverrides,
                 capabilities = caps,
+                texts = ctx.settings.promptTexts(ctx.assistant),
             )
         } else {
             // 旧路径（未提供快照的调用方）：查 DB + READY 门 + 按模式固定清单。
             val workspace = loadWorkspace(workspaceId) ?: return messages
             // 与 ChatService.createWorkspaceToolsIfReady 保持一致: 仅在 shell 就绪时注入
             if (!workspace.toolsReady) return messages
-            instructionsEligible = true
             instructionsCwd = ctx.workspaceCwd
-            reminder = workspaceReminderPrompt(
-                workspaceName = workspace.name,
-                harnessMinimal = workspace.harnessMinimal,
-                exposedTargets = workspace.exposedMountTargets(),
-                cwd = ctx.workspaceCwd,
-                overrides = ctx.settings.toolOverrides,
-                capabilities = null,
-                rootfsEnvironment = rootfsEnvironment(workspace),
-            )
+            includeRootAgents = !workspace.remoteEnabled
+            if (workspace.remoteEnabled) {
+                val remotePath = readRemotePath(workspaceId)
+                val hideRemotePath: Boolean
+                when (ctx.workspaceCwdScoped) {
+                    false -> {
+                        hideRemotePath = false
+                        effectiveFilesScope = null
+                        instructionsEligible = true
+                    }
+                    true -> {
+                        val scopeResult = runCatching {
+                            me.rerere.workspace.WorkspaceFilesScope.normalize(ctx.workspaceCwd)
+                        }
+                        if (scopeResult.isFailure) {
+                            // Scoped declared with invalid cwd -> hide path & skip AGENTS.md rather than widening!
+                            hideRemotePath = true
+                            effectiveFilesScope = null
+                            instructionsEligible = false
+                        } else {
+                            val normalizedScope = scopeResult.getOrNull()
+                            hideRemotePath = normalizedScope != null
+                            effectiveFilesScope = normalizedScope
+                            instructionsEligible = true
+                        }
+                    }
+                    null -> {
+                        // Legacy caller cannot prove unconfined scope -> hide absolute remote path & skip AGENTS.md.
+                        hideRemotePath = true
+                        effectiveFilesScope = null
+                        instructionsEligible = false
+                    }
+                }
+                reminder = workspaceReminderPrompt(
+                    workspaceName = workspace.name,
+                    harnessMinimal = workspace.harnessMinimal,
+                    exposedTargets = workspace.exposedMountTargets(),
+                    cwd = ctx.workspaceCwd,
+                    overrides = ctx.settings.toolOverrides,
+                    capabilities = null,
+                    rootfsEnvironment = rootfsEnvironment(workspace),
+                    remoteEnabled = true,
+                    remotePath = remotePath,
+                    hideRemotePath = hideRemotePath,
+                    texts = ctx.settings.promptTexts(ctx.assistant),
+                )
+            } else {
+                effectiveFilesScope = null
+                instructionsEligible = true
+                reminder = workspaceReminderPrompt(
+                    workspaceName = workspace.name,
+                    harnessMinimal = workspace.harnessMinimal,
+                    exposedTargets = workspace.exposedMountTargets(),
+                    cwd = ctx.workspaceCwd,
+                    overrides = ctx.settings.toolOverrides,
+                    capabilities = null,
+                    rootfsEnvironment = rootfsEnvironment(workspace),
+                    remoteEnabled = false,
+                    texts = ctx.settings.promptTexts(ctx.assistant),
+                )
+            }
         }
 
         val prompt = reminder + if (instructionsEligible) {
-            workspaceAgentsInstructions(instructionsCwd, filesScope) { path -> readInstructions(workspaceId, path, filesScope) }
+            workspaceAgentsInstructions(instructionsCwd, effectiveFilesScope, includeRootAgents) { path ->
+                readInstructions(workspaceId, path, effectiveFilesScope)
+            }
         } else ""
 
         // 追加到第一条 system 消息; 若不存在则插入一条

@@ -11,6 +11,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.FakeContext
 import me.rerere.rikkihub.data.ai.transformers.TransformerContext
+import me.rerere.rikkihub.data.ai.transformers.VisualPass
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.AssistantPresets
@@ -96,14 +97,14 @@ class TavernRegexOutputTransformerTest {
         assistant: Assistant,
         settings: Settings = Settings(),
         turn: PreparedTurn? = null,
-        isStreamingPreview: Boolean = false,
+        visualPass: VisualPass = VisualPass.FINAL,
     ) = TransformerContext(
         context = FakeContext(tempFolder.newFolder()),
         model = model,
         assistant = assistant,
         settings = settings,
         turn = turn,
-        isStreamingPreview = isStreamingPreview,
+        visualPass = visualPass,
     )
 
     @Test
@@ -122,8 +123,8 @@ class TavernRegexOutputTransformerTest {
         val messages = listOf(UIMessage.user("cat"), UIMessage.assistant("cat reply"))
         matchCalls.set(0)
 
-        val previewOut = transformer.visualTransform(context(assistant, isStreamingPreview = true), messages)
-        val finalOut = transformer.visualTransform(context(assistant, isStreamingPreview = false), messages)
+        val previewOut = transformer.visualTransform(context(assistant, visualPass = VisualPass.PREVIEW), messages)
+        val finalOut = transformer.visualTransform(context(assistant, visualPass = VisualPass.FINAL), messages)
 
         assertSame(messages, previewOut)
         assertSame(messages, finalOut)
@@ -169,7 +170,7 @@ class TavernRegexOutputTransformerTest {
         repeat(6) { idx ->
             clock += 60.milliseconds
             val preview = transformer.visualTransform(
-                context(assistant, settings, turn = turn, isStreamingPreview = true),
+                context(assistant, settings, turn = turn, visualPass = VisualPass.PREVIEW),
                 listOf(baseReply.copy(parts = listOf(UIMessagePart.Text("[stat] frame $idx")))),
             ).single()
             assertEquals("count=2 frame $idx", preview.toText())
@@ -179,9 +180,9 @@ class TavernRegexOutputTransformerTest {
         assertEquals("1", (turn.newConversationState().variables["hits"] as? JsonPrimitive)?.content)
         assertFalse(turn.globalVariablesChanged)
 
-        // Finalization (isStreamingPreview = false) evaluates against authoritative turn variables exactly once.
+        // Finalization (visualPass = VisualPass.FINAL) evaluates against authoritative turn variables exactly once.
         val settled = transformer.visualTransform(
-            context(assistant, settings, turn = turn, isStreamingPreview = false),
+            context(assistant, settings, turn = turn, visualPass = VisualPass.FINAL),
             listOf(baseReply.copy(parts = listOf(UIMessagePart.Text("[stat] final")))),
         ).single()
         assertEquals("count=2 final", settled.toText())
@@ -222,7 +223,7 @@ class TavernRegexOutputTransformerTest {
         // Frame 1 at t=0 evaluates both Reasoning and Text.
         matchCalls.set(0)
         val f1 = transformer.visualTransform(
-            context(assistant, aliceSettings, isStreamingPreview = true),
+            context(assistant, aliceSettings, visualPass = VisualPass.PREVIEW),
             listOf(replyBase),
         ).single()
         assertEquals("redacted plan", (f1.parts[0] as UIMessagePart.Reasoning).reasoning)
@@ -238,7 +239,7 @@ class TavernRegexOutputTransformerTest {
             )
         )
         val f2 = transformer.visualTransform(
-            context(assistant, aliceSettings, isStreamingPreview = true),
+            context(assistant, aliceSettings, visualPass = VisualPass.PREVIEW),
             listOf(f2Input),
         ).single()
         assertEquals(2, matchCalls.get())
@@ -248,7 +249,7 @@ class TavernRegexOutputTransformerTest {
         // Frame 3 at t=60ms (>= 48ms window): Reasoning STILL hits PreviewPartCache (0 calls), Text re-evaluates (1 call).
         clock += 50.milliseconds
         val f3 = transformer.visualTransform(
-            context(assistant, aliceSettings, isStreamingPreview = true),
+            context(assistant, aliceSettings, visualPass = VisualPass.PREVIEW),
             listOf(f2Input),
         ).single()
         assertEquals(3, matchCalls.get())
@@ -256,12 +257,12 @@ class TavernRegexOutputTransformerTest {
 
         // Different hostSignature (Bob vs Alice) never hits Alice's PreviewPartCache or throttle entry.
         val bobFrame = transformer.visualTransform(
-            context(assistant, bobSettings, isStreamingPreview = true),
+            context(assistant, bobSettings, visualPass = VisualPass.PREVIEW),
             listOf(f2Input),
         ).single()
         assertEquals("[Bob:v2] tail more", (bobFrame.parts[1] as UIMessagePart.Text).text)
 
-        // Finalization (isStreamingPreview = false) immediately bypasses throttle even 1ms later.
+        // Finalization (visualPass = VisualPass.FINAL) immediately bypasses throttle even 1ms later.
         clock += 1.milliseconds
         val finalInput = replyBase.copy(
             parts = listOf(
@@ -270,7 +271,7 @@ class TavernRegexOutputTransformerTest {
             )
         )
         val settled = transformer.visualTransform(
-            context(assistant, aliceSettings, isStreamingPreview = false),
+            context(assistant, aliceSettings, visualPass = VisualPass.FINAL),
             listOf(finalInput),
         ).single()
         assertEquals("[Alice:final] done", (settled.parts[1] as UIMessagePart.Text).text)

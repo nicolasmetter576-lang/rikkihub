@@ -692,11 +692,13 @@ internal fun WorkspaceFilesPage(
         contentPadding = contentPadding + PaddingValues(AppSpacing.sm),
         verticalArrangement = Arrangement.spacedBy(WorkspaceFileRowSpacing),
     ) {
-        workspaceBlock {
-            WorkspaceAreaSelector(
-                selected = state.area,
-                onSelected = onSelectArea,
-            )
+        if (state.workspace?.remoteEnabled != true) {
+            workspaceBlock {
+                WorkspaceAreaSelector(
+                    selected = state.area,
+                    onSelected = onSelectArea,
+                )
+            }
         }
 
         if (selectionMode) {

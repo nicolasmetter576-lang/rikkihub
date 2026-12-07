@@ -64,6 +64,7 @@ import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
+import me.rerere.ai.util.tagSensitiveIf
 import me.rerere.common.http.await
 import okhttp3.RequestBody
 import me.rerere.common.http.jsonArrayOrNull
@@ -169,13 +170,19 @@ internal class InteractionsAPI(
                 type: String?,
                 data: String
             ) {
-                Log.d(TAG, "onEvent: $id/$type $data")
+                if (!params.sensitiveContent) {
+                    Log.d(TAG, "onEvent: $id/$type $data")
+                }
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
                     sendChunks(result.chunks)
                     if (result.completed) close()
                 } catch (e: Throwable) {
-                    Log.e(TAG, "Failed to parse stream event: $data", e)
+                    if (params.sensitiveContent) {
+                        Log.e(TAG, "Failed to parse stream event (${e.javaClass.simpleName})")
+                    } else {
+                        Log.e(TAG, "Failed to parse stream event: $data", e)
+                    }
                     decoder.abort()
                     close(e)
                     eventSource.cancel()
@@ -195,7 +202,11 @@ internal class InteractionsAPI(
                         exception = Exception("Unknown error: ${response.code}")
                     }
                 } catch (e: Throwable) {
-                    Log.w(TAG, "onFailure: failed to parse from $bodyRaw")
+                    if (params.sensitiveContent) {
+                        Log.w(TAG, "onFailure: failed to parse error response (${e.javaClass.simpleName})")
+                    } else {
+                        Log.w(TAG, "onFailure: failed to parse from $bodyRaw")
+                    }
                 } finally {
                     close(httpFailure(exception, response, bodyRaw) ?: Exception("Stream failed"))
                 }
@@ -239,6 +250,7 @@ internal class InteractionsAPI(
                     tag(CredentialLogTag::class.java, CredentialLogTag(credential.displayLabel))
                 }
             }
+            .tagSensitiveIf(params.sensitiveContent)
             .configureReferHeaders(providerSetting.baseUrl)
             .build()
     }

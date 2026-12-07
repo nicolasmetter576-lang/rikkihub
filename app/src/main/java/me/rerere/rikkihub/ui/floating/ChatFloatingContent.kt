@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.floating
 
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.MutatorMutex
@@ -7,6 +8,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,9 +67,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalResources
@@ -80,6 +88,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -91,6 +100,10 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.displayTextOf
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.Lock
+import me.rerere.hugeicons.stroke.LockOpen
 import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.ArrowUp02
@@ -109,10 +122,15 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
+import me.rerere.ai.ui.CodemodeMetadata
+import me.rerere.ai.ui.metadataAs
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.GenerationPhase
+import me.rerere.rikkihub.data.model.PendingToolRef
 import me.rerere.rikkihub.data.model.generationPhase
 import me.rerere.rikkihub.data.model.pendingToolCalls
+import me.rerere.rikkihub.data.model.pendingToolRefs
+import me.rerere.rikkihub.ui.components.message.tools.extractCodemodeScriptCode
 import me.rerere.rikkihub.service.ChatError
 import me.rerere.rikkihub.service.MessageQueueState
 import me.rerere.rikkihub.ui.components.message.labelRes
@@ -177,6 +195,7 @@ data class FloatingChatUiState(
     val previewIsReasoning: Boolean,
     /** 等待审批的工具调用。CLI 回合在生成中途等审批，所以生成中也可能不为空 */
     val pendingTools: List<UIMessagePart.Tool>,
+    val pendingToolRefs: List<PendingToolRef> = emptyList(),
     val queuedCount: Int,
     val queuePaused: Boolean,
     /** 这一轮出现的错误 */
@@ -185,6 +204,11 @@ data class FloatingChatUiState(
     val stopReason: MessageStopReason? = null,
     val isCliSession: Boolean = false,
     val sendBlockedReason: String? = null,
+    /** 面板头部按钮显示的助手名和这个会话实际会用的模型名（CLI 会话是 CLI 程序名） */
+    val assistantId: Uuid? = null,
+    val assistantName: String = "",
+    val modelId: Uuid? = null,
+    val modelName: String = "",
     val messages: List<FloatingChatMessageItem> = emptyList(),
 ) {
     val failed: Boolean get() = !generating && error != null
@@ -265,6 +289,30 @@ private fun TickerText(text: String, color: Color, modifier: Modifier) {
     )
 }
 
+/** 面板头部的锁定按钮和助手/模型按钮行。[onPickModel] 为 null 时模型按钮不可点（CLI 会话） */
+data class FloatingPanelPickers(
+    val locked: Boolean,
+    val onToggleLock: () -> Unit,
+    val assistantName: String,
+    val onPickAssistant: () -> Unit,
+    val modelName: String,
+    val onPickModel: (() -> Unit)?,
+)
+
+/**
+ * 窗口默认不可聚焦时的输入框：[editable] 为假时点输入框只调 [onRequest]（去申请窗口焦点），
+ * 拿到后 [focusNow] 变真，输入框取焦点并弹出输入法；输入法收起或发送后调 [onEnd]。
+ */
+data class FloatingInputGate(
+    val editable: Boolean,
+    val focusNow: Boolean,
+    val onRequest: () -> Unit,
+    val onEnd: () -> Unit,
+)
+
+internal fun floatingPanelBackgroundAlpha(opacity: Float): Float =
+    (0.58f + ((opacity.coerceIn(0.3f, 1f) - 0.3f) / 0.7f) * 0.32f).coerceIn(0.58f, 0.90f)
+
 /** 半屏半透明聊天面板：紧凑顶底栏 + 中间多轮对话流（点击进入全文面板），支持工具审批和快速回复 */
 @Composable
 fun ChatFloatingPanel(
@@ -272,19 +320,23 @@ fun ChatFloatingPanel(
     panelHeight: Dp,
     opacity: Float,
     onDismiss: () -> Unit,
+    onNewChat: () -> Unit,
     onOpenConversation: () -> Unit,
     onOpenFullText: () -> Unit,
     onToolApproval: (toolCallId: String, approved: Boolean) -> Unit,
+    onReviewCodemode: ((PendingToolRef) -> Unit)? = null,
     onStop: () -> Unit,
     onSend: (String) -> Unit,
     onResumeQueue: () -> Unit,
+    pickers: FloatingPanelPickers,
     scrollRequest: Int = 0,
     draft: String? = null,
     onDraftChange: ((String) -> Unit)? = null,
+    inputGate: FloatingInputGate? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val textMenu = remember { InlineTextContextMenu() }
-    val bgAlpha = (0.58f + ((opacity.coerceIn(0.3f, 1f) - 0.3f) / 0.7f) * 0.32f).coerceIn(0.58f, 0.90f)
+    val bgAlpha = floatingPanelBackgroundAlpha(opacity)
     val shape = RoundedCornerShape(16.dp)
 
     Box(
@@ -314,9 +366,13 @@ fun ChatFloatingPanel(
             ) {
                 CompactPanelHeader(
                     state = state,
+                    locked = pickers.locked,
+                    onToggleLock = pickers.onToggleLock,
+                    onNewChat = onNewChat,
                     onOpenConversation = onOpenConversation,
                     onDismiss = onDismiss,
                 )
+                PanelPickerRow(pickers)
 
                 HalfScreenMessageStream(
                     conversationId = state.conversationId,
@@ -334,12 +390,24 @@ fun ChatFloatingPanel(
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        state.pendingTools.forEach { tool ->
-                            PendingToolCard(
-                                tool = tool,
-                                onApproval = { approved -> onToolApproval(tool.toolCallId, approved) },
-                                onOpenConversation = onOpenConversation,
-                            )
+                        val refs = state.pendingToolRefs
+                        if (refs.isNotEmpty()) {
+                            refs.forEach { ref ->
+                                PendingToolCard(
+                                    tool = ref.tool,
+                                    onApproval = { approved -> onToolApproval(ref.tool.toolCallId, approved) },
+                                    onOpenConversation = onOpenConversation,
+                                    onReviewCodemode = onReviewCodemode?.let { cb -> { cb(ref) } },
+                                )
+                            }
+                        } else {
+                            state.pendingTools.forEach { tool ->
+                                PendingToolCard(
+                                    tool = tool,
+                                    onApproval = { approved -> onToolApproval(tool.toolCallId, approved) },
+                                    onOpenConversation = onOpenConversation,
+                                )
+                            }
                         }
                         if (state.queuedCount > 0) {
                             QueueRow(count = state.queuedCount, paused = state.queuePaused, onResume = onResumeQueue)
@@ -353,15 +421,64 @@ fun ChatFloatingPanel(
                         ReplyBar(
                             conversationId = state.conversationId,
                             generating = state.generating,
+                            canSend = state.sendBlockedReason == null,
                             onSend = onSend,
                             onStop = onStop,
                             draft = draft,
                             onDraftChange = onDraftChange,
+                            gate = inputGate,
                         )
                     }
                 }
             }
         }
+    }
+}
+
+/** 标题行下面的助手 / 模型两个按钮，各占一半，名字过长省略 */
+@Composable
+private fun PanelPickerRow(pickers: FloatingPanelPickers) {
+    Row(
+        modifier = Modifier.fillMaxWidth().height(28.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        PanelPickerButton(
+            label = pickers.assistantName,
+            description = stringResource(R.string.floating_chat_pick_assistant),
+            onClick = pickers.onPickAssistant,
+            modifier = Modifier.weight(1f).testTag("floating_chat_pick_assistant"),
+        )
+        PanelPickerButton(
+            label = pickers.modelName,
+            description = stringResource(R.string.floating_chat_pick_model),
+            onClick = pickers.onPickModel,
+            modifier = Modifier.weight(1f).testTag("floating_chat_pick_model"),
+        )
+    }
+}
+
+@Composable
+internal fun PanelPickerButton(label: String, description: String, onClick: (() -> Unit)?, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val content = if (onClick != null) colors.onSurface else colors.onSurfaceVariant.copy(alpha = 0.6f)
+    Row(
+        modifier = modifier
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.surfaceContainerHighest.copy(alpha = 0.6f))
+            .clickable(enabled = onClick != null, onClickLabel = description) { onClick?.invoke() }
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = content,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (onClick != null) Icon(HugeIcons.ArrowDown01, contentDescription = null, tint = content, modifier = Modifier.size(14.dp))
     }
 }
 
@@ -371,8 +488,10 @@ fun ChatFullTextPanel(
     state: FloatingChatUiState,
     maxHeight: Dp,
     onBack: () -> Unit,
+    onNewChat: () -> Unit,
     onDismiss: () -> Unit,
     onOpenConversation: () -> Unit,
+    onReviewCodemode: ((PendingToolRef) -> Unit)? = null,
     scrollRequest: Int = 0,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -439,6 +558,12 @@ fun ChatFullTextPanel(
                         )
                     }
                     CompactHeaderAction(
+                        icon = HugeIcons.Add01,
+                        contentDescription = stringResource(R.string.assistive_new_chat),
+                        onClick = onNewChat,
+                        modifier = Modifier.testTag("floating_chat_full_new_chat"),
+                    )
+                    CompactHeaderAction(
                         icon = HugeIcons.Copy01,
                         contentDescription = stringResource(R.string.copy),
                         enabled = state.messages.isNotEmpty(),
@@ -472,6 +597,33 @@ fun ChatFullTextPanel(
 
                 HorizontalDivider(thickness = 0.5.dp, color = colors.outlineVariant.copy(alpha = 0.6f))
                 textMenu.Bar()
+
+                if (state.pendingTools.isNotEmpty()) {
+                    val firstCodemodeRef = state.pendingToolRefs.firstOrNull { ref ->
+                        ref.tool.metadataAs<CodemodeMetadata>() != null || ref.tool.toolName == BuiltinToolIds.CODEMODE
+                    }
+                    Surface(
+                        color = colors.errorContainer.copy(alpha = 0.85f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .clickable {
+                                if (firstCodemodeRef != null && onReviewCodemode != null) {
+                                    onReviewCodemode(firstCodemodeRef)
+                                } else {
+                                    onBack()
+                                }
+                            },
+                    ) {
+                        Text(
+                            text = stringResource(R.string.floating_codemode_pending_bar, state.pendingTools.size),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        )
+                    }
+                }
 
                 CompositionLocalProvider(LocalTextContextMenuToolbarProvider provides textMenu) {
                     LazyColumn(
@@ -834,7 +986,7 @@ private fun CliOutputBox(output: String) {
  * 悬浮窗没有 Activity，系统的文本工具栏（ActionMode）起不来，长按输入框或选区什么都不出。
  * 这里接管 Compose 的文本菜单，并白名单保留基础编辑项，规避无 Activity 窗口触发 PROCESS_TEXT 崩溃。
  */
-private class InlineTextContextMenu : TextContextMenuProvider {
+internal class InlineTextContextMenu : TextContextMenuProvider {
     private class Shown(val dataProvider: TextContextMenuDataProvider, val session: TextContextMenuSession)
 
     private val mutex = MutatorMutex()
@@ -888,6 +1040,9 @@ private class InlineTextContextMenu : TextContextMenuProvider {
 @Composable
 private fun CompactPanelHeader(
     state: FloatingChatUiState,
+    locked: Boolean,
+    onToggleLock: () -> Unit,
+    onNewChat: () -> Unit,
     onOpenConversation: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -935,6 +1090,18 @@ private fun CompactPanelHeader(
             )
         }
         CompactHeaderAction(
+            icon = HugeIcons.Add01,
+            contentDescription = stringResource(R.string.assistive_new_chat),
+            onClick = onNewChat,
+            modifier = Modifier.testTag("floating_chat_new_chat"),
+        )
+        CompactHeaderAction(
+            icon = if (locked) HugeIcons.Lock else HugeIcons.LockOpen,
+            contentDescription = stringResource(if (locked) R.string.floating_chat_unlock else R.string.floating_chat_lock),
+            onClick = onToggleLock,
+            modifier = Modifier.testTag("floating_chat_lock"),
+        )
+        CompactHeaderAction(
             icon = HugeIcons.Fullscreen,
             contentDescription = stringResource(R.string.floating_chat_open_conversation),
             onClick = onOpenConversation,
@@ -948,7 +1115,7 @@ private fun CompactPanelHeader(
 }
 
 @Composable
-private fun CompactHeaderAction(
+internal fun CompactHeaderAction(
     icon: ImageVector,
     contentDescription: String,
     onClick: () -> Unit,
@@ -977,8 +1144,11 @@ private fun PendingToolCard(
     tool: UIMessagePart.Tool,
     onApproval: (approved: Boolean) -> Unit,
     onOpenConversation: () -> Unit,
+    onReviewCodemode: (() -> Unit)? = null,
 ) {
     val isAskUser = tool.isAskUserTool()
+    val cmMeta = remember(tool.metadata) { tool.metadataAs<CodemodeMetadata>() }
+    val isCodemode = cmMeta != null || tool.toolName == BuiltinToolIds.CODEMODE
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -988,20 +1158,46 @@ private fun PendingToolCard(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
-                text = if (isAskUser) {
-                    stringResource(R.string.floating_chat_ask_user)
-                } else {
-                    val toolTitle = if (AcpParts.isAcpTool(tool)) {
-                        AcpParts.titleOf(tool)
-                    } else {
-                        tool.toolName.substringAfterLast("__")
+                text = when {
+                    isAskUser -> stringResource(R.string.floating_chat_ask_user)
+                    isCodemode -> stringResource(R.string.codemode_card_title) + " · " + stringResource(R.string.codemode_card_pending)
+                    else -> {
+                        val toolTitle = if (AcpParts.isAcpTool(tool)) {
+                            AcpParts.titleOf(tool)
+                        } else {
+                            tool.toolName.substringAfterLast("__")
+                        }
+                        stringResource(R.string.floating_chat_tool_request, toolTitle)
                     }
-                    stringResource(R.string.floating_chat_tool_request, toolTitle)
                 },
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
             )
-            if (!isAskUser && tool.input.isNotBlank()) {
+            if (isCodemode) {
+                val snippet = remember(tool.input) {
+                    extractCodemodeScriptCode(tool, tool.inputAsJson()).lineSequence().take(2).joinToString("\n")
+                }
+                val triggered = cmMeta?.pendingSnapshot?.displayedGatedStableIds.orEmpty()
+                if (triggered.isNotEmpty()) {
+                    Text(
+                        text = triggered.joinToString(", "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (snippet.isNotBlank()) {
+                    Text(
+                        text = snippet,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else if (!isAskUser && tool.input.isNotBlank()) {
                 Text(
                     text = tool.input.take(200),
                     style = MaterialTheme.typography.bodySmall,
@@ -1015,26 +1211,43 @@ private fun PendingToolCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
             ) {
-                if (isAskUser) {
-                    Button(
-                        onClick = onOpenConversation,
-                        shape = MaterialTheme.shapes.small,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.heightIn(min = 32.dp),
-                    ) { Text(stringResource(R.string.floating_chat_answer)) }
-                } else {
-                    OutlinedButton(
-                        onClick = { onApproval(false) },
-                        shape = MaterialTheme.shapes.small,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.heightIn(min = 32.dp),
-                    ) { Text(stringResource(R.string.chat_message_tool_deny)) }
-                    Button(
-                        onClick = { onApproval(true) },
-                        shape = MaterialTheme.shapes.small,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.heightIn(min = 32.dp),
-                    ) { Text(stringResource(R.string.chat_message_tool_approve)) }
+                when {
+                    isAskUser -> {
+                        Button(
+                            onClick = onOpenConversation,
+                            shape = MaterialTheme.shapes.small,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 32.dp),
+                        ) { Text(stringResource(R.string.floating_chat_answer)) }
+                    }
+                    isCodemode && onReviewCodemode != null -> {
+                        OutlinedButton(
+                            onClick = { onApproval(false) },
+                            shape = MaterialTheme.shapes.small,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 32.dp),
+                        ) { Text(stringResource(R.string.chat_message_tool_deny)) }
+                        Button(
+                            onClick = onReviewCodemode,
+                            shape = MaterialTheme.shapes.small,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 32.dp),
+                        ) { Text(stringResource(R.string.floating_codemode_review_action)) }
+                    }
+                    else -> {
+                        OutlinedButton(
+                            onClick = { onApproval(false) },
+                            shape = MaterialTheme.shapes.small,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 32.dp),
+                        ) { Text(stringResource(R.string.chat_message_tool_deny)) }
+                        Button(
+                            onClick = { onApproval(true) },
+                            shape = MaterialTheme.shapes.small,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 32.dp),
+                        ) { Text(stringResource(R.string.chat_message_tool_approve)) }
+                    }
                 }
             }
         }
@@ -1061,17 +1274,53 @@ private fun QueueRow(count: Int, paused: Boolean, onResume: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReplyBar(
     conversationId: Uuid,
     generating: Boolean,
+    canSend: Boolean,
     onSend: (String) -> Unit,
     onStop: () -> Unit,
     draft: String?,
     onDraftChange: ((String) -> Unit)?,
+    gate: FloatingInputGate?,
 ) {
     val colors = MaterialTheme.colorScheme
     val focusManager = LocalFocusManager.current
+    val focusRequester = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    if (gate != null) {
+        LaunchedEffect(gate.focusNow) {
+            if (gate.focusNow) {
+                focusRequester.requestFocus()
+                keyboard?.show()
+            }
+        }
+        // 输入法弹出过又收起了，就结束输入，让窗口回到不可聚焦；忽略交接期底层应用输入法收起的瞬时抖动
+        val imeVisible = WindowInsets.isImeVisible
+        var imeShown by remember { mutableStateOf(false) }
+        var editingStartedAtMs by remember { mutableStateOf(0L) }
+        LaunchedEffect(gate.editable) {
+            imeShown = false
+            if (gate.editable) editingStartedAtMs = SystemClock.uptimeMillis()
+        }
+        LaunchedEffect(imeVisible, gate.editable) {
+            if (!gate.editable) {
+                imeShown = false
+                return@LaunchedEffect
+            }
+            if (imeVisible) {
+                val remaining = 350L - (SystemClock.uptimeMillis() - editingStartedAtMs)
+                if (remaining > 0L) delay(remaining)
+                imeShown = true
+            } else if (imeShown) {
+                delay(180L)
+                imeShown = false
+                gate.onEnd()
+            }
+        }
+    }
     var localText by remember(conversationId) { mutableStateOf("") }
     val text = draft ?: localText
     fun updateText(value: String) {
@@ -1082,48 +1331,58 @@ private fun ReplyBar(
         val content = text.trim()
         if (content.isEmpty()) return
         onSend(content)
-        updateText("")
-        focusManager.clearFocus()
+        if (canSend) {
+            updateText("")
+            focusManager.clearFocus()
+            gate?.onEnd?.invoke()
+        }
     }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        BasicTextField(
-            value = text,
-            onValueChange = ::updateText,
-            modifier = Modifier.weight(1f).testTag("floating_chat_input"),
-            textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
-            cursorBrush = SolidColor(colors.primary),
-            maxLines = 3,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(onSend = { send() }),
-            decorationBox = { innerTextField ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 34.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(colors.surfaceContainerHighest.copy(alpha = 0.80f))
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (text.isEmpty()) {
-                        Text(
-                            text = stringResource(
-                                if (generating) R.string.floating_chat_reply_queued_placeholder else R.string.floating_chat_reply_placeholder
-                            ),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colors.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+        Box(Modifier.weight(1f)) {
+            BasicTextField(
+                value = text,
+                onValueChange = ::updateText,
+                modifier = Modifier.fillMaxWidth().focusRequester(focusRequester).testTag("floating_chat_input"),
+                readOnly = gate?.editable == false,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+                cursorBrush = SolidColor(colors.primary),
+                maxLines = 3,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { send() }),
+                decorationBox = { innerTextField ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 34.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(colors.surfaceContainerHighest.copy(alpha = 0.80f))
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (text.isEmpty()) {
+                            Text(
+                                text = stringResource(
+                                    if (generating) R.string.floating_chat_reply_queued_placeholder else R.string.floating_chat_reply_placeholder
+                                ),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        innerTextField()
                     }
-                    innerTextField()
-                }
-            },
-        )
+                },
+            )
+            if (gate?.editable == false) {
+                // 窗口还不可聚焦：点输入框先去申请焦点
+                Box(Modifier.matchParentSize().clickable(interactionSource = null, indication = null, onClick = gate.onRequest))
+            }
+        }
         if (generating) {
             FilledTonalIconButton(onClick = onStop, modifier = Modifier.size(34.dp)) {
                 Icon(HugeIcons.Stop, contentDescription = stringResource(R.string.stop), modifier = Modifier.size(18.dp))
@@ -1194,12 +1453,17 @@ internal fun resolveSendBlockedReason(
     noModelMessage: String,
     noWorkspaceMessage: String,
     noAgentMessage: String,
+    isRemoteWorkspace: Boolean = false,
+    remoteWorkspaceMessage: String? = null,
+    sharedCliAvailable: Boolean = false,
 ): String? {
     val cli = conversation.cliSession
     return if (cli != null) {
         val assistant = settings.getAssistantById(conversation.assistantId)
+        val hasWorkspaceOrShared = assistant?.workspaceId != null || sharedCliAvailable
         when {
-            assistant?.workspaceId == null -> noWorkspaceMessage
+            !hasWorkspaceOrShared -> noWorkspaceMessage
+            assistant?.workspaceId != null && isRemoteWorkspace -> remoteWorkspaceMessage ?: noWorkspaceMessage
             CliAgent.find(settings, cli.agentId) == null -> noAgentMessage
             else -> null
         }
@@ -1384,6 +1648,7 @@ internal fun buildFloatingChatUiState(
         previewIsReasoning = text.isEmpty(),
         // 和 ChatService 判断是否在等审批用同一个条件，否则快速回复会被审批挡住却看不到原因
         pendingTools = conversation.pendingToolCalls,
+        pendingToolRefs = conversation.pendingToolRefs,
         queuedCount = queue.messages.size,
         queuePaused = queue.paused,
         error = error,

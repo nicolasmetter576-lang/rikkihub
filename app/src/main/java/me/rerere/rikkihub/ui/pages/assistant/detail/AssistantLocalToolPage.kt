@@ -1,6 +1,21 @@
 package me.rerere.rikkihub.ui.pages.assistant.detail
 
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import me.rerere.common.prompt.PromptRegistry
+import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.pages.setting.promptTemplateDisplayName
+import org.koin.compose.koinInject
 import android.Manifest
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -86,6 +101,72 @@ private fun AssistantLocalToolContent(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         LocalToolSwitches(assistant = assistant, onUpdate = onUpdate)
+        PromptTemplatePicker(assistant = assistant, onUpdate = onUpdate)
+    }
+}
+
+/** 这个助手用哪套提示词模板；不选就跟随全局。搜索工具和已保存的默认提示词始终跟随全局。 */
+@Composable
+private fun PromptTemplatePicker(assistant: Assistant, onUpdate: (Assistant) -> Unit) {
+    val settingsStore = koinInject<SettingsStore>()
+    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+    var open by remember { mutableStateOf(false) }
+    val data = PromptRegistry.data
+    val chosen = assistant.promptTemplateId?.takeIf { id -> id in data.builtins || settings.promptTemplates.any { it.id == id } }
+    val ids = PromptRegistry.BUILTIN_IDS + settings.promptTemplates.map { it.id }
+    CardGroup {
+        item(
+            onClick = { open = true },
+            headlineContent = { Text(stringResource(R.string.prompt_tpl_assistant_title)) },
+            // 当前值放在说明下面：「跟随全局（模板名）」很长，放右侧会把说明挤成一窄条
+            supportingContent = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.prompt_tpl_assistant_desc))
+                    Text(
+                        text = if (chosen == null) {
+                            stringResource(R.string.prompt_tpl_assistant_follow, promptTemplateDisplayName(settings.promptTemplateId, settings))
+                        } else {
+                            promptTemplateDisplayName(chosen, settings)
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            },
+        )
+    }
+    if (open) {
+        AlertDialog(
+            onDismissRequest = { open = false },
+            title = { Text(stringResource(R.string.prompt_tpl_assistant_title)) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    (listOf<String?>(null) + ids).forEach { id ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onUpdate(assistant.copy(promptTemplateId = id))
+                                    open = false
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = chosen == id, onClick = null)
+                            Text(
+                                text = if (id == null) {
+                                    stringResource(R.string.prompt_tpl_assistant_follow, promptTemplateDisplayName(settings.promptTemplateId, settings))
+                                } else {
+                                    promptTemplateDisplayName(id, settings)
+                                },
+                                modifier = Modifier.padding(start = 12.dp),
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { open = false }) { Text(stringResource(android.R.string.cancel)) } },
+        )
     }
 }
 

@@ -151,6 +151,56 @@ class WorkspacePersistentBashDecoderTest {
     }
 
     @Test
+    fun `补-4 LiveSession beginCapture ignores echoed wrapped command line and waits for exit code line`() = runBlocking {
+        val marker = persistentBashMarkers("echo-bug")
+        val wrapped = wrapPersistentBashCommand("sleep 1; echo ok", marker)
+        val queue = ArrayBlockingQueue<ByteArray>(8)
+        val echoPty = object : WorkspacePty {
+            @Volatile private var alive = true
+            override val exitCode: Int? get() = if (alive) null else 0
+            override fun available(): Int = queue.peek()?.size ?: 0
+            override fun read(buffer: ByteArray): Int {
+                val next = queue.poll(5, TimeUnit.SECONDS) ?: return -1
+                if (next.isEmpty()) {
+                    alive = false
+                    return -1
+                }
+                val n = minOf(next.size, buffer.size)
+                System.arraycopy(next, 0, buffer, 0, n)
+                return n
+            }
+            override suspend fun write(bytes: ByteArray) = Unit
+            override fun resize(rows: Int, columns: Int) = Unit
+            override suspend fun awaitExit(): Int = 0
+            override suspend fun awaitClosed(timeoutMillis: Long): Boolean = true
+            override fun close() {
+                alive = false
+                queue.offer(ByteArray(0))
+            }
+        }
+        val session = WorkspacePersistentBashSessionManager.LiveSession("ws-echo", "ws-echo", echoPty)
+        try {
+            val waiter = session.beginCapture(marker.end)
+            // Deliver the echoed wrapped command line (contains literal marker.end followed by quote, NOT digits+newline).
+            queue.put("$wrapped\r\n".toByteArray(Charsets.UTF_8))
+            kotlinx.coroutines.delay(120)
+            assertFalse(
+                "Waiter must NOT wake on echoed command line lacking <digits>\\n after endMarker",
+                waiter.isCompleted,
+            )
+            // Now deliver real command output + real end marker with exit code.
+            queue.put("${marker.start}\r\nok\r\n${marker.end}0\r\n".toByteArray(Charsets.UTF_8))
+            withTimeout(2_000) { waiter.await() }
+            val captured = commandOutputFromScrollback(session.snapshot().text, marker)
+            assertNotNull(captured)
+            assertEquals("ok", captured!!.text)
+            assertEquals(0, captured.exitCode)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
     fun `IncrementalUtf8Decoder handles CharBuffer OVERFLOW, large inputs, residual lead bytes, and idempotent finish`() {
         val sample = "中文🎉混合ASCII😀" + "x".repeat(PERSISTENT_BASH_READ_BUFFER_BYTES)
         val bytes = sample.toByteArray(Charsets.UTF_8)

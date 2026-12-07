@@ -65,7 +65,12 @@ export function WorkspaceTerminal({
         );
         if (cancelled) return;
         // Single-use ?ticket= minted just-in-time — the only URL credential left.
-        socket = await openWorkspaceTerminalSocket(workspaceId, session.id);
+        const opened = await openWorkspaceTerminalSocket(workspaceId, session.id);
+        if (cancelled) {
+          opened.close();
+          return;
+        }
+        socket = opened;
         socket.binaryType = "arraybuffer";
         socket.onopen = () => {
           setStatus("open");

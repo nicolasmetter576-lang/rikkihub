@@ -26,6 +26,12 @@ data class Tool(
     val parameters: () -> InputSchema? = { null },
     val systemPrompt: (model: Model, messages: List<UIMessage>) -> String = { _, _ -> "" },
     val needsApproval: (JsonElement) -> Boolean = { false },
+    /**
+     * 可选的审批元数据钩子：当 [needsApproval] 返回 true 且工具卡片进入 Pending 时，
+     * 由生成循环合并写入该卡片 metadata（如 Codemode 的冻结能力快照与触发原因），
+     * 绝不覆盖既有厂商签名字段。
+     */
+    val prepareApprovalMetadata: ((JsonElement) -> JsonObject?)? = null,
     val execute: suspend (JsonElement) -> List<UIMessagePart>,
     /**
      * 可选的扩展入口。非空时生成循环优先调用它而不是 [execute], 让工具拿到
@@ -78,7 +84,20 @@ val ToolConcurrency.mayRunInParallel: Boolean get() = this !is ToolConcurrency.E
 class ToolExecutionContext(
     val toolCallId: String,
     private val publishMetadataCallback: suspend (JsonObject) -> Unit,
+    private val persistCheckpointCallback: (suspend ((UIMessagePart.Tool) -> UIMessagePart.Tool) -> Unit)? = null,
+    val messageId: String? = null,
+    val partIndex: Int = -1,
 ) {
+    constructor(
+        toolCallId: String,
+        publishMetadataCallback: suspend (JsonObject) -> Unit,
+    ) : this(
+        toolCallId = toolCallId,
+        publishMetadataCallback = publishMetadataCallback,
+        persistCheckpointCallback = null,
+        messageId = null,
+        partIndex = -1,
+    )
     suspend fun publishMetadata(metadata: JsonObject) {
         try {
             publishMetadataCallback(metadata)
@@ -89,6 +108,14 @@ class ToolExecutionContext(
             // must propagate it rather than emit another result to a failed Flow collector.
             throw ToolProgressException(failure)
         }
+    }
+
+    /**
+     * 同步持久化检查点：写库失败直接上抛，用于脚本进入前落盘 `runId + startedAt`
+     * 及副作用子步骤留痕，不吞错。未接入回调的独立单测路径为空操作。
+     */
+    suspend fun persistCheckpoint(mutator: (UIMessagePart.Tool) -> UIMessagePart.Tool) {
+        persistCheckpointCallback?.invoke(mutator)
     }
 }
 

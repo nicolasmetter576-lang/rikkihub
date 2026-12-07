@@ -11,13 +11,30 @@ import me.rerere.rikkihub.data.files.SkillFrontmatterParser
 import me.rerere.rikkihub.data.files.SkillMetadata
 import me.rerere.rikkihub.data.files.SkillPaths
 
+internal fun resolveEnabledSkills(
+    enabledSkills: Set<String>,
+    allSkills: List<SkillMetadata>,
+): List<SkillMetadata> = allSkills.sortedBy { it.isBuiltin }.distinctBy { it.name }
+    .filter { it.name in enabledSkills }
+
+/** Updates the built-in `USE_SKILL` default segment to name [newWireName] without altering any user custom prefix. */
+internal fun rewriteUseSkillDefaultPromptWireName(
+    prompt: String,
+    oldWireName: String,
+    newWireName: String,
+): String {
+    if (oldWireName == newWireName || prompt.isEmpty()) return prompt
+    val oldPhrase = "Use the `$oldWireName` tool to load a skill's instructions when the user's request matches."
+    val newPhrase = "Use the `$newWireName` tool to load a skill's instructions when the user's request matches."
+    return prompt.replace(oldPhrase, newPhrase)
+}
+
 fun createSkillTools(
     enabledSkills: Set<String>,
     allSkills: List<SkillMetadata>,
     exposedTargets: Set<String> = emptySet(),
 ): List<Tool> {
-    val available = allSkills.sortedBy { it.isBuiltin }.distinctBy { it.name }
-        .filter { it.name in enabledSkills }
+    val available = resolveEnabledSkills(enabledSkills, allSkills)
     if (available.isEmpty()) return emptyList()
 
     return listOf(

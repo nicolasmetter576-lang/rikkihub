@@ -50,6 +50,8 @@ class BookManifestException(val reason: Reason) : RuntimeException(reason.name) 
         CORRUPT,
         /** 由更新版本的 App 写出，只读。 */
         NEWER_VERSION,
+        /** 远程电脑目录启用了作品模式，但电脑端尚未初始化 `.book/book.json`。 */
+        UNINITIALIZED,
     }
 }
 

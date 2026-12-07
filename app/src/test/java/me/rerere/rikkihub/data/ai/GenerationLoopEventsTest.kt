@@ -353,4 +353,68 @@ class GenerationLoopEventsTest {
         assertTrue(emittedTexts.any { it == "first-buffered-" })
         assertEquals("first-buffered-tail-before-cut", emittedTexts.last())
     }
+
+    @Test
+    fun `requestConversationTitle stays enabled across tool steps until title arrives and then disables`() = runBlocking {
+        val observedTitleFlags = mutableListOf<Boolean>()
+        val attempts = ArrayDeque(
+            listOf(
+                // step 1: tool call step returns no title
+                ScriptedAttempt(
+                    listOf(
+                        StreamChunk.ToolCallStart(id = "c1", toolName = "echo_tool"),
+                        StreamChunk.ToolCallDelta(id = "c1", inputDelta = "{}"),
+                        StreamChunk.ToolCallEnd(id = "c1"),
+                        StreamChunk.Finish(finishReason = "tool_calls", conversationTitle = null),
+                    )
+                ),
+                // step 2: tool call step returns title
+                ScriptedAttempt(
+                    listOf(
+                        StreamChunk.ToolCallStart(id = "c2", toolName = "echo_tool"),
+                        StreamChunk.ToolCallDelta(id = "c2", inputDelta = "{}"),
+                        StreamChunk.ToolCallEnd(id = "c2"),
+                        StreamChunk.Finish(finishReason = "tool_calls", conversationTitle = "工具步拿到的标题"),
+                    )
+                ),
+                // step 3: final answer step must no longer request title
+                ScriptedAttempt(
+                    listOf(
+                        StreamChunk.TextStart("t3"),
+                        StreamChunk.TextDelta("t3", "final reply"),
+                        StreamChunk.TextEnd("t3"),
+                        StreamChunk.Finish(finishReason = "stop", conversationTitle = null),
+                    )
+                ),
+            )
+        )
+        val baseProvider = ScriptedProvider(attempts)
+        val spyingProvider = object : Provider<ProviderSetting> by baseProvider {
+            override suspend fun streamText(
+                providerSetting: ProviderSetting,
+                messages: List<UIMessage>,
+                params: TextGenerationParams,
+            ): Flow<StreamChunk> {
+                observedTitleFlags += params.requestConversationTitle
+                return baseProvider.streamText(providerSetting, messages, params)
+            }
+        }
+        val model = testChatModel()
+        val loop = testGenerationLoop(spyingProvider, FakeContext(tempFolder.newFolder()))
+        val chunks = loop.generateTextObserved(
+            settings = testSettings(model),
+            model = model,
+            messages = listOf(UIMessage.user("hi")),
+            assistant = testAssistant(),
+            tools = listOf(echoTool()),
+            requestConversationTitle = true,
+        ).toList()
+
+        assertEquals(listOf(true, true, false), observedTitleFlags)
+        val steps = chunks.steps()
+        assertEquals(3, steps.size)
+        assertNull(steps[0].conversationTitle)
+        assertEquals("工具步拿到的标题", steps[1].conversationTitle)
+        assertNull(steps[2].conversationTitle)
+    }
 }

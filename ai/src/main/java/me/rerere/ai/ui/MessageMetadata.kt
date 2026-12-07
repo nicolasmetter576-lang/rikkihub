@@ -166,13 +166,151 @@ data class SubagentMetadata(
 ) : PartMetadata
 
 /**
+ * Codemode 单次嵌套调用的精简摘要（行内保留最近 <= 20 条，全量 256 条与完整红绿 Diff 外置至 `codemode_runs/<runId>.json`）。
+ */
+@Serializable
+data class CodemodeNestedCallSummary(
+    val id: String? = null,
+    val name: String? = null,
+    val stableId: String? = null,
+    val argsPreview: String? = null,
+    /** running | ok | error | locked | unavailable | cancelled | interrupted | outcome_unknown */
+    val status: String? = null,
+    val durationMs: Long? = null,
+    val errorPreview: String? = null,
+    val subagentStepCount: Int? = null,
+    val subagentStatus: String? = null,
+    val subagentLogPath: String? = null,
+)
+
+/**
+ * 置 `Pending` 时冻结落盘的能力快照，确保用户审批所见即所得且跨冷启动可安全重检。
+ */
+@Serializable
+data class CodemodePendingSnapshot(
+    val workspaceId: String? = null,
+    val filesScope: String? = null,
+    val scriptSha256: String? = null,
+    val displayedGatedStableIds: List<String>? = null,
+    val displayedSubagentGatedStableIds: List<String>? = null,
+    val displayedDynamicAccess: Boolean? = null,
+    val displayedCapabilityDigest: String? = null,
+    val approvalPolicy: String? = null,
+)
+
+/**
+ * 服务端在 `Pending -> Approved` 同一事务中签发落盘的有界授权凭证。
+ */
+@Serializable
+data class CodemodeApprovalGrant(
+    val conversationId: String? = null,
+    val messageId: String? = null,
+    val partIndex: Int? = null,
+    val scriptSha256: String? = null,
+    val workspaceId: String? = null,
+    val filesScope: String? = null,
+    val approvedStableIds: List<String>? = null,
+    val dynamicApprovedCapabilityDigest: String? = null,
+    val dynamicAccessApproved: Boolean? = null,
+    val approvalPolicyAtGrant: String? = null,
+)
+
+/**
+ * 跨轮 `store()` / `load()` 的原生 JSON 增量提交（仅脚本成功时写入，SSE 推送时由 WebDto 剥离）。
+ */
+@Serializable
+data class CodemodeStoreWrites(
+    val workspaceId: String? = null,
+    val filesScope: String? = null,
+    val set: Map<String, kotlinx.serialization.json.JsonElement>? = null,
+    val delete: List<String>? = null,
+)
+
+/**
+ * Codemode 脚本编排工具卡片的元数据（单卡软目标 <= 96 KiB、硬顶 <= 128 KiB）。
+ */
+@Serializable
+data class CodemodeMetadata(
+    @SerialName("codemode_run_id")
+    val runId: String? = null,
+    @SerialName("codemode_status")
+    val codemodeStatus: String? = null,
+    @SerialName("codemode_wall_time_ms")
+    val wallTimeMs: Long? = null,
+    @SerialName("codemode_total_calls")
+    val totalCallCount: Int? = null,
+    @SerialName("codemode_calls")
+    val calls: List<CodemodeNestedCallSummary>? = null,
+    @SerialName("codemode_calls_truncated")
+    val callsTruncated: Boolean? = null,
+    @SerialName("codemode_log_path")
+    val logPath: String? = null,
+    @SerialName("codemode_full_output_path")
+    val fullOutputPath: String? = null,
+    @SerialName("codemode_overflow_output_path")
+    val overflowOutputPath: String? = null,
+    @SerialName("codemode_has_external_network")
+    val hasExternalNetwork: Boolean? = null,
+    @SerialName("codemode_has_file_writes")
+    val hasFileWrites: Boolean? = null,
+    @SerialName("codemode_has_shell_calls")
+    val hasShellCalls: Boolean? = null,
+    @SerialName("codemode_memory_write_paths")
+    val memoryWritePaths: List<String>? = null,
+    @SerialName("codemode_referenced_gated_tools")
+    val referencedGatedTools: List<String>? = null,
+    @SerialName("codemode_subagent_gated_tools")
+    val subagentGatedTools: List<String>? = null,
+    @SerialName("codemode_has_dynamic_access")
+    val hasDynamicToolAccess: Boolean? = null,
+    @SerialName("codemode_script_sha256")
+    val scriptSha256: String? = null,
+    @SerialName("codemode_pending_snapshot")
+    val pendingSnapshot: CodemodePendingSnapshot? = null,
+    @SerialName("codemode_approval_grant")
+    val approvalGrant: CodemodeApprovalGrant? = null,
+    @SerialName("codemode_store_writes")
+    val storeWrites: CodemodeStoreWrites? = null,
+) : PartMetadata
+
+@PublishedApi
+internal val SUBAGENT_METADATA_SHAPE_KEYS: Set<String> = setOf(
+    "title",
+    "status",
+    "summary",
+    "toolsUsed",
+    "editedPaths",
+    "truncated",
+    "logPath",
+    "stepCount",
+    "error",
+    "modelId",
+    "elapsedMs",
+    "totalTokens",
+    "startedAtEpochMs",
+    "completedAtEpochMs",
+    "presetId",
+    "presetKey",
+    "presetName",
+    "presetRevision",
+)
+
+/**
  * 将 metadata 解析为类型化的 [PartMetadata], 解析失败或 metadata 为 null 时返回 null
  *
  * 由于 json 配置了 ignoreUnknownKeys, 不同 provider 的 metadata 互不干扰
- * (例如切换 provider 后, OpenAI 写入的 reasoning 元数据不会影响 Claude 的解析)
+ * (例如切换 provider 后, OpenAI 写入的 reasoning 元数据不会影响 Claude 的解析)。
+ * 对所有字段均有默认值的 [CodemodeMetadata] / [SubagentMetadata]，额外校验至少包含一个特征键，
+ * 避免仅含 `step_start` / `thoughtSignature` 等通用元数据的普通工具被误判。
  */
-inline fun <reified T : PartMetadata> UIMessagePart.metadataAs(): T? = metadata?.let {
-    runCatching { json.decodeFromJsonElement<T>(it) }.getOrNull()
+inline fun <reified T : PartMetadata> UIMessagePart.metadataAs(): T? = metadata?.let { obj ->
+    if (T::class == CodemodeMetadata::class && obj.keys.none { it.startsWith("codemode_") }) {
+        return null
+    }
+    if (T::class == SubagentMetadata::class && obj.keys.none { it in SUBAGENT_METADATA_SHAPE_KEYS }) {
+        return null
+    }
+    runCatching { json.decodeFromJsonElement<T>(obj) }.getOrNull()
 }
 
 /**

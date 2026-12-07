@@ -202,6 +202,34 @@ class WorkspaceDaoUpdateTest {
                 publish()
                 1
             }
+        override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int =
+            statement.withLock {
+                val row = rows[id] ?: return@withLock 0
+                rows[id] = row.copy(remoteEnabled = enabled, updatedAt = updatedAt)
+                publish()
+                1
+            }
+        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long): Int =
+            statement.withLock {
+                val row = rows[id] ?: return@withLock 0
+                rows[id] = row.copy(harnessMinimal = enabled, updatedAt = updatedAt)
+                publish()
+                1
+            }
+        override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long): Int =
+            statement.withLock {
+                val row = rows[id] ?: return@withLock 0
+                rows[id] = row.copy(codemodeMode = mode, updatedAt = updatedAt)
+                publish()
+                1
+            }
+        override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long): Int =
+            statement.withLock {
+                val row = rows[id] ?: return@withLock 0
+                rows[id] = row.copy(codemodeApproval = approval, updatedAt = updatedAt)
+                publish()
+                1
+            }
 
         override suspend fun updateInTransaction(
             id: String,
@@ -313,7 +341,6 @@ class WorkspaceDaoUpdateTest {
             { it.copy(id = "other") },
             { it.copy(root = "other-root") },
             { it.copy(createdAt = 999L) },
-            { it.copy(harnessMinimal = true) },
         )) {
             var thrown = false
             try {
@@ -327,7 +354,6 @@ class WorkspaceDaoUpdateTest {
         assertEquals("w1", row.id)
         assertEquals("w1", row.root)
         assertEquals(1L, row.createdAt)
-        assertFalse(row.harnessMinimal)
     }
 
     @Test

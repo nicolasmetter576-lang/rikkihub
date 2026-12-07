@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.ai
 
 import kotlinx.serialization.json.Json
+import me.rerere.common.prompt.PromptTexts
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
@@ -70,6 +71,8 @@ internal fun WorkspaceToolSnapshot.toChatToolSnapshot(): ChatToolSnapshot =
         workspaceCapabilities = capabilities,
         // 切片的时效判定透传：组装后策略再变即要求重建 child 整份 attempt。
         isCurrent = isCurrent,
+        texts = texts,
+        globalTexts = texts,
     )
 
 /**
@@ -106,16 +109,14 @@ internal fun unavailableToolParts(
     json: Json,
     reason: String,
     toolName: String,
+    texts: PromptTexts = PromptTexts.ORIGINAL_EN,
 ): List<UIMessagePart> = listOf(
     UIMessagePart.Text(
         json.encodeToString(
             buildJsonObject {
                 put("status", TOOL_STATUS_UNAVAILABLE)
                 put("reason", reason)
-                put(
-                    "error",
-                    "Tool '$toolName' is unavailable ($reason); it was not executed.",
-                )
+                put("error", texts.text("result.f04", "toolName" to toolName, "reason" to reason))
             }
         )
     )
@@ -130,15 +131,16 @@ internal fun toolNotFoundParts(
     json: Json,
     toolName: String,
     availableToolNames: Collection<String>,
+    texts: PromptTexts = PromptTexts.ORIGINAL_EN,
+    codemodeHint: String? = null,
 ): List<UIMessagePart> = listOf(
     UIMessagePart.Text(
         json.encodeToString(
             buildJsonObject {
-                put(
-                    "error",
-                    "Tool '$toolName' not found; it was not executed. Call one of the " +
-                        "available tools by its exact name, one call per operation.",
-                )
+                put("error", texts.text("result.f02", "toolName" to toolName))
+                if (!codemodeHint.isNullOrBlank()) {
+                    put("hint", codemodeHint)
+                }
                 put("available_tools", buildJsonArray {
                     availableToolNames.take(MAX_LISTED_TOOL_NAMES).forEach { add(it) }
                 })
@@ -161,6 +163,7 @@ internal fun scopeCancelledToolParts(
     json: Json,
     toolName: String,
     error: Throwable,
+    texts: PromptTexts = PromptTexts.ORIGINAL_EN,
 ): List<UIMessagePart> = listOf(
     UIMessagePart.Text(
         json.encodeToString(
@@ -169,9 +172,12 @@ internal fun scopeCancelledToolParts(
                 put("started", JsonPrimitive(true))
                 put(
                     "error",
-                    "Tool '$toolName' was cancelled while in flight; " +
-                        "the call may have partially executed " +
-                        "(${error.javaClass.simpleName}: ${error.message})",
+                    texts.text(
+                        "result.f05",
+                        "toolName" to toolName,
+                        "simpleName" to error.javaClass.simpleName,
+                        "message" to error.message.toString(),
+                    ),
                 )
             }
         )

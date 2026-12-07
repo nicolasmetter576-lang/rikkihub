@@ -37,7 +37,19 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.AiBrain01
 import me.rerere.hugeicons.stroke.AiEditing
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import me.rerere.hugeicons.stroke.ArrowRight01
+import me.rerere.hugeicons.stroke.View
+import me.rerere.hugeicons.stroke.ViewOff
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.ui.components.ai.ModelListSheet
@@ -160,6 +172,15 @@ private fun SuggestionSettingItem(
     settings: Settings,
     vm: SettingVM,
 ) {
+    var apiKeyVisible by remember { mutableStateOf(false) }
+    var apiKeyFocused by remember { mutableStateOf(false) }
+    var apiKeyDraft by remember { mutableStateOf(settings.deepSeekTitleApiKey) }
+    LaunchedEffect(settings.deepSeekTitleApiKey, apiKeyFocused) {
+        if (!apiKeyFocused && settings.deepSeekTitleApiKey != apiKeyDraft) {
+            apiKeyDraft = settings.deepSeekTitleApiKey
+        }
+    }
+
     CardGroup {
         item(
             headlineContent = { Text(stringResource(R.string.setting_model_page_enable_auto_title)) },
@@ -173,6 +194,53 @@ private fun SuggestionSettingItem(
             },
             searchKey = R.string.setting_model_page_enable_auto_title,
         )
+        item(
+            headlineContent = { Text(stringResource(R.string.setting_model_page_enable_deepseek_title)) },
+            supportingContent = { Text(stringResource(R.string.setting_model_page_deepseek_title_desc)) },
+            trailingContent = {
+                Switch(
+                    checked = settings.enableDeepSeekTitle,
+                    onCheckedChange = {
+                        vm.updateSettings { latest -> latest.copy(enableDeepSeekTitle = it) }
+                    }
+                )
+            },
+            searchKey = R.string.setting_model_page_enable_deepseek_title,
+        )
+        if (settings.enableDeepSeekTitle) {
+            formItem(
+                headlineContent = { Text(stringResource(R.string.setting_model_page_deepseek_title_api_key)) },
+            ) {
+                OutlinedTextField(
+                    value = apiKeyDraft,
+                    onValueChange = { value ->
+                        apiKeyDraft = value
+                        vm.updateSettings { latest -> latest.copy(deepSeekTitleApiKey = value) }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { apiKeyFocused = it.isFocused },
+                    singleLine = true,
+                    placeholder = {
+                        Text(stringResource(R.string.setting_model_page_deepseek_title_api_key_placeholder))
+                    },
+                    visualTransformation = if (apiKeyVisible) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        IconButton(onClick = { apiKeyVisible = !apiKeyVisible }) {
+                            Icon(
+                                imageVector = if (apiKeyVisible) HugeIcons.ViewOff else HugeIcons.View,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    },
+                )
+            }
+        }
         item(
             headlineContent = { Text(stringResource(R.string.setting_model_page_enable_suggestion)) },
             trailingContent = {

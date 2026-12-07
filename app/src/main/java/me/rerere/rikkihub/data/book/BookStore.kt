@@ -75,14 +75,102 @@ class BookStore(
         assembleBook(workspaceId, finalManifest, files)
     }
 
-    /** 结构文件坏了：改名留底，重新建一份。 */
+    /** 结构文件坏了：改名留底（先在电脑端落盘），再重新建一份。 */
     suspend fun rebuild(workspaceId: String): Book {
-        locked(workspaceId) { _, root ->
-            val manifest = File(root, MANIFEST_PATH)
-            if (manifest.exists()) fileSystem.move(root, MANIFEST_PATH, "$BOOK_DIR/book-${System.currentTimeMillis()}.broken.json")
+        val workspace = repository.getById(workspaceId) ?: throw NoSuchElementException("Workspace not found: $workspaceId")
+        val book = locks.getOrPut(workspaceId) { Mutex() }.withLock {
+            repository.withFilesRoot(workspaceId) { root ->
+                val manifest = File(root, MANIFEST_PATH)
+                if (!manifest.exists()) {
+                    if (workspace.remoteEnabled) {
+                        throw BookManifestException(BookManifestException.Reason.UNINITIALIZED)
+                    }
+                } else {
+                    val baseTs = System.currentTimeMillis()
+                    var backupPath = "$BOOK_DIR/book-$baseTs.broken.json"
+                    var suffix = 1
+                    while (File(root, backupPath).exists()) {
+                        backupPath = "$BOOK_DIR/book-$baseTs-${suffix++}.broken.json"
+                    }
+                    fileSystem.move(root, MANIFEST_PATH, backupPath)
+                }
+            }
+            repository.withFilesRoot(workspaceId) { root ->
+                initializeLocked(workspaceId, workspace, root)
+            }
         }
         _changes.tryEmit(workspaceId)
-        return open(workspaceId)
+        return book
+    }
+
+    /** 显式初始化作品模式：扫描现有可读文件并创建 `.book/book.json` 及 `.book/{chapters,branches}`。 */
+    suspend fun initialize(workspaceId: String): Book {
+        val book = locked(workspaceId) { workspace, root ->
+            initializeLocked(workspaceId, workspace, root)
+        }
+        _changes.tryEmit(workspaceId)
+        return book
+    }
+
+    private fun initializeLocked(workspaceId: String, workspace: WorkspaceEntity, root: File): Book {
+        val (files, known) = scan(workspaceId, root)
+        fileSystem.mkdir(root, BOOK_DIR)
+        fileSystem.mkdir(root, NOTES_DIR)
+        fileSystem.mkdir(root, BRANCHES_DIR)
+        if (!File(root, MANIFEST_PATH).exists()) {
+            val manifest = initialManifest(workspace.name, workspace.bookPromptLanguage, files)
+            fileSystem.createFile(root, MANIFEST_PATH, manifest.encode())
+        }
+        val (manifest, _) = loadManifest(workspace, root, files, known)
+        reconcileRemembered(workspaceId, files, known, manifest)
+        return assembleBook(workspaceId, manifest, files)
+    }
+
+    data class MissingFilesInitResult(
+        val book: Book,
+        val createdPaths: List<String>,
+    )
+
+    /** 仅补全清单中缺失的章节文件及 `.book/{chapters,branches}` 目录，绝不覆盖现有文件。 */
+    suspend fun initializeMissingFiles(workspaceId: String): MissingFilesInitResult {
+        val result = locked(workspaceId) { workspace, root ->
+            val (files, known) = scan(workspaceId, root)
+            val (manifest, _) = loadManifest(workspace, root, files, known)
+            fileSystem.mkdir(root, BOOK_DIR)
+            fileSystem.mkdir(root, NOTES_DIR)
+            fileSystem.mkdir(root, BRANCHES_DIR)
+
+            val created = mutableListOf<String>()
+            val base = root.canonicalFile
+            for (chapter in manifest.chapters) {
+                val rel = chapter.path.trim()
+                if (rel.isEmpty() || rel.startsWith("/") || '\\' in rel || '\u0000' in rel ||
+                    rel.split('/').any { it.isEmpty() || it == "." || it == ".." }
+                ) {
+                    continue
+                }
+                val target = File(base, rel).canonicalFile
+                if (!target.path.startsWith(base.path + File.separator)) continue
+                if (!target.exists()) {
+                    val parentRel = rel.substringBeforeLast('/', "")
+                    if (parentRel.isNotEmpty()) {
+                        fileSystem.mkdir(root, parentRel)
+                    }
+                    fileSystem.createFile(root, rel, "")
+                    created += rel
+                }
+            }
+            val (updatedFiles, updatedKnown) = if (created.isNotEmpty()) scan(workspaceId, root) else files to known
+            reconcileRemembered(workspaceId, updatedFiles, updatedKnown, manifest)
+            MissingFilesInitResult(
+                book = assembleBook(workspaceId, manifest, updatedFiles),
+                createdPaths = created,
+            )
+        }
+        if (result.createdPaths.isNotEmpty()) {
+            _changes.tryEmit(workspaceId)
+        }
+        return result
     }
 
     /** 不存在的章节文件由用户指到另一个文件上。 */
@@ -286,6 +374,9 @@ class BookStore(
         known: Map<String, BookFileInfo>,
     ): Pair<BookManifest, String> {
         if (!File(root, MANIFEST_PATH).exists()) {
+            if (workspace.remoteEnabled) {
+                throw BookManifestException(BookManifestException.Reason.UNINITIALIZED)
+            }
             val manifest = initialManifest(workspace.name, workspace.bookPromptLanguage, files)
             fileSystem.mkdir(root, BOOK_DIR)
             fileSystem.createFile(root, MANIFEST_PATH, manifest.encode())

@@ -530,4 +530,178 @@ class McpSessionRegistryTest {
             assertEquals(McpStatus.NeedsAuthorization, statusStore.status.value[oauthServer.id])
         }
     }
+
+    /** Runs [block] on another thread and waits up to [waitMs] for it: a thread that the registry's lock holds back times out here and finishes later. */
+    private fun fromAnotherThread(waitMs: Long = 300, block: () -> Unit): Thread =
+        Thread(block).apply { start(); join(waitMs) }
+
+    @Test
+    fun `returning to foreground during the idle check never leaves the registry suspended`() = runTest {
+        var calls = 0
+        lateinit var registryRef: McpSessionRegistry
+        val threads = mutableListOf<Thread>()
+        val remoteTool = sampleTool()
+        withRegistryFixture(
+            hasActiveExternalWork = {
+                // 2nd call is suspendIdleSessions' check, right before it marks the registry suspended
+                if (++calls == 2) threads += fromAnotherThread { registryRef.onAppForegroundChanged(true) }
+                false
+            },
+            transportFactory = { InMemoryMcpTransport(toolsProvider = { listOf(remoteTool) }) },
+        ) { settingsStore, _, registry, _, statusStore ->
+            registryRef = registry
+            val s1 = McpServerConfig.StreamableHTTPServer(
+                commonOptions = McpCommonOptions(enable = true, name = "s1"),
+                url = "https://s1.example.com/mcp",
+            )
+            settingsStore.update { it.copy(mcpServers = listOf(s1)) }
+            registry.reconcile(settingsStore.settingsFlow.first { it.mcpServers.size == 1 }.mcpServers)
+            runCurrent()
+            assertEquals(McpStatus.Connected, statusStore.status.value[s1.id])
+
+            calls = 0
+            registry.onAppForegroundChanged(false)
+            advanceTimeBy(60_000L)
+            runCurrent()
+            threads.forEach { it.join() }
+            runCurrent()
+
+            // Back in the foreground: a newly added server must connect, not wait as Idle.
+            val s2 = McpServerConfig.StreamableHTTPServer(
+                commonOptions = McpCommonOptions(enable = true, name = "s2"),
+                url = "https://s2.example.com/mcp",
+            )
+            settingsStore.update { it.copy(mcpServers = listOf(s1, s2)) }
+            registry.reconcile(settingsStore.settingsFlow.first { it.mcpServers.size == 2 }.mcpServers)
+            runCurrent()
+            assertEquals(McpStatus.Connected, statusStore.status.value[s2.id])
+        }
+    }
+
+    @Test
+    fun `returning to foreground while a session is being suspended reconnects it`() = runTest {
+        var calls = 0
+        lateinit var registryRef: McpSessionRegistry
+        val threads = mutableListOf<Thread>()
+        val remoteTool = sampleTool()
+        withRegistryFixture(
+            hasActiveExternalWork = {
+                // 3rd call is the per-session re-check, right before the client is closed
+                if (++calls == 3) threads += fromAnotherThread { registryRef.onAppForegroundChanged(true) }
+                false
+            },
+            transportFactory = { InMemoryMcpTransport(toolsProvider = { listOf(remoteTool) }) },
+        ) { settingsStore, _, registry, _, statusStore ->
+            registryRef = registry
+            val s1 = McpServerConfig.StreamableHTTPServer(
+                commonOptions = McpCommonOptions(enable = true, name = "s1"),
+                url = "https://s1.example.com/mcp",
+            )
+            settingsStore.update { it.copy(mcpServers = listOf(s1)) }
+            registry.reconcile(settingsStore.settingsFlow.first { it.mcpServers.size == 1 }.mcpServers)
+            runCurrent()
+
+            calls = 0
+            registry.onAppForegroundChanged(false)
+            advanceTimeBy(60_000L)
+            runCurrent()
+            threads.forEach { it.join() }
+            runCurrent()
+
+            assertEquals(McpStatus.Connected, statusStore.status.value[s1.id])
+            assertNotNull(registry.getClient(s1.id))
+        }
+    }
+
+    @Test
+    fun `token refresh by an on demand tool call in background does not close the call's new connection`() = runTest {
+        lateinit var registryRef: McpSessionRegistry
+        var refreshedConfigs: List<McpServerConfig> = emptyList()
+        val tokenRequests = AtomicInteger(0)
+        val okHttp = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                if (req.url.encodedPath == "/oauth/token" && tokenRequests.incrementAndGet() == 1) {
+                    // callTool's own refresh attempt fails, so the refresh happens inside connectSession,
+                    // which holds the session lock while it refreshes and connects.
+                    Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(503).message("Unavailable")
+                        .body("".toResponseBody(null)).build()
+                } else if (req.url.encodedPath == "/oauth/token") {
+                    // The refreshed token reaches settings and McpManager reconciles before connectSession
+                    // records the new config: reconcile still sees the old token.
+                    registryRef.reconcile(refreshedConfigs)
+                    Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body(
+                            """{"access_token":"fresh-access-token","refresh_token":"fresh-refresh-token","expires_in":3600}"""
+                                .toResponseBody("application/json".toMediaType())
+                        )
+                        .build()
+                } else {
+                    Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(404).message("Not Found")
+                        .body("".toResponseBody(null)).build()
+                }
+            })
+            .build()
+        val remoteTool = sampleTool()
+        withRegistryFixture(
+            okHttpClient = okHttp,
+            transportFactory = {
+                InMemoryMcpTransport(
+                    toolsProvider = { listOf(remoteTool) },
+                    onCallTool = { CallToolResult(content = listOf(TextContent("tool-done"))) },
+                )
+            },
+        ) { settingsStore, _, registry, _, statusStore ->
+            registryRef = registry
+            val oauth = McpOAuthState(
+                enabled = true,
+                clientId = "client-1",
+                tokenEndpoint = "https://auth.example.com/oauth/token",
+                accessToken = "valid-access-token",
+                refreshToken = "old-refresh-token",
+                expiresAt = Long.MAX_VALUE,
+            )
+            val server = McpServerConfig.StreamableHTTPServer(
+                commonOptions = McpCommonOptions(enable = true, name = "worker", oauth = oauth),
+                url = "https://worker.example.com/mcp",
+            )
+            settingsStore.update { it.copy(mcpServers = listOf(server)) }
+            registry.reconcile(settingsStore.settingsFlow.first { it.mcpServers.size == 1 }.mcpServers)
+            runCurrent()
+            assertEquals(McpStatus.Connected, statusStore.status.value[server.id])
+
+            registry.onAppForegroundChanged(false)
+            advanceTimeBy(60_000L)
+            runCurrent()
+            assertEquals(McpStatus.Idle, statusStore.status.value[server.id])
+
+            // While suspended the token expires; the next call refreshes it.
+            val expired = server.clone(commonOptions = server.commonOptions.copy(oauth = oauth.copy(expiresAt = 1_000L)))
+            settingsStore.update { it.copy(mcpServers = listOf(expired)) }
+            registry.reconcile(
+                settingsStore.settingsFlow.first { it.mcpServers.single().commonOptions.oauth?.expiresAt == 1_000L }.mcpServers
+            )
+            runCurrent()
+            refreshedConfigs = listOf(
+                expired.clone(
+                    commonOptions = expired.commonOptions.copy(
+                        oauth = oauth.copy(accessToken = "fresh-access-token", refreshToken = "fresh-refresh-token"),
+                    )
+                )
+            )
+
+            var output: String? = null
+            var failure: Throwable? = null
+            val callJob = launch {
+                runCatching { registry.callTool(server.id, "search", buildJsonObject { put("q", "kotlin") }) }
+                    .onSuccess { output = (it.content.single() as TextContent).text }
+                    .onFailure { failure = it }
+            }
+            runCurrent()
+            callJob.join()
+            assertEquals(2, tokenRequests.get())
+            assertNull("tool call failed: $failure", failure)
+            assertEquals("tool-done", output)
+        }
+    }
 }

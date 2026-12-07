@@ -18,6 +18,8 @@ class SettingSearchTest {
         Screen.SettingPreferencesWorkspace to "SettingPreferencesWorkspacePage",
         Screen.SettingPreferencesNetwork to "SettingPreferencesNetworkPage",
         Screen.SettingModels to "SettingModelPage",
+        Screen.SettingTranslate to "SettingTranslatePage",
+        Screen.SettingAbout to "SettingAboutPage",
         Screen.SettingPromptPolish to "SettingPromptPolishPage",
         Screen.SettingMemoryDream to "SettingMemoryDreamPage",
         Screen.SettingCompression to "SettingCompressionPage",

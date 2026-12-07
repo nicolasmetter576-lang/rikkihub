@@ -57,8 +57,8 @@ class BuiltinSkillsCapabilitiesTest {
         // rather than silently reverting to the entity's old /skills-only desired set.
         fun source(path: String) = sequenceOf(File(path), File("../$path")).first { it.isFile }.readText()
         assertTrue(source("app/src/main/java/me/rerere/rikkihub/data/ai/tools/ChatToolFactory.kt")
-            .contains("workspaceRepository.executionMountTargets(workspaceId, filesScope)"))
+            .contains("workspaceRepository.executionMountTargets(entity, filesScope)"))
         assertTrue(source("app/src/main/java/me/rerere/rikkihub/data/ai/tools/WorkspaceTools.kt")
-            .contains("exposedTargets = repo.executionMountTargets(latest.id, filesScope)"))
+            .contains("exposedTargets = repo.executionMountTargets(latest, filesScope)"))
     }
 }

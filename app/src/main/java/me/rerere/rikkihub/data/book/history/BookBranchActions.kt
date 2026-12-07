@@ -15,11 +15,14 @@ import me.rerere.rikkihub.data.book.BookUndoEntry
 import me.rerere.rikkihub.data.book.ReplaceHit
 import me.rerere.rikkihub.data.book.bookWordCount
 import me.rerere.workspace.WorkspaceFileAlreadyExistsException
+import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import me.rerere.workspace.WorkspaceFileOperationException
 import me.rerere.workspace.WorkspaceFileRevisionConflictException
 import me.rerere.workspace.WorkspaceLockedException
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.concurrent.ConcurrentHashMap
 
 @Serializable
@@ -157,6 +160,7 @@ class BookBranchActions(
     private val store: BookStore,
     private val history: BookHistory,
     private val replacer: BookReplacer,
+    private val runtimeGate: WorkspaceRuntimeGate? = null,
 ) {
     private val structureLocks = ConcurrentHashMap<String, Mutex>()
 
@@ -191,16 +195,42 @@ class BookBranchActions(
             summaries(workspaceId, listOf(branch)).single()
         }
 
-    private suspend fun createReserved(workspaceId: String, branch: BranchRecord, text: String): BranchRecord = try {
-        withContext(BookHistory.branchCreatingElement()) { store.createFile(workspaceId, branch.path, text) }
-        history.commitBranch(workspaceId, branch.id, text.toByteArray())
-    } catch (error: Exception) {
-        try {
-            history.abortBranch(workspaceId, branch.id)
-        } catch (cleanup: Exception) {
-            error.addSuppressed(cleanup)
+    private suspend fun createReserved(workspaceId: String, branch: BranchRecord, text: String): BranchRecord {
+        val bytes = text.toByteArray()
+        val expectedSha = BookHistoryStore.sha256(bytes)
+        return try {
+            withContext(BookHistory.branchCreatingElement()) { store.createFile(workspaceId, branch.path, text) }
+            history.commitBranch(workspaceId, branch.id, bytes)
+        } catch (error: Exception) {
+            if (error is WorkspaceFileAlreadyExistsException) {
+                runCatching { history.abortBranch(workspaceId, branch.id, deleteFile = false) }
+                    .onFailure { error.addSuppressed(it) }
+            } else {
+                try {
+                    store.withRoot(workspaceId) { root ->
+                        val file = File(root, branch.path)
+                        val filePath = file.toPath()
+                        if (Files.isRegularFile(filePath, LinkOption.NOFOLLOW_LINKS) &&
+                            BookHistoryStore.sha256(file.readBytes()) == expectedSha
+                        ) {
+                            if (!file.delete() && file.exists()) {
+                                throw IOException("Could not remove unfinished branch file: ${branch.path}")
+                            }
+                            val parent = file.parentFile
+                            if (parent != null && parent.isDirectory && parent.list().isNullOrEmpty()) {
+                                parent.delete()
+                            }
+                        }
+                    }
+                } catch (cleanup: Exception) {
+                    error.addSuppressed(cleanup)
+                } finally {
+                    runCatching { history.abortBranch(workspaceId, branch.id, deleteFile = false) }
+                        .onFailure { error.addSuppressed(it) }
+                }
+            }
+            throw error
         }
-        throw error
     }
 
     suspend fun rename(workspaceId: String, branchId: String, newName: String): BranchSummaryDto =
@@ -430,7 +460,15 @@ class BookBranchActions(
     }
 
     private suspend fun writeRestored(workspaceId: String, path: String, text: String, revision: String): String =
-        withContext(BookHistory.sourceElement(HistorySource.Restore)) { store.write(workspaceId, path, text, revision) }
+        withContext(BookHistory.sourceElement(HistorySource.Restore)) {
+            if (runtimeGate != null) {
+                runtimeGate.tryWithWorkspaceWriteAdmission(workspaceId) {
+                    store.write(workspaceId, path, text, revision)
+                } ?: throw WorkspaceLockedException("AI 正在编辑当前作品，请稍候再试")
+            } else {
+                store.write(workspaceId, path, text, revision)
+            }
+        }
 
     private inline fun mainWrite(block: () -> BranchWriteResult): BranchWriteResult = try {
         block()

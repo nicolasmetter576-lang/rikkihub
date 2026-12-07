@@ -1,0 +1,1619 @@
+[
+ {
+  "key": "tool.eval_javascript.description",
+  "group": "04-本地工具",
+  "title": "eval_javascript · 说明"
+ },
+ {
+  "key": "tool.get_time_info.description",
+  "group": "04-本地工具",
+  "title": "get_time_info · 说明"
+ },
+ {
+  "key": "tool.clipboard_tool.description",
+  "group": "04-本地工具",
+  "title": "clipboard_tool · 说明"
+ },
+ {
+  "key": "tool.text_to_speech.description",
+  "group": "04-本地工具",
+  "title": "text_to_speech · 说明"
+ },
+ {
+  "key": "tool.ask_user.description",
+  "group": "04-本地工具",
+  "title": "ask_user · 说明"
+ },
+ {
+  "key": "tool.get_screen_time.description",
+  "group": "04-本地工具",
+  "title": "get_screen_time · 说明",
+  "vars": [
+   "timezone",
+   "utc_offset"
+  ]
+ },
+ {
+  "key": "tool.calendar_query.description",
+  "group": "04-本地工具",
+  "title": "calendar_query · 说明",
+  "vars": [
+   "timezone",
+   "utc_offset"
+  ]
+ },
+ {
+  "key": "tool.calendar_create.description",
+  "group": "04-本地工具",
+  "title": "calendar_create · 说明",
+  "vars": [
+   "timezone",
+   "utc_offset"
+  ]
+ },
+ {
+  "key": "tool.chart_display.description",
+  "group": "04-本地工具",
+  "title": "chart_display · 说明"
+ },
+ {
+  "key": "tool.read.description",
+  "group": "04-本地工具",
+  "title": "read（伪工具）· 说明",
+  "vars": [
+   "read_tool",
+   "write_tool"
+  ]
+ },
+ {
+  "key": "tool.read.system_prompt",
+  "group": "04-本地工具",
+  "title": "read（伪工具）· 系统提示",
+  "vars": [
+   "read_tool",
+   "write_tool"
+  ]
+ },
+ {
+  "key": "tool.write.description",
+  "group": "04-本地工具",
+  "title": "write（伪工具）· 说明",
+  "vars": [
+   "read_tool",
+   "write_tool"
+  ]
+ },
+ {
+  "key": "tool.workspace_read_file.description",
+  "group": "02-工作区工具",
+  "title": "workspace_read_file · 说明"
+ },
+ {
+  "key": "tool.workspace_write_file.description",
+  "group": "02-工作区工具",
+  "title": "workspace_write_file · 说明"
+ },
+ {
+  "key": "tool.workspace_edit_file.description",
+  "group": "02-工作区工具",
+  "title": "workspace_edit_file · 说明"
+ },
+ {
+  "key": "tool.workspace_shell.description",
+  "group": "02-工作区工具",
+  "title": "workspace_shell · 说明",
+  "vars": [
+   "cwd_clause"
+  ]
+ },
+ {
+  "key": "tool.bash.description",
+  "group": "02-工作区工具",
+  "title": "bash · 说明（DeepSeek Harness 工作区）"
+ },
+ {
+  "key": "tool.str_replace_editor.description",
+  "group": "02-工作区工具",
+  "title": "str_replace_editor · 说明（DeepSeek Harness 工作区）"
+ },
+ {
+  "key": "tool.subagent.description",
+  "group": "02-工作区工具",
+  "title": "subagent · 说明"
+ },
+ {
+  "key": "tool.subagent.system_prompt",
+  "group": "02-工作区工具",
+  "title": "subagent · 系统提示"
+ },
+ {
+  "key": "tool.codemode.description",
+  "group": "02-工作区工具",
+  "title": "codemode · 说明"
+ },
+ {
+  "key": "tool.workspace_reminder.system_prompt",
+  "group": "02-工作区工具",
+  "title": "工作区提示（标准）",
+  "vars": [
+   "workspace_name",
+   "cwd_line",
+   "extra_mounts",
+   "available_tools",
+   "rootfs_environment"
+  ]
+ },
+ {
+  "key": "tool.harness_minimal_reminder.system_prompt",
+  "group": "02-工作区工具",
+  "title": "工作区提示（DeepSeek Harness）",
+  "vars": [
+   "workspace_name",
+   "cwd_line",
+   "extra_mounts",
+   "available_tools",
+   "rootfs_environment"
+  ]
+ },
+ {
+  "key": "tool.search_web.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "search_web · 说明",
+  "vars": [
+   "today"
+  ]
+ },
+ {
+  "key": "tool.scrape_web.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "scrape_web · 说明"
+ },
+ {
+  "key": "tool.memory_read.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "memory_read · 说明"
+ },
+ {
+  "key": "tool.memory_write.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "memory_write · 说明"
+ },
+ {
+  "key": "tool.memory_str_replace.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "memory_str_replace · 说明"
+ },
+ {
+  "key": "tool.memory_append.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "memory_append · 说明"
+ },
+ {
+  "key": "tool.memory_delete.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "memory_delete · 说明"
+ },
+ {
+  "key": "tool.memory_list.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "memory_list · 说明"
+ },
+ {
+  "key": "tool.recent_chats.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "recent_chats · 说明"
+ },
+ {
+  "key": "tool.conversation_search.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "conversation_search · 说明"
+ },
+ {
+  "key": "tool.use_skill.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "use_skill · 说明",
+  "vars": [
+   "skills"
+  ]
+ },
+ {
+  "key": "tool.use_skill.system_prompt",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "use_skill · 系统提示",
+  "vars": [
+   "skills"
+  ]
+ },
+ {
+  "key": "tool.qubagu_rules_read.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "qubagu_rules_read · 说明"
+ },
+ {
+  "key": "tool.qubagu_rules_test.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "qubagu_rules_test · 说明"
+ },
+ {
+  "key": "tool.qubagu_rules_write.description",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "qubagu_rules_write · 说明"
+ },
+ {
+  "key": "tool.creator_list_objects.description",
+  "group": "09-创造助手工具",
+  "title": "creator_list_objects · 说明"
+ },
+ {
+  "key": "tool.creator_read_object.description",
+  "group": "09-创造助手工具",
+  "title": "creator_read_object · 说明"
+ },
+ {
+  "key": "tool.creator_describe.description",
+  "group": "09-创造助手工具",
+  "title": "creator_describe · 说明"
+ },
+ {
+  "key": "tool.creator_preview_change.description",
+  "group": "09-创造助手工具",
+  "title": "creator_preview_change · 说明（含 {{creator_commands}} 尾句）",
+  "vars": [
+   "creator_commands"
+  ]
+ },
+ {
+  "key": "tool.creator_preview_change.system_prompt",
+  "group": "09-创造助手工具",
+  "title": "creator_preview_change · 系统提示",
+  "vars": [
+   "creator_commands"
+  ]
+ },
+ {
+  "key": "tool.creator_get_change_status.description",
+  "group": "09-创造助手工具",
+  "title": "creator_get_change_status · 说明"
+ },
+ {
+  "key": "tool.creator_propose_undo.description",
+  "group": "09-创造助手工具",
+  "title": "creator_propose_undo · 说明"
+ },
+ {
+  "key": "tool.creator_test_provider.description",
+  "group": "09-创造助手工具",
+  "title": "creator_test_provider · 说明"
+ },
+ {
+  "key": "tool.book_zh.workspace_reminder.system_prompt",
+  "group": "08-作品模式",
+  "title": "作品工作区系统提示（本地）",
+  "vars": [
+   "workspace_name",
+   "cwd_line",
+   "extra_mounts",
+   "available_tools",
+   "rootfs_environment"
+  ]
+ },
+ {
+  "key": "tool.book_zh.book_contents.description",
+  "group": "08-作品模式",
+  "title": "book_contents · 说明"
+ },
+ {
+  "key": "tool.book_zh.book_read.description",
+  "group": "08-作品模式",
+  "title": "book_read · 说明"
+ },
+ {
+  "key": "tool.book_zh.book_search.description",
+  "group": "08-作品模式",
+  "title": "book_search · 说明"
+ },
+ {
+  "key": "tool.book_zh.book_update.description",
+  "group": "08-作品模式",
+  "title": "book_update · 说明"
+ },
+ {
+  "key": "tool.book_zh.workspace_read_file.description",
+  "group": "08-作品模式",
+  "title": "workspace_read_file · 作品模式说明（本地）"
+ },
+ {
+  "key": "tool.book_zh.workspace_write_file.description",
+  "group": "08-作品模式",
+  "title": "workspace_write_file · 作品模式说明（本地）"
+ },
+ {
+  "key": "tool.book_zh.workspace_edit_file.description",
+  "group": "08-作品模式",
+  "title": "workspace_edit_file · 作品模式说明（本地）"
+ },
+ {
+  "key": "tool.book_zh.workspace_shell.description",
+  "group": "08-作品模式",
+  "title": "workspace_shell · 作品模式说明（本地）",
+  "vars": [
+   "cwd_clause"
+  ]
+ },
+ {
+  "key": "tool.book_zh.subagent.description",
+  "group": "08-作品模式",
+  "title": "subagent · 作品模式说明（本地）"
+ },
+ {
+  "key": "tool.book_en.workspace_reminder.system_prompt",
+  "group": "08-作品模式",
+  "title": "作品工作区系统提示（本地）",
+  "vars": [
+   "workspace_name",
+   "cwd_line",
+   "extra_mounts",
+   "available_tools",
+   "rootfs_environment"
+  ]
+ },
+ {
+  "key": "tool.book_en.book_contents.description",
+  "group": "08-作品模式",
+  "title": "book_contents · 说明"
+ },
+ {
+  "key": "tool.book_en.book_read.description",
+  "group": "08-作品模式",
+  "title": "book_read · 说明"
+ },
+ {
+  "key": "tool.book_en.book_search.description",
+  "group": "08-作品模式",
+  "title": "book_search · 说明"
+ },
+ {
+  "key": "tool.book_en.book_update.description",
+  "group": "08-作品模式",
+  "title": "book_update · 说明"
+ },
+ {
+  "key": "tool.book_en.workspace_read_file.description",
+  "group": "08-作品模式",
+  "title": "workspace_read_file · 作品模式说明（本地）"
+ },
+ {
+  "key": "tool.book_en.workspace_write_file.description",
+  "group": "08-作品模式",
+  "title": "workspace_write_file · 作品模式说明（本地）"
+ },
+ {
+  "key": "tool.book_en.workspace_edit_file.description",
+  "group": "08-作品模式",
+  "title": "workspace_edit_file · 作品模式说明（本地）"
+ },
+ {
+  "key": "tool.book_en.workspace_shell.description",
+  "group": "08-作品模式",
+  "title": "workspace_shell · 作品模式说明（本地）",
+  "vars": [
+   "cwd_clause"
+  ]
+ },
+ {
+  "key": "tool.book_en.subagent.description",
+  "group": "08-作品模式",
+  "title": "subagent · 作品模式说明（本地）"
+ },
+ {
+  "key": "result.e01",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "缺少必填参数",
+  "vars": [
+   "name"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e02.1",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "参数必须是整数",
+  "vars": [
+   "name"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e02.2",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "参数必须是整数",
+  "vars": [
+   "name"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e03",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "图片不能分页",
+  "match": true
+ },
+ {
+  "key": "result.e04",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "读取结果放不下",
+  "vars": [
+   "WORKSPACE_READ_FILE_HARD_JSON_LIMIT",
+   "pathPreview"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e05",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "old_text 为空",
+  "match": true
+ },
+ {
+  "key": "result.e06",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "匹配到多处（后面接 (path: …)）",
+  "vars": [
+   "size",
+   "name"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e07",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "找不到原文（后面接 (path: …)）",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e09",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "应用维护的文件不能直接改",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e10",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "文件已存在（overwrite=false）",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e11",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "路径不是文件",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e12",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "写入不完整",
+  "vars": [
+   "written",
+   "expectedBytes",
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e13",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "操作超时",
+  "vars": [
+   "action"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e14",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "操作失败（没有错误信息时）",
+  "vars": [
+   "action",
+   "exitCode"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e15",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "操作输出过大",
+  "vars": [
+   "action"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e16",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "路径含非法字符",
+  "vars": [
+   "name"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e17",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "路径含 ..",
+  "vars": [
+   "name"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e18",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "Windows 盘符相对路径",
+  "vars": [
+   "name",
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e19",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "远程路径格式",
+  "vars": [
+   "name"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e20",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "必须是绝对路径",
+  "vars": [
+   "name"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e21",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "前半句",
+  "vars": [
+   "path",
+   "sizeMb",
+   "maxMb"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e22",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "后半句 · shell（普通）",
+  "vars": [
+   "prefix",
+   "shellTool"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e23",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "后半句 · shell（远程非 POSIX）",
+  "vars": [
+   "prefix",
+   "shellTool"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e24",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "后半句 · 编辑器",
+  "vars": [
+   "prefix",
+   "editorTool"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e25",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "后半句 · 手机本地文件且远程",
+  "vars": [
+   "prefix"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e26",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "后半句 · 没有可用工具",
+  "vars": [
+   "prefix"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e28",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "未知命令",
+  "vars": [
+   "value"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e29",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "path 为空",
+  "match": true
+ },
+ {
+  "key": "result.e30.1",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "path 含非法字符 / '..'",
+  "match": true
+ },
+ {
+  "key": "result.e30.2",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "path 含非法字符 / '..'",
+  "match": true
+ },
+ {
+  "key": "result.e31",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "Windows 盘符相对路径",
+  "vars": [
+   "trimmed"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e32",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "远程路径不是绝对路径",
+  "vars": [
+   "trimmed"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e33",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "不是绝对路径",
+  "vars": [
+   "trimmed"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e35",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "view_range 格式",
+  "match": true
+ },
+ {
+  "key": "result.e36",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "view_range 起始行越界",
+  "vars": [
+   "viewRange",
+   "initialLine",
+   "size"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e37",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "view_range 结束行越界",
+  "vars": [
+   "viewRange",
+   "requestedFinalLine",
+   "size"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e38",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "view_range 顺序",
+  "vars": [
+   "viewRange",
+   "requestedFinalLine",
+   "initialLine"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e39",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "old_str 为空",
+  "match": true
+ },
+ {
+  "key": "result.e40",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "old_str 找不到",
+  "vars": [
+   "oldStr",
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e41",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "old_str 出现多次",
+  "vars": [
+   "oldStr",
+   "lineNumbersAt"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e42",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "insert_line 越界",
+  "vars": [
+   "insertLine",
+   "size"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e44",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "路径不存在",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e45",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "目录不能用 view_range",
+  "match": true
+ },
+ {
+  "key": "result.e46",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "无法查看",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e47",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "create 缺 file_text",
+  "match": true
+ },
+ {
+  "key": "result.e48",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "create 时文件已存在",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e49",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "创建成功",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e50",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "str_replace 缺 old_str",
+  "match": true
+ },
+ {
+  "key": "result.e51",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "不能编辑非普通文件",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e52",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "编辑成功",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e53.1",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "insert 缺参数",
+  "match": true
+ },
+ {
+  "key": "result.e53.2",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "insert 缺参数",
+  "match": true
+ },
+ {
+  "key": "result.e54",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "不能向非普通文件插入",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e55",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "目录只能用 view",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e57",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "shell 已重置",
+  "match": true
+ },
+ {
+  "key": "result.e58",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "shell 退出",
+  "vars": [
+   "exitCode"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e59",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "命令超时 / 内存不足",
+  "vars": [
+   "roundToInt"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e60",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "command 为空",
+  "match": true
+ },
+ {
+  "key": "result.e61",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "Rootfs 未安装",
+  "match": true
+ },
+ {
+  "key": "result.e64",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "命令超时标记",
+  "vars": [
+   "seconds"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e65",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "shell 初始化失败",
+  "match": true
+ },
+ {
+  "key": "result.e66",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "shell 初始化超时",
+  "vars": [
+   "seconds"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e67",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "参数不是对象",
+  "match": true
+ },
+ {
+  "key": "result.e68",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "多余参数",
+  "match": true
+ },
+ {
+  "key": "result.e69",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "参数应为字符串",
+  "vars": [
+   "field"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e70",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "agent 不可用",
+  "match": true
+ },
+ {
+  "key": "result.e71",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "缺 prompt",
+  "match": true
+ },
+ {
+  "key": "result.e72",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "prompt 超长",
+  "vars": [
+   "SUBAGENT_MAX_FIELD_CHARS",
+   "length"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e73",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "context 超长",
+  "vars": [
+   "SUBAGENT_MAX_FIELD_CHARS",
+   "length"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e74",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "预设不可用",
+  "match": true
+ },
+ {
+  "key": "result.e75",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "预设不接受 context",
+  "match": true
+ },
+ {
+  "key": "result.e76",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "当前模型不能用工具",
+  "match": true
+ },
+ {
+  "key": "result.e77",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "子代理模型缺失",
+  "match": true
+ },
+ {
+  "key": "result.e78",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "没有文字报告",
+  "match": true
+ },
+ {
+  "key": "result.e79",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "达到步数上限",
+  "vars": [
+   "runMaxSteps"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.e80",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "意外等待审批",
+  "match": true
+ },
+ {
+  "key": "result.e81",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "被取消",
+  "match": true
+ },
+ {
+  "key": "result.e82",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "中断（下次启动补记）",
+  "match": true
+ },
+ {
+  "key": "result.e84",
+  "group": "03-文件-命令-子代理的回传与报错",
+  "title": "shell 退出（没有退出码）",
+  "match": true
+ },
+ {
+  "key": "result.l19",
+  "group": "04-本地工具",
+  "title": "日历读取没有权限",
+  "match": true
+ },
+ {
+  "key": "result.l20",
+  "group": "04-本地工具",
+  "title": "日历写入没有权限",
+  "match": true
+ },
+ {
+  "key": "result.l21",
+  "group": "04-本地工具",
+  "title": "begin/end 时间格式错误（屏幕时间同）",
+  "match": true
+ },
+ {
+  "key": "result.l22",
+  "group": "04-本地工具",
+  "title": "begin 不早于 end（屏幕时间同）",
+  "match": true
+ },
+ {
+  "key": "result.l23",
+  "group": "04-本地工具",
+  "title": "缺标题或开始时间",
+  "match": true
+ },
+ {
+  "key": "result.l24",
+  "group": "04-本地工具",
+  "title": "时间格式错误",
+  "match": true
+ },
+ {
+  "key": "result.l25",
+  "group": "04-本地工具",
+  "title": "end 不晚于 start",
+  "match": true
+ },
+ {
+  "key": "result.l26",
+  "group": "04-本地工具",
+  "title": "全天事件日期顺序",
+  "match": true
+ },
+ {
+  "key": "result.l27",
+  "group": "04-本地工具",
+  "title": "没有日历账户",
+  "match": true
+ },
+ {
+  "key": "result.l28",
+  "group": "04-本地工具",
+  "title": "写入日历失败",
+  "match": true
+ },
+ {
+  "key": "result.l29",
+  "group": "04-本地工具",
+  "title": "时间无法解析",
+  "vars": [
+   "raw"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.l30",
+  "group": "04-本地工具",
+  "title": "屏幕时间没有权限",
+  "match": true
+ },
+ {
+  "key": "result.l31.1",
+  "group": "04-本地工具",
+  "title": "剪贴板缺参数",
+  "match": true
+ },
+ {
+  "key": "result.l31.2",
+  "group": "04-本地工具",
+  "title": "剪贴板缺参数",
+  "match": true
+ },
+ {
+  "key": "result.l32",
+  "group": "04-本地工具",
+  "title": "剪贴板未知操作",
+  "vars": [
+   "action"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.l34",
+  "group": "04-本地工具",
+  "title": "JavaScript 缺代码",
+  "match": true
+ },
+ {
+  "key": "result.l35",
+  "group": "04-本地工具",
+  "title": "JavaScript 超时",
+  "vars": [
+   "timeoutMillis"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.l36",
+  "group": "04-本地工具",
+  "title": "JavaScript 执行失败（没有错误信息时）",
+  "match": true
+ },
+ {
+  "key": "result.l37",
+  "group": "04-本地工具",
+  "title": "JavaScript 日志被截断",
+  "match": true
+ },
+ {
+  "key": "result.l38",
+  "group": "04-本地工具",
+  "title": "图表参数无效（错误代码 INVALID_CHART 不变）",
+  "match": true
+ },
+ {
+  "key": "result.l39",
+  "group": "04-本地工具",
+  "title": "图表显示成功",
+  "match": true
+ },
+ {
+  "key": "result.l40",
+  "group": "04-本地工具",
+  "title": "JavaScript 结果超过上限",
+  "match": true
+ },
+ {
+  "key": "result.l41",
+  "group": "04-本地工具",
+  "title": "单行日志过长时附在行尾",
+  "match": true
+ },
+ {
+  "key": "result.m03",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "缺少 url",
+  "match": true
+ },
+ {
+  "key": "result.m10",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "缺少 path",
+  "match": true
+ },
+ {
+  "key": "result.m11",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "content 为空",
+  "match": true
+ },
+ {
+  "key": "result.m13",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "敏感信息拒绝写入",
+  "vars": [
+   "forbidden"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m15",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "记忆文件不存在",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m16",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "版本冲突",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m17",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "超过大小上限",
+  "vars": [
+   "normalized",
+   "MAX_BYTES"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m18",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "路径无效",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m22",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "缺少 query",
+  "match": true
+ },
+ {
+  "key": "result.m23",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "对话不存在",
+  "match": true
+ },
+ {
+  "key": "result.m26",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "缺少 name",
+  "match": true
+ },
+ {
+  "key": "result.m27",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "技能不可用",
+  "vars": [
+   "name",
+   "available"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m28",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "技能目录异常",
+  "match": true
+ },
+ {
+  "key": "result.m29",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "SKILL.md 路径不安全",
+  "match": true
+ },
+ {
+  "key": "result.m30",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "找不到技能",
+  "vars": [
+   "name"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m31",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "路径越出技能目录",
+  "vars": [
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m32",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "技能里没有这个文件",
+  "vars": [
+   "name",
+   "path"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m36",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "没有这个规则包",
+  "vars": [
+   "id",
+   "packs"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m37.2",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "测试缺文本 / 过长",
+  "vars": [
+   "MAX_TEST_CHARS"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m38",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "没有要改的内容",
+  "match": true
+ },
+ {
+  "key": "result.m39",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "要删除的包不存在",
+  "vars": [
+   "ids"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m40",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "同时写入和删除",
+  "vars": [
+   "ids"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m41",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "order 不完整",
+  "vars": [
+   "packs"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m42",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "packs 格式",
+  "match": true
+ },
+ {
+  "key": "result.m43",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "规则包无效",
+  "vars": [
+   "detail"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m44",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "单条规则无效",
+  "vars": [
+   "packId",
+   "ruleId",
+   "problem"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.m45",
+  "group": "05-记忆-搜索-历史对话-技能",
+  "title": "正则无效",
+  "vars": [
+   "regexErrors"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.s02",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "Tavily topic 参数取值错误",
+  "match": true
+ },
+ {
+  "key": "result.s03",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "本地 Bing / DuckDuckGo 搜索无结果",
+  "match": true
+ },
+ {
+  "key": "result.s04",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "本地抓取遇到二进制或不支持的内容类型",
+  "vars": [
+   "contentType",
+   "bodyBytes"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.s05",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "本地抓取未提取到可读文本",
+  "match": true
+ },
+ {
+  "key": "result.s06.1",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "本地抓取 URL 校验报错（格式 / 协议 / 主机名）",
+  "match": true
+ },
+ {
+  "key": "result.s06.2",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "本地抓取 URL 校验报错（格式 / 协议 / 主机名）",
+  "match": true
+ },
+ {
+  "key": "result.s06.3",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "本地抓取 URL 校验报错（格式 / 协议 / 主机名）",
+  "match": true
+ },
+ {
+  "key": "result.s07",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "本地抓取响应体为空",
+  "match": true
+ },
+ {
+  "key": "result.s09.1",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "自定义 JS 搜索脚本运行时报错（5 条）",
+  "match": true
+ },
+ {
+  "key": "result.s09.2",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "自定义 JS 搜索脚本运行时报错（5 条）",
+  "match": true
+ },
+ {
+  "key": "result.s09.3",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "自定义 JS 搜索脚本运行时报错（5 条）",
+  "match": true
+ },
+ {
+  "key": "result.s09.4",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "自定义 JS 搜索脚本运行时报错（5 条）",
+  "match": true
+ },
+ {
+  "key": "result.s09.5",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "自定义 JS 搜索脚本运行时报错（5 条）",
+  "vars": [
+   "timeoutMillis"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.s10.1",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "搜索服务配置缺失报错（3 条）",
+  "match": true
+ },
+ {
+  "key": "result.s10.2",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "搜索服务配置缺失报错（3 条）",
+  "match": true
+ },
+ {
+  "key": "result.s10.3",
+  "group": "10-记忆长系统提示词与搜索服务参数",
+  "title": "搜索服务配置缺失报错（3 条）",
+  "match": true
+ },
+ {
+  "key": "result.f06",
+  "group": "01-通用回传与报错",
+  "title": "工作区工具不可用（默认说明）",
+  "match": true
+ },
+ {
+  "key": "result.f07",
+  "group": "01-通用回传与报错",
+  "title": "工作区配置变化打断操作",
+  "match": true
+ },
+ {
+  "key": "result.f26",
+  "group": "01-通用回传与报错",
+  "title": "工作区策略取消（执行中，实际发出的是这句）",
+  "vars": [
+   "workspaceId"
+  ],
+  "match": true
+ },
+ {
+  "key": "result.f01",
+  "group": "01-通用回传与报错",
+  "title": "用户拒绝（{reason} 没填时是 No reason provided）",
+  "vars": [
+   "reason"
+  ]
+ },
+ {
+  "key": "result.f02",
+  "group": "01-通用回传与报错",
+  "title": "找不到工具（后面另附可用工具名单）",
+  "vars": [
+   "toolName"
+  ]
+ },
+ {
+  "key": "result.f03",
+  "group": "01-通用回传与报错",
+  "title": "参数不是合法 JSON",
+  "vars": [
+   "toolName",
+   "detail"
+  ]
+ },
+ {
+  "key": "result.f04",
+  "group": "01-通用回传与报错",
+  "title": "工具不可用",
+  "vars": [
+   "toolName",
+   "reason"
+  ]
+ },
+ {
+  "key": "result.f05",
+  "group": "01-通用回传与报错",
+  "title": "执行中被取消",
+  "vars": [
+   "toolName",
+   "simpleName",
+   "message"
+  ]
+ },
+ {
+  "key": "result.f09",
+  "group": "01-通用回传与报错",
+  "title": "工具没有任何输出"
+ },
+ {
+  "key": "prompt.f10",
+  "group": "01-通用回传与报错",
+  "title": "可并行时追加的系统提示"
+ },
+ {
+  "key": "prompt.f27",
+  "group": "01-通用回传与报错",
+  "title": "子代理可并行时接在 F-10 后面"
+ },
+ {
+  "key": "result.f11",
+  "group": "01-通用回传与报错",
+  "title": "其他少见报错的外壳（默认·英保持现状，连堆栈）",
+  "vars": [
+   "exceptionClass",
+   "message",
+   "stack",
+   "messageOrClass"
+  ]
+ },
+ {
+  "key": "fragment.f28.no_reason",
+  "group": "01-通用回传与报错",
+  "title": "填进占位符里的固定词（理由、操作名、工具称呼、保存失败原因）"
+ }
+]

@@ -3,6 +3,7 @@ package me.rerere.ai.provider.providers.claude
 import me.rerere.ai.util.httpFailure
 import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
+import me.rerere.ai.util.tagSensitiveIf
 import okhttp3.RequestBody
 import android.content.Context
 import android.util.Log
@@ -51,6 +52,12 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.providers.LEADING_USER_PLACEHOLDER
+import me.rerere.ai.provider.providers.deepseek.DEEPSEEK_ANTHROPIC_MESSAGES_PATHS
+import me.rerere.ai.provider.providers.deepseek.applyDeepSeekNativeTitleIfEligible
+import me.rerere.ai.provider.providers.deepseek.executeWithDeepSeekTitleFallback
+import me.rerere.ai.provider.providers.deepseek.extractJsonTitleString
+import me.rerere.ai.provider.providers.deepseek.streamWithDeepSeekTitleFallback
+import me.rerere.ai.provider.providers.deepseek.stripAutoInjectedDeepSeekTitle
 import me.rerere.ai.provider.providers.splitSystemPrompt
 import me.rerere.ai.provider.providers.PartGroup
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
@@ -131,6 +138,7 @@ internal suspend fun generateClaudeWithPauseTurn(
                 message = combinedMessage.copy(usage = combinedUsage),
                 usage = combinedUsage,
                 hasCompleteUsage = combinedHasCompleteUsage,
+                conversationTitle = if (result.finishReason == CLAUDE_PAUSE_TURN) null else result.conversationTitle,
             )
         }
 
@@ -187,7 +195,13 @@ internal fun streamClaudeWithPauseTurn(
                     if (chunk.finishReason != CLAUDE_PAUSE_TURN ||
                         continuationCount == maxContinuations
                     ) {
-                        emit(chunk)
+                        emit(
+                            if (chunk.finishReason == CLAUDE_PAUSE_TURN) {
+                                chunk.copy(conversationTitle = null)
+                            } else {
+                                chunk
+                            }
+                        )
                     }
                 }
 
@@ -338,7 +352,22 @@ class ClaudeProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): TextGenerationResult {
-        val requestBody = json.streamingJsonObjectBody(buildMessageRequest(providerSetting, messages, params))
+        val (body, autoTitleInjected) = buildMessageRequestWithMetadata(providerSetting, messages, params)
+        return executeWithDeepSeekTitleFallback(
+            autoTitleInjected = autoTitleInjected,
+            primary = { generateTextOnceWithBody(providerSetting, params, body) },
+            fallbackWithoutTitle = {
+                generateTextOnceWithBody(providerSetting, params, stripAutoInjectedDeepSeekTitle(body))
+            },
+        )
+    }
+
+    private suspend fun generateTextOnceWithBody(
+        providerSetting: ProviderSetting.Claude,
+        params: TextGenerationParams,
+        bodyJsonObject: JsonObject,
+    ): TextGenerationResult {
+        val requestBody = json.streamingJsonObjectBody(bodyJsonObject)
 
         return credentialPool.executeWithFailover(
             providerId = providerSetting.id.toString(),
@@ -357,6 +386,7 @@ class ClaudeProvider(
                         tag(CredentialLogTag::class.java, CredentialLogTag(cred.displayLabel))
                     }
                 }
+                .tagSensitiveIf(params.sensitiveContent)
                 .configureReferHeaders(providerSetting.baseUrl)
                 .applyClaudeCodeDisguise(params)
                 .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))
@@ -388,6 +418,7 @@ class ClaudeProvider(
                     finishReason = stopReason,
                     usage = usage.snapshot,
                     hasCompleteUsage = usage.hasCompleteUsage,
+                    conversationTitle = extractJsonTitleString(bodyJson["title"]),
                 )
             }
         }
@@ -406,18 +437,28 @@ class ClaudeProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): Flow<StreamChunk> {
-        val requestBody = json.streamingJsonObjectBody(
-            buildMessageRequest(providerSetting, messages, params, stream = true)
+        val (body, autoTitleInjected) = buildMessageRequestWithMetadata(
+            providerSetting,
+            messages,
+            params,
+            stream = true,
         )
-
-        return credentialPool.streamWithFailover(
-            providerId = providerSetting.id.toString(),
-            modelId = params.model.modelId,
-            candidates = providerSetting.apiKeyCandidates(),
-            strategy = providerSetting.rotationStrategyOrDefault(),
-        ) { cred ->
-            streamSinglePass(providerSetting, params, requestBody, cred.value, cred.displayLabel)
-        }.releaseOnFirstChunk(requestBody)
+        fun streamForBody(bodyJsonObject: JsonObject): Flow<StreamChunk> {
+            val requestBody = json.streamingJsonObjectBody(bodyJsonObject)
+            return credentialPool.streamWithFailover(
+                providerId = providerSetting.id.toString(),
+                modelId = params.model.modelId,
+                candidates = providerSetting.apiKeyCandidates(),
+                strategy = providerSetting.rotationStrategyOrDefault(),
+            ) { cred ->
+                streamSinglePass(providerSetting, params, requestBody, cred.value, cred.displayLabel)
+            }.releaseOnFirstChunk(requestBody)
+        }
+        return streamWithDeepSeekTitleFallback(
+            autoTitleInjected = autoTitleInjected,
+            primary = { streamForBody(body) },
+            fallbackWithoutTitle = { streamForBody(stripAutoInjectedDeepSeekTitle(body)) },
+        )
     }
 
     private fun streamSinglePass(
@@ -438,6 +479,7 @@ class ClaudeProvider(
                     tag(CredentialLogTag::class.java, CredentialLogTag(credentialLabel))
                 }
             }
+            .tagSensitiveIf(params.sensitiveContent)
             .configureReferHeaders(providerSetting.baseUrl)
             .applyClaudeCodeDisguise(params)
             .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))
@@ -449,7 +491,11 @@ class ClaudeProvider(
             // trySendBlocking 阻塞等待通道可收, 不会在缓冲满时丢弃 delta (#1295)
             chunks.forEach { chunk ->
                 trySendBlocking(chunk).onFailure { e ->
-                    Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                    if (params.sensitiveContent) {
+                        Log.w(TAG, "onEvent: chunk dropped (${e?.javaClass?.simpleName})")
+                    } else {
+                        Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                    }
                 }
             }
         }
@@ -461,7 +507,9 @@ class ClaudeProvider(
                 type: String?,
                 data: String
             ) {
-                Log.d(TAG, "onEvent: type=$type, data=$data")
+                if (!params.sensitiveContent) {
+                    Log.d(TAG, "onEvent: type=$type, data=$data")
+                }
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
                     sendChunks(result.chunks)
@@ -476,17 +524,27 @@ class ClaudeProvider(
                 if (isClosedForSend) return
                 var exception = t
 
-                Log.e(TAG, "onFailure: ${t?.javaClass?.name} ${t?.message} / $response", t)
+                if (params.sensitiveContent) {
+                    Log.e(TAG, "onFailure: ${t?.javaClass?.name} / HTTP ${response?.code}")
+                } else {
+                    Log.e(TAG, "onFailure: ${t?.javaClass?.name} ${t?.message} / $response", t)
+                }
 
                 val bodyRaw = response?.body?.stringSafe()
                 try {
                     if (!bodyRaw.isNullOrBlank()) {
                         val bodyElement = Json.parseToJsonElement(bodyRaw)
-                        Log.i(TAG, "Error response: $bodyElement")
+                        if (!params.sensitiveContent) {
+                            Log.i(TAG, "Error response: $bodyElement")
+                        }
                         exception = bodyElement.parseErrorDetail()
                     }
                 } catch (e: Throwable) {
-                    Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e)
+                    if (params.sensitiveContent) {
+                        Log.w(TAG, "onFailure: failed to parse error response (${e.javaClass.simpleName})")
+                    } else {
+                        Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e)
+                    }
                 } finally {
                     close(httpFailure(exception, response, bodyRaw))
                 }
@@ -517,12 +575,24 @@ class ClaudeProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
         stream: Boolean = false
-    ): JsonObject {
-        return buildJsonObject {
+    ): JsonObject = buildMessageRequestWithMetadata(providerSetting, messages, params, stream).first
+
+    private fun buildMessageRequestWithMetadata(
+        providerSetting: ProviderSetting.Claude,
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+        stream: Boolean = false
+    ): Pair<JsonObject, Boolean> {
+        val merged = buildJsonObject {
             put("model", params.model.modelId)
             put(
                 "messages",
-                buildMessages(messages, providerSetting.promptCaching, providerSetting.promptCacheTtl)
+                buildMessages(
+                    messages,
+                    providerSetting.promptCaching,
+                    providerSetting.promptCacheTtl,
+                    sensitiveContent = params.sensitiveContent,
+                )
             )
             put("max_tokens", params.maxTokens ?: 64_000)
 
@@ -631,12 +701,18 @@ class ClaudeProvider(
             } else {
                 body
             }
-        }.also { body ->
-            // 工作区禁用工具的最终 wire 保护：在 mergeCustomBody 与 CC 伪装
-            // applyBody 之后检查 tools / tool_choice 的名字，命中禁用名即
-            // 抛出 WorkspaceToolPolicyConflictException，不修改 body。
-            params.workspaceToolPolicy?.enforceClaudeMessagesBody(body)
         }
+        val (body, autoTitleInjected) = applyDeepSeekNativeTitleIfEligible(
+            requestUrl = "${providerSetting.baseUrl}/messages",
+            allowedPaths = DEEPSEEK_ANTHROPIC_MESSAGES_PATHS,
+            body = merged,
+            requestConversationTitle = params.requestConversationTitle,
+        )
+        // 工作区禁用工具的最终 wire 保护：在 mergeCustomBody 与 CC 伪装
+        // applyBody 之后检查 tools / tool_choice 的名字，命中禁用名即
+        // 抛出 WorkspaceToolPolicyConflictException，不修改 body。
+        params.workspaceToolPolicy?.enforceClaudeMessagesBody(body)
+        return body to autoTitleInjected
     }
 
     private fun resolveDisguiseConfig(): ClaudeCodeDisguiseConfig {
@@ -659,19 +735,22 @@ class ClaudeProvider(
         promptCacheTtl.apiValue?.let { put("ttl", it) }
     }
 
-    private fun buildMessages(
+    internal fun buildMessages(
         messages: List<UIMessage>,
         promptCaching: Boolean,
-        promptCacheTtl: ClaudePromptCacheTtl
+        promptCacheTtl: ClaudePromptCacheTtl,
+        sensitiveContent: Boolean = false,
     ) = buildJsonArray {
         val sendable = messages.splitSystemPrompt().conversation.filter { it.isValidToUpload() }
-        if (sendable.firstOrNull()?.role == MessageRole.ASSISTANT) addUserMessage(UIMessage.user(LEADING_USER_PLACEHOLDER))
+        if (sendable.firstOrNull()?.role == MessageRole.ASSISTANT) {
+            addUserMessage(UIMessage.user(LEADING_USER_PLACEHOLDER), sensitiveContent)
+        }
         sendable
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
-                    addAssistantMessage(message)
+                    addAssistantMessage(message, sensitiveContent)
                 } else {
-                    addUserMessage(message)
+                    addUserMessage(message, sensitiveContent)
                 }
             }
     }.let { messagesArray ->
@@ -720,14 +799,14 @@ class ClaudeProvider(
         })
     }
 
-    private fun JsonArrayBuilder.addAssistantMessage(message: UIMessage) {
+    private fun JsonArrayBuilder.addAssistantMessage(message: UIMessage, sensitiveContent: Boolean) {
         val groups = groupPartsByToolBoundary(message.parts)
         val contentBuffer = mutableListOf<JsonObject>()
 
         for (group in groups) {
             when (group) {
                 is PartGroup.Content -> {
-                    group.parts.toContentBlocks().forEach { contentBuffer.add(it) }
+                    group.parts.toContentBlocks(sensitiveContent).forEach { contentBuffer.add(it) }
                 }
 
                 is PartGroup.Tools -> {
@@ -745,7 +824,7 @@ class ClaudeProvider(
                     add(buildJsonObject {
                         put("role", "user")
                         putJsonArray("content") {
-                            group.tools.forEach { add(it.toToolResultBlock()) }
+                            group.tools.forEach { add(it.toToolResultBlock(sensitiveContent)) }
                         }
                     })
                 }
@@ -761,25 +840,25 @@ class ClaudeProvider(
         }
     }
 
-    private fun JsonArrayBuilder.addUserMessage(message: UIMessage) {
+    private fun JsonArrayBuilder.addUserMessage(message: UIMessage, sensitiveContent: Boolean) {
         add(buildJsonObject {
             put("role", message.role.name.lowercase())
             putJsonArray("content") {
-                message.parts.flatMap { it.toContentBlocks() }.forEach { add(it) }
+                message.parts.flatMap { it.toContentBlocks(sensitiveContent) }.forEach { add(it) }
             }
         })
     }
 
-    private fun UIMessagePart.toContentBlocks(): List<JsonObject> = when (this) {
+    private fun UIMessagePart.toContentBlocks(sensitiveContent: Boolean): List<JsonObject> = when (this) {
         is UIMessagePart.ServerTool -> serverToolContentBlocks()
-        else -> listOfNotNull(toContentBlock())
+        else -> listOfNotNull(toContentBlock(sensitiveContent))
     }
 
     /**
      * 解析后 server tool 的 call/result 会合并到同一个 part。回放连续 server tool 时
      * 按原始 content block index 还原顺序；旧消息没有 index 时回退为先 calls、后 results。
      */
-    private fun List<UIMessagePart>.toContentBlocks(): List<JsonObject> = buildList {
+    private fun List<UIMessagePart>.toContentBlocks(sensitiveContent: Boolean): List<JsonObject> = buildList {
         val serverTools = mutableListOf<UIMessagePart.ServerTool>()
 
         fun flushServerTools() {
@@ -806,7 +885,7 @@ class ClaudeProvider(
                 serverTools.add(part)
             } else {
                 flushServerTools()
-                addAll(part.toContentBlocks())
+                addAll(part.toContentBlocks(sensitiveContent))
             }
         }
         flushServerTools()
@@ -838,7 +917,7 @@ class ClaudeProvider(
         }
     }
 
-    private fun UIMessagePart.toContentBlock(): JsonObject? = when (this) {
+    private fun UIMessagePart.toContentBlock(sensitiveContent: Boolean): JsonObject? = when (this) {
         is UIMessagePart.Text -> buildJsonObject {
             put("type", "text")
             put("text", text)
@@ -853,7 +932,11 @@ class ClaudeProvider(
                     put("data", encoded.base64)
                 })
             }.onFailure {
-                Log.w(TAG, "encode image failed: $url", it)
+                if (sensitiveContent || url.startsWith("data:")) {
+                    Log.w(TAG, "encode image failed (${it.javaClass.simpleName})")
+                } else {
+                    Log.w(TAG, "encode image failed: $url", it)
+                }
                 put("type", "text")
                 put("text", "")
             }
@@ -882,11 +965,11 @@ class ClaudeProvider(
         put("input", inputAsJson())
     }
 
-    private fun UIMessagePart.Tool.toToolResultBlock() = buildJsonObject {
+    private fun UIMessagePart.Tool.toToolResultBlock(sensitiveContent: Boolean) = buildJsonObject {
         put("type", "tool_result")
         put("tool_use_id", toolCallId)
         putJsonArray("content") {
-            output.mapNotNull { it.toContentBlock() }.forEach { add(it) }
+            output.mapNotNull { it.toContentBlock(sensitiveContent) }.forEach { add(it) }
         }
     }
 

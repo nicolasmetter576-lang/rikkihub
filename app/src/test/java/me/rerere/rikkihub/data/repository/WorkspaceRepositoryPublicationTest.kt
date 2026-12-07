@@ -240,6 +240,34 @@ class WorkspaceRepositoryPublicationTest {
                 publish()
                 1
             }
+        override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int =
+            statement.withLock {
+                val row = rows[id] ?: return@withLock 0
+                rows[id] = row.copy(remoteEnabled = enabled, updatedAt = updatedAt)
+                publish()
+                1
+            }
+        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long): Int =
+            statement.withLock {
+                val row = rows[id] ?: return@withLock 0
+                rows[id] = row.copy(harnessMinimal = enabled, updatedAt = updatedAt)
+                publish()
+                1
+            }
+        override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long): Int =
+            statement.withLock {
+                val row = rows[id] ?: return@withLock 0
+                rows[id] = row.copy(codemodeMode = mode, updatedAt = updatedAt)
+                publish()
+                1
+            }
+        override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long): Int =
+            statement.withLock {
+                val row = rows[id] ?: return@withLock 0
+                rows[id] = row.copy(codemodeApproval = approval, updatedAt = updatedAt)
+                publish()
+                1
+            }
 
         override suspend fun updateInTransaction(
             id: String,
@@ -1293,6 +1321,53 @@ class WorkspaceRepositoryPublicationTest {
             h.dao.insert(newWorkspace("w2", shellStatus = WorkspaceShellStatus.DISABLED.name).copy(firstMessageFileSnapshot = true))
             assertNull("not ready", h.repo.fileSnapshotForFirstMessage("w2", null))
             Unit
+        }
+    }
+
+    @Test
+    fun `remote first message file snapshot includes remote_path on default unconfined conv and omits when scoped to subdir`() = runBlocking {
+        val baseDir = Files.createTempDirectory("ws-repo-remote-snap").toFile()
+        try {
+            val dao = FakeWorkspaceDAO()
+            val remoteDao = object : me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO {
+                override fun observeByWorkspaceId(workspaceId: String) = MutableStateFlow(null)
+                override fun observeAll() = MutableStateFlow(emptyList<me.rerere.rikkihub.data.db.entity.WorkspaceRemoteConfigEntity>())
+                override suspend fun getByWorkspaceId(workspaceId: String) = null
+                override suspend fun getRemotePathByWorkspaceId(workspaceId: String) =
+                    if (workspaceId == "rw1") "/home/alice/project" else null
+                override suspend fun getAll() = emptyList<me.rerere.rikkihub.data.db.entity.WorkspaceRemoteConfigEntity>()
+                override suspend fun upsert(entity: me.rerere.rikkihub.data.db.entity.WorkspaceRemoteConfigEntity) = Unit
+                override suspend fun updateTrustedHostKey(workspaceId: String, fingerprint: String, keyType: String?, updatedAt: Long) = 0
+                override suspend fun deleteByWorkspaceId(workspaceId: String) = 0
+            }
+            val repo = WorkspaceRepository(
+                dao = dao,
+                manager = LocalWorkspaceBackend(WorkspaceManager(baseDir), RootfsInstaller(WorkspaceManager(baseDir)), java.io.File("/nonexistent-native"), null),
+                settingsStore = detachedSettingsStore(),
+                runtimeGate = WorkspaceRuntimeGate(joinTimeoutMillis = 2_000L),
+                remoteConfigDao = remoteDao,
+            )
+            dao.insert(
+                newWorkspace("rw1").copy(
+                    remoteEnabled = true,
+                    firstMessageFileSnapshot = true,
+                ),
+            )
+            val files = File(baseDir, "rw1/files").apply { mkdirs() }
+            File(files, "hello.txt").writeText("hi")
+            File(files, "src").mkdirs()
+            File(files, "src/main.kt").writeText("x")
+
+            // Default new conversation: workspaceCwd = null, workspaceCwdScoped = true -> filesScope == null (unconfined)
+            val unconfined = repo.fileSnapshotForFirstMessage("rw1", workspaceCwd = null, workspaceCwdScoped = true)!!
+            assertTrue("default new conv should include remote_path:\n$unconfined", unconfined.contains("remote_path=\"/home/alice/project\""))
+
+            // Explicitly scoped to a subdirectory -> filesScope = "src" -> must omit remote_path
+            val scoped = repo.fileSnapshotForFirstMessage("rw1", workspaceCwd = "/workspace/src", workspaceCwdScoped = true)!!
+            assertFalse("scoped subdir snapshot must omit remote_path:\n$scoped", scoped.contains("remote_path="))
+            assertTrue("scoped subdir snapshot should list subdir files:\n$scoped", scoped.contains("main.kt"))
+        } finally {
+            baseDir.deleteRecursively()
         }
     }
 }

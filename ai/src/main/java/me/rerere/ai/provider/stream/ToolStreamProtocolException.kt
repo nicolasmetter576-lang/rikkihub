@@ -18,4 +18,5 @@ package me.rerere.ai.provider.stream
 class ToolStreamProtocolException(
     val code: String,
     message: String,
+    val rawFinishReason: String? = null,
 ) : IllegalStateException(message)

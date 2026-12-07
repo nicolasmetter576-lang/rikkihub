@@ -243,7 +243,7 @@ internal fun parseMarkdown(content: String): MarkdownParseResult {
             content = content,
             parsed = MarkdownParseResult(preprocessed = preprocessed, astTree = astTree, hasHtml = true),
         )
-        runCatching { Jsoup.parse(html) }.getOrElse { Jsoup.parse("") }
+        Jsoup.parse(html)
     } else {
         null
     }
@@ -253,6 +253,31 @@ internal fun parseMarkdown(content: String): MarkdownParseResult {
         hasHtml = hasHtml,
         htmlDocument = htmlDocument,
     )
+}
+
+internal data class ParsedMarkdownSnapshot(
+    val source: String,
+    val result: MarkdownParseResult,
+)
+
+/**
+ * 选取当前可安全渲染的 Markdown 快照：
+ * - 同步/缓存命中当前 [content] 优先；
+ * - 异步结果精确匹配 [content] 直接复用；
+ * - 仅在流式追加阶段允许复用前缀帧（避免节流间隔闪烁回纯文本）；
+ * - 切分支、编辑、缩短或解析失败时返回 null，退回纯文本，不残留旧分支内容。
+ */
+internal fun resolveMarkdownSnapshot(
+    content: String,
+    isStreaming: Boolean,
+    syncParsed: MarkdownParseResult?,
+    asyncSnapshot: ParsedMarkdownSnapshot?,
+): ParsedMarkdownSnapshot? {
+    if (syncParsed != null) return ParsedMarkdownSnapshot(content, syncParsed)
+    val cached = asyncSnapshot ?: return null
+    if (cached.source == content) return cached
+    if (isStreaming && cached.source.isNotEmpty() && content.startsWith(cached.source)) return cached
+    return null
 }
 
 @Composable
@@ -276,7 +301,7 @@ fun MarkdownBlock(
         }
     }
 
-    var asyncData by remember { mutableStateOf<MarkdownParseResult?>(null) }
+    var asyncData by remember { mutableStateOf<ParsedMarkdownSnapshot?>(null) }
     val updatedContent by rememberUpdatedState(content)
     val updatedStreaming by rememberUpdatedState(isStreaming)
 
@@ -288,13 +313,16 @@ fun MarkdownBlock(
                 .collect { (text, streaming) ->
                     val cached = SettledMarkdownAstCache.get(text)
                     if (cached != null) {
-                        asyncData = cached
+                        asyncData = ParsedMarkdownSnapshot(text, cached)
                         return@collect
                     }
                     if (!streaming && text.length <= SYNC_SETTLED_PARSE_LIMIT) {
-                        runCatching { parseMarkdown(text) }.onSuccess { parsed ->
+                        val parsed = runCatching { parseMarkdown(text) }.getOrNull()
+                        if (parsed != null) {
                             SettledMarkdownAstCache.put(text, parsed)
-                            asyncData = parsed
+                            asyncData = ParsedMarkdownSnapshot(text, parsed)
+                        } else if (updatedContent == text) {
+                            asyncData = null
                         }
                         return@collect
                     }
@@ -307,7 +335,9 @@ fun MarkdownBlock(
                         if (!streaming) {
                             SettledMarkdownAstCache.put(text, parsed)
                         }
-                        asyncData = parsed
+                        asyncData = ParsedMarkdownSnapshot(text, parsed)
+                    } else if (updatedContent == text) {
+                        asyncData = null
                     }
                     if (streaming) {
                         delay(STREAM_MARKDOWN_THROTTLE_MS)
@@ -316,7 +346,8 @@ fun MarkdownBlock(
         }
     }
 
-    val parsed = syncParsed ?: asyncData
+    val snapshot = resolveMarkdownSnapshot(content, isStreaming, syncParsed, asyncData)
+    val parsed = snapshot?.result
     when {
         parsed == null -> {
             ProvideTextStyle(style) {
@@ -329,7 +360,7 @@ fun MarkdownBlock(
 
         parsed.hasHtml -> {
             MarkdownNew(
-                content = content,
+                content = snapshot.source,
                 modifier = modifier,
                 style = style,
                 onClickCitation = onClickCitation,

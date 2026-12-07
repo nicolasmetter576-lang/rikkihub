@@ -194,8 +194,8 @@ internal fun AssistantBasicContent(
             }
 
             val defaultCliId = assistant.defaultCliAgentId
-            if (defaultCliId != null && assistant.workspaceId != null) {
-                val settings = LocalSettings.current
+            val settings = LocalSettings.current
+            if (defaultCliId != null && (assistant.workspaceId != null || !settings.sharedCliWorkspaceId.isNullOrBlank())) {
                 val agentName = remember(defaultCliId, settings.customCliAgents) {
                     CliAgent.find(settings, defaultCliId)?.name ?: defaultCliId
                 }

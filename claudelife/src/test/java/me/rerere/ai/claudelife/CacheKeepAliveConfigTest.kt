@@ -203,4 +203,16 @@ class CacheKeepAliveConfigTest {
         val current = listOf(m1, m2.copy(parts = listOf(reasoningBase.copy(reasoning = "different"))), m3)
         assertFalse(cacheWarmPrefixIntact(baseline, current))
     }
+
+    @Test
+    fun `forCacheWarmReplay sets min maxTokens and disables conversation title request`() {
+        val params = TextGenerationParams(
+            model = Model(modelId = "deepseek-flash"),
+            maxTokens = 4096,
+            requestConversationTitle = true,
+        )
+        val replay = params.forCacheWarmReplay()
+        assertEquals(CACHE_WARM_REPLAY_MAX_TOKENS, replay.maxTokens)
+        assertFalse(replay.requestConversationTitle)
+    }
 }

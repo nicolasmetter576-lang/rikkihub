@@ -15,6 +15,13 @@ import com.termux.terminal.TerminalSessionClient
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
 import me.rerere.workspace.WorkspaceExitBarrier
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
@@ -28,13 +35,14 @@ internal fun createWorkspaceTerminalSession(
     root: String,
     scope: kotlinx.coroutines.CoroutineScope,
 ): Pair<TerminalSession, String> {
-    val session = pty as? me.rerere.workspace.WorkspacePtySession
-        ?: throw IllegalStateException("Terminal requires a PTY session")
+    val fd = pty.attachTerminalFd()
     val token = java.util.UUID.randomUUID().toString()
-    // Native code owns this duplicate until the session claims it (or forget()).
-    me.rerere.rikkihub.terminal.RemotePtyNative.register(token, session.dupMaster().detachFd())
+    client.attachedPty = pty
+    // Native code owns this fd until the session claims it (or forget()).
+    me.rerere.rikkihub.terminal.RemotePtyNative.register(token, fd.detachFd())
     scope.launch(kotlinx.coroutines.Dispatchers.IO) {
         val code = runCatching { pty.awaitExit() }.getOrDefault(-1)
+        client.stopResizing()
         me.rerere.rikkihub.terminal.RemotePtyNative.markExited(token, code)
         me.rerere.rikkihub.terminal.RemotePtyNative.forget(token)
         client.exitBarrier.signalExit()
@@ -54,6 +62,8 @@ internal class WorkspaceTerminalSessionClient(
     private val context: Context,
     private val onTitleUpdated: (String?) -> Unit,
     private val onFinished: () -> Unit,
+    resizeScope: CoroutineScope? = null,
+    private val resizeDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : TerminalSessionClient {
     /**
      * 进程退出栅栏：libtermux 的 waitFor 线程是唯一 native waiter（waitpid 只发生一次），
@@ -62,6 +72,20 @@ internal class WorkspaceTerminalSessionClient(
      */
     val exitBarrier = WorkspaceExitBarrier()
     var terminalView: TerminalView? = null
+    @Volatile
+    internal var attachedPty: me.rerere.workspace.WorkspacePty? = null
+
+    private val ownedResizeScope: CoroutineScope? =
+        if (resizeScope == null) CoroutineScope(SupervisorJob() + resizeDispatcher) else null
+    private val effectiveResizeScope: CoroutineScope = resizeScope ?: ownedResizeScope!!
+    private val resizeLock = Any()
+    private var appliedRows = -1
+    private var appliedCols = -1
+    private var pendingRows = -1
+    private var pendingCols = -1
+    private var resizeWorkerRunning = false
+    private var resizeClosed = false
+    private var resizeJob: Job? = null
 
     /**
      * 供关闭路径 suspend 等待真实退出；已 finished 的会话立即返回 true，
@@ -73,7 +97,110 @@ internal class WorkspaceTerminalSessionClient(
     /** drain 协程用：无界等到退出信号才返回（record 只在证明退出后出表）。 */
     suspend fun awaitFinished() = exitBarrier.awaitFinished()
 
+    /**
+     * Requests a coalesced async PTY resize off the Main thread.
+     * Rapid layout/keyboard size updates overwrite [pendingRows]/[pendingCols]; if a worker is already
+     * running we never short-circuit against [appliedRows]/[appliedCols] (prevents A->B->A drops).
+     * Failed resizes leave [appliedRows]/[appliedCols] unchanged so the same size can be retried.
+     */
+    internal fun requestResize(rows: Int, cols: Int) {
+        if (rows <= 0 || cols <= 0) return
+        val shouldStart = synchronized(resizeLock) {
+            if (resizeClosed) return
+            if (!resizeWorkerRunning && rows == appliedRows && cols == appliedCols) return
+            pendingRows = rows
+            pendingCols = cols
+            if (resizeWorkerRunning) {
+                false
+            } else {
+                resizeWorkerRunning = true
+                true
+            }
+        }
+        if (!shouldStart) return
+        val job = effectiveResizeScope.launch(resizeDispatcher) {
+            try {
+                while (true) {
+                    val target = synchronized(resizeLock) {
+                        if (resizeClosed || pendingRows <= 0 || pendingCols <= 0) {
+                            resizeWorkerRunning = false
+                            return@launch
+                        }
+                        val r = pendingRows
+                        val c = pendingCols
+                        pendingRows = -1
+                        pendingCols = -1
+                        if (r == appliedRows && c == appliedCols) {
+                            if (pendingRows <= 0 || pendingCols <= 0) {
+                                resizeWorkerRunning = false
+                                return@launch
+                            }
+                            null
+                        } else {
+                            r to c
+                        }
+                    } ?: continue
+
+                    val pty = attachedPty
+                    if (pty == null) {
+                        synchronized(resizeLock) { resizeWorkerRunning = false }
+                        return@launch
+                    }
+                    val ok = try {
+                        pty.resize(target.first, target.second)
+                        true
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        Log.w("WorkspaceTerminal", "Async PTY resize (${target.first}x${target.second}) failed", error)
+                        false
+                    }
+                    synchronized(resizeLock) {
+                        if (ok) {
+                            appliedRows = target.first
+                            appliedCols = target.second
+                        }
+                        if (resizeClosed || pendingRows <= 0 || pendingCols <= 0) {
+                            resizeWorkerRunning = false
+                            return@launch
+                        }
+                    }
+                }
+            } finally {
+                synchronized(resizeLock) {
+                    resizeWorkerRunning = false
+                }
+            }
+        }
+        synchronized(resizeLock) {
+            if (resizeClosed) {
+                job.cancel()
+            } else {
+                resizeJob = job
+            }
+        }
+    }
+
+    internal fun syncEmulatorSize(session: TerminalSession?) {
+        val emulator = session?.emulator ?: return
+        requestResize(emulator.mRows, emulator.mColumns)
+    }
+
+    internal fun stopResizing() {
+        val jobToCancel = synchronized(resizeLock) {
+            resizeClosed = true
+            pendingRows = -1
+            pendingCols = -1
+            val current = resizeJob
+            resizeJob = null
+            current
+        }
+        jobToCancel?.cancel()
+        ownedResizeScope?.cancel()
+    }
+
     override fun onTextChanged(changedSession: TerminalSession) {
+        syncEmulatorSize(changedSession)
         terminalView?.onScreenUpdated()
     }
 
@@ -82,6 +209,7 @@ internal class WorkspaceTerminalSessionClient(
     }
 
     override fun onSessionFinished(finishedSession: TerminalSession) {
+        stopResizing()
         exitBarrier.signalExit()
         terminalView?.onScreenUpdated()
         onFinished()
@@ -148,6 +276,7 @@ internal class WorkspaceTerminalSessionClient(
 
 internal class WorkspaceTerminalViewClient(
     private val context: Context,
+    private val onEmulatorSizeChanged: () -> Unit = {},
 ) : TerminalViewClient {
     var terminalView: TerminalView? = null
     var controlDown: Boolean = false
@@ -249,7 +378,9 @@ internal class WorkspaceTerminalViewClient(
 
     override fun onCodePoint(codePoint: Int, ctrlDown: Boolean, session: TerminalSession): Boolean = false
 
-    override fun onEmulatorSet() = Unit
+    override fun onEmulatorSet() {
+        onEmulatorSizeChanged()
+    }
 
     override fun logError(tag: String, message: String) {
         Log.e(tag, message)

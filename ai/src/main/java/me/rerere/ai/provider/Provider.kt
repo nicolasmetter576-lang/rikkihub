@@ -64,6 +64,7 @@ data class TextGenerationResult(
     val usage: TokenUsage? = null,
     /** Provider-reported input/output completeness, not message lifecycle completion. */
     val hasCompleteUsage: Boolean? = null,
+    val conversationTitle: String? = null,
 )
 
 @Serializable
@@ -116,6 +117,8 @@ data class TextGenerationParams(
     /** In-process HTTP metadata only. Never serialized into settings, traces or request bodies. */
     @kotlinx.serialization.Transient val requestTag: Any? = null,
     @kotlinx.serialization.Transient val allowStreamedToolArguments: Boolean = true,
+    @kotlinx.serialization.Transient val sensitiveContent: Boolean = false,
+    @kotlinx.serialization.Transient val requestConversationTitle: Boolean = false,
 ) {
     /**
      * The default identity is a copy/codec-stable provenance marker, not a second

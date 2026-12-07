@@ -90,6 +90,9 @@ class WorkspaceRootfsInstallService(
     /** Starts an install; throws [RootfsInstallAlreadyRunningException] when one is in flight. */
     suspend fun start(workspaceId: String, url: String = defaultRootfsUrl()): RootfsInstallState {
         val workspace = repository.getById(workspaceId) ?: throw NoSuchElementException("Workspace not found: $workspaceId")
+        if (workspace.remoteEnabled) {
+            throw IllegalStateException("Rootfs installation is not supported for remote SSH workspaces")
+        }
         val initial = RootfsInstallState(
             workspaceId = workspaceId,
             status = RootfsInstallState.STATUS_INSTALLING,

@@ -301,6 +301,19 @@ class WebApiBoundaryRouteTest {
     }
 
     @Test
+    fun `session token in the ticket url parameter is refused`() = testBoundary(ACTIVE) { _, security ->
+        val (token, _) = security.issueSession(ACTIVE)
+        assertEquals(HttpStatusCode.Unauthorized, get("/api/settings?ticket=$token").status)
+        assertEquals(HttpStatusCode.Unauthorized, post("/api/auth/logout?ticket=$token").status)
+        try {
+            webSocketSession("ws://localhost/api/terminal?ticket=$token").close()
+            org.junit.Assert.fail("session token admitted a WebSocket upgrade as a ticket")
+        } catch (failure: IllegalStateException) {
+            assertTrue(failure.message.orEmpty().contains("WebSocket") || failure.message.orEmpty().contains("401"))
+        }
+    }
+
+    @Test
     fun `logout revokes the session jti immediately`() = testBoundary(ACTIVE) { _, security ->
         val (token, _) = security.issueSession(ACTIVE)
         suspend fun authed() = get("/api/settings") {
@@ -617,6 +630,26 @@ class WebApiBoundaryRouteTest {
             cfg.set(MISSING)
             assertEquals(HttpStatusCode.OK, get("/api/vendor/mermaid.min.js").status)
         }
+
+    @Test
+    fun `static routes serve the bundle with spa fallback and never host files`() = testApplication {
+        val secret = tmp.newFile("settings.preferences_pb").apply { writeText("sk-host-secret") }
+        application { installWebStaticRoutes() }
+        val client = createClient { }
+
+        val leak = client.get(secret.absolutePath)
+        assertFalse(leak.bodyAsText().contains("sk-host-secret"))
+
+        val root = client.get("/")
+        assertEquals(HttpStatusCode.OK, root.status)
+        assertTrue(root.bodyAsText().startsWith("<!DOCTYPE html>"))
+
+        val deepLink = client.get("/c/some-conversation-id")
+        assertEquals(HttpStatusCode.OK, deepLink.status)
+        assertEquals(root.bodyAsText(), deepLink.bodyAsText())
+
+        assertEquals(HttpStatusCode.OK, client.get("/favicon.ico").status)
+    }
 
     @Test
     fun `hashed static assets receive immutable cache header while html stays uncached`() = testApplication {

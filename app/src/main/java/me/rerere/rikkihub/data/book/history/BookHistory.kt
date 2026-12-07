@@ -161,17 +161,66 @@ class BookHistory(
     @Volatile
     var writeBack: (suspend (workspaceId: String, path: String, compute: (String) -> String?) -> Boolean)? = null
 
-    /** 现在开着作品模式的工作区 id → 它的 FILES 目录。同一本书一直用同一个 store（同一把锁），返回本次新加入的作品 id。 */
+    /**
+     * 远程作品 FILES 根目录写穿包装（App 启动时接上 `BookStore.withRoot`）：
+     * 回收站放回、定稿锁核对与重锁走此入口先拉取电脑最新正文，并在放回文件后写穿推回电脑。
+     */
+    @Volatile
+    var withFilesRoot: (suspend (workspaceId: String, block: suspend (File) -> Unit) -> Unit)? = null
+
+    private suspend fun <T> withSyncedFilesRoot(workspaceId: String, block: suspend (File?) -> T): T {
+        val runner = withFilesRoot ?: return block(null)
+        var captured: Any? = UNSET
+        runner(workspaceId) { root ->
+            captured = block(root)
+        }
+        @Suppress("UNCHECKED_CAST")
+        return captured as T
+    }
+
+    private fun activeStoreFor(workspaceId: String, filesDir: File?): BookHistoryStore? {
+        val store = books[workspaceId] ?: return null
+        if (filesDir != null && store.filesDir != filesDir.canonicalFile) return null
+        return store
+    }
+
+    /**
+     * 两阶段放回回收站文件：先在写穿同步块内把回收站文件复制到目标路径并推上电脑，
+     * 推送成功后才提交历史索引、恢复锁与分支并删回收站原槽；推送失败原槽完好保留。
+     */
+    private suspend fun restoreFromTrashSynced(workspaceId: String, key: String, name: String): String? {
+        var preparedRef: Pair<BookHistoryStore, BookHistoryStore.PreparedRestore>? = null
+        val prepared = try {
+            withSyncedFilesRoot(workspaceId) { filesDir ->
+                val store = activeStoreFor(workspaceId, filesDir) ?: return@withSyncedFilesRoot null
+                val prep = io { store.prepareRestore(key, name) } ?: return@withSyncedFilesRoot null
+                (store to prep).also { preparedRef = it }
+            }
+        } catch (t: Throwable) {
+            preparedRef?.second?.target?.let { target ->
+                runCatching { if (target.isFile) target.delete() }
+            }
+            throw t
+        } ?: return null
+        return io { prepared.first.commitRestore(prepared.second) }
+    }
+
+    /**
+     * 现在开着作品模式的工作区 id → 它的 FILES 目录。同一本书一直用同一个 store（同一把锁）；目录换了（绑定或解除电脑目录，
+     * 远程作品的镜像和手机本地稿各有一份历史）就换成那个目录的 store。返回本次新加入或换了目录的作品 id。
+     */
     @Synchronized
     fun setBooks(filesDirs: Map<String, File>): Set<String> {
         val previous = books
-        val removed = previous.keys - filesDirs.keys
-        removed.forEach { id ->
-            cancelIndexFlush(id)
-            previous[id]?.let { store -> guarded { store.flushIndex() } }
+        val next = filesDirs.mapValues { (id, dir) -> storeFor(id, dir) }
+        previous.forEach { (id, store) ->
+            if (next[id] !== store) {
+                cancelIndexFlush(id)
+                guarded { store.flushIndex() }
+            }
         }
-        books = filesDirs.mapValues { (id, dir) -> storeFor(id, dir) }
-        return filesDirs.keys - previous.keys
+        books = next
+        return next.filterTo(LinkedHashMap()) { (id, store) -> previous[id] !== store }.keys
     }
 
     @Synchronized
@@ -179,16 +228,18 @@ class BookHistory(
         if (workspaceId !in books) books = books + (workspaceId to storeFor(workspaceId, filesDir))
     }
 
-    private fun storeFor(id: String, dir: File): BookHistoryStore = stores.getOrPut(id) {
-        BookHistoryStore(
-            dir.canonicalFile, clock, freeSpace,
+    private fun storeFor(id: String, dir: File): BookHistoryStore {
+        val canonical = dir.canonicalFile
+        stores[id]?.takeIf { it.filesDir == canonical }?.let { return it }
+        return BookHistoryStore(
+            canonical, clock, freeSpace,
             onLocksChanged = { _lockChanges.tryEmit(id) },
             onTurnChanged = { turn ->
                 touched.getOrPut(turn) { ConcurrentHashMap.newKeySet() }.add(id)
                 _turnChanges.tryEmit(id)
             },
             onBranchesChanged = { _branchChanges.tryEmit(id) },
-        )
+        ).also { stores[id] = it }
     }
 
     /** 工作区删除：历史目录随工作区目录一起删，这里只丢掉内存里的。 */
@@ -204,13 +255,33 @@ class BookHistory(
     fun isBook(workspaceId: String): Boolean = workspaceId in books
 
     fun flush(workspaceId: String) {
-        cancelIndexFlush(workspaceId)
-        books[workspaceId]?.let { store -> guarded { store.flushIndex() } }
+        val store = synchronized(this) {
+            cancelIndexFlush(workspaceId)
+            books[workspaceId]
+        } ?: return
+        guarded { store.flushIndex() }
+    }
+
+    /** 退出编辑器等主线程场景：切到 AppScope 的 IO 线程异步刷盘，且核对 store 仍在册防 forget 后重建目录。 */
+    fun flushAsync(workspaceId: String) {
+        val store = synchronized(this) {
+            cancelIndexFlush(workspaceId)
+            books[workspaceId]
+        } ?: return
+        scope.launch(Dispatchers.IO) {
+            val active = synchronized(this@BookHistory) { books[workspaceId] === store }
+            if (active) guarded { store.flushIndex() }
+        }
     }
 
     fun flushAll() {
-        for ((id, store) in books) {
-            cancelIndexFlush(id)
+        val snapshot = synchronized(this) {
+            books.entries.map { (id, store) ->
+                cancelIndexFlush(id)
+                id to store
+            }
+        }
+        for ((_, store) in snapshot) {
             guarded { store.flushIndex() }
         }
     }
@@ -319,7 +390,7 @@ class BookHistory(
     }
 
     private suspend fun scanOneBook(id: String, store: BookHistoryStore) {
-        enforce(id, store, scanSafely(store, HistorySource.External, ensureHeadObjects = false), HistorySource.External)
+        enforce(id, store, scanSafely(store, HistorySource.External), HistorySource.External)
         verifyAll(id, store)
         finishOpenTurns(store)
         val now = monotonic()
@@ -412,7 +483,7 @@ class BookHistory(
             return report(restored = false, noSpace = true)
         }
         val restored = when {
-            finding.trashed != null -> io { store.restore(finding.key, finding.trashed) } != null
+            finding.trashed != null -> restoreFromTrashSynced(workspaceId, finding.key, finding.trashed) != null
             chapter -> {
                 val locked = io { store.read(finding.locks.chapter!!.sha) }?.decodeToString() ?: return report(false).also {
                     io { store.noticeFinding(finding, LockNotice.Kind.BASE_MISSING, source) }
@@ -442,14 +513,32 @@ class BookHistory(
         }
     }
 
-    /** 全量核对：每个有锁的文件读一遍（在历史锁外），对不上的记提醒，底稿丢了但文件没变的补存。 */
+    /** 全量核对：每个有锁的文件读前读后双采属性一致再核对（锁外读，锁内复核），避免同长改写污染缓存或撕裂读误报。 */
     private suspend fun verifyAll(workspaceId: String, store: BookHistoryStore) {
         val targets = io { runCatching { store.lockTargets() }.getOrDefault(emptyList()) }
         for ((path, key, locks) in targets) {
             val file = io { store.resolve(path) } ?: continue
             if (io { store.isLockVerificationFresh(key, file, locks) }) continue
-            val bytes = io { runCatching { file.readBytes() }.getOrNull() } ?: continue
-            io { guarded { store.verified(key, path, locks, bytes, file) } }
+            var verifiedOnce = false
+            for (attempt in 0 until 2) {
+                val beforeAttr = io { store.readFileAttrStamp(file) }
+                val bytes = io { runCatching { file.readBytes() }.getOrNull() } ?: break
+                val afterAttr = io { store.readFileAttrStamp(file) }
+                if (beforeAttr != null && afterAttr != null && beforeAttr.sameIdentity(afterAttr) && beforeAttr.size == bytes.size.toLong()) {
+                    io { guarded { store.verified(key, path, locks, bytes, file, beforeAttr) } }
+                    verifiedOnce = true
+                    break
+                }
+                if (beforeAttr == null && afterAttr == null) {
+                    // 平台无法读取属性：仍照常内容核对，仅关闭属性缓存
+                    io { guarded { store.verified(key, path, locks, bytes, file, null) } }
+                    verifiedOnce = true
+                    break
+                }
+            }
+            if (!verifiedOnce) {
+                io { guarded { store.invalidateVerifiedStamp(key) } }
+            }
         }
     }
 
@@ -505,9 +594,9 @@ class BookHistory(
     suspend fun trashed(workspaceId: String): List<TrashedFile> =
         books[workspaceId]?.let { store -> io { store.trashed() } }.orEmpty()
 
-    /** 放回原处，返回放回的路径。 */
+    /** 放回原处，返回放回的路径（远程作品自动走写穿推回电脑，推送失败不消费回收站原槽）。 */
     suspend fun restoreTrashed(workspaceId: String, key: String, name: String): String? =
-        books[workspaceId]?.let { store -> io { store.restore(key, name) } }
+        restoreFromTrashSynced(workspaceId, key, name)
 
     suspend fun deleteTrashed(workspaceId: String, key: String, name: String) {
         books[workspaceId]?.let { store -> io { store.deleteTrashed(key, name) } }
@@ -580,8 +669,8 @@ class BookHistory(
         return io { store.commitBranch(id, bytes) }
     }
 
-    suspend fun abortBranch(workspaceId: String, id: String) {
-        books[workspaceId]?.let { store -> io { store.abortBranch(id) } }
+    suspend fun abortBranch(workspaceId: String, id: String, deleteFile: Boolean = true) {
+        books[workspaceId]?.let { store -> io { store.abortBranch(id, deleteFile = deleteFile) } }
     }
 
     suspend fun markReplacesApplied(workspaceId: String, branchId: String, replaceIds: Set<String>) {
@@ -737,24 +826,33 @@ class BookHistory(
      * 撤销加锁或解锁：换回 [previous]（原范围、原锚点）。先核对现在的稿子：对不上（之后改过）就不恢复一把已经失效的锁，返回 false。
      */
     suspend fun restoreLocks(workspaceId: String, path: String, previous: FileLocks?): Boolean {
-        val store = books[workspaceId] ?: return false
-        if (previous != null && !previous.isEmpty) {
-            val bytes = store.resolve(path)?.let { io { runCatching { it.readBytes() }.getOrNull() } } ?: return false
-            val doc = BookLocks.Doc(bytes.decodeToString())
-            val chapterOk = previous.chapter == null || BookLocks.normalize(io { store.read(previous.chapter.sha) }?.decodeToString() ?: return false) == doc.text
-            val passagesOk = previous.passages.all { it.dormantSince != null || BookLocks.locate(it, doc) != null }
-            if (!chapterOk || !passagesOk) return false
+        if (books[workspaceId] == null) return false
+        if (previous == null || previous.isEmpty) {
+            val store = books[workspaceId] ?: return false
+            io { store.restoreLocks(path, previous) }
+            return true
         }
-        io { store.restoreLocks(path, previous) }
-        return true
+        return withSyncedFilesRoot(workspaceId) { filesDir ->
+            val store = activeStoreFor(workspaceId, filesDir) ?: return@withSyncedFilesRoot false
+            val bytes = store.resolve(path)?.let { io { runCatching { it.readBytes() }.getOrNull() } } ?: return@withSyncedFilesRoot false
+            val doc = BookLocks.Doc(bytes.decodeToString())
+            val chapterOk = previous.chapter == null || BookLocks.normalize(io { store.read(previous.chapter.sha) }?.decodeToString() ?: return@withSyncedFilesRoot false) == doc.text
+            val passagesOk = previous.passages.all { it.dormantSince != null || BookLocks.locate(it, doc) != null }
+            if (!chapterOk || !passagesOk) return@withSyncedFilesRoot false
+            io { store.restoreLocks(path, previous) }
+            true
+        }
     }
 
     /** 提醒里的“知道了”：关掉，并把这个文件现在的样子记成已处理。只在 App 里调用。 */
     suspend fun acknowledge(workspaceId: String, noticeId: String) {
-        val store = books[workspaceId] ?: return
-        val notice = io { store.notices() }.firstOrNull { it.id == noticeId } ?: return
-        val sha = store.resolve(notice.path)?.let { io { runCatching { BookHistoryStore.sha256(it.readBytes()) }.getOrNull() } }
-        io { store.dismiss(noticeId, sha) }
+        if (books[workspaceId] == null) return
+        withSyncedFilesRoot(workspaceId) { filesDir ->
+            val store = activeStoreFor(workspaceId, filesDir) ?: return@withSyncedFilesRoot
+            val notice = io { store.notices() }.firstOrNull { it.id == noticeId } ?: return@withSyncedFilesRoot
+            val sha = store.resolve(notice.path)?.let { io { runCatching { BookHistoryStore.sha256(it.readBytes()) }.getOrNull() } }
+            io { store.dismiss(noticeId, sha) }
+        }
     }
 
     /** 这本书有效的锁，按路径（不是作品为空）。 */
@@ -763,6 +861,27 @@ class BookHistory(
 
     suspend fun locksOf(workspaceId: String, path: String): FileLocks? =
         books[workspaceId]?.let { store -> io { store.locksOf(path) } }
+
+    /**
+     * 严格只读的定稿锁写入预演（供 CLI `PreToolUse` 实时前置守卫调用）：
+     * 绝不修改 `pendingFollows` 或写入提醒，直接校验 [proposedText] 是否破坏 [relativePath] 上的活跃锁。
+     */
+    fun previewWriteLock(workspaceId: String, relativePath: String, proposedText: String): BookLockedException? =
+        books[workspaceId]?.previewWriteLock(relativePath, proposedText)
+
+    /** 同步只读查询 [relativePath] 是否存在任何活跃定稿锁（整章锁或非休眠段落锁）。 */
+    fun hasActiveLock(workspaceId: String, relativePath: String): Boolean {
+        val locks = books[workspaceId]?.locksOf(relativePath) ?: return false
+        return locks.chapter != null || locks.passages.any { it.dormantSince == null }
+    }
+
+    /** 同步只读查询工作区所有存在活跃锁的相对路径。 */
+    fun activeLockedPaths(workspaceId: String): Set<String> =
+        runCatching {
+            books[workspaceId]?.locks().orEmpty()
+                .filterValues { it.chapter != null || it.passages.any { p -> p.dormantSince == null } }
+                .keys
+        }.getOrDefault(emptySet())
 
     /** 这个对话的回复动了锁定内容留下的提醒，按回复 id；锁或提醒一变就重算（对话内卡片用）。 */
     fun conversationNotices(workspaceId: String, conversationId: String): kotlinx.coroutines.flow.Flow<Map<String, List<LockNotice>>> =
@@ -798,7 +917,8 @@ class BookHistory(
         val notice = io { store.notices() }.firstOrNull { it.id == noticeId } ?: return false
         if (notice.kind == LockNotice.Kind.DELETED) {
             val slot = io { store.trashedSlot(notice.key) } ?: return false
-            return (io { store.restore(notice.key, slot) } != null).also { if (it) io { store.dismiss(noticeId, null) } }
+            return (restoreFromTrashSynced(workspaceId, notice.key, slot) != null)
+                .also { if (it) io { store.dismiss(noticeId, null) } }
         }
         val locks = io { store.locksOf(notice.path) } ?: return false
         val writer = writeBack ?: return false
@@ -829,14 +949,17 @@ class BookHistory(
 
     /** 提醒里的“按现在的稿子重新锁定”；返回（路径，之前的锁）供撤销。只在 App 里调用。 */
     suspend fun relock(workspaceId: String, noticeId: String): Pair<String, FileLocks?>? {
-        val store = books[workspaceId] ?: return null
-        val notice = io { store.notices() }.firstOrNull { it.id == noticeId } ?: return null
-        val file = store.resolve(notice.path) ?: return null
-        val now = io { file.readBytes() }
-        val before = notice.beforeSha?.let { io { store.read(it) } }
-        val previous = io { store.relock(file, before, now) }
-        io { store.dismiss(noticeId, BookHistoryStore.sha256(now)) }
-        return notice.path to previous
+        if (books[workspaceId] == null) return null
+        return withSyncedFilesRoot(workspaceId) { filesDir ->
+            val store = activeStoreFor(workspaceId, filesDir) ?: return@withSyncedFilesRoot null
+            val notice = io { store.notices() }.firstOrNull { it.id == noticeId } ?: return@withSyncedFilesRoot null
+            val file = store.resolve(notice.path) ?: return@withSyncedFilesRoot null
+            val now = io { file.readBytes() }
+            val before = notice.beforeSha?.let { io { store.read(it) } }
+            val previous = io { store.relock(file, before, now) }
+            io { store.dismiss(noticeId, BookHistoryStore.sha256(now)) }
+            notice.path to previous
+        }
     }
 
     /**
@@ -960,14 +1083,9 @@ class BookHistory(
     }
 
     /** 扫描出错只记日志，不挡命令和终端。 */
-    private suspend fun scanSafely(
-        store: BookHistoryStore,
-        source: HistorySource,
-        attribute: Boolean? = null,
-        ensureHeadObjects: Boolean = true,
-    ): List<ScanChange> = io {
+    private suspend fun scanSafely(store: BookHistoryStore, source: HistorySource, attribute: Boolean? = null): List<ScanChange> = io {
         try {
-            store.scan(source, attribute = attribute, ensureHeadObjects = ensureHeadObjects)
+            store.scan(source, attribute = attribute)
         } catch (error: Exception) {
             Log.w(TAG, "Version history skipped a scan", error)
             emptyList()
@@ -978,6 +1096,7 @@ class BookHistory(
     private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { block() }
 
     companion object {
+        private val UNSET = Any()
         internal const val MANUAL_INDEX_FLUSH_DELAY_MS = 2_500L
         private const val CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000L
         private const val JUMP_MS = 24 * 60 * 60 * 1000L

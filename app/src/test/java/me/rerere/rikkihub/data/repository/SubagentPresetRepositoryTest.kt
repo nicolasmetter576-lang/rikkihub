@@ -127,6 +127,14 @@ class SubagentPresetRepositoryTest {
             patch(id, updatedAt) { it.copy(bookMode = enabled) }
         override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) =
             patch(id, updatedAt) { it.copy(bookPromptLanguage = language) }
+        override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) =
+            patch(id, updatedAt) { it.copy(remoteEnabled = enabled) }
+        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) =
+            patch(id, updatedAt) { it.copy(harnessMinimal = enabled) }
+        override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) =
+            patch(id, updatedAt) { it.copy(codemodeMode = mode) }
+        override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) =
+            patch(id, updatedAt) { it.copy(codemodeApproval = approval) }
         override suspend fun updateInTransaction(id: String, transform: suspend (WorkspaceEntity) -> WorkspaceEntity): WorkspaceEntity? =
             transaction.withLock { yield(); super.updateInTransaction(id, transform) }
         override suspend fun mergeToolApprovals(id: String, patch: Map<String, Boolean>, updatedAt: Long) =

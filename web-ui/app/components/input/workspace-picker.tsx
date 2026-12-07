@@ -15,7 +15,7 @@ import { Button } from "~/components/ui/button";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "~/components/ui/popover";
 import { Switch } from "~/components/ui/switch";
 import { WorkspaceCwdDialog } from "~/components/conversation-settings-menu";
-import { workspaceApi, workspaceQueryKeys } from "@overlay/lib/workspace";
+import { remoteHostBadgeText, workspaceApi, workspaceQueryKeys } from "@overlay/lib/workspace";
 import type { Workspace } from "@overlay/types/workspace";
 
 import { PickerErrorAlert } from "./picker-error-alert";
@@ -43,7 +43,7 @@ export function WorkspaceTerminalButton({ disabled = false }: { disabled?: boole
     staleTime: 30_000,
   });
   const bound = workspaces.find((workspace) => workspace.id === currentAssistant?.workspaceId);
-  if (!bound || bound.shellStatus === "DISABLED") return null;
+  if (!bound || (bound.shellStatus === "DISABLED" && !bound.remoteEnabled)) return null;
 
   return (
     <Button
@@ -130,7 +130,7 @@ export function WorkspacePickerButton({
   });
 
   const busy = bindMutation.isPending || scopeMutation.isPending;
-  const showCwd = Boolean(conversation && bound && bound.shellStatus === "READY");
+  const showCwd = Boolean(conversation && bound && (bound.shellStatus === "READY" || bound.remoteEnabled));
 
   return (
     <>
@@ -197,7 +197,7 @@ export function WorkspacePickerButton({
                   <span className="min-w-0 flex-1 truncate">{item ? item.name : t("workspace.none")}</span>
                   {item ? (
                     <span className="shrink-0 text-[10px] text-muted-foreground">
-                      {t(`workspace.status.${item.shellStatus}`)}
+                      {remoteHostBadgeText(item) ?? t(`workspace.status.${item.shellStatus}`)}
                     </span>
                   ) : null}
                 </button>

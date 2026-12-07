@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai.tools
 
+import me.rerere.common.prompt.PromptTexts
 import android.content.Context
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -52,6 +53,8 @@ data class WorkspaceSubagentHost(
     val parentAssistant: Assistant,
     val parentModel: Model,
     val cwd: String?,
+    /** 父生成的提示词模板：子代理继承它（工具名按子代理自己的默认名）。 */
+    val texts: PromptTexts = PromptTexts.ORIGINAL_EN,
 )
 
 data class SubagentArgs(

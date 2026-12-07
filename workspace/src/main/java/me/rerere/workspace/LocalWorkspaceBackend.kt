@@ -63,6 +63,22 @@ class LocalWorkspaceBackend(
     private fun bindMounts(mounts: WorkspaceMountSelection): List<WorkspaceBindMount> =
         manager.agentBindMounts(mounts.exposedTargets) + deviceMounts(mounts).map { it.toBindMount() }
 
+    /**
+     * True only when [cleanGuestPath] targets an actually bound non-device agent mount in the
+     * 3-way intersection `mounts.exposedTargets ∩ allowedTargets ∩ manager.agentBindMounts(...)`.
+     */
+    internal fun hasBoundAgentMount(
+        cleanGuestPath: String,
+        mounts: WorkspaceMountSelection,
+        allowedTargets: Set<String>,
+    ): Boolean {
+        val effectiveTargets = mounts.exposedTargets intersect allowedTargets
+        if (effectiveTargets.isEmpty()) return false
+        return manager.agentBindMounts(effectiveTargets).any { mount ->
+            cleanGuestPath == mount.target || cleanGuestPath.startsWith("${mount.target}/")
+        }
+    }
+
     private fun deviceMounts(mounts: WorkspaceMountSelection): List<WorkspaceDeviceMount> {
         if (mounts.deviceMounts.isEmpty() && mounts.unavailableDeviceAliases.isEmpty()) return emptyList()
         val unavailable = mounts.unavailableDeviceAliases.toMutableList()

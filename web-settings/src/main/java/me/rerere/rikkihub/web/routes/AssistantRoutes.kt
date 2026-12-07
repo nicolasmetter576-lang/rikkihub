@@ -4,6 +4,7 @@ import androidx.core.net.toUri
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
@@ -89,17 +90,27 @@ fun Route.assistantRoutes(
                 existing, incoming, localTools, presentKeys = rawBody.keys, enabledSkills = enabledSkills,
             )
             validateAssistantWritable(merged, settings)
+            // 原样带回已存的值不算重新选择：模板删掉后引用仍保留，不能因此挡住别的字段的保存
+            val chosenTemplate = incoming.promptTemplateId.takeIf { "promptTemplateId" in rawBody.keys && it != existing.promptTemplateId }
+            if (chosenTemplate != null && findPromptTemplate(settings, chosenTemplate) == null) {
+                throw BadRequestException("Unknown prompt template")
+            }
+            var stored: Assistant? = null
             settingsStore.update { current ->
                 current.copy(
                     assistants = current.assistants.map { assistant ->
-                        if (assistant.id == id) merged else assistant
+                        if (assistant.id == id) {
+                            withPromptTemplateChoice(merged, incoming, assistant, rawBody.keys).also { stored = it }
+                        } else {
+                            assistant
+                        }
                     }
                 )
             }
             if (existing.useGlobalMemory != merged.useGlobalMemory || existing.enableMemory != merged.enableMemory) {
                 memoryScheduler?.onAssistantMemoryScopeChanged(id, existing.memoryId, merged.memoryId)
             }
-            call.respond(HttpStatusCode.OK, projectAssistantForWeb(merged))
+            call.respond(HttpStatusCode.OK, projectAssistantForWeb(stored ?: merged))
         }
 
         // Chat-page skill picker: only enabledSkills changes, applied to the latest stored assistant
@@ -123,6 +134,42 @@ fun Route.assistantRoutes(
                 updated = assistants.first { it.id == id }
                 current.copy(assistants = assistants)
             }
+            call.respond(HttpStatusCode.OK, projectAssistantForWeb(updated ?: throw NotFoundException("Assistant not found")))
+        }
+
+        // Per-assistant prompt template: only promptTemplateId changes, on the latest stored assistant; null follows the global template.
+        put("/{id}/prompt-template") {
+            val id = call.parameters["id"].toUuid("assistantId")
+            val rawBody = try {
+                call.receive<JsonObject>()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw BadRequestException("Invalid payload")
+            }
+            val requested = when (val value = rawBody["promptTemplateId"]) {
+                null -> throw BadRequestException("Missing promptTemplateId")
+                is kotlinx.serialization.json.JsonNull -> null
+                is kotlinx.serialization.json.JsonPrimitive -> value.contentOrNull ?: throw BadRequestException("Invalid promptTemplateId")
+                else -> throw BadRequestException("Invalid promptTemplateId")
+            }
+            val settings = settingsStore.settingsFlow.value
+            if (settings.assistants.none { it.id == id }) throw NotFoundException("Assistant not found")
+            if (requested != null && findPromptTemplate(settings, requested) == null) throw BadRequestException("Unknown prompt template")
+            var updated: Assistant? = null
+            var templateGone = false
+            settingsStore.update { current ->
+                val target = current.assistants.firstOrNull { it.id == id } ?: return@update current
+                // 校验和写入在同一个事务里：期间模板被删掉就不写出悬空引用
+                if (requested != null && findPromptTemplate(current, requested) == null) {
+                    templateGone = true
+                    return@update current
+                }
+                val next = target.copy(promptTemplateId = requested)
+                updated = next
+                current.copy(assistants = current.assistants.map { if (it.id == id) next else it })
+            }
+            if (templateGone) throw BadRequestException("Unknown prompt template")
             call.respond(HttpStatusCode.OK, projectAssistantForWeb(updated ?: throw NotFoundException("Assistant not found")))
         }
 

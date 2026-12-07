@@ -217,6 +217,30 @@ fun UIMessagePart.Tool.memoryWritePath(overrides: Map<String, ToolOverride> = em
     return (result["path"] as? JsonPrimitive)?.contentOrNull
 }
 
+/**
+ * Recognizes a successful memory write executed through `acp_call_mcp_tool` targeting `rikkihub-mcp`
+ * (returns `canonicalMemoryToolName to writtenPath`), so background memory dreaming does not duplicate it.
+ */
+fun UIMessagePart.Tool.acpMemoryWrite(): Pair<String, String>? {
+    if (!isExecuted) return null
+    if (toolName != "acp_call_mcp_tool" && toolName != "call_mcp_tool") return null
+    val argsObj = runCatching { Json.parseToJsonElement(input) }.getOrNull() as? JsonObject ?: return null
+    val server = (argsObj["ServerName"] ?: argsObj["serverName"] ?: argsObj["server_name"])
+        ?.let { (it as? JsonPrimitive)?.contentOrNull } ?: return null
+    if (server != me.rerere.rikkihub.data.cli.AcpLocalBridge.SERVER_NAME) return null
+    val exposed = (argsObj["ToolName"] ?: argsObj["toolName"] ?: argsObj["tool_name"])
+        ?.let { (it as? JsonPrimitive)?.contentOrNull } ?: return null
+    if (!exposed.startsWith(me.rerere.rikkihub.data.cli.AcpLocalBridge.NATIVE_PREFIX)) return null
+    val rawName = exposed.removePrefix(me.rerere.rikkihub.data.cli.AcpLocalBridge.NATIVE_PREFIX)
+    if (rawName !in MemoryToolNames.WRITES) return null
+    val result = runCatching {
+        Json.parseToJsonElement(output.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text })
+    }.getOrNull() as? JsonObject ?: return null
+    if ("error" in result) return null
+    val path = (result["path"] as? JsonPrimitive)?.contentOrNull ?: return null
+    return rawName to path
+}
+
 private fun stringSchema(description: String) = buildJsonObject {
     put("type", "string")
     put("description", description)

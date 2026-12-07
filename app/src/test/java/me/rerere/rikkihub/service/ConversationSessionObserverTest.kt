@@ -23,10 +23,10 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
 
 /**
- * [observeSessionGenerationJob] 动态跟随测试。
+ * [observeSession] 动态跟随测试。
  *
  * 生产对应 [ChatService.getGenerationJobStateFlow]：
- * `observeSessionGenerationJob(_sessionsVersion) { sessions[conversationId] }`。
+ * `observeSession(_sessionsVersion, ConversationSession::generationJob) { sessions[conversationId] }`。
  * helper 的职责是“被动观察者不为不存在的会话创建占位 session、
  * 且会话被创建/移除/重建后跟随新实例的 generationJob”。
  * 这里用可变 registry（ConcurrentHashMap + 版本 StateFlow）复刻 ChatService 的
@@ -59,7 +59,7 @@ class ConversationSessionObserverTest {
             val emissions = Channel<Job?>(Channel.UNLIMITED)
             // UNDISPATCHED + Unconfined：此处返回时收集器已订阅并缓冲首个发射。
             val collector = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                observeSessionGenerationJob(registryVersion) {
+                observeSession(registryVersion, ConversationSession::generationJob) {
                     lookups++
                     sessions[id]
                 }.collect { emissions.send(it) }
@@ -105,7 +105,7 @@ class ConversationSessionObserverTest {
             val id = Uuid.random()
             val emissions = Channel<Job?>(Channel.UNLIMITED)
             val collector = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                observeSessionGenerationJob(registryVersion) { sessions[id] }
+                observeSession(registryVersion, ConversationSession::generationJob) { sessions[id] }
                     .collect { emissions.send(it) }
             }
             try {
@@ -165,7 +165,7 @@ class ConversationSessionObserverTest {
         val id = Uuid.random()
         val emissions = Channel<Job?>(Channel.UNLIMITED)
         val collector = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            observeSessionGenerationJob(registryVersion) { sessions[id] }
+            observeSession(registryVersion, ConversationSession::generationJob) { sessions[id] }
                 .collect { emissions.send(it) }
         }
         try {
@@ -207,7 +207,7 @@ class ConversationSessionObserverTest {
             var lookups = 0
             val emissions = Channel<Job?>(Channel.UNLIMITED)
             val collector = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                observeSessionGenerationJob(registryVersion) {
+                observeSession(registryVersion, ConversationSession::generationJob) {
                     lookups++
                     sessions[watchedId]
                 }.collect { emissions.send(it) }

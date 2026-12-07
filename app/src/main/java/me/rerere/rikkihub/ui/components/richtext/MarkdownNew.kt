@@ -93,6 +93,9 @@ import org.jsoup.nodes.TextNode
 // ---- Preprocessing (mirrors Markdown.kt logic) ----
 
 private val NUMERIC_LINE_HEIGHT_REGEX = Regex("[0-9]*\\.?[0-9]+")
+
+// 更大的 CSS 字号、行高会把文字布局撑过 Compose 的尺寸上限（16777215px）而崩溃
+private const val MAX_CSS_TEXT_SIZE_SP = 256f
 private val WHITESPACE_REGEX = Regex("\\s+")
 
 private fun preProcess(rawContent: String): String =
@@ -1189,7 +1192,7 @@ private fun parseBlockTextStyle(
         parseLineHeight(
             lineHeight = value,
             density = density,
-            baseFontSize = baseTextStyle.fontSize,
+            baseFontSize = inlineStyle?.fontSize ?: baseTextStyle.fontSize,
         )?.let {
             textStyle = textStyle.merge(TextStyle(lineHeight = it))
             hasStyle = true
@@ -1246,7 +1249,7 @@ private fun parseFontSize(
         else -> null
     }
     if (absoluteKeywordScale != null) {
-        return scaleBase(absoluteKeywordScale)
+        return scaleBase(absoluteKeywordScale)?.toCssTextSize()
     }
 
     return when {
@@ -1255,7 +1258,8 @@ private fun parseFontSize(
             with(density) { it.toSp() }
         }
 
-        normalized.endsWith("em") -> normalized.removeSuffix("em").trim().toFloatOrNull()?.em
+        // 换算成 sp：样式合并时 em 不会相对父级换算，原样留在样式里还会让行内公式按 sp 取像素时崩溃
+        normalized.endsWith("em") -> normalized.removeSuffix("em").trim().toFloatOrNull()?.let(::scaleBase)
         normalized.endsWith("rem") -> normalized.removeSuffix("rem").trim().toFloatOrNull()?.let {
             if (baseFontSize.isSpecified && baseFontSize.type == TextUnitType.Sp) {
                 (baseFontSize.value * it).sp
@@ -1271,7 +1275,14 @@ private fun parseFontSize(
         else -> normalized.toFloatOrNull()?.let {
             with(density) { it.toSp() }
         }
-    }
+    }?.toCssTextSize()
+}
+
+/** 负数、NaN 不是合法的字号、行高，忽略；过大的压到上限。 */
+private fun TextUnit.toCssTextSize(): TextUnit? = when {
+    !isSp || value.isNaN() || value < 0f -> null
+    value > MAX_CSS_TEXT_SIZE_SP -> MAX_CSS_TEXT_SIZE_SP.sp
+    else -> this
 }
 
 private fun parseSpacing(
@@ -1326,7 +1337,7 @@ private fun parseLineHeight(
             TextUnitType.Sp -> (baseFontSize.value * normalized.toFloat()).sp
             TextUnitType.Em -> (baseFontSize.value * normalized.toFloat()).em
             else -> null
-        }
+        }?.toCssTextSize()
     }
 
     return parseFontSize(

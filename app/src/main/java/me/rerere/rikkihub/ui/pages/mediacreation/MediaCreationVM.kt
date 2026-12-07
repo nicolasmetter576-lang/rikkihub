@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -32,8 +33,6 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.mediagen.model.ImageRole
 import me.rerere.mediagen.model.MediaGenerationModel
@@ -161,12 +160,7 @@ class MediaCreationVM(
 
     // 输入区最近一次提交，还没有结果时不接受下一次
     private var generateJob: Job? = null
-
-    // 同一个文件连续选用两次时，第二次要等第一次的副本写完；清理草稿文件也用同一把锁互斥
-    private val draftCopyMutex = Mutex()
-    private val submittingDraftLock = Any()
-    private val submittingDraftByToken = HashMap<Uuid, Set<String>>()
-    private val submittingDraftPaths = MutableStateFlow<Set<String>>(emptySet())
+    private val vmDraftToken: Uuid = Uuid.random()
 
     init {
         viewModelScope.launch { load() }
@@ -186,6 +180,7 @@ class MediaCreationVM(
     override fun onCleared() {
         syncPrompt()
         val draft = draftState.value
+        service.clearActiveDraftPaths(vmDraftToken)
         if (draft != null && draft != savedDraft) {
             appScope.launch { repository.saveDraft(sessionId, draft) }
         }
@@ -201,16 +196,12 @@ class MediaCreationVM(
         val session = repository.getSession(sessionId) ?: return
         val providers = settingsStore.settingsFlow.first { !it.init }.mediaGenerationProviders
         val assets = withContext(Dispatchers.IO) {
-            draftCopyMutex.withLock {
-                val assets = session.draft.assets.filter { repository.resolve(it.path).isFile }
-                // 草稿目录里不再被引用的文件是之前移除或上次异常退出的残留素材
-                val protectedFiles = (assets.map { it.path } + submittingDraftPaths.value)
-                    .mapTo(HashSet()) { repository.resolve(it) }
-                repository.draftDir(session.id).listFiles()
-                    ?.filterNot { it in protectedFiles }
-                    ?.forEach { it.delete() }
-                assets
-            }
+            val existingAssets = session.draft.assets.filter { repository.resolve(it.path).isFile }
+            val keepPaths = existingAssets.mapTo(HashSet()) { it.path }
+            service.updateActiveDraftPaths(sessionId, vmDraftToken, keepPaths)
+            // 草稿目录里不再被引用的文件是之前移除或上次异常退出的残留素材
+            service.pruneUnusedDraftFiles(sessionId, keepPaths)
+            existingAssets
         }
         val modelId = session.draft.modelId?.takeIf { providers.findSelection(it) != null }
             ?: providers.firstNotNullOfOrNull { provider ->
@@ -382,7 +373,7 @@ class MediaCreationVM(
      * 把一条记录的产出复制进草稿目录，返回副本的路径：产出可能来自别的会话，那条记录或会话被删除时草稿不受影响。
      * 副本的名字由来源决定，同一个文件再选一次得到的还是同一份。复制不了时返回 null。
      */
-    private suspend fun copyToDraft(path: String): String? = draftCopyMutex.withLock {
+    private suspend fun copyToDraft(path: String): String? = service.withDraftCopyLock(sessionId) {
         withContext(Dispatchers.IO) {
             val source = repository.resolve(path)
             val target = File(repository.draftDir(sessionId), "${source.parentFile?.name}_${source.name}")
@@ -415,6 +406,7 @@ class MediaCreationVM(
         draftState.value = after
         if (before.assets != after.assets) {
             val afterPaths = after.assets.mapTo(HashSet()) { it.path }
+            service.updateActiveDraftPaths(sessionId, vmDraftToken, afterPaths)
             val removedDraftPaths = before.assets
                 .asSequence()
                 .map { it.path }
@@ -426,47 +418,10 @@ class MediaCreationVM(
         }
     }
 
-    private fun isSessionDraftPath(path: String): Boolean {
-        val prefix = repository.relativePath(repository.draftDir(sessionId)) + File.separator
-        return path.startsWith(prefix)
-    }
-
-    private fun registerSubmittingDraftPaths(paths: Set<String>): Uuid? {
-        if (paths.isEmpty()) return null
-        val token = Uuid.random()
-        synchronized(submittingDraftLock) {
-            submittingDraftByToken[token] = paths
-            submittingDraftPaths.value = submittingDraftByToken.values.flatten().toSet()
-        }
-        return token
-    }
-
-    private fun releaseSubmittingDraftPaths(token: Uuid?): Set<String> {
-        if (token == null) return emptySet()
-        return synchronized(submittingDraftLock) {
-            val removed = submittingDraftByToken.remove(token).orEmpty()
-            submittingDraftPaths.value = submittingDraftByToken.values.flatten().toSet()
-            removed
-        }
-    }
+    private fun isSessionDraftPath(path: String): Boolean = service.isSessionDraftPath(sessionId, path)
 
     private fun cleanupRemovedDraftFiles(candidatePaths: Set<String>) {
-        val draftCandidates = candidatePaths.filterTo(HashSet(), ::isSessionDraftPath)
-        if (draftCandidates.isEmpty()) return
-        appScope.launch(Dispatchers.IO) {
-            draftCopyMutex.withLock {
-                val activePaths = draftState.value?.assets?.mapTo(HashSet()) { it.path }.orEmpty()
-                val submitting = submittingDraftPaths.value
-                val expectedParent = repository.draftDir(sessionId)
-                for (path in draftCandidates) {
-                    if (path in activePaths || path in submitting) continue
-                    val file = repository.resolve(path)
-                    if (file.parentFile == expectedParent) {
-                        file.delete()
-                    }
-                }
-            }
-        }
+        service.cleanupRemovedDraftFiles(sessionId, candidatePaths)
     }
 
     private fun currentSelection(draft: MediaCreationDraft? = draftState.value): MediaCreationModelSelection? =
@@ -571,18 +526,12 @@ class MediaCreationVM(
         // 接口必填的参数没有设置时用默认值，记录里保存的就是实际下发的值
         val defaults = submission.provider.presets(submission.model.kind).defaults
         val completed = submission.copy(params = submission.params.withRequired(capabilities, defaults))
-        val lockedToken = registerSubmittingDraftPaths(
-            completed.assets.map { it.path }.filterTo(HashSet(), ::isSessionDraftPath)
-        )
-        return viewModelScope.launch {
+        // UNDISPATCHED 确保 service.submit 在返回前立即同步登记提交中草稿保护，消除提交与移除草稿之间的竞态窗口
+        return viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 val record = service.submit(completed)
-                val released = releaseSubmittingDraftPaths(lockedToken)
                 _submitted.tryEmit(MediaCreationSubmitted(record.nodeId, repository.getNodePosition(record.nodeId)))
                 onSubmitted()
-                if (released.isNotEmpty()) {
-                    cleanupRemovedDraftFiles(released)
-                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -590,11 +539,6 @@ class MediaCreationVM(
                 _events.send(
                     MediaCreationEvent.Error(e.message ?: context.getString(R.string.media_creation_page_submit_failed))
                 )
-            } finally {
-                val remaining = releaseSubmittingDraftPaths(lockedToken)
-                if (remaining.isNotEmpty()) {
-                    cleanupRemovedDraftFiles(remaining)
-                }
             }
         }
     }

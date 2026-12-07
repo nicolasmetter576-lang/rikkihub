@@ -30,9 +30,22 @@ class TransformerContext(
     val turn: me.rerere.rikkihub.data.ai.tavern.PreparedTurn? = null,
     /** 这一步之前的会话消息；只有 [OutputMessageTransformer.onGenerationFinish] 能拿到。 */
     val history: List<UIMessage> = emptyList(),
-    /** 是否处于流式增量预览阶段；步末与中断结算时为 false。 */
-    val isStreamingPreview: Boolean = false,
+    val visualPass: VisualPass = VisualPass.FINAL,
+    /** Explicit working-directory confinement flag for legacy (`workspaceCapabilities == null`) callers; null = unknown. */
+    val workspaceCwdScoped: Boolean? = null,
 )
+
+/** [OutputMessageTransformer.visualTransform] 这一次求值的用途。 */
+enum class VisualPass {
+    /** 步末与中断结算：权威求值，副作用（宏写变量）生效。 */
+    FINAL,
+
+    /** 流式增量预览：副作用隔离，转换器可以节流、在窗口内复用上一帧的结果。 */
+    PREVIEW,
+
+    /** 预览的定稿帧（出错、等重试、上游停顿）：副作用隔离但不节流，结果对应当前全文。 */
+    SETTLED_PREVIEW,
+}
 
 interface MessageTransformer {
     /**
@@ -119,7 +132,7 @@ suspend fun List<UIMessage>.visualTransforms(
     assistant: Assistant,
     settings: Settings,
     turn: me.rerere.rikkihub.data.ai.tavern.PreparedTurn? = null,
-    isStreamingPreview: Boolean = false,
+    visualPass: VisualPass = VisualPass.FINAL,
 ): List<UIMessage> {
     val ctx = TransformerContext(
         context = context,
@@ -127,7 +140,7 @@ suspend fun List<UIMessage>.visualTransforms(
         assistant = assistant,
         settings = settings,
         turn = turn,
-        isStreamingPreview = isStreamingPreview,
+        visualPass = visualPass,
     )
     return transformers.fold(this) { acc, transformer ->
         if (transformer is OutputMessageTransformer) {

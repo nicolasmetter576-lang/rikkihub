@@ -129,6 +129,12 @@ SCRIPTS = {
         {"tool": "workspace_shell", "args": {"timeout": 30, "command": "sed -i 's/眉眼低垂/眉目低垂/; s/雨终于停了。/雨早就停了。/' /workspace/第2章.md && echo EDITED"}},
         {"text": "shell lock done"},
     ],
+    # remote book (2.70.x): the model "thinks" 6 s (the test edits a locked chapter on the PC meanwhile, after the turn's
+    # prompt already pulled the book), then runs a read-only command; the PC's own edit must survive the turn
+    "remote_book_shell": [
+        {"tool": "workspace_shell", "args": {"timeout": 30, "command": "echo REMOTE_TURN"}, "delay": 6.0},
+        {"text": "remote shell done"},
+    ],
     # per-change review (2.60.0): one reply edits two paragraphs of a chapter and creates a new chapter file
     "book_turn_edit": [
         {"tool": "workspace_edit_file", "args": {"path": "/workspace/第1章.md", "old_text": "山路很长。", "new_text": "山路又长又陡。"}},

@@ -336,6 +336,8 @@ fun HighlightCodeBlock(
         fontSize = 12.sp,
         lineHeight = 16.sp,
     ),
+    forceShowLineNumbers: Boolean = false,
+    forceExpanded: Boolean = false,
 ) {
     val darkMode = LocalDarkMode.current
     val colorPalette = if (darkMode) AtomOneDarkPalette else AtomOneLightPalette
@@ -351,11 +353,11 @@ fun HighlightCodeBlock(
         mutableStateOf(false)
     }
 
-    var isExpanded by remember(settings.displaySetting.codeBlockAutoCollapse) {
-        mutableStateOf(!settings.displaySetting.codeBlockAutoCollapse)
+    var isExpanded by remember(settings.displaySetting.codeBlockAutoCollapse, forceExpanded) {
+        mutableStateOf(forceExpanded || !settings.displaySetting.codeBlockAutoCollapse)
     }
     val autoWrap = settings.displaySetting.codeBlockAutoWrap
-    val showLineNumbers = settings.displaySetting.showLineNumbers
+    val showLineNumbers = forceShowLineNumbers || settings.displaySetting.showLineNumbers
 
     val createDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*")
@@ -462,8 +464,8 @@ fun HighlightCodeBlock(
                     }
 
                     Spacer(Modifier.height(4.dp))
-                    // 代码折叠按钮
-                    if (settings.displaySetting.codeBlockAutoCollapse && codeLines.size > COLLAPSE_LINES) {
+                    // 代码折叠按钮（forceExpanded 时隐藏，避免详情抽屉里出现多余折叠条）
+                    if (!forceExpanded && settings.displaySetting.codeBlockAutoCollapse && codeLines.size > COLLAPSE_LINES) {
                         Box(
                             modifier = Modifier
                                 .onClick {

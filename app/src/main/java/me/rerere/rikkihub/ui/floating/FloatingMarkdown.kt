@@ -113,7 +113,7 @@ internal fun FloatingMarkdown(
     if (content.isEmpty()) return
     val syncRoot = remember(content, isStreaming) {
         astCache[content] ?: if (!isStreaming && content.length <= SYNC_PARSE_LIMIT) {
-            parseFloatingMarkdownAst(content, cacheable = true)
+            runCatching { parseFloatingMarkdownAst(content, cacheable = true) }.getOrNull()
         } else {
             null
         }
@@ -128,12 +128,21 @@ internal fun FloatingMarkdown(
             .conflate()
             .collect { (source, streaming) ->
                 if (astCache[source] != null || (!streaming && source.length <= SYNC_PARSE_LIMIT)) {
-                    asyncState = source to parseFloatingMarkdownAst(source, cacheable = !streaming)
+                    val parsed = runCatching { parseFloatingMarkdownAst(source, cacheable = !streaming) }.getOrNull()
+                    if (parsed != null) {
+                        asyncState = source to parsed
+                    } else if (latestContent == source) {
+                        asyncState = null
+                    }
                 } else {
                     val parsed = withContext(Dispatchers.Default) {
-                        parseFloatingMarkdownAst(source, cacheable = !streaming)
+                        runCatching { parseFloatingMarkdownAst(source, cacheable = !streaming) }.getOrNull()
                     }
-                    asyncState = source to parsed
+                    if (parsed != null) {
+                        asyncState = source to parsed
+                    } else if (latestContent == source) {
+                        asyncState = null
+                    }
                     if (streaming) delay(STREAM_PARSE_THROTTLE_MS)
                 }
             }
@@ -141,7 +150,10 @@ internal fun FloatingMarkdown(
 
     val effectivePair = when {
         syncRoot != null -> content to syncRoot
-        asyncState != null -> asyncState
+        asyncState != null && (
+            asyncState!!.first == content ||
+                (isStreaming && asyncState!!.first.isNotEmpty() && content.startsWith(asyncState!!.first))
+            ) -> asyncState
         else -> null
     }
 

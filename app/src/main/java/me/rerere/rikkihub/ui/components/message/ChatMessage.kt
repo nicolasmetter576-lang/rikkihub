@@ -236,11 +236,9 @@ fun ChatMessage(
             QubaguBar(records = qubaguRecords, onClick = { showQubagu = true })
         }
 
-        val showActions = if (lastMessage) {
-            !loading
-        } else {
-            message.parts.isEmptyUIMessage().not() || message.stopReason != null
-        }
+        val showActions = !loading && (
+            lastMessage || message.parts.isEmptyUIMessage().not() || message.stopReason != null
+        )
 
         AnimatedVisibility(
             visible = showActions,
@@ -316,7 +314,7 @@ fun ChatMessage(
                     navController.navigate(Screen.WebView(contentId = contentId))
                 }
             },
-            onEditTitle = if (message.role == MessageRole.ASSISTANT && !isCliSession) {
+            onEditTitle = if (message.role == MessageRole.ASSISTANT) {
                 { showTitleEditor = true }
             } else null,
             onDismissRequest = {
@@ -526,7 +524,7 @@ private fun MessagePartsBlock(
                             }
 
                             is ThinkingStep.ToolStep -> {
-                                key(step.tool.toolCallId.ifBlank { "${blockIndex}_${step.tool.toolName}" }) {
+                                key("${step.partIndex}:${step.tool.toolCallId.ifBlank { "${blockIndex}_${step.tool.toolName}" }}") {
                                     ChatMessageToolStep(
                                         tool = step.tool,
                                         loading = loading && !step.tool.isExecuted,
@@ -558,16 +556,12 @@ private fun MessagePartsBlock(
                 when (val part = block.part) {
                     is UIMessagePart.Text -> {
                         val text = if (role == MessageRole.ASSISTANT) part.text.stripMessageTitle(streaming = loading) else part.text
-                        val displayText = if (isCliSession) {
-                            text
-                        } else {
-                            rememberRegexedText(
-                                text,
-                                if (role == MessageRole.USER) MessageRole.USER else MessageRole.ASSISTANT,
-                                settings,
-                                assistant,
-                            )
-                        }
+                        val displayText = rememberRegexedText(
+                            text,
+                            if (role == MessageRole.USER) MessageRole.USER else MessageRole.ASSISTANT,
+                            settings,
+                            assistant,
+                        )
                         val textContent = @Composable {
                             if (role == MessageRole.USER) {
                                 Surface(

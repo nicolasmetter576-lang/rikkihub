@@ -97,6 +97,8 @@ class WebSettingsProjectionTest {
             ),
             webServerAccessPassword = "web-access-secret-canary",
             webServerJwtEnabled = true,
+            enableDeepSeekTitle = true,
+            deepSeekTitleApiKey = "deepseek-title-secret-canary",
             customCliAgents = listOf(
                 me.rerere.rikkihub.data.cli.CustomCliAgentConfig(
                     id = "custom-cli",
@@ -179,12 +181,15 @@ class WebSettingsProjectionTest {
         assertEquals(true, s3["secretAccessKeyConfigured"]?.jsonPrimitive?.boolean)
         assertEquals("backups", s3.str("bucket"))
 
-        // The web access password itself never leaves the host.
+        // The web access password and dedicated DeepSeek title key never leave the host.
         assertEquals("", projected.str("webServerAccessPassword"))
         assertEquals(true, projected["webServerAccessPasswordConfigured"]?.jsonPrimitive?.boolean)
+        assertEquals("", projected.str("deepSeekTitleApiKey"))
+        assertEquals(true, projected["deepSeekTitleApiKeyConfigured"]?.jsonPrimitive?.boolean)
 
         // Non-secret fields pass through.
         assertEquals(true, projected["webServerJwtEnabled"]?.jsonPrimitive?.boolean)
+        assertEquals(true, projected["enableDeepSeekTitle"]?.jsonPrimitive?.boolean)
         assertEquals("Canary", openAi.str("name"))
     }
 
@@ -201,6 +206,7 @@ class WebSettingsProjectionTest {
             "mcp-access-token-canary", "mcp-refresh-token-canary",
             "proxy-secret-canary", "proxypass", "dav-secret-canary",
             "AKIACANARY", "s3-secret-canary", "web-access-secret-canary",
+            "deepseek-title-secret-canary",
             "cli-custom-secret-canary", "cli-gemini-secret-canary",
         )) {
             assertFalse("projection leaked canary: $canary", encoded.contains(canary))

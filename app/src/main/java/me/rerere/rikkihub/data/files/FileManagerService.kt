@@ -70,6 +70,29 @@ sealed interface FileManagerSource {
 /** A workspace as the library shows it: a folder named after it with its files area inside. */
 data class FileManagerWorkspace(val name: String, val filesDir: File, val updatedAt: Long)
 
+/** A real folder kept outside the library, shown inside a [FileManagerVirtualGroup]: [key] is its path segment, [name] what the list shows. */
+data class FileManagerFolder(val key: String, val name: String, val dir: File, val updatedAt: Long)
+
+/**
+ * A library folder that exists only in the file manager and lists [folders] (a cached list: called on
+ * the main thread too). The group itself and the folders directly in it can be entered but not changed.
+ */
+class FileManagerVirtualGroup(val name: () -> String, val folders: () -> List<FileManagerFolder>) {
+    companion object {
+        /** The workspaces: one folder per workspace, keyed by its name made safe for a path segment, clashes numbered. */
+        fun workspaces(name: () -> String, workspaces: () -> List<FileManagerWorkspace>) = FileManagerVirtualGroup(name) {
+            val used = HashSet<String>()
+            workspaces().map { workspace ->
+                val base = workspace.name.replace('/', '／').trim().takeUnless { it.isEmpty() || it == "." || it == ".." } ?: "workspace"
+                var key = base
+                var n = 1
+                while (!used.add(key)) key = WorkspaceNames.fitConflictName(base, n++, isDirectory = true)
+                FileManagerFolder(key, key, workspace.filesDir, workspace.updatedAt)
+            }
+        }
+    }
+}
+
 data class FileManagerVolume(
     val id: String,
     val label: String,
@@ -102,10 +125,8 @@ class FileManagerService(
     private val chatUploadsFolder: () -> String,
     /** Whether an upload (`upload/<name>`) was made from a library file. */
     private val isLibraryCopy: (fileName: String) -> Boolean,
-    /** Current workspaces (a cached list: called on the main thread too). */
-    private val workspaces: () -> List<FileManagerWorkspace> = { emptyList() },
-    /** Library folder that lists the workspaces (localized name). */
-    private val workspacesFolderName: () -> String = { "Workspaces" },
+    /** Virtual library folders: the workspaces, CLI chat histories. */
+    private val virtualGroups: List<FileManagerVirtualGroup> = emptyList(),
     private val today: () -> LocalDate = LocalDate::now,
 ) {
     private val fileSystem = WorkspaceFileSystem(
@@ -142,8 +163,8 @@ class FileManagerService(
 
     /**
      * A file manager path resolved to the real folder it lives in: [dir] + [path] (relative to
-     * [dir]); [prefix] is the file manager path of [dir] ("" for a root). Library paths under the
-     * workspaces folder resolve into that workspace's files area.
+     * [dir]); [prefix] is the file manager path of [dir] ("" for a root). Library paths under a
+     * virtual group resolve into the real folder it lists (a workspace's files area, a chat history).
      */
     private data class Location(val dir: File, val path: String, val prefix: String) {
         fun logical(relative: String): String = when {
@@ -153,48 +174,39 @@ class FileManagerService(
         }
     }
 
-    /** The library folder that lists the workspaces (localized; " (n)" if a real folder took the name). */
-    private fun workspacesFolder(): String {
-        val base = workspacesFolderName()
+    /** A virtual group with its folder name in the library (localized; " (n)" if a real folder took the name). */
+    private data class Group(val folder: String, val source: FileManagerVirtualGroup) {
+        fun folders(): Map<String, FileManagerFolder> = source.folders().associateBy { it.key }
+    }
+
+    private fun groups(): List<Group> = virtualGroups.map { group ->
+        val base = group.name()
         var name = base
         var n = 1
         while (Files.exists(File(libraryRoot, name).toPath(), LinkOption.NOFOLLOW_LINKS)) {
             name = WorkspaceNames.fitConflictName(base, n++, isDirectory = true)
         }
-        return name
-    }
-
-    /** Workspaces by folder name: names made safe for a path segment, clashes numbered. */
-    private fun workspaceFolders(): Map<String, FileManagerWorkspace> {
-        val folders = LinkedHashMap<String, FileManagerWorkspace>()
-        for (workspace in workspaces()) {
-            val base = workspace.name.replace('/', '／').trim().takeUnless { it.isEmpty() || it == "." || it == ".." } ?: "workspace"
-            var name = base
-            var n = 1
-            while (name in folders) name = WorkspaceNames.fitConflictName(base, n++, isDirectory = true)
-            folders[name] = workspace
-        }
-        return folders
+        Group(name, group)
     }
 
     /**
-     * Resolves [path]; null for the two virtual levels (the workspaces folder itself and, with
-     * [allowWorkspaceRoot] false, a workspace folder), which can be entered but not changed.
+     * Resolves [path]; null for the virtual levels (a group itself and, with [allowWorkspaceRoot]
+     * false, a folder directly in it), which can be entered but not changed.
      */
     private fun locate(root: FileManagerRoot, path: String, allowWorkspaceRoot: Boolean = true): Location? {
         val clean = path.trim('/')
         if (root != FileManagerRoot.Library) return Location(rootDir(root), clean, "")
-        val folder = workspacesFolder()
-        if (clean != folder && !clean.startsWith("$folder/")) return Location(rootDir(root), clean, "")
-        val rest = clean.removePrefix(folder).trimStart('/')
+        val group = groups().firstOrNull { clean == it.folder || clean.startsWith("${it.folder}/") }
+            ?: return Location(rootDir(root), clean, "")
+        val rest = clean.removePrefix(group.folder).trimStart('/')
         if (rest.isEmpty()) return null
-        val name = rest.substringBefore('/')
+        val key = rest.substringBefore('/')
         val inside = rest.substringAfter('/', missingDelimiterValue = "")
-        // Directly in the workspaces folder nothing can be created or changed, whatever the name.
+        // Directly in a group nothing can be created or changed, whatever the name.
         if (inside.isEmpty() && !allowWorkspaceRoot) return null
-        val workspace = workspaceFolders()[name]
-            ?: throw WorkspaceFileOperationException(WorkspaceFileOperationException.FILE_NOT_FOUND, "No such workspace: $name")
-        return Location(workspace.filesDir.apply { mkdirs() }, inside, "$folder/$name")
+        val folder = group.folders()[key]
+            ?: throw WorkspaceFileOperationException(WorkspaceFileOperationException.FILE_NOT_FOUND, "No such folder: $key")
+        return Location(folder.dir.apply { mkdirs() }, inside, "${group.folder}/$key")
     }
 
     /** Like [locate] for something that is about to change: the virtual levels refuse. */
@@ -203,7 +215,7 @@ class FileManagerService(
 
     private fun readOnlyFolder() = WorkspaceFileOperationException(
         READ_ONLY_FOLDER,
-        "The workspaces folder and the workspace folders in it cannot be changed here",
+        "Virtual folders (workspaces, chat histories) and the folders directly in them cannot be changed here",
     )
 
     /** Groups [paths] about to change by the real folder they live in (one group unless they span workspaces). */
@@ -228,34 +240,40 @@ class FileManagerService(
         )
         builder.add(rootDir(root), "")
         if (root == FileManagerRoot.Library) {
-            val folders = workspaceFolders()
-            if (folders.isNotEmpty()) {
-                val folder = workspacesFolder()
-                builder.addVirtualFolder(folder, folder, updatedAt = folders.values.maxOf { it.updatedAt })
-                folders.forEach { (name, workspace) ->
-                    builder.addVirtualFolder("$folder/$name", name, workspace.updatedAt)
-                    builder.add(workspace.filesDir, "$folder/$name")
+            for (group in groups()) {
+                val folders = group.folders().values
+                if (folders.isEmpty()) continue
+                builder.addVirtualFolder(group.folder, group.folder, updatedAt = folders.maxOf { it.updatedAt })
+                folders.forEach { folder ->
+                    builder.addVirtualFolder("${group.folder}/${folder.key}", folder.name, folder.updatedAt)
+                    builder.add(folder.dir, "${group.folder}/${folder.key}")
                 }
             }
         }
         builder.build(System.currentTimeMillis()).also { indexes[root] = it }
     }
 
-    /** Drops the cached index of [roots] after this service changed files there. */
-    private fun changed(vararg roots: FileManagerRoot) = roots.forEach { indexes.remove(it) }
+    /** Drops the cached index of [roots] after files there changed (by this service or, for the library, a virtual group's owner). */
+    fun changed(vararg roots: FileManagerRoot) = roots.forEach { indexes.remove(it) }
 
     /**
-     * Where [paths] of [root] really live, for copying them elsewhere: grouped by folder, a workspace
-     * folder as a whole. The workspaces folder itself has nothing real to copy and refuses.
+     * Where [paths] of [root] really live, for copying them elsewhere: grouped by folder, a folder of a
+     * virtual group as a whole. A group itself has nothing real to copy and refuses.
      */
     fun sources(root: FileManagerRoot, paths: List<String>): List<FileManagerSource> {
         val (folders, items) = paths.map { locate(root, it) ?: throw readOnlyFolder() }
             .partition { it.path.isEmpty() && it.prefix.isNotEmpty() }
-        return folders.map { FileManagerSource.Folder(it.dir, it.prefix.substringAfterLast('/')) } +
+        return folders.map { FileManagerSource.Folder(it.dir, folderName(it.prefix)) } +
             items.groupBy { it.dir to it.prefix }.map { (_, located) -> FileManagerSource.Items(located.first().dir, located.map { it.path }) }
     }
 
-    /** The real file at [path]; null for the workspaces folder, which exists only in the file manager. */
+    /** The shown name of the virtual-group folder at library path [prefix]. */
+    private fun folderName(prefix: String): String {
+        val key = prefix.substringAfterLast('/')
+        return groups().firstOrNull { prefix == "${it.folder}/$key" }?.folders()?.get(key)?.name ?: key
+    }
+
+    /** The real file at [path]; null for a virtual group, which exists only in the file manager. */
     fun realFile(root: FileManagerRoot, path: String): File? =
         locate(root, path)?.let { fileSystem.resolve(it.dir, it.path) }
 
@@ -263,15 +281,18 @@ class FileManagerService(
     fun file(root: FileManagerRoot, path: String): File = realFile(root, path) ?: throw readOnlyFolder()
 
     suspend fun list(root: FileManagerRoot, path: String): List<WorkspaceFileEntry> = io {
+        val clean = path.trim('/')
         val location = locate(root, path)
-            ?: return@io workspaceFolders().map { (name, workspace) ->
-                WorkspaceFileEntry("${workspacesFolder()}/$name", name, isDirectory = true, sizeBytes = 0, updatedAt = workspace.updatedAt)
+            ?: return@io groups().first { it.folder == clean }.folders().values.map { folder ->
+                WorkspaceFileEntry("$clean/${folder.key}", folder.name, isDirectory = true, sizeBytes = 0, updatedAt = folder.updatedAt)
             }
         val entries = fileSystem.list(location.dir, location.path).map { it.under(location) }
-        val workspaces = if (root == FileManagerRoot.Library && location.prefix.isEmpty() && location.path.isEmpty()) workspaces() else emptyList()
-        if (workspaces.isNotEmpty()) {
-            val folder = workspacesFolder()
-            entries + WorkspaceFileEntry(folder, folder, isDirectory = true, sizeBytes = 0, updatedAt = workspaces.maxOf { it.updatedAt })
+        if (root == FileManagerRoot.Library && location.prefix.isEmpty() && location.path.isEmpty()) {
+            entries + groups().mapNotNull { group ->
+                val folders = group.folders().values
+                if (folders.isEmpty()) null
+                else WorkspaceFileEntry(group.folder, group.folder, isDirectory = true, sizeBytes = 0, updatedAt = folders.maxOf { it.updatedAt })
+            }
         } else entries
     }
 
@@ -526,7 +547,7 @@ class FileManagerService(
         const val COLLECTED_METADATA_KEY = "libraryCollected"
         const val PRIMARY_VOLUME_ID = "primary"
 
-        fun create(context: Context, filesManager: FilesManager, workspaces: () -> List<FileManagerWorkspace>) = FileManagerService(
+        fun create(context: Context, filesManager: FilesManager, virtualGroups: List<FileManagerVirtualGroup>) = FileManagerService(
             libraryRoot = File(context.filesDir, FileFolders.LIBRARY),
             libraryStaging = File(context.filesDir, "library_staging"),
             volumes = { storageVolumes(context) },
@@ -535,8 +556,7 @@ class FileManagerService(
             uploadDisplayName = { name -> filesManager.getByRelativePath("${FileFolders.UPLOAD}/$name")?.displayName },
             chatUploadsFolder = { context.getString(R.string.file_manager_chat_uploads_folder) },
             isLibraryCopy = filesManager::isLibraryCopy,
-            workspaces = workspaces,
-            workspacesFolderName = { context.getString(R.string.file_manager_workspaces_folder) },
+            virtualGroups = virtualGroups,
         )
 
         private fun deviceAccess(context: Context): FileManagerDeviceAccess {

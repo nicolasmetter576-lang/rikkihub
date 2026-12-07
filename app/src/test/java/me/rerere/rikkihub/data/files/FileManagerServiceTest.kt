@@ -35,6 +35,7 @@ class FileManagerServiceTest {
         displayNames: Map<String, String> = emptyMap(),
         libraryCopies: Set<String> = emptySet(),
         workspaces: List<Pair<String, File>> = emptyList(),
+        histories: () -> List<FileManagerFolder> = { emptyList() },
     ): Env {
         val base = temp.newFolder()
         val library = File(base, "library")
@@ -50,8 +51,10 @@ class FileManagerServiceTest {
             uploadDisplayName = { displayNames[it] },
             chatUploadsFolder = { "Chat uploads" },
             isLibraryCopy = { it in libraryCopies },
-            workspaces = { workspaces.map { (name, dir) -> FileManagerWorkspace(name, dir, 0) } },
-            workspacesFolderName = { "Workspaces" },
+            virtualGroups = listOf(
+                FileManagerVirtualGroup.workspaces({ "Workspaces" }) { workspaces.map { (name, dir) -> FileManagerWorkspace(name, dir, 0) } },
+                FileManagerVirtualGroup({ "Histories" }, histories),
+            ),
             today = { env.currentDay },
         )
         env = Env(service, library, upload, phone, FileManagerDeviceAccess.READY, LocalDate.of(2026, 11, 12))
@@ -270,6 +273,40 @@ class FileManagerServiceTest {
         env.service.transfer(FileManagerRoot.Library, listOf("mine.txt"), FileManagerRoot.Library, "Workspaces/Novel", WorkspaceTransferMode.COPY)
         assertEquals("x", File(novel, "mine.txt").readText())
         assertFalse(File(env.library, "Workspaces").exists())
+    }
+
+    @Test
+    fun `a second virtual group lists folders by their shown name and resolves them by key`() = runBlocking {
+        val history = temp.newFolder()
+        File(history, "notes.md").writeText("mine")
+        var folders = listOf(FileManagerFolder("0f6c-uuid", "Plot talk (0f6c-uui)", history, 5))
+        val env = env(workspaces = listOf("Novel" to temp.newFolder()), histories = { folders })
+
+        assertEquals(setOf("Workspaces", "Histories"), env.service.list(FileManagerRoot.Library, "").map { it.name }.toSet())
+        val entry = env.service.list(FileManagerRoot.Library, "Histories").single()
+        assertEquals("Plot talk (0f6c-uui)", entry.name)
+        assertEquals("Histories/0f6c-uuid", entry.path)
+
+        // Editable inside, like a workspace folder; saving goes through the usual revision check
+        val snapshot = env.service.readText(FileManagerRoot.Library, "Histories/0f6c-uuid/notes.md")
+        env.service.writeText(FileManagerRoot.Library, "Histories/0f6c-uuid/notes.md", "edited", snapshot.revision)
+        assertEquals("edited", File(history, "notes.md").readText())
+        assertReadOnly { env.service.rename(FileManagerRoot.Library, "Histories/0f6c-uuid", "x") }
+        assertReadOnly { env.service.delete(FileManagerRoot.Library, listOf("Histories")) }
+
+        // Copied out under its shown name; found by the name search
+        assertEquals(
+            listOf(FileManagerSource.Folder(history, "Plot talk (0f6c-uui)")),
+            env.service.sources(FileManagerRoot.Library, listOf("Histories/0f6c-uuid")),
+        )
+        val index = env.service.nameIndex(FileManagerRoot.Library)
+        assertTrue(index.search("notes", showHidden = false).hits.any { it.path == "Histories/0f6c-uuid/notes.md" })
+
+        // An empty group is not shown; the cached index is dropped on request
+        folders = emptyList()
+        assertEquals(setOf("Workspaces"), env.service.list(FileManagerRoot.Library, "").map { it.name }.toSet())
+        env.service.changed(FileManagerRoot.Library)
+        assertFalse(env.service.nameIndex(FileManagerRoot.Library).search("notes", showHidden = false).hits.any { it.path.startsWith("Histories/") })
     }
 
     @Test

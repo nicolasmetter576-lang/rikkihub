@@ -239,6 +239,27 @@ export function ContextUsageDialog({
                 );
               })}
             </div>
+            {(breakdown.codemodeManagedToolCount ?? 0) > 0 || (breakdown.codemodeDeferredMcpCount ?? 0) > 0 ? (
+              <div
+                className="rounded-lg border bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
+                data-testid="context-usage-codemode-summary"
+              >
+                {(breakdown.codemodeManagedToolCount ?? 0) > 0 ? (
+                  <div>
+                    {t("conversations.context_usage.codemode_managed", {
+                      count: breakdown.codemodeManagedToolCount,
+                    })}
+                  </div>
+                ) : null}
+                {(breakdown.codemodeDeferredMcpCount ?? 0) > 0 ? (
+                  <div>
+                    {t("conversations.context_usage.codemode_deferred_mcp", {
+                      count: breakdown.codemodeDeferredMcpCount,
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         ) : null}
 

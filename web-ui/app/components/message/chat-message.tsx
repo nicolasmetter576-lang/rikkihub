@@ -53,6 +53,7 @@ import { ChatMessageTranslation, TranslateActionsButton } from "./chat-message-t
 import { MessageParts } from "./message-part";
 
 interface ChatMessageProps {
+  conversationId?: string;
   node: MessageNodeDto;
   message: MessageDto;
   loading?: boolean;
@@ -76,6 +77,7 @@ interface ChatMessageProps {
     approved: boolean,
     reason: string,
     answer?: string,
+    options?: { messageId?: string; partIndex?: number; expectedScriptSha256?: string },
   ) => void | Promise<void>;
 }
 
@@ -425,8 +427,8 @@ const ChatMessageActionsRow = React.memo(
       hasEditableContent(message.parts);
     const canTranslate = Boolean(onTranslate) && message.role === "ASSISTANT";
     const activations = React.useMemo(
-      () => (!isCliSession && message.role === "ASSISTANT" ? activationsOfParts(message.parts) : null),
-      [isCliSession, message.role, message.parts],
+      () => (message.role === "ASSISTANT" ? activationsOfParts(message.parts) : null),
+      [message.role, message.parts],
     );
     const qubaguRecords = React.useMemo(
       () => (!isCliSession && message.role === "ASSISTANT" ? qubaguRecordsOfParts(message.parts) : NO_QUBAGU_RECORDS),
@@ -674,6 +676,7 @@ const ChatMessageNerdLineRow = React.memo(
 
 export const ChatMessage = React.memo(
   ({
+    conversationId,
     node,
     message,
     loading = false,
@@ -742,6 +745,8 @@ export const ChatMessage = React.memo(
               )}
             >
               <MessageParts
+                conversationId={conversationId}
+                messageId={message.id}
                 parts={message.parts}
                 display={message.display}
                 charts={message.charts}

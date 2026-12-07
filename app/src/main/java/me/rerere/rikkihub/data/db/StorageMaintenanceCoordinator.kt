@@ -8,6 +8,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import io.requery.android.database.sqlite.SQLiteDatabase
+import io.requery.android.database.sqlite.SQLiteDatabaseConfiguration
+import me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkihub.data.creator.vault.CreatorDatabase
 import me.rerere.rikkihub.data.creator.vault.CreatorDatabaseFactory
 import me.rerere.rikkihub.data.creator.vault.CreatorVault
@@ -29,6 +32,10 @@ import java.io.File
 
 private const val TAG = "StorageMaintenance"
 
+internal interface DataVersionObserver : AutoCloseable {
+    fun readDataVersion(): Long?
+}
+
 /**
  * 数据库与管理目录后台低优维护协调器：
  * 1. [runPostRecoveryPruners]：在 `ManagementRuntime.ensureStarted()` 恢复对账完成后，统一保护未决提案并裁剪五处过期账本/快照；
@@ -44,6 +51,32 @@ object StorageMaintenanceCoordinator {
 
     private val checkpointMutex = Mutex()
     private val prunerMutex = Mutex()
+
+    /**
+     * Opens a dedicated, write-free physical read-only SQLite connection so SQLite's `PRAGMA data_version`
+     * contract reliably detects any commit made by Room's connection pool or another connection across TRUNCATE.
+     */
+    internal var openDataVersionObserver: (File) -> DataVersionObserver? = { dbFile ->
+        if (!dbFile.isFile) {
+            null
+        } else {
+            runCatching {
+                val config = SQLiteDatabaseConfiguration(dbFile.absolutePath, SQLiteDatabase.OPEN_READONLY)
+                val readOnlyDb = SQLiteDatabase.openDatabase(config, null, null)
+                object : DataVersionObserver {
+                    override fun readDataVersion(): Long? = runCatching {
+                        readOnlyDb.query("PRAGMA data_version").use { cursor ->
+                            if (cursor.moveToFirst() && cursor.columnCount >= 1) cursor.getLong(0) else null
+                        }
+                    }.getOrNull()
+
+                    override fun close() {
+                        runCatching { readOnlyDb.close() }
+                    }
+                }
+            }.getOrNull()
+        }
+    }
 
     private val ACTIVE_PROPOSAL_STATUSES = setOf(
         ProposalStatus.PENDING_APPROVAL,
@@ -182,22 +215,47 @@ object StorageMaintenanceCoordinator {
                         val snapshotService = koin.getOrNull<LocalSnapshotService>()
                         val stateStore = koin.getOrNull<BackupDeviceStateStore>()
                         val expectedLastFp = stateStore?.state?.value?.snapshotRunState?.lastFingerprint
-                        val preMatched = expectedLastFp != null &&
-                            snapshotService != null &&
-                            snapshotService.readLiveFingerprint()
-                                .matches(SnapshotChangeFingerprint.decode(expectedLastFp))
+                        val observer = if (expectedLastFp != null && snapshotService != null) {
+                            openDataVersionObserver(mainDbFile)
+                        } else {
+                            null
+                        }
+                        try {
+                            val preDataVersion = observer?.readDataVersion()
+                            val preMatched = expectedLastFp != null &&
+                                snapshotService != null &&
+                                preDataVersion != null &&
+                                snapshotService.readLiveFingerprint()
+                                    .matches(SnapshotChangeFingerprint.decode(expectedLastFp))
 
-                        var busy = -1
-                        appDatabase.openHelper.writableDatabase
-                            .query("PRAGMA wal_checkpoint(TRUNCATE)")
-                            .use { cursor ->
-                                if (cursor.moveToFirst() && cursor.columnCount >= 1) {
-                                    busy = cursor.getInt(0)
+                            var busy = -1
+                            var logFrames = -1
+                            var checkpointed = -1
+                            appDatabase.openHelper.writableDatabase
+                                .query("PRAGMA wal_checkpoint(TRUNCATE)")
+                                .use { cursor ->
+                                    if (cursor.moveToFirst() && cursor.columnCount >= 3) {
+                                        busy = cursor.getInt(0)
+                                        logFrames = cursor.getInt(1)
+                                        checkpointed = cursor.getInt(2)
+                                    }
                                 }
-                            }
 
-                        if (preMatched && busy == 0 && snapshotService != null) {
-                            snapshotService.reanchorUnchangedFingerprint(expectedLastFp)
+                            if (preMatched &&
+                                busy == 0 &&
+                                logFrames == 0 &&
+                                checkpointed == 0
+                            ) {
+                                checkNotNull(snapshotService).reanchorUnchangedFingerprint(
+                                    expectedLastFingerprint = expectedLastFp,
+                                    verifyUnchangedAfterRead = {
+                                        val postDataVersion = checkNotNull(observer).readDataVersion()
+                                        postDataVersion != null && postDataVersion == preDataVersion
+                                    },
+                                )
+                            }
+                        } finally {
+                            observer?.close()
                         }
                     }
                 }
@@ -239,6 +297,7 @@ object StorageMaintenanceCoordinator {
     private suspend fun isIdleForTruncateCheckpoint(koin: Koin): Boolean {
         if (koin.getOrNull<ChatService>()?.hasActiveGenerationOrCompression() == true) return false
         if (koin.getOrNull<BackupManager>()?.isBusy == true) return false
+        if (koin.getOrNull<MemoryConsolidationScheduler>()?.isAnyRunning() == true) return false
         if (isAssistivePanelExpanded(koin)) return false
         return true
     }
@@ -246,11 +305,13 @@ object StorageMaintenanceCoordinator {
     private suspend fun isAssistivePanelExpanded(koin: Koin): Boolean {
         val ball = koin.getOrNull<AssistiveBallWindowController>()
         if (ball?.isChatPanelOpen == true) return true
-        return runCatching {
+        return try {
             withContext(Dispatchers.Main.immediate) {
                 FloatingX.controlOrNull(ASSISTIVE_OVERLAY_TAG)?.isShowing == true
             }
-        }.getOrElse {
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
             runCatching { FloatingX.controlOrNull(ASSISTIVE_OVERLAY_TAG)?.isShowing == true }
                 .getOrDefault(false)
         }

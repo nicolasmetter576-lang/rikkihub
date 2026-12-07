@@ -2,13 +2,17 @@ package me.rerere.rikkihub.service
 
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.ai.ui.CodemodeMetadata
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.metadataAs
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.rikkihub.data.ai.tools.declaredWorkspaceToolIds
 import me.rerere.rikkihub.data.ai.tools.forbiddenWorkspaceToolNames
 import me.rerere.rikkihub.data.ai.tools.resolvedName
+import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Conversation
 
@@ -220,12 +224,35 @@ internal fun buildWorkspacePendingToolJudge(
             BuiltinToolCatalog.require(stableId).resolvedName(toolOverrides) to stableId
         }
 
+    val codemodeWireName = BuiltinToolCatalog.require(BuiltinToolIds.CODEMODE).resolvedName(toolOverrides)
+    val codemodeOnly = sessionWorkspace?.resolvedCodemodeMode == CodemodeMode.ONLY
+    val codemodeEnabled = sessionWorkspace != null && sessionWorkspace.resolvedCodemodeMode != CodemodeMode.OFF
+
     return WorkspacePendingToolJudge { part, _ ->
+        val cmMeta = part.metadataAs<CodemodeMetadata>()
+        val isCodemodePart = cmMeta != null ||
+            part.toolName == BuiltinToolIds.CODEMODE ||
+            part.toolName == codemodeWireName
+        if (isCodemodePart) {
+            val snapWs = cmMeta?.pendingSnapshot?.workspaceId ?: cmMeta?.approvalGrant?.workspaceId
+            return@WorkspacePendingToolJudge when {
+                !codemodeEnabled ->
+                    WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "CODEMODE_DISABLED")
+                snapWs != null && snapWs != sessionWorkspace?.id ->
+                    WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "WORKSPACE_MISMATCH")
+                else ->
+                    WorkspacePendingToolResolution(WorkspacePendingToolStatus.READY)
+            }
+        }
         when {
             part.toolName in collidedWireNames ->
                 WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, NAME_COLLISION_REASON)
             part.toolName in sessionWireNames ->
-                WorkspacePendingToolResolution(WorkspacePendingToolStatus.READY)
+                if (codemodeOnly) {
+                    WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "CODEMODE_ONLY_FOLDED")
+                } else {
+                    WorkspacePendingToolResolution(WorkspacePendingToolStatus.READY)
+                }
             sessionForbidden.containsKey(part.toolName) ->
                 WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "TOOL_DISABLED")
             globalAliasStableIds.containsKey(part.toolName) ->

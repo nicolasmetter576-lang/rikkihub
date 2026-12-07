@@ -177,6 +177,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     val conversation by vm.conversation.collectAsStateWithLifecycle()
     val loadingJob by vm.conversationJob.collectAsStateWithLifecycle()
     val processingStatus by vm.processingStatus.collectAsStateWithLifecycle()
+    val replyMessageId by vm.replyMessageId.collectAsStateWithLifecycle()
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
     val activeCharacter by vm.activeCharacter.collectAsStateWithLifecycle()
     val enableWebSearch by vm.enableWebSearch.collectAsStateWithLifecycle()
@@ -195,9 +196,12 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         setting.getAssistantById(conversation.assistantId) ?: setting.getCurrentAssistant()
     }
     val workspaceId = assistant.workspaceId?.toString()
-    var previewFilePath by remember(
+    // A new state per conversation/workspace/scope closes the preview; the callback below is keyed on
+    // it, so it never keeps writing to the state of a conversation that has since loaded or changed.
+    val previewFilePathState = remember(
         conversation.id, workspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped,
     ) { mutableStateOf<String?>(null) }
+    var previewFilePath by previewFilePathState
     var filesOpen by rememberSaveable { mutableStateOf(false) }
     var lastWorkspaceId by rememberSaveable { mutableStateOf(workspaceId) }
     val focusManager = LocalFocusManager.current
@@ -332,7 +336,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                 refine = { vm.refineWithQubagu(it.id) },
             )
         }
-        val handlePreviewFile = remember { { path: String? -> previewFilePath = path } }
+        val handlePreviewFile = remember(previewFilePathState) { { path: String? -> previewFilePathState.value = path } }
         val handleDismissError = remember(vm) { { id: Uuid -> vm.dismissError(id) } }
         val handleClearAllErrors = remember(vm) { { vm.clearAllErrors() } }
         CompositionLocalProvider(
@@ -356,6 +360,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                             onStartVoiceMode = startVoiceMode.takeIf { conversation.cliSession == null },
                             inputState = inputState,
                             loadingJob = loadingJob,
+                            replyMessageId = replyMessageId,
                             processingStatus = processingStatus,
                             setting = setting,
                             conversation = conversation,
@@ -394,6 +399,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                             onStartVoiceMode = startVoiceMode.takeIf { conversation.cliSession == null },
                             inputState = inputState,
                             loadingJob = loadingJob,
+                            replyMessageId = replyMessageId,
                             processingStatus = processingStatus,
                             setting = setting,
                             conversation = conversation,
@@ -423,6 +429,7 @@ private fun ChatPageContent(
     onStartVoiceMode: (() -> Unit)?,
     inputState: ChatInputState,
     loadingJob: Job?,
+    replyMessageId: Uuid? = null,
     processingStatus: String? = null,
     setting: Settings,
     bigScreen: Boolean,
@@ -485,7 +492,19 @@ private fun ChatPageContent(
         setting.getAssistantById(conversation.assistantId) ?: setting.getCurrentAssistant()
     }
     val assistant = conversationAssistant
-    val cliWorkspaceId = conversationAssistant.workspaceId?.toString()
+    val sharedCliWorkspaceId by androidx.compose.runtime.produceState<String?>(
+        initialValue = null,
+        setting.sharedCliWorkspaceId,
+        workspaceRepository,
+    ) {
+        value = workspaceRepository.resolveSharedCliWorkspaceId(setting.sharedCliWorkspaceId)
+    }
+    val cliWorkspaceId = conversationAssistant.workspaceId?.toString() ?: sharedCliWorkspaceId
+    val cliUsesSharedWorkspace = conversationAssistant.workspaceId == null && sharedCliWorkspaceId != null
+    val cliWorkspace by remember(cliWorkspaceId, workspaceRepository) {
+        if (cliWorkspaceId == null) kotlinx.coroutines.flow.flowOf(null)
+        else workspaceRepository.getByIdFlow(cliWorkspaceId)
+    }.collectAsStateWithLifecycle(initialValue = null)
     if (showCliSheet) {
         CliSessionSheet(
             conversation = conversation,
@@ -520,6 +539,18 @@ private fun ChatPageContent(
             },
             onUpdateSettings = { vm.updateSettings(it) },
             stderrTail = vm::cliStderrTail,
+            remoteWorkspace = !cliUsesSharedWorkspace && cliWorkspace?.remoteEnabled == true,
+            workspaceResolved = cliWorkspaceId == null || cliWorkspace != null,
+            workspace = cliWorkspace,
+            usesSharedWorkspace = cliUsesSharedWorkspace,
+            onProfileMode = vm::setCliProfileMode,
+            onWorkspaceAgent = vm::setCliWorkspaceAgent,
+            onReplaceWorkspaceAgentBody = vm::setCliReplaceWorkspaceAgentBody,
+            onBuildAgyPreview = vm::buildAgyContextPreview,
+            onRunAgySelfTest = {
+                val wsId = cliWorkspaceId ?: error("No workspace")
+                vm.runAgyGuardSelfTest(wsId)
+            },
         )
     }
     var previewMode by rememberSaveable { mutableStateOf(false) }
@@ -647,6 +678,7 @@ private fun ChatPageContent(
     )
     val cliEnabled = conversation.cliSession != null
     val noWorkspaceError = stringResource(R.string.cli_error_no_workspace)
+    val remoteWorkspaceCliError = stringResource(R.string.cli_error_remote_workspace)
     val completionProviders = remember(
         assistant.workspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped, workspaceRepository, cliEnabled,
     ) {
@@ -796,7 +828,8 @@ private fun ChatPageContent(
                     bigScreen = bigScreen,
                     drawerState = drawerState,
                     previewMode = previewMode,
-                    workspaceBound = workspaceBound,
+                    workspaceBound = (workspaceBound || (cliUsesSharedWorkspace && conversation.characterId == null)) &&
+                        (cliUsesSharedWorkspace || cliWorkspace?.remoteEnabled != true),
                     cliState = when {
                         conversation.cliSession == null -> CliBarState.OFF
                         conversation.messageNodes.lastOrNull()?.currentMessage?.parts.orEmpty()
@@ -845,7 +878,7 @@ private fun ChatPageContent(
                         onDismiss = vm::dismissCompressSuggestion,
                     )
                     TavernOffBar(
-                        show = conversation.characterId != null && conversation.cliSession == null &&
+                        show = conversation.characterId != null &&
                             setting.assistants.firstOrNull { it.id == conversation.assistantId }?.tavernMode == false,
                         onTurnOn = {
                             vm.updateSettings { latest ->
@@ -898,6 +931,10 @@ private fun ChatPageContent(
                                 return@ChatInput
                             }
                             if (conversation.cliSession != null && !inputState.isEditing()) {
+                                if (cliWorkspace?.remoteEnabled == true) {
+                                    toaster.show(remoteWorkspaceCliError, type = ToastType.Error)
+                                    return@ChatInput
+                                }
                                 when (val input = CliInput.parse(inputState.textContent.text.toString())) {
                                     is CliInput.LocalCommand -> {
                                         when (input.local) {
@@ -992,6 +1029,7 @@ private fun ChatPageContent(
                     conversation = conversation,
                     state = chatListState,
                     loading = loadingJob != null,
+                    replyMessageId = replyMessageId,
                     processingStatus = processingStatus,
                     previewMode = previewMode,
                     settings = setting,

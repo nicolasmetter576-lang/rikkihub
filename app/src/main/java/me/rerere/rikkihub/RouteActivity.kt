@@ -25,9 +25,12 @@ import me.rerere.rikkihub.data.files.FilesManager
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
+import android.view.MotionEvent
+import androidx.core.content.IntentCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -161,6 +164,8 @@ import me.rerere.rikkihub.ui.pages.setting.SettingMemoryDreamPage
 import me.rerere.rikkihub.ui.pages.setting.SettingCompressionPage
 import me.rerere.rikkihub.ui.pages.memory.GlobalMemoryPage
 import me.rerere.rikkihub.ui.pages.memory.MemoryFilePage
+import me.rerere.rikkihub.ui.pages.setting.SettingPromptTemplateEditPage
+import me.rerere.rikkihub.ui.pages.setting.SettingPromptTemplatesPage
 import me.rerere.rikkihub.ui.pages.setting.SettingQubaguPage
 import me.rerere.rikkihub.ui.pages.setting.SettingTuiqiaoPage
 import me.rerere.rikkihub.ui.pages.setting.SettingBookPage
@@ -181,6 +186,7 @@ import me.rerere.rikkihub.ui.pages.setting.SettingFilesPage
 import me.rerere.rikkihub.ui.pages.files.FileManagerEditorPage
 import me.rerere.rikkihub.ui.pages.files.FileManagerPage
 import me.rerere.rikkihub.data.files.FileManagerRoot
+import me.rerere.rikkihub.ui.pages.setting.SettingAboutPage
 import me.rerere.rikkihub.ui.pages.setting.SettingMcpPage
 import me.rerere.rikkihub.ui.pages.setting.SettingModelPage
 import me.rerere.rikkihub.ui.pages.setting.SettingPage
@@ -189,6 +195,7 @@ import me.rerere.rikkihub.ui.pages.setting.SettingProviderPage
 import me.rerere.rikkihub.ui.pages.setting.SettingSearchDetailPage
 import me.rerere.rikkihub.ui.pages.setting.SettingSearchPage
 import me.rerere.rikkihub.ui.pages.setting.SettingSpeechPage
+import me.rerere.rikkihub.ui.pages.setting.SettingTranslatePage
 import me.rerere.rikkihub.ui.pages.setting.SettingWebPage
 import me.rerere.rikkihub.ui.pages.share.handler.ShareHandlerPage
 import me.rerere.rikkihub.ui.pages.stats.StatsPage
@@ -418,6 +425,11 @@ class RouteActivity : ComponentActivity() {
     // Volume key listener registry — last registered handler wins
     internal val volumeKeyListeners = mutableListOf<(isVolumeUp: Boolean) -> Boolean>()
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        assistiveBalls.onActivityTouch(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
@@ -509,19 +521,24 @@ class RouteActivity : ComponentActivity() {
                 null
             }
             Intent.ACTION_SEND -> Screen.ShareHandler(
-                text = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty(),
-                streamUri = intent.getStringExtra(Intent.EXTRA_STREAM),
+                text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty(),
+                streamUri = extractShareStreamUri(intent),
             )
             Intent.ACTION_PROCESS_TEXT -> Screen.ShareHandler(
                 text = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty(),
             )
             else -> mediaCreationDestination(intent)
-                ?: intent.getStringExtra(EXTRA_CONVERSATION_ID)?.let { Screen.Chat(it) }
+                ?: parseConversationDestination(intent.getStringExtra(EXTRA_CONVERSATION_ID))
         }
         if (destination != null && backStack.lastOrNull() != destination) {
             backStack.add(destination)
         }
     }
+
+    private fun extractShareStreamUri(intent: Intent): String? =
+        runCatching { IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.toString() }
+            .getOrNull()
+            ?: intent.getStringExtra(Intent.EXTRA_STREAM)
 
     // 快捷方式没有指定会话，打开一个空会话
     private fun openNewMediaCreation(backStack: MutableList<NavKey>) {
@@ -532,10 +549,8 @@ class RouteActivity : ComponentActivity() {
     }
 
     // 媒体创作的通知带着会话 ID，点击后直接打开那个会话
-    private fun mediaCreationDestination(intent: Intent): Screen? {
-        val sessionId = intent.getStringExtra(MediaCreationForegroundService.EXTRA_MEDIA_SESSION_ID) ?: return null
-        return runCatching { Uuid.parse(sessionId) }.getOrNull()?.let { Screen.MediaCreation(it.toString()) }
-    }
+    private fun mediaCreationDestination(intent: Intent): Screen? =
+        parseMediaCreationDestination(intent.getStringExtra(MediaCreationForegroundService.EXTRA_MEDIA_SESSION_ID))
 
     @OptIn(ExperimentalComposeUiApi::class)
     @Composable
@@ -596,18 +611,21 @@ class RouteActivity : ComponentActivity() {
         }
         val migrationState by DatabaseMigrationTracker.state.collectAsStateWithLifecycle()
 
-        val startScreen = Screen.Chat(
-            id = if (readBooleanPreference("create_new_conversation_on_start", true)) {
-                Uuid.random().toString()
-            } else {
-                readStringPreference(
-                    "lastConversationId",
+        val startScreen = remember {
+            Screen.Chat(
+                id = if (readBooleanPreference("create_new_conversation_on_start", true)) {
                     Uuid.random().toString()
-                ) ?: Uuid.random().toString()
-            }
-        )
+                } else {
+                    readStringPreference("lastConversationId", null)
+                        ?.let(Uuid::parseOrNull)
+                        ?.toString()
+                        ?: Uuid.random().toString()
+                }
+            )
+        }
 
         val backStack = rememberNavBackStack(startScreen)
+        sanitizeRestoredNavBackStack(backStack) { startScreen }
         SideEffect {
             navStack = backStack
             assistiveToaster = toastState
@@ -843,6 +861,14 @@ class RouteActivity : ComponentActivity() {
                                 SettingModelPage()
                             }
 
+                            entry<Screen.SettingTranslate> {
+                                SettingTranslatePage()
+                            }
+
+                            entry<Screen.SettingAbout> {
+                                SettingAboutPage()
+                            }
+
                             entry<Screen.SettingTuiqiao> {
                                 SettingTuiqiaoPage()
                             }
@@ -857,6 +883,14 @@ class RouteActivity : ComponentActivity() {
 
                             entry<Screen.SettingQubagu> {
                                 SettingQubaguPage()
+                            }
+
+                            entry<Screen.SettingPromptTemplates> {
+                                SettingPromptTemplatesPage()
+                            }
+
+                            entry<Screen.SettingPromptTemplateEdit> { key ->
+                                SettingPromptTemplateEditPage(id = key.id)
                             }
 
                             entry<Screen.SettingPromptPolish> {
@@ -1247,6 +1281,12 @@ sealed interface Screen : NavKey {
     data object SettingModels : Screen
 
     @Serializable
+    data object SettingTranslate : Screen
+
+    @Serializable
+    data object SettingAbout : Screen
+
+    @Serializable
     data object SettingTuiqiao : Screen
 
     @Serializable
@@ -1257,6 +1297,12 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingQubagu : Screen
+
+    @Serializable
+    data object SettingPromptTemplates : Screen
+
+    @Serializable
+    data class SettingPromptTemplateEdit(val id: String) : Screen
 
     @Serializable
     data object SettingPromptPolish : Screen
@@ -1383,4 +1429,57 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object Stats : Screen
+}
+
+internal fun parseConversationDestination(conversationId: String?): Screen.Chat? =
+    conversationId?.let(Uuid::parseOrNull)?.let { Screen.Chat(it.toString()) }
+
+internal fun parseMediaCreationDestination(sessionId: String?): Screen.MediaCreation? =
+    sessionId?.let(Uuid::parseOrNull)?.let { Screen.MediaCreation(it.toString()) }
+
+internal fun sanitizeRestoredNavBackStack(
+    backStack: MutableList<NavKey>,
+    fallbackStart: () -> Screen.Chat,
+) {
+    var i = 0
+    while (i < backStack.size) {
+        when (val entry = backStack[i]) {
+            is Screen.Chat -> {
+                val parsedId = Uuid.parseOrNull(entry.id)
+                if (parsedId == null) {
+                    backStack.removeAt(i)
+                    continue
+                }
+                val canonicalId = parsedId.toString()
+                val canonicalNodeId = entry.nodeId?.let(Uuid::parseOrNull)?.toString()
+                val canonicalCharacterId = entry.characterId?.let(Uuid::parseOrNull)?.toString()
+                if (canonicalId != entry.id ||
+                    canonicalNodeId != entry.nodeId ||
+                    canonicalCharacterId != entry.characterId
+                ) {
+                    backStack[i] = entry.copy(
+                        id = canonicalId,
+                        nodeId = canonicalNodeId,
+                        characterId = canonicalCharacterId,
+                    )
+                }
+            }
+            is Screen.MediaCreation -> {
+                val parsedId = Uuid.parseOrNull(entry.id)
+                if (parsedId == null) {
+                    backStack.removeAt(i)
+                    continue
+                }
+                val canonicalId = parsedId.toString()
+                if (canonicalId != entry.id) {
+                    backStack[i] = entry.copy(id = canonicalId)
+                }
+            }
+            else -> Unit
+        }
+        i++
+    }
+    if (backStack.isEmpty()) {
+        backStack.add(fallbackStart())
+    }
 }

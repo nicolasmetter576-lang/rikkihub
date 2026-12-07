@@ -43,7 +43,10 @@ class CliPromptsTest {
             },
         )
 
-    private fun seed(vararg messages: UIMessage) = CliPrompts.historySeed(messages.toList())!!
+    private fun transcriptText(messages: List<UIMessage>, filesScope: String? = null, exposeUpload: Boolean = false) =
+        CliPrompts.transcript(messages, filesScope, exposeUpload).joinToString("\n\n") { "${it.role}: ${it.body}" }
+
+    private fun seed(vararg messages: UIMessage) = transcriptText(messages.toList())
 
     @Test
     fun toolLinesCarryTheAgentTitleAndADenial() {
@@ -79,8 +82,22 @@ class CliPromptsTest {
     }
 
     @Test
+    fun transcriptNumbersOnlyTheMessagesItKeeps() {
+        val entries = CliPrompts.transcript(
+            listOf(
+                user("first"),
+                user("!ls"),
+                assistant(acpTool("ls", "completed", local = true)),
+                assistant(UIMessagePart.Text("  ")),
+                user("second"),
+            ),
+        )
+        assertEquals(listOf(1 to "first", 2 to "second"), entries.map { it.number to it.body })
+    }
+
+    @Test
     fun onlyLocalCommandsMeansNothingToCarry() {
-        assertEquals(null, CliPrompts.historySeed(listOf(user("!pwd"), assistant(acpTool("pwd", "completed", local = true)))))
+        assertEquals(emptyList<CliPrompts.TranscriptEntry>(), CliPrompts.transcript(listOf(user("!pwd"), assistant(acpTool("pwd", "completed", local = true)))))
     }
 
     @Test
@@ -165,7 +182,7 @@ class CliPromptsTest {
     }
 
     @Test
-    fun historySeedIncludesResolvedGuestPathsAndRespectsScope() {
+    fun transcriptIncludesResolvedGuestPathsAndRespectsScope() {
         val uploadImage = UIMessagePart.Image(url = "file:///data/user/0/pkg/files/upload/pic.png")
         val uploadDoc = UIMessagePart.Document(url = "file:///data/user/0/pkg/files/upload/spec.pdf", fileName = "spec.pdf")
         val uploadVideo = UIMessagePart.Video(url = "file:///data/user/0/pkg/files/upload/clip.mp4")
@@ -185,7 +202,7 @@ class CliPromptsTest {
             parts = listOf(uploadImage, uploadDoc, uploadVideo, uploadAudio, scopedDoc, foreignScopedImage),
         )
 
-        val unscoped = CliPrompts.historySeed(listOf(msg), filesScope = null, exposeUpload = true)!!
+        val unscoped = transcriptText(listOf(msg), filesScope = null, exposeUpload = true)
         assertTrue(unscoped, unscoped.contains("[Image at /upload/pic.png]"))
         assertTrue(unscoped, unscoped.contains("[File spec.pdf at /upload/spec.pdf]"))
         assertTrue(unscoped, unscoped.contains("[Video at /upload/clip.mp4]"))
@@ -193,7 +210,7 @@ class CliPromptsTest {
         assertTrue(unscoped, unscoped.contains("[File in-scope.txt at /workspace/proj/in-scope.txt]"))
         assertTrue(unscoped, unscoped.contains("[Image at /workspace/other/foreign.png]"))
 
-        val confined = CliPrompts.historySeed(listOf(msg), filesScope = "proj", exposeUpload = true)!!
+        val confined = transcriptText(listOf(msg), filesScope = "proj", exposeUpload = true)
         assertTrue(confined, confined.contains("[File in-scope.txt at /workspace/proj/in-scope.txt]"))
         assertFalse(confined, confined.contains("/upload/"))
         assertFalse(confined, confined.contains("/workspace/other/foreign.png"))

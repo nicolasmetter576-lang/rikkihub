@@ -941,6 +941,16 @@ export const bookApi = {
   rebuild(id: string) {
     return api.post<Book>(`workspaces/${id}/book/rebuild`, {}, { retry: 0 });
   },
+  initialize(id: string) {
+    return api.post<Book>(`workspaces/${id}/book/initialize`, {}, { retry: 0 });
+  },
+  initializeMissing(id: string) {
+    return api.post<{ book: Book; createdPaths: string[] }>(
+      `workspaces/${id}/book/initialize-missing`,
+      {},
+      { retry: 0 },
+    );
+  },
 };
 
 /** 上移 / 下移一位后的完整顺序；到头了返回 null */

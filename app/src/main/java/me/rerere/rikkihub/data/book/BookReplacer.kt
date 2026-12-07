@@ -11,8 +11,10 @@ import me.rerere.rikkihub.data.book.history.BookLockedException
 import me.rerere.rikkihub.data.book.history.BookLocks
 import me.rerere.rikkihub.data.book.history.FileLocks
 import me.rerere.rikkihub.data.book.history.HistorySource
+import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.workspace.WorkspaceFileRevisionConflictException
+import me.rerere.workspace.WorkspaceLockedException
 import java.io.File
 import java.util.zip.GZIPInputStream
 
@@ -71,6 +73,7 @@ class BookReplacer(
     /** 定稿锁：整章锁定的跳过；锁定段落里的命中标出来，你勾上的才替换（按手写跟随）。 */
     private val history: BookHistory? = null,
     private val maxWorkspaceUndoBytes: Long = MAX_WORKSPACE_UNDO_BYTES,
+    private val runtimeGate: WorkspaceRuntimeGate? = null,
 ) {
     /** [text] 里锁定段落的字符范围（按段落 id）。 */
     private fun passageRanges(text: String, locks: FileLocks?): Map<String, IntRange> {
@@ -101,6 +104,16 @@ class BookReplacer(
 
     suspend fun apply(workspaceId: String, query: BookReplaceQuery, targets: List<BookReplaceTarget>): BookReplaceResult =
         withContext(Dispatchers.IO + BookHistory.sourceElement(HistorySource.Replace)) {
+            if (runtimeGate != null) {
+                runtimeGate.tryWithWorkspaceWriteAdmission(workspaceId) {
+                    applyInternal(workspaceId, query, targets)
+                } ?: throw WorkspaceLockedException("AI 正在编辑当前作品，请稍候再试")
+            } else {
+                applyInternal(workspaceId, query, targets)
+            }
+        }
+
+    private suspend fun applyInternal(workspaceId: String, query: BookReplaceQuery, targets: List<BookReplaceTarget>): BookReplaceResult {
             val id = System.currentTimeMillis().toString()
             val dir = File(bookDir(workspaceId), id)
             val undo = ArrayList<BookUndoFile>()
@@ -158,7 +171,7 @@ class BookReplacer(
             }
             if (undo.isEmpty()) dir.deleteRecursively()
             prune(workspaceId)
-            BookReplaceResult(id.takeIf { undo.isNotEmpty() }, replaced, undo.map { it.path }, conflicts, failed, lockedFiles)
+            return BookReplaceResult(id.takeIf { undo.isNotEmpty() }, replaced, undo.map { it.path }, conflicts, failed, lockedFiles)
         }
 
     /** 新的在前。 */
@@ -168,6 +181,16 @@ class BookReplacer(
 
     /** 撤销一次替换；之后又被改过的文件不动。全部恢复后这条记录删掉，没恢复的留着。 */
     suspend fun undo(workspaceId: String, id: String): BookUndoResult = withContext(Dispatchers.IO) {
+        if (runtimeGate != null) {
+            runtimeGate.tryWithWorkspaceWriteAdmission(workspaceId) {
+                undoInternal(workspaceId, id)
+            } ?: throw WorkspaceLockedException("AI 正在编辑当前作品，请稍候再试")
+        } else {
+            undoInternal(workspaceId, id)
+        }
+    }
+
+    private suspend fun undoInternal(workspaceId: String, id: String): BookUndoResult {
         val entry = entries(workspaceId).firstOrNull { it.id == id } ?: throw NoSuchElementException("Nothing to undo")
         val dir = File(bookDir(workspaceId), id)
         val restored = ArrayList<String>()
@@ -194,7 +217,7 @@ class BookReplacer(
         val left = entry.files.filter { it.path !in restored }
         if (left.isEmpty()) dir.deleteRecursively()
         else File(dir, META).writeText(JsonInstant.encodeToString(entry.copy(files = left)))
-        BookUndoResult(restored, changed, failed, locked)
+        return BookUndoResult(restored, changed, failed, locked)
     }
 
     /** 工作区删除后丢掉它的撤销记录。 */

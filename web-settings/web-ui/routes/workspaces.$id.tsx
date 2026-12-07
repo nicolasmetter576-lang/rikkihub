@@ -4,6 +4,7 @@ import * as React from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -17,6 +18,7 @@ import {
 } from "~/components/ui/dialog";
 import { Switch } from "~/components/ui/switch";
 import {
+  ConfirmDeleteDialog,
   SettingsSegmented,
   SettingsSelectField,
   SettingsSwitchRow,
@@ -24,6 +26,7 @@ import {
 } from "@overlay/components/settings/settings-ui";
 import { WorkspaceBook } from "@overlay/components/workspace/workspace-book";
 import { WorkspaceDevicePanel } from "@overlay/components/workspace/workspace-device-panel";
+import { WorkspaceRemoteDialog } from "@overlay/components/workspace/workspace-remote-dialog";
 import { WorkspaceSubagentPresets } from "@overlay/components/workspace/workspace-subagent-presets";
 import { WorkspaceSubagentLibrary } from "@overlay/components/workspace/workspace-subagent-library";
 import { WorkspaceFileBrowser } from "@overlay/components/workspace/workspace-file-browser";
@@ -31,34 +34,32 @@ import { WorkspaceTerminal } from "@overlay/components/workspace/workspace-termi
 import { WorkspaceRootfsInstall } from "@overlay/components/workspace/workspace-rootfs-install";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "~/components/ui/select";
 
+import { bookQueryKey } from "@overlay/lib/book";
 import {
   WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED,
+  parseModeChangeConflict,
+  remoteHostBadgeText,
   resolveWorkspaceToolWireName,
   workspaceApi,
+  workspaceApiMode,
+  workspaceCodemodeApproval,
+  workspaceCodemodeMode,
+  workspaceFileBrowserKey,
   workspaceMode,
   workspaceQueryKeys,
   workspaceToolEnablementIds,
+  workspaceToolNeedsApproval,
 } from "@overlay/lib/workspace";
+import type {
+  CodemodeApprovalPolicy,
+  CodemodeMode,
+  WorkspaceMode,
+  WorkspaceModeChangePreflightResponse,
+} from "@overlay/types/workspace";
 import { useSettingsStore } from "~/stores/settings";
 
 /** 首条消息文件列表层数选项（服务端范围 1..10，WORKSPACE_FILE_SNAPSHOT_MAX_DEPTH）。 */
 const WORKSPACE_SNAPSHOT_DEPTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-
-// 对照 App WorkspaceToolDefaultApprovals (WorkspaceTools.kt): 工具全集 + 默认 needsApproval
-const TOOL_APPROVAL_DEFAULTS: ReadonlyArray<readonly [string, boolean]> = [
-  ["workspace_read_file", false],
-  ["workspace_write_file", false],
-  ["workspace_edit_file", false],
-  ["workspace_shell", false],
-  ["bash", false],
-  ["str_replace_editor", false],
-  ["subagent", false],
-  ["book_contents", false],
-  ["book_read", false],
-  ["book_search", false],
-  ["book_update", false],
-];
-const BOOK_TOOLS = new Set(["book_contents", "book_read", "book_search", "book_update"]);
 
 // 对照 App WorkspaceExposedMountsCard: field -> rootfs 挂载目标
 const EXPOSED_MOUNT_ROWS = [
@@ -87,6 +88,16 @@ export default function WorkspaceDetailPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedTab = searchParams.get("tab");
   const [resetEnablementOpen, setResetEnablementOpen] = React.useState(false);
+  const [remoteDialogOpen, setRemoteDialogOpen] = React.useState(false);
+  const [unbindRemoteOpen, setUnbindRemoteOpen] = React.useState(false);
+  const [unbindingRemote, setUnbindingRemote] = React.useState(false);
+  const [codemodeApprovalOpen, setCodemodeApprovalOpen] = React.useState(false);
+  const [pendingModeConfirm, setPendingModeConfirm] = React.useState<{
+    patch: Parameters<typeof workspaceApi.update>[1];
+    preflight: WorkspaceModeChangePreflightResponse;
+    clearDeepLink: boolean;
+  } | null>(null);
+  const [modePreflighting, setModePreflighting] = React.useState(false);
   const toolOverrides = useSettingsStore((state) => state.settings?.toolOverrides);
   const providers = useSettingsStore((state) => state.settings?.providers);
   const toolModels = React.useMemo(() => {
@@ -115,9 +126,12 @@ export default function WorkspaceDetailPage() {
       query.state.data?.shellStatus === "INSTALLING" ? 2000 : false,
   });
   const workspace = workspaceQuery.data ?? null;
+  const remoteEnabled = workspace?.remoteEnabled === true;
   const defaultTab = workspace?.bookMode ? "book" : "files";
   const tab =
-    requestedTab === "files" || requestedTab === "terminal" || requestedTab === "device"
+    requestedTab === "files" ||
+    requestedTab === "terminal" ||
+    (requestedTab === "device" && !remoteEnabled)
       ? requestedTab
       : defaultTab;
 
@@ -159,21 +173,133 @@ export default function WorkspaceDetailPage() {
   // 子代理设置与预设只在子代理工具开着时显示（关着时模型拿不到子代理工具，这些设置不起作用）
   const subagentEnabled = !enablementCorrupt && workspace.toolEnablement?.subagent !== false;
 
+  const sshBadge = remoteHostBadgeText(workspace);
+  const exposedMountRows = remoteEnabled
+    ? EXPOSED_MOUNT_ROWS.filter((row) => row.target === "/tool_outputs")
+    : EXPOSED_MOUNT_ROWS;
+
+  const clearDeepLinkFile = () => {
+    if (searchParams.has("file")) {
+      setSearchParams((current) => {
+        current.delete("file");
+        return current;
+      }, { replace: true });
+    }
+  };
+
+  const refreshAfterRemoteChange = async () => {
+    clearDeepLinkFile();
+    await queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.detail(id) });
+    await queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list });
+    await queryClient.invalidateQueries({ queryKey: bookQueryKey(id) });
+  };
+
+  const handleUnbindRemote = async () => {
+    setUnbindingRemote(true);
+    try {
+      await workspaceApi.deleteWorkspaceRemote(workspace.id);
+      toast.success(t("remote.unbind_done"));
+      setUnbindRemoteOpen(false);
+      await refreshAfterRemoteChange();
+    } catch (error) {
+      reportSettingsError(error, t("remote.unbind_failed"));
+    } finally {
+      setUnbindingRemote(false);
+    }
+  };
+
+  const currentMode = workspaceMode(workspace);
+  const currentCodemode = workspaceCodemodeMode(workspace);
+  const currentCodemodeApproval = workspaceCodemodeApproval(workspace);
+
+  const commitModePatch = async (
+    patch: Parameters<typeof workspaceApi.update>[1],
+    clearDeepLink: boolean,
+  ) => {
+    try {
+      const next = await workspaceApi.update(workspace.id, patch);
+      if (clearDeepLink) clearDeepLinkFile();
+      queryClient.setQueryData(workspaceQueryKeys.detail(id), next);
+      void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list });
+      setPendingModeConfirm(null);
+    } catch (error) {
+      const conflict = parseModeChangeConflict(error);
+      if (conflict) {
+        setPendingModeConfirm({
+          patch: { ...patch, confirmModeChange: true },
+          preflight: conflict.preflight,
+          clearDeepLink,
+        });
+        return;
+      }
+      reportSettingsError(error, t("detail.save_failed"));
+    }
+  };
+
+  const runModePreflightAndSubmit = async (
+    preflightPayload: Parameters<typeof workspaceApi.modeChangePreflight>[1],
+    patch: Parameters<typeof workspaceApi.update>[1],
+    clearDeepLink: boolean,
+  ) => {
+    setModePreflighting(true);
+    try {
+      const preflight = await workspaceApi.modeChangePreflight(workspace.id, preflightPayload);
+      if (preflight.requiresConfirmation) {
+        setPendingModeConfirm({
+          patch: { ...patch, confirmModeChange: true },
+          preflight,
+          clearDeepLink,
+        });
+        return;
+      }
+      await commitModePatch({ ...patch, confirmModeChange: false }, clearDeepLink);
+    } catch (error) {
+      reportSettingsError(error, t("detail.save_failed"));
+    } finally {
+      setModePreflighting(false);
+    }
+  };
+
+  const handleWorkspaceModeSelect = (nextMode: WorkspaceMode) => {
+    if (nextMode === currentMode || modePreflighting) return;
+    const apiMode = workspaceApiMode(nextMode);
+    const execute = () => {
+      void runModePreflightAndSubmit(
+        { mode: apiMode },
+        { mode: apiMode },
+        true,
+      );
+    };
+    requestWorkspaceEditorLeave(execute);
+  };
+
+  const handleCodemodeSelect = (nextCodemode: CodemodeMode) => {
+    if (nextCodemode === currentCodemode || modePreflighting) return;
+    void runModePreflightAndSubmit(
+      { codemodeMode: nextCodemode },
+      { codemodeMode: nextCodemode },
+      false,
+    );
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-xl font-semibold">{workspace.name}</h1>
-            <Badge variant={workspace.shellStatus === "READY" ? "default" : "secondary"}>
-              {t(`status.${workspace.shellStatus}`)}
+            <Badge variant={sshBadge || workspace.shellStatus === "READY" ? "default" : "secondary"}>
+              {sshBadge ?? t(`status.${workspace.shellStatus}`)}
             </Badge>
-            {workspaceMode(workspace) === "normal" ? null : (
-              <Badge variant="outline">{t(`list.mode_badge.${workspaceMode(workspace)}`)}</Badge>
+            {currentMode === "normal" ? null : (
+              <Badge variant="outline">{t(`list.mode_badge.${currentMode}`)}</Badge>
             )}
+            {currentCodemode !== "off" ? (
+              <Badge variant="secondary">{t(`codemode.badge.${currentCodemode}`)}</Badge>
+            ) : null}
           </div>
           <p className="font-mono text-xs text-muted-foreground">{workspace.id}</p>
-          <WorkspaceRootfsInstall workspace={workspace} className="pt-1" />
+          {remoteEnabled ? null : <WorkspaceRootfsInstall workspace={workspace} className="pt-1" />}
         </div>
         <SettingsSegmented
           value={tab}
@@ -186,7 +312,7 @@ export default function WorkspaceDetailPage() {
             ...(workspace.bookMode ? [{ value: "book" as const, label: t("book.tab") }] : []),
             { value: "files", label: t("detail.files") },
             { value: "terminal", label: t("detail.terminal") },
-            { value: "device", label: t("detail.device") },
+            ...(remoteEnabled ? [] : [{ value: "device" as const, label: t("detail.device") }]),
           ]}
         />
       </div>
@@ -204,36 +330,123 @@ export default function WorkspaceDetailPage() {
         />
       ) : null}
 
-      {workspace.harnessMinimal ? null : (
-        <div className="space-y-3 rounded-xl border p-3" data-testid="book-mode">
-          <div className="flex items-center justify-between gap-3">
-            <div className="space-y-1">
-              <h2 className="text-sm font-medium">{t("book.mode")}</h2>
-              <p className="text-xs text-muted-foreground">{t("book.mode_desc")}</p>
+      <div className="space-y-3 rounded-xl border p-3" data-testid="workspace-remote-card">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0 space-y-1">
+            <h2 className="text-sm font-medium">{t("remote.card_title")}</h2>
+            <p className="break-all text-xs text-muted-foreground">
+              {remoteEnabled && workspace.remote
+                ? t("remote.card_desc_connected", {
+                    username: workspace.remote.username,
+                    host: workspace.remote.host,
+                    port: workspace.remote.port,
+                    path: workspace.remote.remotePath,
+                  })
+                : t("remote.card_desc_unconnected")}
+            </p>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant={remoteEnabled ? "outline" : "default"}
+              onClick={() => setRemoteDialogOpen(true)}
+              data-testid="workspace-remote-edit-btn"
+            >
+              {remoteEnabled ? t("remote.edit_btn") : t("remote.connect_btn")}
+            </Button>
+            {remoteEnabled ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => setUnbindRemoteOpen(true)}
+                data-testid="workspace-remote-unbind-btn"
+              >
+                {t("remote.unbind_btn")}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      <div className="space-y-4 rounded-xl border p-3" data-testid="workspace-mode-card">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="space-y-0.5">
+            <h2 className="text-sm font-medium">{t("detail.workspace_mode")}</h2>
+            <p className="text-xs text-muted-foreground">{t(`list.mode_desc.${currentMode}`)}</p>
+          </div>
+          <SettingsSegmented
+            value={currentMode}
+            onChange={(next) => handleWorkspaceModeSelect(next as WorkspaceMode)}
+            options={[
+              { value: "normal", label: t("detail.mode_short.normal") },
+              { value: "book", label: t("detail.mode_short.book") },
+              { value: "minimal", label: t("detail.mode_short.minimal") },
+            ]}
+          />
+        </div>
+
+        {workspace.bookMode ? (
+          <div className="flex items-center justify-between gap-3 border-t pt-3" data-testid="book-mode">
+            <div className="space-y-0.5">
+              <h3 className="text-sm">{t("book.prompts")}</h3>
+              <p className="text-xs text-muted-foreground">{t("book.prompts_desc")}</p>
             </div>
-            <Switch
-              checked={workspace.bookMode === true}
-              onCheckedChange={(checked) => applyPatch({ bookMode: checked })}
+            <SettingsSegmented
+              value={workspace.bookPromptLanguage ?? "zh"}
+              onChange={(language) => applyPatch({ bookPromptLanguage: language })}
+              options={[
+                { value: "zh", label: t("book.prompts_zh") },
+                { value: "en", label: t("book.prompts_en") },
+              ]}
             />
           </div>
-          {workspace.bookMode ? (
-            <div className="flex items-center justify-between gap-3">
-              <div className="space-y-1">
-                <h3 className="text-sm">{t("book.prompts")}</h3>
-                <p className="text-xs text-muted-foreground">{t("book.prompts_desc")}</p>
-              </div>
-              <SettingsSegmented
-                value={workspace.bookPromptLanguage ?? "zh"}
-                onChange={(language) => applyPatch({ bookPromptLanguage: language })}
-                options={[
-                  { value: "zh", label: t("book.prompts_zh") },
-                  { value: "en", label: t("book.prompts_en") },
-                ]}
-              />
+        ) : null}
+
+        <div className="space-y-3 border-t pt-3" data-testid="workspace-codemode-section">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-0.5">
+              <h2 className="text-sm font-medium">{t("codemode.title")}</h2>
+              <p className="text-xs text-muted-foreground">{t(`codemode.mode_desc.${currentCodemode}`)}</p>
             </div>
+            <SettingsSegmented
+              value={currentCodemode}
+              onChange={(next) => handleCodemodeSelect(next as CodemodeMode)}
+              options={[
+                { value: "off", label: t("codemode.mode_short.off") },
+                { value: "hybrid", label: t("codemode.mode_short.hybrid") },
+                { value: "only", label: t("codemode.mode_short.only") },
+              ]}
+            />
+          </div>
+
+          {workspace.bookMode && currentCodemode === "only" ? (
+            <p className="rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+              {t("codemode.book_only_tip")}
+            </p>
+          ) : null}
+
+          {currentCodemode !== "off" ? (
+            <button
+              type="button"
+              onClick={() => setCodemodeApprovalOpen(true)}
+              data-testid="codemode-approval-row"
+              className="flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition-colors hover:bg-muted/40"
+            >
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-sm font-medium">{t("codemode.approval_title")}</p>
+                <p className="text-xs text-muted-foreground">
+                  {t(`codemode.approval_desc.${currentCodemodeApproval}`)}
+                </p>
+              </div>
+              <Badge variant="outline" className="shrink-0">
+                {t(`codemode.approval_label.${currentCodemodeApproval}`)}
+              </Badge>
+            </button>
           ) : null}
         </div>
-      )}
+      </div>
 
       <div className="space-y-3 rounded-xl border p-3">
         <div className="flex items-center justify-between gap-3">
@@ -275,20 +488,22 @@ export default function WorkspaceDetailPage() {
         ) : null}
       </div>
 
-      <div className="space-y-3 rounded-xl border p-3">
-        <div className="flex items-center justify-between gap-3">
-          <div className="space-y-1">
-            <h2 className="text-sm font-medium">{t("detail.compatibility_mode")}</h2>
-            <p className="text-xs text-muted-foreground">{t("detail.compatibility_mode_desc")}</p>
+      {remoteEnabled ? null : (
+        <div className="space-y-3 rounded-xl border p-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="space-y-1">
+              <h2 className="text-sm font-medium">{t("detail.compatibility_mode")}</h2>
+              <p className="text-xs text-muted-foreground">{t("detail.compatibility_mode_desc")}</p>
+            </div>
+            <Switch
+              checked={workspace.shellCompatibilityMode === true}
+              onCheckedChange={(checked) => {
+                applyPatch({ shellCompatibilityMode: checked });
+              }}
+            />
           </div>
-          <Switch
-            checked={workspace.shellCompatibilityMode === true}
-            onCheckedChange={(checked) => {
-              applyPatch({ shellCompatibilityMode: checked });
-            }}
-          />
         </div>
-      </div>
+      )}
 
       {subagentEnabled ? (
         <>
@@ -337,7 +552,7 @@ export default function WorkspaceDetailPage() {
           <p className="text-xs text-muted-foreground">{t("detail.mounts_desc")}</p>
         </div>
         <div className="divide-y overflow-hidden rounded-xl border">
-          {EXPOSED_MOUNT_ROWS.map(({ field, target, toPatch }) => (
+          {exposedMountRows.map(({ field, target, toPatch }) => (
             <div
               key={target}
               className="flex items-center justify-between gap-3 px-3 py-2"
@@ -412,10 +627,28 @@ export default function WorkspaceDetailPage() {
         <div>
           <h2 className="text-sm font-medium">{t("detail.tool_approval")}</h2>
           <p className="text-xs text-muted-foreground">{t("detail.tool_approval_desc")}</p>
+          {remoteEnabled ? (
+            <p className="mt-1 text-xs text-muted-foreground">{t("remote.shell_approval_hint")}</p>
+          ) : null}
         </div>
+        {currentCodemode !== "off" ? (
+          <button
+            type="button"
+            onClick={() => setCodemodeApprovalOpen(true)}
+            data-testid="codemode-approval-banner"
+            className="flex w-full items-center justify-between gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/70"
+          >
+            <span className="text-muted-foreground">
+              {t(`codemode.approval_banner.${currentCodemodeApproval}`)}
+            </span>
+            <span className="shrink-0 font-medium text-primary">
+              {t("codemode.approval_configure")}
+            </span>
+          </button>
+        ) : null}
         <div className="divide-y overflow-hidden rounded-xl border">
-          {TOOL_APPROVAL_DEFAULTS.filter(([toolName]) => workspace.bookMode || !BOOK_TOOLS.has(toolName)).map(([toolName, defaultNeedsApproval]) => {
-            const checked = workspace.toolApprovals?.[toolName] ?? defaultNeedsApproval;
+          {workspaceToolEnablementIds(currentMode).map((toolName) => {
+            const checked = workspaceToolNeedsApproval(toolName, workspace.toolApprovals, remoteEnabled);
             return (
               <div
                 key={toolName}
@@ -440,6 +673,8 @@ export default function WorkspaceDetailPage() {
       {tab === "book" ? null : tab === "files" ? (
         <WorkspaceFileBrowser
           workspaceId={workspace.id}
+          remoteEnabled={remoteEnabled}
+          topologyKey={workspaceFileBrowserKey(workspace)}
           initialFile={searchParams.get("file")}
           onInitialFileClosed={() =>
             setSearchParams((current) => {
@@ -452,8 +687,8 @@ export default function WorkspaceDetailPage() {
       ) : tab === "terminal" ? (
         <WorkspaceTerminal
           workspaceId={workspace.id}
-          ready={workspace.shellStatus === "READY"}
-          notReadyAction={<WorkspaceRootfsInstall workspace={workspace} className="text-left" />}
+          ready={workspace.shellStatus === "READY" || remoteEnabled}
+          notReadyAction={remoteEnabled ? undefined : <WorkspaceRootfsInstall workspace={workspace} className="text-left" />}
         />
       ) : (
         <WorkspaceDevicePanel workspaceId={workspace.id} />
@@ -492,6 +727,107 @@ export default function WorkspaceDetailPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <WorkspaceRemoteDialog
+        open={remoteDialogOpen}
+        onOpenChange={setRemoteDialogOpen}
+        workspaceId={workspace.id}
+        initialRemote={workspace.remote}
+        remoteEnabled={remoteEnabled}
+        onSubmit={async (payload) => {
+          await workspaceApi.saveWorkspaceRemote(workspace.id, payload);
+          toast.success(t("remote.saved"));
+          await refreshAfterRemoteChange();
+        }}
+        onUnbind={handleUnbindRemote}
+      />
+
+      <Dialog open={codemodeApprovalOpen} onOpenChange={setCodemodeApprovalOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("codemode.approval_title")}</DialogTitle>
+            <DialogDescription>{t("codemode.approval_dialog_desc")}</DialogDescription>
+          </DialogHeader>
+          <div className="divide-y rounded-lg border" role="radiogroup">
+            {(["follow_tools", "always", "never"] as const).map((policy: CodemodeApprovalPolicy) => (
+              <label
+                key={policy}
+                className="flex cursor-pointer items-start gap-3 px-3 py-2.5 text-sm hover:bg-muted/40"
+              >
+                <input
+                  type="radio"
+                  name="codemode-approval-policy"
+                  className="mt-1"
+                  checked={currentCodemodeApproval === policy}
+                  onChange={() => {
+                    applyPatch({ codemodeApproval: policy });
+                    setCodemodeApprovalOpen(false);
+                  }}
+                />
+                <span>
+                  <span className="block font-medium">{t(`codemode.approval_label.${policy}`)}</span>
+                  <span className="mt-0.5 block text-xs text-muted-foreground">
+                    {t(`codemode.approval_desc.${policy}`)}
+                  </span>
+                </span>
+              </label>
+            ))}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setCodemodeApprovalOpen(false)}>
+              {t("files.cancel")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={pendingModeConfirm != null}
+        onOpenChange={(open) => {
+          if (!open) setPendingModeConfirm(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("codemode.mode_confirm_title")}</DialogTitle>
+            <DialogDescription>
+              <span className="block space-y-1">
+                {pendingModeConfirm?.preflight.hasActiveModelExecution ? (
+                  <span className="block">{t("codemode.mode_confirm_active_model")}</span>
+                ) : null}
+                {pendingModeConfirm?.preflight.hasActiveCliGeneration ? (
+                  <span className="block">{t("codemode.mode_confirm_active_cli")}</span>
+                ) : null}
+                {pendingModeConfirm?.preflight.hasBookLocks ? (
+                  <span className="block">{t("codemode.mode_confirm_book_locks")}</span>
+                ) : null}
+              </span>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setPendingModeConfirm(null)}>
+              {t("files.cancel")}
+            </Button>
+            <Button
+              type="button"
+              onClick={() => {
+                if (!pendingModeConfirm) return;
+                void commitModePatch(pendingModeConfirm.patch, pendingModeConfirm.clearDeepLink);
+              }}
+            >
+              {t("files.confirm")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmDeleteDialog
+        open={unbindRemoteOpen}
+        onOpenChange={setUnbindRemoteOpen}
+        title={t("remote.unbind_title")}
+        description={t("remote.unbind_desc")}
+        loading={unbindingRemote}
+        onConfirm={handleUnbindRemote}
+      />
     </div>
   );
 }

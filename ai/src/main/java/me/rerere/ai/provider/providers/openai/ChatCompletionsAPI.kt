@@ -62,9 +62,16 @@ import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.stringSafe
+import me.rerere.ai.provider.providers.deepseek.DEEPSEEK_CHAT_COMPLETIONS_PATHS
+import me.rerere.ai.provider.providers.deepseek.applyDeepSeekNativeTitleIfEligible
+import me.rerere.ai.provider.providers.deepseek.executeWithDeepSeekTitleFallback
+import me.rerere.ai.provider.providers.deepseek.extractJsonTitleString
+import me.rerere.ai.provider.providers.deepseek.streamWithDeepSeekTitleFallback
+import me.rerere.ai.provider.providers.deepseek.stripAutoInjectedDeepSeekTitle
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
+import me.rerere.ai.util.tagSensitiveIf
 import okhttp3.RequestBody
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonArrayOrNull
@@ -97,9 +104,23 @@ class ChatCompletionsAPI(
             params = params,
             providerSetting = providerSetting,
         )
-        val requestBody = json.streamingJsonObjectBody(builtRequest.body)
+        executeWithDeepSeekTitleFallback(
+            autoTitleInjected = builtRequest.autoTitleInjected,
+            primary = { generateTextWithBody(providerSetting, params, builtRequest.body) },
+            fallbackWithoutTitle = {
+                generateTextWithBody(providerSetting, params, stripAutoInjectedDeepSeekTitle(builtRequest.body))
+            },
+        )
+    }
 
-        credentialPool.executeWithFailover(
+    private suspend fun generateTextWithBody(
+        providerSetting: ProviderSetting.OpenAI,
+        params: TextGenerationParams,
+        bodyJsonObject: JsonObject,
+    ): TextGenerationResult {
+        val requestBody = json.streamingJsonObjectBody(bodyJsonObject)
+
+        return credentialPool.executeWithFailover(
             providerId = providerSetting.id.toString(),
             modelId = params.model.modelId,
             candidates = providerSetting.apiKeyCandidates(),
@@ -115,6 +136,7 @@ class ChatCompletionsAPI(
                         tag(CredentialLogTag::class.java, CredentialLogTag(cred.displayLabel))
                     }
                 }
+                .tagSensitiveIf(params.sensitiveContent)
                 .configureReferHeaders(providerSetting.baseUrl)
                 .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))
                 .build()
@@ -142,6 +164,7 @@ class ChatCompletionsAPI(
                     ?.content
                     ?: "unknown"
                 val usage = parseChatCompletionsUsage(bodyJson["usage"] as? JsonObject).accumulateUsage()
+                val conversationTitle = extractJsonTitleString(message["title"])
 
                 TextGenerationResult(
                     id = id,
@@ -150,6 +173,7 @@ class ChatCompletionsAPI(
                     finishReason = finishReason,
                     usage = usage.snapshot,
                     hasCompleteUsage = usage.hasCompleteUsage,
+                    conversationTitle = conversationTitle,
                 )
             }
         }
@@ -166,16 +190,22 @@ class ChatCompletionsAPI(
             providerSetting = providerSetting,
             stream = true,
         )
-        val requestBody = json.streamingJsonObjectBody(builtRequest.body)
-
-        return credentialPool.streamWithFailover(
-            providerId = providerSetting.id.toString(),
-            modelId = params.model.modelId,
-            candidates = providerSetting.apiKeyCandidates(),
-            strategy = providerSetting.rotationStrategyOrDefault(),
-        ) { cred ->
-            streamSingleRequest(providerSetting, params, builtRequest.wireToolNames, requestBody, cred.value, cred.displayLabel)
-        }.releaseOnFirstChunk(requestBody)
+        fun streamForBody(bodyJsonObject: JsonObject): Flow<StreamChunk> {
+            val requestBody = json.streamingJsonObjectBody(bodyJsonObject)
+            return credentialPool.streamWithFailover(
+                providerId = providerSetting.id.toString(),
+                modelId = params.model.modelId,
+                candidates = providerSetting.apiKeyCandidates(),
+                strategy = providerSetting.rotationStrategyOrDefault(),
+            ) { cred ->
+                streamSingleRequest(providerSetting, params, builtRequest.wireToolNames, requestBody, cred.value, cred.displayLabel)
+            }.releaseOnFirstChunk(requestBody)
+        }
+        return streamWithDeepSeekTitleFallback(
+            autoTitleInjected = builtRequest.autoTitleInjected,
+            primary = { streamForBody(builtRequest.body) },
+            fallbackWithoutTitle = { streamForBody(stripAutoInjectedDeepSeekTitle(builtRequest.body)) },
+        )
     }
 
     private fun streamSingleRequest(
@@ -196,6 +226,7 @@ class ChatCompletionsAPI(
                     tag(CredentialLogTag::class.java, CredentialLogTag(credentialLabel))
                 }
             }
+            .tagSensitiveIf(params.sensitiveContent)
             .configureReferHeaders(providerSetting.baseUrl)
             .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))
             .build()
@@ -211,7 +242,11 @@ class ChatCompletionsAPI(
             // trySendBlocking 阻塞等待通道可收, 不会在缓冲满时丢弃 delta (#1295)
             chunks.forEach { chunk ->
                 trySendBlocking(chunk).onFailure { e ->
-                    Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                    if (params.sensitiveContent) {
+                        Log.w(TAG, "onEvent: chunk dropped (${e?.javaClass?.simpleName})")
+                    } else {
+                        Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                    }
                 }
             }
         }
@@ -223,7 +258,9 @@ class ChatCompletionsAPI(
                 type: String?,
                 data: String
             ) {
-                Log.d(TAG, "onEvent: $data")
+                if (!params.sensitiveContent) {
+                    Log.d(TAG, "onEvent: $data")
+                }
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
                     sendChunks(result.chunks)
@@ -238,18 +275,30 @@ class ChatCompletionsAPI(
                 if (isClosedForSend) return
                 var exception = t
 
-                Log.e(TAG, "[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response", t)
+                if (params.sensitiveContent) {
+                    Log.e(TAG, "[onFailure] 发生错误: ${t?.javaClass?.name} / HTTP ${response?.code}")
+                } else {
+                    Log.e(TAG, "[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response", t)
+                }
 
                 val bodyRaw = response?.body?.stringSafe()
                 try {
                     if (!bodyRaw.isNullOrBlank()) {
                         val bodyElement = Json.parseToJsonElement(bodyRaw)
-                        Log.i(TAG, "onFailure: $bodyElement")
+                        if (!params.sensitiveContent) {
+                            Log.i(TAG, "onFailure: $bodyElement")
+                        }
                         exception = bodyElement.parseErrorDetail()
-                        Log.i(TAG, "onFailure: $exception")
+                        if (!params.sensitiveContent) {
+                            Log.i(TAG, "onFailure: $exception")
+                        }
                     }
                 } catch (e: Throwable) {
-                    Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e)
+                    if (params.sensitiveContent) {
+                        Log.w(TAG, "onFailure: failed to parse error response (${e.javaClass.simpleName})")
+                    } else {
+                        Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e)
+                    }
                     exception = e
                 } finally {
                     close(httpFailure(exception, response, bodyRaw))
@@ -282,6 +331,7 @@ class ChatCompletionsAPI(
     private data class BuiltChatRequest(
         val body: JsonObject,
         val wireToolNames: Set<String>,
+        val autoTitleInjected: Boolean = false,
     )
 
     // 保留签名不变：历史测试经反射取 JsonObject。preflight 在 buildChatRequest 内
@@ -320,7 +370,7 @@ class ChatCompletionsAPI(
             }
         }
 
-        val body = buildJsonObject {
+        val mergedBody = buildJsonObject {
             put("model", params.model.modelId)
             put(
                 "messages",
@@ -329,6 +379,7 @@ class ChatCompletionsAPI(
                     includeHistoryReasoning = providerSetting.includeHistoryReasoning,
                     includeOpenRouterReasoningDetails = isOpenRouter,
                     supportInputModalities = params.model.inputModalities,
+                    sensitiveContent = params.sensitiveContent,
                 )
             )
 
@@ -527,6 +578,14 @@ class ChatCompletionsAPI(
             }
         }.mergeCustomBody(params.customBody)
 
+        val requestUrl = "${providerSetting.baseUrl}${providerSetting.chatCompletionsPath}"
+        val (body, autoTitleInjected) = applyDeepSeekNativeTitleIfEligible(
+            requestUrl = requestUrl,
+            allowedPaths = DEEPSEEK_CHAT_COMPLETIONS_PATHS,
+            body = mergedBody,
+            requestConversationTitle = params.requestConversationTitle,
+        )
+
         // 工作区禁用工具的最终 wire 保护：先于通用 preflight 检查 tools/
         // tool_choice 与 legacy functions/function_call 的名字，保证禁用名
         // 被 customBody/choice 加回时抛出 WorkspaceToolPolicyConflictException
@@ -538,7 +597,11 @@ class ChatCompletionsAPI(
         // functions 覆盖、注册名冲突一律在发 HTTP 前拒绝）。流式/非流式共用
         // 同一个构造+检查出口，没有旁路。
         val wireToolNames = RequestToolPreflight.finalWireToolNames(body, declaredTools)
-        return BuiltChatRequest(body = body, wireToolNames = wireToolNames)
+        return BuiltChatRequest(
+            body = body,
+            wireToolNames = wireToolNames,
+            autoTitleInjected = autoTitleInjected,
+        )
     }
 
     private fun isModelAllowTemperature(model: Model): Boolean {
@@ -551,11 +614,12 @@ class ChatCompletionsAPI(
                !isMoonshotRestricted
     }
 
-    private fun buildMessages(
+    internal fun buildMessages(
         messages: List<UIMessage>,
         includeHistoryReasoning: Boolean = true,
         includeOpenRouterReasoningDetails: Boolean = false,
         supportInputModalities: List<Modality> = listOf(Modality.TEXT, Modality.IMAGE),
+        sensitiveContent: Boolean = false,
     ) = buildJsonArray {
         val filteredMessages = messages.filter { it.isValidToUpload() }
 
@@ -566,9 +630,10 @@ class ChatCompletionsAPI(
                     includeReasoning = includeHistoryReasoning,
                     includeOpenRouterReasoningDetails = includeOpenRouterReasoningDetails,
                     supportInputModalities = supportInputModalities,
+                    sensitiveContent = sensitiveContent,
                 )
             } else {
-                addNonAssistantMessage(message)
+                addNonAssistantMessage(message, sensitiveContent)
             }
         }
     }
@@ -578,6 +643,7 @@ class ChatCompletionsAPI(
         includeReasoning: Boolean,
         includeOpenRouterReasoningDetails: Boolean,
         supportInputModalities: List<Modality>,
+        sensitiveContent: Boolean,
     ) {
         val groups = groupPartsByToolBoundary(message.parts)
         val contentBuffer = mutableListOf<UIMessagePart>()
@@ -604,6 +670,7 @@ class ChatCompletionsAPI(
                         tools = group.tools,
                         reasoningPart = reasoningPart,
                         includeOpenRouterReasoningDetails = includeOpenRouterReasoningDetails,
+                        sensitiveContent = sensitiveContent,
                     )?.let { assistantMessage ->
                         add(assistantMessage)
                     }
@@ -617,7 +684,7 @@ class ChatCompletionsAPI(
                             // 上游窄修复：tool 结果不再携带冗余 name，
                             // 严格服务会拒绝未知字段；名字仍在 assistant tool_calls 里
                             put("tool_call_id", tool.toolCallId)
-                            put("content", tool.toToolResultContent(supportInputModalities))
+                            put("content", tool.toToolResultContent(supportInputModalities, sensitiveContent))
                         })
                     }
                 }
@@ -631,6 +698,7 @@ class ChatCompletionsAPI(
                 tools = emptyList(),
                 reasoningPart = reasoningPart,
                 includeOpenRouterReasoningDetails = includeOpenRouterReasoningDetails,
+                sensitiveContent = sensitiveContent,
             )?.let { assistantMessage ->
                 add(assistantMessage)
             }
@@ -642,6 +710,7 @@ class ChatCompletionsAPI(
         tools: List<UIMessagePart.Tool>,
         reasoningPart: UIMessagePart.Reasoning?,
         includeOpenRouterReasoningDetails: Boolean,
+        sensitiveContent: Boolean,
     ): JsonObject? {
         val hasUsableContent = contentParts.any { part ->
             when (part) {
@@ -696,7 +765,11 @@ class ChatCompletionsAPI(
                                             put("url", encodedImage.base64)
                                         })
                                     }.onFailure {
-                                        Log.w(TAG, "encode image failed: ${part.url}", it)
+                                        if (sensitiveContent || part.url.startsWith("data:")) {
+                                            Log.w(TAG, "encode image failed (${it.javaClass.simpleName})")
+                                        } else {
+                                            Log.w(TAG, "encode image failed: ${part.url}", it)
+                                        }
                                         put("type", "text")
                                         put("text", "")
                                     }
@@ -728,7 +801,7 @@ class ChatCompletionsAPI(
         }
     }
 
-    private fun JsonArrayBuilder.addNonAssistantMessage(message: UIMessage) {
+    private fun JsonArrayBuilder.addNonAssistantMessage(message: UIMessage, sensitiveContent: Boolean) {
         add(buildJsonObject {
             put("role", JsonPrimitive(message.role.name.lowercase()))
 
@@ -753,7 +826,11 @@ class ChatCompletionsAPI(
                                             put("url", encodedImage.base64)
                                         })
                                     }.onFailure {
-                                        Log.w(TAG, "encode image failed: ${part.url}", it)
+                                        if (sensitiveContent || part.url.startsWith("data:")) {
+                                            Log.w(TAG, "encode image failed (${it.javaClass.simpleName})")
+                                        } else {
+                                            Log.w(TAG, "encode image failed: ${part.url}", it)
+                                        }
                                         put("type", "text")
                                         put("text", "")
                                     }
@@ -768,7 +845,10 @@ class ChatCompletionsAPI(
         })
     }
 
-    private fun UIMessagePart.Tool.toToolResultContent(supportInputModalities: List<Modality>): JsonElement {
+    private fun UIMessagePart.Tool.toToolResultContent(
+        supportInputModalities: List<Modality>,
+        sensitiveContent: Boolean,
+    ): JsonElement {
         // 只考虑文字和图片;只有模型支持图片输入时,图片才作为多模态内容回传,否则以文本占位,避免发给不支持的模型报错
         val supportsImageInput = Modality.IMAGE in supportInputModalities
         val hasImageToSend = output.any { it is UIMessagePart.Image && supportsImageInput }
@@ -801,7 +881,11 @@ class ChatCompletionsAPI(
                                         put("url", encodedImage.base64)
                                     })
                                 }.onFailure {
-                                    Log.w(TAG, "encode tool result image failed: ${part.url}", it)
+                                    if (sensitiveContent || part.url.startsWith("data:")) {
+                                        Log.w(TAG, "encode tool result image failed (${it.javaClass.simpleName})")
+                                    } else {
+                                        Log.w(TAG, "encode tool result image failed: ${part.url}", it)
+                                    }
                                     put("type", "text")
                                     put("text", "Error: Failed to encode image to base64")
                                 }

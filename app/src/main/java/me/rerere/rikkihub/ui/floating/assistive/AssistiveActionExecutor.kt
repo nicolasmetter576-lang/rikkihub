@@ -23,6 +23,7 @@ import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.service.AssistiveBindingException
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.WebServerController
+import me.rerere.rikkihub.ui.floating.TranslateOrigin
 import me.rerere.rikkihub.ui.hooks.readBooleanPreference
 import me.rerere.rikkihub.ui.hooks.readStringPreference
 import me.rerere.rikkihub.ui.hooks.writeStringPreference
@@ -45,16 +46,44 @@ internal class AssistiveActionExecutor(
     private val dateTimeFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
     private var instructionJob: Job? = null
 
-    fun execute(ref: AssistiveActionRef, windows: AssistiveBallWindowController, inAppProfile: Boolean) {
+    data class DoubleTap(val menu: Any, val frozenSelectionToken: Long?)
+
+    fun execute(
+        ref: AssistiveActionRef,
+        windows: AssistiveBallWindowController,
+        inAppProfile: Boolean,
+        doubleTap: DoubleTap? = null,
+    ) {
         val action = when (ref) {
             is AssistiveActionRef.Instruction -> {
-                executeInstruction(ref.id, windows)
+                executeInstruction(ref.id, windows, doubleTap)
                 return
             }
             is AssistiveActionRef.BuiltIn -> if (ref.action == NOTE_NEW) NOTE_LIST else ref.action
         }
         val activity = windows.resumedActivity
         if (!action.available || action.inAppOnly && (!inAppProfile || activity == null)) return
+        if (action == TRANSLATOR) {
+            if (doubleTap != null && !windows.isOverlayCurrent(doubleTap.menu)) return
+            val selections = AssistiveSelectionStore.shared
+            if (app.getSystemService(KeyguardManager::class.java).isKeyguardLocked) selections.clear()
+            val selected = if (doubleTap == null) selections.consumeForGesture()?.text
+            else selections.consumeFrozenForGesture(doubleTap.frozenSelectionToken)?.text
+            val source = selected.orEmpty()
+            val origin = if (source.isNotBlank()) TranslateOrigin.SELECTION else TranslateOrigin.MANUAL
+            windows.openTranslatePanel(source = source, origin = origin)
+            return
+        }
+        if (action == SCREENSHOT_TRANSLATE) {
+            if (doubleTap != null && !windows.isOverlayCurrent(doubleTap.menu)) return
+            windows.startScreenshotTranslate()
+            return
+        }
+        if (action == AUTO_SCREEN_TRANSLATE) {
+            if (doubleTap != null && !windows.isOverlayCurrent(doubleTap.menu)) return
+            windows.triggerAutoScreenTranslate()
+            return
+        }
         val chat = windows.targetChat ?: windows.tracker.currentVisit()
         val currentChat = (activity?.assistiveScreen as? Screen.Chat)?.id?.let(Uuid::parse)
         val panelWasOpen = windows.isChatPanelOpen
@@ -103,7 +132,7 @@ internal class AssistiveActionExecutor(
                         val command = if (action == VOICE_INPUT) AssistiveChatCommand.DICTATE else AssistiveChatCommand.CAMERA
                         open(AssistiveRouteRequest.Chat(currentChat ?: chat ?: recentConversation(null) ?: Uuid.random(), command), windows)
                     }
-                    TRANSLATOR -> open(AssistiveRouteRequest.Open(Screen.Translator), windows)
+                    TRANSLATOR, SCREENSHOT_TRANSLATE, AUTO_SCREEN_TRANSLATE -> Unit
                     MEDIA_CREATION -> open(AssistiveRouteRequest.NewMedia, windows)
                     CAPTURE_APP_SCREEN -> if (activity != null) windows.capture(activity, currentChat ?: chat)
                     TOGGLE_THEME -> toggleTheme()
@@ -127,11 +156,12 @@ internal class AssistiveActionExecutor(
         }
     }
 
-    private fun executeInstruction(id: String, windows: AssistiveBallWindowController) {
+    private fun executeInstruction(id: String, windows: AssistiveBallWindowController, doubleTap: DoubleTap?) {
         if (instructionJob?.isActive == true) return
         instructionJob = scope.launch {
             try {
                 val settings = settingsStore.settingsFlow.first { !it.init }
+                if (doubleTap != null && !windows.isOverlayCurrent(doubleTap.menu)) return@launch
                 val instruction = settings.assistiveBall.quickInstructions.firstOrNull { it.id == id }
                 if (instruction == null) {
                     message(R.string.assistive_action_unavailable)
@@ -139,10 +169,11 @@ internal class AssistiveActionExecutor(
                 }
 
                 service.value.validateAssistiveInstruction(instruction, settings)
-                val selection = if ("{选中文字}" in instruction.template) {
+                val selection = if (AssistivePlaceholder.SELECTION.token in instruction.template) {
                     val selections = AssistiveSelectionStore.shared
                     if (app.getSystemService(KeyguardManager::class.java).isKeyguardLocked) selections.clear()
-                    selections.consumeForGesture()
+                    if (doubleTap == null) selections.consumeForGesture()
+                    else selections.consumeFrozenForGesture(doubleTap.frozenSelectionToken)
                 } else null
                 val openNoteId = windows.currentNoteId()
                 windows.closeOverlay()
@@ -173,13 +204,21 @@ internal class AssistiveActionExecutor(
         }
     }
 
+    private suspend fun selectAssistant(assistant: Assistant): Boolean {
+        val result = settingsStore.tryUpdate { current ->
+            if (current.assistants.any { it.id == assistant.id && it.enabled }) current.copy(assistantId = assistant.id)
+            else current
+        }
+        return result && settingsStore.settingsFlow.first { !it.init }.assistantId == assistant.id
+    }
+
+    /** 面板上切助手：设置写好后返回面板要显示的会话（该助手最近会话或新会话），写入失败返回 null。 */
+    suspend fun switchAssistantForPanel(assistant: Assistant): Uuid? =
+        if (selectAssistant(assistant)) recentConversationForAssistant(assistant.id) ?: Uuid.random() else null
+
     fun switchAssistant(assistant: Assistant, windows: AssistiveBallWindowController) {
         scope.launch {
-            val result = settingsStore.tryUpdate { current ->
-                if (current.assistants.any { it.id == assistant.id && it.enabled }) current.copy(assistantId = assistant.id)
-                else current
-            }
-            if (!result || settingsStore.settingsFlow.first { !it.init }.assistantId != assistant.id) return@launch
+            if (!selectAssistant(assistant)) return@launch
             val activity = windows.resumedActivity
             if (activity?.assistiveScreen is Screen.Chat) {
                 val id = if (app.readBooleanPreference("create_new_conversation_on_start", true)) Uuid.random()

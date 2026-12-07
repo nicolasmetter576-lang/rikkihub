@@ -248,6 +248,7 @@ class ConversationSession(
     // 生成任务（内聚在 session 中）
     private val _generationJob = MutableStateFlow<Job?>(null)
     private val activeJobs = mutableSetOf<Job>()
+    private var titleJob: Job? = null
     val generationJob: StateFlow<Job?> = _generationJob.asStateFlow()
     val isGenerating: Boolean get() = _generationJob.value?.isActive == true
 
@@ -372,6 +373,35 @@ class ConversationSession(
             jobs.asReversed().forEach { it.cancel(cause) }
         }
 
+    @Synchronized
+    fun registerTitleJob(job: Job, replaceExisting: Boolean): Boolean {
+        if (cleanedUp) {
+            job.cancel()
+            return false
+        }
+        val existing = titleJob
+        if (!replaceExisting && existing?.isActive == true) {
+            job.cancel()
+            return false
+        }
+        if (replaceExisting) {
+            existing?.cancel()
+        }
+        titleJob = job
+        job.invokeOnCompletion {
+            synchronized(this) {
+                if (titleJob === job) titleJob = null
+            }
+        }
+        return true
+    }
+
+    @Synchronized
+    fun cancelTitleJob() {
+        titleJob?.cancel()
+        titleJob = null
+    }
+
     internal fun scheduleIdleCheck() {
         idleCheckJob?.cancel()
         idleCheckJob = scope.launch {
@@ -396,6 +426,7 @@ class ConversationSession(
         }
         _generationJob.value = null
         cancelJobs()
+        cancelTitleJob()
         idleCheckJob?.cancel()
         idleCheckJob = null
         cacheWarmer?.close()

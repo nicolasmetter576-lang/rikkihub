@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai.tools
 
+import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 
 enum class BuiltinToolCategory {
@@ -48,6 +49,7 @@ object BuiltinToolIds {
     const val BASH = "bash"
     const val STR_REPLACE_EDITOR = "str_replace_editor"
     const val SUBAGENT = "subagent"
+    const val CODEMODE = "codemode"
     const val WORKSPACE_REMINDER = "workspace_reminder"
     const val HARNESS_MINIMAL_REMINDER = "harness_minimal_reminder"
     const val BOOK_CONTENTS = "book_contents"
@@ -318,6 +320,20 @@ object BuiltinToolCatalog {
                 Write a self-contained `prompt`. The worker cannot see this conversation unless you pass `context` and the workspace allows it.
                 The worker cannot dispatch further subagents.
             """.trimIndent(),
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.CODEMODE,
+            category = BuiltinToolCategory.WORKSPACE,
+            defaultName = BuiltinToolIds.CODEMODE,
+            defaultDescription = """
+                Run a short JavaScript async script in an isolated local QuickJS sandbox to batch or chain multiple tool calls in one turn.
+                Write the body of an async function (top-level `await` and `return` work).
+                Call tools with `await tools.<name>(args)` or `await callTool("<name>", args)`.
+                Emit output via `return value`, `text(value)`, `image(handleOrDataUrl)`, and `console.log(...)`.
+                Call `exit()` to stop early with success. Use `store(key, value)` / `load(key)` to keep small JSON state across calls.
+                Discover deferred tools with `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)`.
+                Optional first-line directive: `// @options: {"max_output_tokens": 10000, "timeout_ms": 120000}`.
+            """.trimIndent().replace("\n", " "),
         ),
         BuiltinToolSpec(
             id = BuiltinToolIds.WORKSPACE_REMINDER,
@@ -622,8 +638,16 @@ object BuiltinToolCatalog {
 fun BuiltinToolSpec.resolvedName(overrides: Map<String, ToolOverride>): String =
     (if (renamable) overrides[id]?.name?.trim().orEmpty() else "").ifBlank { defaultName.ifBlank { id } }
 
-fun BuiltinToolSpec.resolvedDescription(overrides: Map<String, ToolOverride>): String =
-    overrides[id]?.description?.takeIf { it.isNotBlank() } ?: defaultDescription
+/** 模板里这条规格的文字所用的键 id；英文作品工具是基础规格，键带 `book_en` 前缀（与作品模式的 `book_zh` 对应）。 */
+fun BuiltinToolSpec.templateTextId(): String =
+    if (category == BuiltinToolCategory.BOOK_EN && variantOf == null) "book_en.$id" else id
 
-fun BuiltinToolSpec.resolvedSystemPrompt(overrides: Map<String, ToolOverride>): String =
-    overrides[id]?.systemPrompt ?: defaultSystemPrompt.orEmpty()
+fun BuiltinToolSpec.resolvedDescription(overrides: Map<String, ToolOverride>, texts: PromptTexts = PromptTexts.ORIGINAL_EN): String =
+    overrides[id]?.description?.takeIf { it.isNotBlank() }
+        ?: texts.raw("tool.${templateTextId()}.description")
+        ?: defaultDescription
+
+fun BuiltinToolSpec.resolvedSystemPrompt(overrides: Map<String, ToolOverride>, texts: PromptTexts = PromptTexts.ORIGINAL_EN): String =
+    overrides[id]?.systemPrompt
+        ?: texts.raw("tool.${templateTextId()}.system_prompt")
+        ?: defaultSystemPrompt.orEmpty()

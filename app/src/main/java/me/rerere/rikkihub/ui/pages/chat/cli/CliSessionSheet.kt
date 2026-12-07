@@ -51,18 +51,29 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.CommandLine
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.AcpRuntimeInfo
+import me.rerere.rikkihub.data.cli.AgyContextPreview
+import me.rerere.rikkihub.data.cli.AgyGuardConfig
+import me.rerere.rikkihub.data.cli.AgyGuardConfigStore
+import me.rerere.rikkihub.data.cli.AgyProfileMode
+import me.rerere.rikkihub.data.cli.AgyProfileStore
+import me.rerere.rikkihub.data.cli.AgySelfTestReport
+import me.rerere.rikkihub.data.cli.AgyTranscriptTrace
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliEnvOverride
 import me.rerere.rikkihub.data.cli.CliPermissionMode
 import me.rerere.rikkihub.data.cli.CliProcessState
 import me.rerere.rikkihub.data.cli.CustomCliAgentConfig
+import me.rerere.rikkihub.data.cli.WorkspaceAgentDescriptor
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -157,22 +168,55 @@ fun CliSessionSheet(
     onOpenTerminal: (command: String?) -> Unit,
     onUpdateSettings: ((Settings) -> Settings) -> Unit,
     stderrTail: () -> String?,
+    remoteWorkspace: Boolean = false,
+    workspaceResolved: Boolean = true,
+    workspace: WorkspaceEntity? = null,
+    usesSharedWorkspace: Boolean = false,
+    onProfileMode: (AgyProfileMode) -> Unit = {},
+    onWorkspaceAgent: (String?) -> Unit = {},
+    onReplaceWorkspaceAgentBody: (Boolean) -> Unit = {},
+    onBuildAgyPreview: suspend () -> Pair<AgyContextPreview, AgyTranscriptTrace>? = { null },
+    onRunAgySelfTest: suspend () -> AgySelfTestReport = { AgySelfTestReport(0, 0, emptyList()) },
 ) {
     val workspaceRepository: WorkspaceRepository = koinInject()
+    val agyGuardConfigStore: AgyGuardConfigStore = koinInject()
+    val agyProfileStore: AgyProfileStore = koinInject()
     val agents = remember(settings.customCliAgents, settings.builtInCliEnvOverrides) { CliAgent.all(settings) }
     var installed by remember { mutableStateOf<Set<String>?>(null) }
-    LaunchedEffect(workspaceId, agents.map { it.executable }) {
-        installed = if (workspaceId == null) {
-            emptySet()
+    var curlAvailable by remember(workspaceId) { mutableStateOf<Boolean?>(null) }
+    var guardConfig by remember(workspaceId) { mutableStateOf(AgyGuardConfig()) }
+    var deniedCount by remember(workspaceId) { mutableStateOf(0) }
+    var wsMainAgents by remember(workspaceId) { mutableStateOf<List<WorkspaceAgentDescriptor>>(emptyList()) }
+    var guardRefreshTick by remember { mutableStateOf(0) }
+    LaunchedEffect(workspaceId, remoteWorkspace, workspaceResolved, agents.map { it.executable }, guardRefreshTick) {
+        if (workspaceId == null || remoteWorkspace || !workspaceResolved) {
+            installed = emptySet()
+            curlAvailable = null
+            wsMainAgents = emptyList()
         } else {
-            runCatching { workspaceRepository.installedExecutables(workspaceId, agents.map { it.executable }.distinct()) }
+            installed = runCatching { workspaceRepository.installedExecutables(workspaceId, agents.map { it.executable }.distinct()) }
                 .getOrDefault(emptySet())
+            curlAvailable = runCatching { workspaceRepository.hasRootfsCurl(workspaceId) }.getOrNull()
+            val wsDir = workspaceRepository.localWorkspaceDir(workspaceId)
+            val filesDir = workspaceRepository.localFilesDir(workspaceId)
+            if (wsDir != null) {
+                guardConfig = withContext(Dispatchers.IO) { agyGuardConfigStore.load(wsDir) }
+                deniedCount = withContext(Dispatchers.IO) { agyGuardConfigStore.readLogs(wsDir).size }
+            }
+            if (filesDir != null) {
+                val scope = if (conversation.workspaceCwdScoped) {
+                    me.rerere.workspace.WorkspaceFilesScope.normalize(conversation.workspaceCwd)
+                } else null
+                wsMainAgents = withContext(Dispatchers.IO) {
+                    agyProfileStore.scanWorkspaceAgents(filesDir, scope).filter { it.mainAgent }
+                }
+            }
         }
     }
     var showManage by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
+    var agyGuardSheetTab by remember { mutableStateOf<Int?>(null) }
     val cli = conversation.cliSession
-    val hasCharacter = conversation.characterId != null
     val selected = cli?.let { current -> agents.firstOrNull { it.id == current.agentId } }
     val live = processState?.takeIf { it.conversationId == conversation.id }
     val runtime by (live?.runtime ?: remember { MutableStateFlow(AcpRuntimeInfo()) }).collectAsState()
@@ -190,6 +234,58 @@ fun CliSessionSheet(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(stringResource(R.string.cli_title), style = MaterialTheme.typography.titleLarge)
+            if (usesSharedWorkspace && !remoteWorkspace) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = stringResource(R.string.cli_shared_pure_chat_banner),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+            if (remoteWorkspace) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.cli_error_remote_workspace),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        if (cli != null) {
+                            Button(
+                                onClick = {
+                                    if (onExitCliToOrdinaryChat != null) {
+                                        onExitCliToOrdinaryChat()
+                                    } else {
+                                        onSelectAgent(null)
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError,
+                                ),
+                                modifier = Modifier.testTag("cli_exit_ordinary_chat"),
+                                shape = MaterialTheme.shapes.medium,
+                            ) {
+                                Text(stringResource(R.string.cli_exit_ordinary_chat))
+                            }
+                        }
+                    }
+                }
+                return@Column
+            }
             if (workspaceId == null) {
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
@@ -227,20 +323,6 @@ fun CliSessionSheet(
                     }
                 }
             }
-            if (hasCharacter) {
-                Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    shape = MaterialTheme.shapes.medium,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = stringResource(R.string.cli_character_incompatible),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(12.dp),
-                    )
-                }
-            }
             if (conversation.messageNodes.isNotEmpty()) {
                 Text(
                     stringResource(R.string.cli_new_chat_hint),
@@ -271,7 +353,7 @@ fun CliSessionSheet(
                     title = agent.name,
                     subtitle = listOfNotNull("${agent.executable} · $status", state).joinToString(" · "),
                     selected = cli?.agentId == agent.id,
-                    enabled = !hasCharacter && workspaceId != null,
+                    enabled = workspaceId != null,
                     onClick = { onSelectAgent(agent.id) },
                     tag = "cli_agent_${agent.executable}",
                 )
@@ -293,6 +375,95 @@ fun CliSessionSheet(
                         label = { Text(stringResource(R.string.cli_permission_auto)) },
                         modifier = Modifier.testTag("cli_permission_auto"),
                     )
+                }
+
+                if (selected.id == CliAgent.AGY && workspaceId != null && !remoteWorkspace) {
+                    val effectiveMode = agyProfileStore.resolveEffectiveMode(
+                        cliSession = cli,
+                        guardConfig = guardConfig,
+                        usesSharedWorkspace = usesSharedWorkspace,
+                    )
+                    HorizontalDivider()
+                    Text(stringResource(R.string.cli_agy_profile_mode), style = MaterialTheme.typography.titleSmall)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = effectiveMode == AgyProfileMode.NATIVE_ALIGNED,
+                            onClick = { onProfileMode(AgyProfileMode.NATIVE_ALIGNED) },
+                            label = { Text(stringResource(R.string.cli_agy_mode_native)) },
+                            modifier = Modifier.testTag("cli_agy_mode_native"),
+                        )
+                        if (!usesSharedWorkspace) {
+                            FilterChip(
+                                selected = effectiveMode == AgyProfileMode.WORKSPACE_AGENT,
+                                enabled = wsMainAgents.isNotEmpty(),
+                                onClick = {
+                                    onProfileMode(AgyProfileMode.WORKSPACE_AGENT)
+                                    if (cli.workspaceAgentName.isNullOrBlank()) {
+                                        wsMainAgents.firstOrNull()?.name?.let(onWorkspaceAgent)
+                                    }
+                                },
+                                label = { Text(stringResource(R.string.cli_agy_mode_workspace)) },
+                                modifier = Modifier.testTag("cli_agy_mode_workspace"),
+                            )
+                            FilterChip(
+                                selected = effectiveMode == AgyProfileMode.RAW_AGY,
+                                onClick = { onProfileMode(AgyProfileMode.RAW_AGY) },
+                                label = { Text(stringResource(R.string.cli_agy_mode_raw)) },
+                                modifier = Modifier.testTag("cli_agy_mode_raw"),
+                            )
+                        }
+                    }
+                    if (effectiveMode == AgyProfileMode.WORKSPACE_AGENT) {
+                        if (wsMainAgents.isEmpty()) {
+                            Text(
+                                stringResource(R.string.cli_agy_workspace_agent_none),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            Text(stringResource(R.string.cli_agy_workspace_agent), style = MaterialTheme.typography.labelLarge)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                val selectedWsName = cli.workspaceAgentName ?: wsMainAgents.firstOrNull()?.name
+                                wsMainAgents.forEach { desc ->
+                                    FilterChip(
+                                        selected = desc.name.equals(selectedWsName, ignoreCase = true),
+                                        onClick = { onWorkspaceAgent(desc.name) },
+                                        label = { Text(desc.name) },
+                                    )
+                                }
+                            }
+                            CompactListItem(
+                                headlineContent = { Text(stringResource(R.string.cli_agy_replace_body)) },
+                                supportingContent = { Text(stringResource(R.string.cli_agy_replace_body_desc)) },
+                                trailingContent = {
+                                    Switch(
+                                        checked = cli.replaceWorkspaceAgentBody,
+                                        onCheckedChange = onReplaceWorkspaceAgentBody,
+                                    )
+                                },
+                                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                            )
+                        }
+                    }
+                    val statusBadge = when {
+                        curlAvailable == false -> stringResource(R.string.cli_agy_guard_status_missing_curl)
+                        guardConfig.enabled -> stringResource(R.string.cli_agy_guard_status_enabled, deniedCount)
+                        else -> stringResource(R.string.cli_agy_guard_status_disabled)
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = { agyGuardSheetTab = 0 },
+                            modifier = Modifier.testTag("cli_agy_open_guard"),
+                        ) {
+                            Text("${stringResource(R.string.cli_agy_guard_entry)} · $statusBadge")
+                        }
+                        TextButton(
+                            onClick = { agyGuardSheetTab = 2 },
+                            modifier = Modifier.testTag("cli_agy_open_preview"),
+                        ) {
+                            Text(stringResource(R.string.cli_agy_preview_entry))
+                        }
+                    }
                 }
 
                 HorizontalDivider()
@@ -394,6 +565,27 @@ fun CliSessionSheet(
     if (showManage) {
         CliAgentsSheet(settings = settings, onDismiss = { showManage = false }, onUpdateSettings = onUpdateSettings)
     }
+
+    val openGuardTab = agyGuardSheetTab
+    if (openGuardTab != null && workspaceId != null && !remoteWorkspace) {
+        AgyGuardSheet(
+            initialTab = openGuardTab,
+            workspaceId = workspaceId,
+            workspace = workspace,
+            assistant = assistant,
+            curlAvailable = curlAvailable,
+            onDismiss = {
+                agyGuardSheetTab = null
+                guardRefreshTick++
+            },
+            onOpenTerminal = { cmd ->
+                agyGuardSheetTab = null
+                onOpenTerminal(cmd)
+            },
+            onBuildPreview = onBuildAgyPreview,
+            onRunSelfTest = onRunAgySelfTest,
+        )
+    }
 }
 
 @Composable
@@ -432,6 +624,11 @@ private fun CliAgentsSheet(
     onDismiss: () -> Unit,
     onUpdateSettings: ((Settings) -> Settings) -> Unit,
 ) {
+    val workspaceRepository: WorkspaceRepository = koinInject()
+    val allWorkspaces by workspaceRepository.listFlow().collectAsState(initial = emptyList())
+    val localReadyWorkspaces = remember(allWorkspaces) {
+        allWorkspaces.filter { !it.remoteEnabled && it.shellStatus == me.rerere.workspace.WorkspaceShellStatus.READY.name }
+    }
     var editing by remember { mutableStateOf<CustomCliAgentConfig?>(null) }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -446,6 +643,34 @@ private fun CliAgentsSheet(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(stringResource(R.string.cli_manage), style = MaterialTheme.typography.titleLarge)
+
+            Text(stringResource(R.string.cli_shared_env_title), style = MaterialTheme.typography.titleSmall)
+            Text(
+                stringResource(R.string.cli_shared_env_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = settings.sharedCliWorkspaceId.isNullOrBlank(),
+                    onClick = { onUpdateSettings { it.copy(sharedCliWorkspaceId = null) } },
+                    label = { Text(stringResource(R.string.cli_shared_env_off)) },
+                )
+                FilterChip(
+                    selected = settings.sharedCliWorkspaceId == Settings.SHARED_CLI_WORKSPACE_AUTO,
+                    onClick = { onUpdateSettings { it.copy(sharedCliWorkspaceId = Settings.SHARED_CLI_WORKSPACE_AUTO) } },
+                    label = { Text(stringResource(R.string.cli_shared_env_auto)) },
+                )
+                localReadyWorkspaces.forEach { ws ->
+                    FilterChip(
+                        selected = settings.sharedCliWorkspaceId == ws.id,
+                        onClick = { onUpdateSettings { it.copy(sharedCliWorkspaceId = ws.id) } },
+                        label = { Text(ws.name) },
+                    )
+                }
+            }
+            HorizontalDivider()
+
             Text(stringResource(R.string.cli_env_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(stringResource(R.string.cli_builtin), style = MaterialTheme.typography.titleSmall)
             CliAgent.BUILT_IN.forEach { agent ->

@@ -67,6 +67,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.QuotaEstimate
 import me.rerere.rikkihub.data.ai.UsageAmount
 import me.rerere.rikkihub.data.ai.UsageModelStat
+import me.rerere.ai.provider.providers.deepseek.DEEPSEEK_TITLE_BUILTIN_PROVIDER_ID
 import me.rerere.rikkihub.data.ai.UsageProviderKind
 import me.rerere.rikkihub.data.ai.UsageProviderStat
 import me.rerere.rikkihub.data.ai.UsageRange
@@ -531,10 +532,12 @@ private fun quotaTitle(quota: QuotaEstimate): String = when {
 }
 
 @Composable
-private fun providerName(provider: UsageProviderStat): String = when (provider.kind) {
-    UsageProviderKind.UNKNOWN -> stringResource(R.string.stats_provider_unknown)
-    UsageProviderKind.DELETED -> stringResource(R.string.stats_provider_deleted)
-    UsageProviderKind.CLI -> stringResource(R.string.stats_provider_cli)
+private fun providerName(provider: UsageProviderStat): String = when {
+    provider.providerId == DEEPSEEK_TITLE_BUILTIN_PROVIDER_ID ->
+        stringResource(R.string.stats_provider_deepseek_title)
+    provider.kind == UsageProviderKind.UNKNOWN -> stringResource(R.string.stats_provider_unknown)
+    provider.kind == UsageProviderKind.DELETED -> stringResource(R.string.stats_provider_deleted)
+    provider.kind == UsageProviderKind.CLI -> stringResource(R.string.stats_provider_cli)
     else -> provider.name
 }
 

@@ -102,7 +102,7 @@ class ThinkTagTransformerTest {
             model = Model(modelId = "test"),
             assistant = Assistant(),
             settings = Settings(),
-            isStreamingPreview = true,
+            visualPass = VisualPass.PREVIEW,
         )
         val baseMsg = UIMessage.assistant("")
 

@@ -77,10 +77,16 @@ import type {
 
 export function WorkspaceFileBrowser({
   workspaceId,
+  remoteEnabled = false,
+  topologyKey,
   initialFile = null,
   onInitialFileClosed,
 }: {
   workspaceId: string;
+  /** 远程直连模式下不显示本机 Linux rootfs 区域 */
+  remoteEnabled?: boolean;
+  /** 连接拓扑/模式指纹；变化时自动重置目录并重拉列表，同时保护未保存草稿 */
+  topologyKey?: string;
   /** FILES 里要直接打开的文本文件（作品目录点进来） */
   initialFile?: string | null;
   /** 关掉 initialFile 的编辑器之后（回到作品目录） */
@@ -88,48 +94,102 @@ export function WorkspaceFileBrowser({
 }) {
   const { t } = useTranslation("workspace");
   const [area, setArea] = React.useState<WorkspaceStorageArea>("FILES");
+  React.useEffect(() => {
+    if (remoteEnabled && area !== "FILES") {
+      setArea("FILES");
+      setPath("");
+    }
+  }, [area, remoteEnabled]);
   const [path, setPath] = React.useState(() => (initialFile && !isBranchPath(initialFile) ? parentWorkspacePath(initialFile) : ""));
   const [entries, setEntries] = React.useState<WorkspaceFileEntry[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [reloadNonce, setReloadNonce] = React.useState(0);
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
   const [editor, setEditor] = React.useState<WorkspaceFileContent | null>(null);
+  const [staleEditorTopology, setStaleEditorTopology] = React.useState(false);
+  const staleEditorTopologyRef = React.useRef(false);
+  staleEditorTopologyRef.current = staleEditorTopology;
   const editingBranch = editor?.area === "FILES" && isBranchPath(editor.path);
-  const { session, requestLeave, notice, guard } = useWorkspaceEditorSession((path, source, revision) => workspaceApi.writeFile(workspaceId, path, source, revision));
+  const { session, requestLeave, notice, guard } = useWorkspaceEditorSession((filePath, source, revision) => {
+    if (staleEditorTopologyRef.current) {
+      return Promise.reject(new Error(t("files.topology_changed_readonly")));
+    }
+    return workspaceApi.writeFile(workspaceId, filePath, source, revision);
+  });
   const editorDraft = session.source;
   useBranchFileRefresh(workspaceId, editor?.area === "FILES" ? editor.path : undefined, session);
   const setEditorDraft = (value: string) => session.change(value);
   const initialOpened = React.useRef(false);
+  const loadSeqRef = React.useRef(0);
+  const prevTopologyKeyRef = React.useRef(topologyKey);
   const [saving, setSaving] = React.useState(false);
   const [previewUrl, setPreviewUrl] = React.useState<string | null>(null);
   const [batchBusy, setBatchBusy] = React.useState(false);
 
   const load = React.useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const result = await workspaceApi.listFiles(workspaceId, area, path);
+      if (loadSeqRef.current !== seq) return;
       setEntries(result.entries);
       // 刷新后修剪已不存在的项；批删失败保留等语义由调用方维护
       selection.setSelected((prev) => pruneWorkspaceSelection(prev, result.entries));
     } catch (error) {
+      if (loadSeqRef.current !== seq) return;
       toast.error(t(workspaceEditorErrorKey(error, "files.load_failed")));
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) setLoading(false);
     }
     // selection.setSelected 是稳定引用
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [area, path, t, workspaceId]);
+  }, [area, path, reloadNonce, t, workspaceId]);
 
-  const saveBeforeBranchAction = () => session.dirty || session.status === "saving" ? session.save() : Promise.resolve(true);
-  const openEditorFile = async (path: string) => {
-    if (session.path === path) return;
+  React.useEffect(() => {
+    if (topologyKey === undefined || topologyKey === prevTopologyKeyRef.current) return;
+    prevTopologyKeyRef.current = topologyKey;
+    if (remoteEnabled) setArea("FILES");
+    setPath("");
+    setEntries([]);
+    selection.clear();
+    setReloadNonce((n) => n + 1);
+    setEditor((currentEditor) => {
+      if (!currentEditor) {
+        setStaleEditorTopology(false);
+        return null;
+      }
+      if (session.dirty || session.status === "saving") {
+        setStaleEditorTopology(true);
+        return currentEditor;
+      }
+      session.discard();
+      setStaleEditorTopology(false);
+      return null;
+    });
+    // selection.clear 与 session 稳定
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [remoteEnabled, topologyKey]);
+
+  const saveBeforeBranchAction = () => {
+    if (staleEditorTopologyRef.current) return Promise.resolve(false);
+    return session.dirty || session.status === "saving" ? session.save() : Promise.resolve(true);
+  };
+  const openEditorFile = async (targetPath: string) => {
+    if (session.path === targetPath && !staleEditorTopologyRef.current) return;
     if ((session.dirty || session.status === "saving") && !await saveBeforeBranchAction()) {
-      requestLeave(() => void openEditorFile(path));
+      requestLeave(() => {
+        setStaleEditorTopology(false);
+        void openEditorFile(targetPath);
+      });
       return;
     }
     try {
-      const content = await workspaceApi.readFile(workspaceId, "FILES", path);
-      if (session.load(content)) setEditor(content);
+      const content = await workspaceApi.readFile(workspaceId, "FILES", targetPath);
+      if (session.load(content)) {
+        setStaleEditorTopology(false);
+        setEditor(content);
+      }
     } catch (error) {
       toast.error(t(workspaceEditorErrorKey(error, "files.load_failed")));
     }
@@ -148,7 +208,10 @@ export function WorkspaceFileBrowser({
     if (kind === "text") {
       try {
         const content = await workspaceApi.readFile(workspaceId, area, entry.path);
-        if (session.load(content)) setEditor(content);
+        if (session.load(content)) {
+          setStaleEditorTopology(false);
+          setEditor(content);
+        }
       } catch (error) {
         toast.error(t(workspaceEditorErrorKey(error, "files.load_failed")));
       }
@@ -284,17 +347,19 @@ export function WorkspaceFileBrowser({
         </div>
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
-        <SettingsSegmented
-          value={area}
-          onChange={(next) => {
-            setArea(next);
-            setPath("");
-          }}
-          options={[
-            { value: "FILES", label: t("files.area_files") },
-            { value: "LINUX", label: t("files.area_linux") },
-          ]}
-        />
+        {remoteEnabled ? null : (
+          <SettingsSegmented
+            value={area}
+            onChange={(next) => {
+              setArea(next);
+              setPath("");
+            }}
+            options={[
+              { value: "FILES", label: t("files.area_files") },
+              { value: "LINUX", label: t("files.area_linux") },
+            ]}
+          />
+        )}
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <Button type="button" size="sm" variant="outline" onClick={() => void load()}>
             <RefreshCw className="size-4" />
@@ -484,7 +549,7 @@ export function WorkspaceFileBrowser({
       <Dialog
         open={editor != null}
         onOpenChange={(open) => {
-          if (!open) requestLeave(() => { session.discard(); setEditor(null); });
+          if (!open) requestLeave(() => { session.discard(); setStaleEditorTopology(false); setEditor(null); });
         }}
       >
         <DialogContent className="max-h-[85svh] sm:max-w-3xl" onInteractOutside={editingBranch ? event => {
@@ -496,13 +561,16 @@ export function WorkspaceFileBrowser({
           {editor && !editor.editable ? (
             <p className="text-xs text-muted-foreground">{t("files.linux_readonly")}</p>
           ) : null}
+          {staleEditorTopology ? (
+            <p className="text-xs text-destructive">{t("files.topology_changed_readonly")}</p>
+          ) : null}
           {notice}
           {guard}
           <WorkspaceTextEditor
             key={`${workspaceId}:${editor?.area}:${editor?.path}`}
             value={editorDraft}
             onChange={setEditorDraft}
-            readOnly={!session.editable || !session.revision}
+            readOnly={!session.editable || !session.revision || staleEditorTopology}
             fileName={editor?.path}
             tuiqiaoKey={`${workspaceId}:${editor?.area}:${editor?.path}`}
             onOpenFile={file => void openEditorFile(file)}
@@ -522,13 +590,14 @@ export function WorkspaceFileBrowser({
             {editor?.editable ? (
               <Button
                 type="button"
-                disabled={saving || !session.canSave || !session.dirty}
+                disabled={saving || staleEditorTopology || !session.canSave || !session.dirty}
                 onClick={async () => {
-                  if (!editor) return;
+                  if (!editor || staleEditorTopology) return;
                   setSaving(true);
                   try {
                     if (!await session.save()) return;
                     toast.success(t("files.saved"));
+                    setStaleEditorTopology(false);
                     setEditor(null);
                     await load();
                   } catch (error) {

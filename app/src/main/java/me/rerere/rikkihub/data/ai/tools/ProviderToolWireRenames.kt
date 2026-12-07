@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai.tools
 
+import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.data.workspace.workspaceReminderPrompt
 
@@ -58,11 +59,25 @@ internal fun ChatToolSnapshot.withProviderWireToolRenames(
 
     // 逐工具解析改名（同名在装配层已因 bindings 查重不可能重复出现）
     val renames = LinkedHashMap<String, String>()
+    val skillOldWireName = workspaceCapabilities?.useSkillWireName
     val newTools = tools.map { tool ->
         val alias = DEVIN_RESERVED_WIRE_TOOL_NAMES[tool.name]?.let(::allocate)
         if (alias != null) {
-            renames[tool.name] = alias
-            tool.copy(name = alias)
+            val oldName = tool.name
+            renames[oldName] = alias
+            val isSkillTool = (skillOldWireName != null && oldName == skillOldWireName) ||
+                resolveBuiltinToolId(oldName, overrides) == BuiltinToolIds.USE_SKILL
+            if (isSkillTool) {
+                val origPrompt = tool.systemPrompt
+                tool.copy(
+                    name = alias,
+                    systemPrompt = { model, messages ->
+                        rewriteUseSkillDefaultPromptWireName(origPrompt(model, messages), oldName, alias)
+                    },
+                )
+            } else {
+                tool.copy(name = alias)
+            }
         } else {
             tool
         }
@@ -71,7 +86,14 @@ internal fun ChatToolSnapshot.withProviderWireToolRenames(
 
     val newCapabilities = workspaceCapabilities?.let { caps ->
         val newNames = caps.availableToolNames.mapValues { (_, wire) -> renames[wire] ?: wire }
-        val renamed = caps.copy(availableToolNames = newNames)
+        val newSkillWire = caps.useSkillWireName?.let { renames[it] ?: it }
+        val newCodemodeWire = caps.codemodeWireName?.let { renames[it] ?: it }
+        val effectiveOverrides = caps.effectiveReminderOverrides ?: overrides
+        val renamed = caps.copy(
+            availableToolNames = newNames,
+            useSkillWireName = newSkillWire,
+            codemodeWireName = newCodemodeWire,
+        )
         renamed.copy(
             reminderPrompt = caps.reminderPrompt?.let {
                 workspaceReminderPrompt(
@@ -79,17 +101,27 @@ internal fun ChatToolSnapshot.withProviderWireToolRenames(
                     harnessMinimal = caps.harnessMinimal,
                     exposedTargets = caps.exposedTargets,
                     cwd = caps.instructionsCwd,
-                    overrides = overrides,
+                    overrides = effectiveOverrides,
                     capabilities = renamed,
+                    texts = texts,
                 )
             },
         )
     }
 
+    // 模板里的 `{{tool:…}}` 在改名前就展开了：把说明和系统提示里反引号引用的旧名换成发出名。
+    // 出厂默认的文字保持原有行为（只有技能工具的固定句子被改写）。
+    val finalTools = if (texts.isShippedDefault) newTools else newTools.map { it.withRenamedToolReferences(renames) }
     return copy(
-        tools = newTools,
-        bindings = buildToolBindings(newTools),
+        tools = finalTools,
+        bindings = buildToolBindings(finalTools),
         workspaceCapabilities = newCapabilities,
         wireRenames = renames,
     )
+}
+
+private fun Tool.withRenamedToolReferences(renames: Map<String, String>): Tool {
+    fun String.renamed(): String = renames.entries.fold(this) { text, (old, new) -> text.replace("`$old`", "`$new`") }
+    val prompt = systemPrompt
+    return copy(description = description.renamed(), systemPrompt = { model, messages -> prompt(model, messages).renamed() })
 }

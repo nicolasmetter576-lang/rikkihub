@@ -459,3 +459,53 @@ export interface Settings {
   toolOverrides?: Record<string, ToolOverride>;
   [key: string]: unknown;
 }
+
+/** `GET /api/prompt-templates`：模板列表（不含条目正文）、当前全局选择、各助手的选择。 */
+export interface PromptTemplateSummary {
+  id: string;
+  name: string;
+  builtin: boolean;
+  base?: string | null;
+  locale?: string | null;
+  entries: number;
+  usedBy: number;
+}
+
+export interface PromptTemplateAssistant {
+  id: string;
+  name: string;
+  promptTemplateId?: string | null;
+}
+
+export interface PromptTemplatesState {
+  selected: string;
+  templates: PromptTemplateSummary[];
+  assistants: PromptTemplateAssistant[];
+}
+
+export interface PromptIssue {
+  kind: string;
+  key: string;
+  detail: string;
+}
+
+/** `POST /api/prompt-templates/import` 响应（`dryRun` 时只是预览）。 */
+export interface PromptTemplateImportResult {
+  ok: boolean;
+  rejection?: string | null;
+  id?: string | null;
+  name?: string | null;
+  base?: string | null;
+  entries: number;
+  dropped: PromptIssue[];
+  warnings: PromptIssue[];
+  exists: boolean;
+  affected: number;
+  changed?: number;
+  affectedAssistants?: string[];
+  suspicious?: string[];
+  state?: string | null;
+  applied: boolean;
+}
+
+export type PromptTemplateImportMode = "add" | "overwrite" | "save_new";

@@ -3,6 +3,7 @@ package me.rerere.ai.provider.providers.devin
 import me.rerere.ai.provider.providers.devin.ProtoWire.ProtoWireException
 import me.rerere.ai.provider.providers.devin.ProtoWire.appendBytes
 import me.rerere.ai.provider.providers.devin.ProtoWire.appendTag
+import me.rerere.ai.util.tagSensitiveIf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -37,6 +38,7 @@ data class DevinChatRequest(
     val sessionId: String = "",
     val cascadeId: String = "",
     val customHeaders: Headers = Headers.Builder().build(),
+    val sensitiveContent: Boolean = false,
 ) {
     /** 编码为 GetChatMessageRequest protobuf 字节 */
     fun buildRequestBytes(): ByteArray = buildDevinGetChatMessageRequest(
@@ -139,6 +141,7 @@ class DevinChatApi(
             // 空 UA: 触发 network interceptor 真正移除该头
             .header("User-Agent", "")
             .header("Sentry-Trace", generateDevinSentryTrace())
+            .tagSensitiveIf(request.sensitiveContent)
             .build()
 
         // invokeOnCompletion 在协程取消/正常结束时都会触发; call.cancel() 会中断正在阻塞的

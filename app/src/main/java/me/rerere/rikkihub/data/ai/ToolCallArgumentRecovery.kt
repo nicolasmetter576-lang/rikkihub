@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.ai
 
 import kotlinx.serialization.json.Json
+import me.rerere.common.prompt.PromptTexts
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.ToolApprovalState
@@ -98,6 +99,7 @@ internal fun invalidToolArgumentsParts(
     json: Json,
     toolName: String,
     failure: Throwable,
+    texts: PromptTexts = PromptTexts.ORIGINAL_EN,
 ): List<UIMessagePart> {
     val detail = failure.message.orEmpty()
         .substringBefore("\nJSON input")
@@ -107,13 +109,7 @@ internal fun invalidToolArgumentsParts(
             json.encodeToString(
                 buildJsonObject {
                     put("error", "invalid_arguments")
-                    put(
-                        "message",
-                        "Arguments for tool '$toolName' are not a single valid JSON object " +
-                            "($detail). The tool was not executed. Arguments must be exactly one " +
-                            "JSON object matching the tool's parameter schema; to perform several " +
-                            "operations, make a separate tool call for each.",
-                    )
+                    put("message", texts.text("result.f03", "toolName" to toolName, "detail" to detail))
                 }
             )
         )

@@ -12,6 +12,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.db.dao.ActiveMessageNodeRow
 import me.rerere.rikkihub.data.repository.decodeUploadPercentUtf8
 import me.rerere.rikkihub.data.repository.extractReferencedUploadPathsFromMessages
+import me.rerere.rikkihub.data.repository.hasReferencedUploadPathInActiveRows
 import me.rerere.rikkihub.data.repository.scanActiveUploadMessageRows
 import me.rerere.rikkihub.data.repository.storageFileReferenceNeedles
 import me.rerere.rikkihub.utils.JsonInstant
@@ -168,6 +169,77 @@ class StorageFileReferenceNeedlesTest {
 
         assertTrue("upload/foo.png" in extractReferencedUploadPathsFromMessages(singleEscaped))
         assertTrue("upload/bar-2.webp" in extractReferencedUploadPathsFromMessages(doubleEscaped))
+    }
+
+    @Test
+    fun `active upload SQL filter covers zero through deep escaped slashes without matching plain prose`() {
+        val daoFile = listOf(
+            java.io.File("app/src/main/java/me/rerere/rikkihub/data/db/dao/MessageNodeDAO.kt"),
+            java.io.File("../app/src/main/java/me/rerere/rikkihub/data/db/dao/MessageNodeDAO.kt"),
+        ).first { it.isFile }
+        val daoSource = daoFile.readText()
+        val queryBlock = daoSource
+            .substringBefore("suspend fun getActiveUploadMessageRowsAfter")
+            .substringAfterLast("@Query(")
+        val sqlNeedles = Regex("""instr\(mn\.messages,\s*'([^']+)'\)\s*>\s*0""")
+            .findAll(queryBlock)
+            .map { match ->
+                // Kotlin string literal uses `\\` for a single SQL backslash
+                match.groupValues[1].replace("\\\\", "\\")
+            }
+            .toList()
+        assertTrue("Expected SQL instr predicates in getActiveUploadMessageRowsAfter", sqlNeedles.isNotEmpty())
+        fun sqlMatches(messagesJson: String): Boolean = sqlNeedles.any { messagesJson.contains(it) }
+
+        val plain = """[{"text":"file:///f/upload/a.png"}]"""
+        val oneSlash = """[{"text":"file:\/\/\/f\/upload\/a.png"}]"""
+        val twoSlashes = """[{"text":"{\"url\":\"upload\\/a.png\"}"}]"""
+        val threeSlashes = """[{"text":"{\"nested\":\"{\\\"url\\\":\\\"upload\\\/a.png\\\"}\"}"}]"""
+        val fourSlashes = """[{"text":"{\"deep\":\"upload\\\\/a.png\"}"}]"""
+        val plainProse = """[{"text":"please upload the report tomorrow"}]"""
+
+        assertTrue(sqlMatches(plain))
+        assertTrue(sqlMatches(oneSlash))
+        assertTrue(sqlMatches(twoSlashes))
+        assertTrue("SQL filter must match 3-backslash upload\\\\\\/", sqlMatches(threeSlashes))
+        assertTrue("SQL filter must match 4-backslash upload\\\\\\\\/", sqlMatches(fourSlashes))
+        assertFalse("SQL filter should skip unrelated prose containing 'upload'", sqlMatches(plainProse))
+
+        assertTrue("upload/a.png" in extractReferencedUploadPathsFromMessages(threeSlashes))
+        assertTrue("upload/a.png" in extractReferencedUploadPathsFromMessages(fourSlashes))
+
+        // 深层转义 + 含空格/括号的特殊文件名：批量扫描与逐文件扫描都必须命中
+        val specialRel = "upload/a b (1).pdf"
+        val deepSpecial = """[{"text":"{\"deep\":\"upload\\\\/a b (1).pdf\"}"}]"""
+        val deepSpecialPercent = """[{"text":"{\"deep\":\"upload\\\\/a%20b%20(1).pdf\"}"}]"""
+        assertTrue(sqlMatches(deepSpecial))
+        assertTrue(specialRel in extractReferencedUploadPathsFromMessages(deepSpecial, listOf(specialRel)))
+        assertTrue(specialRel in extractReferencedUploadPathsFromMessages(deepSpecialPercent, listOf(specialRel)))
+
+        val singleCheckHit = runBlocking {
+            hasReferencedUploadPathInActiveRows(
+                relativePath = specialRel,
+                pageSize = 2,
+                fetchPage = { afterRowId, limit ->
+                    listOf(
+                        ActiveMessageNodeRow(1L, plain),
+                        ActiveMessageNodeRow(2L, deepSpecial),
+                    ).filter { it.rowId > afterRowId }.take(limit)
+                },
+            )
+        }
+        assertTrue("Single-file fallback scan must match 4-backslash special filename", singleCheckHit)
+
+        val plainDeepHit = runBlocking {
+            hasReferencedUploadPathInActiveRows(
+                relativePath = "upload/a.png",
+                pageSize = 1,
+                fetchPage = { afterRowId, limit ->
+                    listOf(ActiveMessageNodeRow(1L, fourSlashes)).filter { it.rowId > afterRowId }.take(limit)
+                },
+            )
+        }
+        assertTrue("Single-file fallback scan must match 4-backslash plain filename", plainDeepHit)
     }
 
     @Test

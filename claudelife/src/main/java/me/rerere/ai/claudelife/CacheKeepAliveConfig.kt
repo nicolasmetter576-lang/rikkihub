@@ -96,9 +96,12 @@ fun formatCacheWarmCountdown(remainingMs: Long): String {
     return "\uD83D\uDD25 $minutes:${seconds.toString().padStart(2, '0')}"
 }
 
-/** 重放请求参数：只改最小输出，其余构建输入原样保留。 */
+/** 重放请求参数：只改最小输出并关掉会话标题请求，其余构建输入原样保留。 */
 fun TextGenerationParams.forCacheWarmReplay(): TextGenerationParams =
-    copy(maxTokens = CACHE_WARM_REPLAY_MAX_TOKENS)
+    copy(
+        maxTokens = CACHE_WARM_REPLAY_MAX_TOKENS,
+        requestConversationTitle = false,
+    )
 
 private val OUTPUT_LIMIT_BODY_KEYS = setOf(
     "max_tokens",

@@ -61,6 +61,8 @@ import { useCurrentModel } from "~/hooks/use-current-model";
 import { getAssistantDisplayName, getModelDisplayName } from "~/lib/display";
 import {
   EVENT_CLI_RUNTIME,
+  type ConversationCliPreviewResponse,
+  fetchConversationCliPreview,
   formatCliSessionSummary,
   isCliControlForbiddenError,
   normalizeCliPermissionMode,
@@ -85,6 +87,7 @@ import {
   WorkbenchProvider,
 } from "~/components/workbench/workbench-context";
 import {
+  type AgyProfileMode,
   type CliRuntimeEvent,
   type CompressStateDto,
   type ConversationCliSession,
@@ -574,12 +577,18 @@ export function CliSessionBadge({
 }) {
   const { t } = useTranslation("page");
   const [open, setOpen] = React.useState(false);
-  const [pendingAction, setPendingAction] = React.useState<"permission" | "restart" | "exit" | null>(
-    null,
-  );
+  const [pendingAction, setPendingAction] = React.useState<
+    "permission" | "profile" | "restart" | "exit" | null
+  >(null);
   const [localError, setLocalError] = React.useState<string | null>(null);
+  const [previewOpen, setPreviewOpen] = React.useState(false);
+  const [previewLoading, setPreviewLoading] = React.useState(false);
+  const [previewData, setPreviewData] = React.useState<ConversationCliPreviewResponse | null>(null);
 
   const agentName = resolveCliAgentName(cliSession.agentId, customCliAgents);
+  const isBuiltinAgy = cliSession.agentId === "builtin:agy";
+  const effectiveProfileMode: AgyProfileMode =
+    cliSession.profileMode ?? (cliSession.acpSessionId ? "raw_agy" : "native_aligned");
   const modelId = cliSession.modelId?.trim() || null;
   const modeId = cliSession.modeId?.trim() || null;
   const permissionMode = normalizeCliPermissionMode(cliSession.permissionMode);
@@ -593,7 +602,7 @@ export function CliSessionBadge({
     : `${summary} · ${readonlyHint}`;
 
   const runControl = React.useCallback(
-    async (action: "permission" | "restart" | "exit", fn: () => Promise<void>) => {
+    async (action: "permission" | "profile" | "restart" | "exit", fn: () => Promise<void>) => {
       setPendingAction(action);
       setLocalError(null);
       onControlError?.(null);
@@ -625,6 +634,31 @@ export function CliSessionBadge({
     },
     [conversationId, permissionMode, runControl],
   );
+
+  const handleProfileModeChange = React.useCallback(
+    (nextMode: AgyProfileMode) => {
+      if (!conversationId || nextMode === effectiveProfileMode) return;
+      void runControl("profile", async () => {
+        await updateConversationCli(conversationId, { profileMode: nextMode });
+        setPreviewData(null);
+      });
+    },
+    [conversationId, effectiveProfileMode, runControl],
+  );
+
+  const handleTogglePreview = React.useCallback(() => {
+    if (!conversationId) return;
+    if (previewOpen) {
+      setPreviewOpen(false);
+      return;
+    }
+    setPreviewOpen(true);
+    setPreviewLoading(true);
+    void fetchConversationCliPreview(conversationId)
+      .then((res) => setPreviewData(res))
+      .catch(() => setPreviewData(null))
+      .finally(() => setPreviewLoading(false));
+  }, [conversationId, previewOpen]);
 
   const handleRestart = React.useCallback(() => {
     if (!conversationId) return;
@@ -701,6 +735,14 @@ export function CliSessionBadge({
                 : t("conversations.cli.permission_ask")}
             </dd>
           </dl>
+          {cliSession.usesSharedWorkspace ? (
+            <div
+              data-testid="cli-pure-chat-notice"
+              className="rounded border bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground"
+            >
+              {t("conversations.cli.pure_chat_hint")}
+            </div>
+          ) : null}
           {interactive ? (
             <div className="space-y-2 border-t pt-2">
               <div className="flex items-center justify-between gap-2">
@@ -730,6 +772,84 @@ export function CliSessionBadge({
                   </Button>
                 </div>
               </div>
+              {isBuiltinAgy ? (
+                <div className="space-y-1.5">
+                  {!cliSession.usesSharedWorkspace ? (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-muted-foreground">
+                        {t("conversations.cli.profile_mode")}
+                      </span>
+                      <div className="inline-flex rounded-md border bg-muted/40 p-0.5">
+                        {(
+                          [
+                            ["native_aligned", t("conversations.cli.profile_native")],
+                            ["workspace_agent", t("conversations.cli.profile_workspace")],
+                            ["raw_agy", t("conversations.cli.profile_raw")],
+                          ] as const
+                        ).map(([modeKey, label]) => (
+                          <Button
+                            key={modeKey}
+                            type="button"
+                            size="xs"
+                            variant={effectiveProfileMode === modeKey ? "secondary" : "ghost"}
+                            disabled={pendingAction !== null}
+                            data-testid={`cli-profile-${modeKey}`}
+                            onClick={() => handleProfileModeChange(modeKey)}
+                            className="h-6 px-1.5 text-[11px]"
+                          >
+                            {label}
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    data-testid="cli-preview-toggle"
+                    onClick={handleTogglePreview}
+                    className="h-6 w-full justify-start px-1.5 text-[11px] text-muted-foreground"
+                  >
+                    {t("conversations.cli.preview_toggle")}
+                  </Button>
+                  {previewOpen ? (
+                    <div className="space-y-1 rounded border bg-muted/30 p-2 text-[11px]">
+                      {previewLoading ? (
+                        <div className="text-muted-foreground">
+                          {t("conversations.cli.preview_loading")}
+                        </div>
+                      ) : previewData ? (
+                        <>
+                          <div className="font-mono text-foreground">
+                            {previewData.preview.effectiveMode} ·{" "}
+                            {previewData.preview.resolvedAgentName ?? "default"}
+                          </div>
+                          <div className="text-muted-foreground">
+                            Prompt {previewData.preview.systemPromptChars} · Post{" "}
+                            {previewData.preview.postOverrideChars} · Builtin{" "}
+                            {previewData.preview.allowedBuiltinTools.length} · Stripped{" "}
+                            {previewData.preview.strippedBuiltinTools.length}
+                          </div>
+                          {previewData.trace.available ? (
+                            <div className="text-muted-foreground">
+                              Trace {previewData.trace.totalSteps} steps · In{" "}
+                              {previewData.trace.latestInputTokens ?? 0} · Cache{" "}
+                              {previewData.trace.cacheHitPercent != null
+                                ? `${previewData.trace.cacheHitPercent}%`
+                                : "--"}
+                            </div>
+                          ) : null}
+                        </>
+                      ) : (
+                        <div className="text-muted-foreground">
+                          {t("conversations.cli.preview_empty")}
+                        </div>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
               <div className="flex items-center gap-2">
                 <Button
                   type="button"
@@ -833,6 +953,7 @@ const ConversationTimeline = React.memo(
       approved: boolean,
       reason: string,
       answer?: string,
+      options?: { messageId?: string; partIndex?: number; expectedScriptSha256?: string },
     ) => Promise<void>;
     onOpenContextUsage?: () => void;
   }) => {
@@ -903,6 +1024,7 @@ const ConversationTimeline = React.memo(
                   className="scroll-mt-24"
                 >
                   <ChatMessage
+                    conversationId={activeId}
                     node={node}
                     message={message}
                     loading={isGenerating && index === selectedNodeMessages.length - 1}
@@ -1321,18 +1443,41 @@ function ConversationsPageInner() {
   );
 
   const handleToolApproval = React.useCallback(
-    async (toolCallId: string, approved: boolean, reason: string, answer?: string) => {
+    async (
+      toolCallId: string,
+      approved: boolean,
+      reason: string,
+      answer?: string,
+      options?: { messageId?: string; partIndex?: number; expectedScriptSha256?: string },
+    ) => {
       if (!activeId) return;
       if (compressRunning) {
         toast.info(t("conversations.compress.wait"));
         return;
       }
-      await api.post<{ status: string }>(`conversations/${activeId}/tool-approval`, {
-        toolCallId,
-        approved,
-        reason,
-        ...(answer != null ? { answer } : {}),
-      });
+      try {
+        await api.post<{ status: string }>(`conversations/${activeId}/tool-approval`, {
+          toolCallId,
+          approved,
+          reason,
+          ...(answer != null ? { answer } : {}),
+          ...(options?.messageId ? { messageId: options.messageId } : {}),
+          ...(options?.partIndex != null ? { partIndex: options.partIndex } : {}),
+          ...(options?.expectedScriptSha256
+            ? { expectedScriptSha256: options.expectedScriptSha256 }
+            : {}),
+        });
+      } catch (error) {
+        if (error instanceof ApiError && error.code === 409) {
+          toast.info(
+            error.errorCode === "SCRIPT_HASH_MISMATCH"
+              ? t("conversations.approval_script_changed")
+              : t("conversations.approval_already_handled"),
+          );
+          return;
+        }
+        throw error;
+      }
     },
     [activeId, compressRunning, t],
   );

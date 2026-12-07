@@ -2,21 +2,25 @@ package me.rerere.rikkihub.web.routes
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.data.workspace.WorkspaceGateCleanupException
 import me.rerere.rikkihub.utils.activeDnsServers
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.TooManyRequestsException
-import me.rerere.rikkihub.data.workspace.WorkspaceGateCleanupException
 import me.rerere.workspace.RootfsPatchOptionsSpec
 import me.rerere.workspace.WorkspacePendingCloses
 import me.rerere.workspace.WorkspacePty
@@ -25,9 +29,6 @@ import me.rerere.workspace.WorkspaceShellStatus
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 
 private const val TAG = "WebWorkspaceTerminal"
 private const val MAX_SESSIONS_PER_WORKSPACE = 4
@@ -43,9 +44,11 @@ class WebWorkspaceTerminalManager(
 ) {
     private val appContext = context.applicationContext
     private val sessions = ConcurrentHashMap<String, LiveSession>()
-    private val mutex = Mutex()
-    private val lifecycleLocks = ConcurrentHashMap<String, Any>()
-    private val lifecycleRevisions = ConcurrentHashMap<String, AtomicLong>()
+    // Single short-held lock protecting quotas, in-flight reservations, workspace/global revisions, and pendingClose handoffs.
+    private val stateLock = Any()
+    private val pendingReservations = LinkedHashMap<String, String>() // sessionId -> workspaceId
+    private val lifecycleRevisions = HashMap<String, Long>()
+    private var globalCloseGeneration: Long = 0L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     // 已请求 close、唯一 waiter 尚未证明退出的会话：suspend closer 的 join 对象来源，
     // 同步 close 从 sessions 移除后绝不能丢掉它们
@@ -61,38 +64,44 @@ class WebWorkspaceTerminalManager(
         }
     }
 
+    private fun hasReaperWork(): Boolean = sessions.isNotEmpty() || !pendingCloses.isEmpty()
+
     private fun ensureReaperRunning() {
         synchronized(reaperLock) {
-            if (reaperJob == null && (sessions.isNotEmpty() || pendingCloses.pending().isNotEmpty())) {
-                reaperJob = scope.launch {
-                    while (true) {
-                        delay(REAPER_INTERVAL_MS)
-                        reapDeadSessions()
-                        recheckDeviceMounts()
-                        val stop = synchronized(reaperLock) {
-                            if (sessions.isEmpty() && pendingCloses.pending().isEmpty()) {
-                                reaperJob = null
-                                true
-                            } else false
-                        }
-                        if (stop) return@launch
-                    }
-                }
+            if (reaperJob?.isActive != true && scope.isActive && hasReaperWork()) {
+                startReaperLocked()
             }
         }
     }
 
-    private suspend fun recheckDeviceMounts() {
-        val workspaceIds = (sessions.values.map { it.workspaceId } +
-            pendingCloses.pending().map { it.workspaceId }).toSet()
-        for (workspaceId in workspaceIds) {
-            runCatching { workspaceRepository.executionMounts(workspaceId) }
-                .onFailure { error ->
-                    Log.w(TAG, "Device mount check failed for $workspaceId, closing terminals", error)
-                    // await 失败只记日志，不把 reaper 循环炸掉
-                    runCatching { closeWorkspaceAndAwait(workspaceId) }
-                        .onFailure { Log.w(TAG, "close await failed for $workspaceId", it) }
+    private fun startReaperLocked() {
+        reaperJob = scope.launch {
+            val self = currentCoroutineContext().job
+            try {
+                while (true) {
+                    delay(REAPER_INTERVAL_MS)
+                    reapDeadSessions()
+                    val shouldStop = synchronized(reaperLock) {
+                        if (!hasReaperWork()) {
+                            if (reaperJob === self) reaperJob = null
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldStop) return@launch
                 }
+            } finally {
+                synchronized(reaperLock) {
+                    if (reaperJob === self) {
+                        reaperJob = null
+                        // Atomic successor handoff so work arriving right at exit never loses its reaper.
+                        if (scope.isActive && hasReaperWork()) {
+                            startReaperLocked()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -107,11 +116,9 @@ class WebWorkspaceTerminalManager(
     private suspend fun createSessionInternal(workspaceId: String, cols: Int, rows: Int): LiveSession {
         val workspace = workspaceRepository.getById(workspaceId)
             ?: throw NotFoundException("Workspace not found")
-        if (workspace.shellStatus != WorkspaceShellStatus.READY.name) {
+        if (!workspace.remoteEnabled && workspace.shellStatus != WorkspaceShellStatus.READY.name) {
             throw BadRequestException("Workspace shell is not ready")
         }
-        val lifecycleLock = lifecycleLocks.getOrPut(workspaceId) { Any() }
-        val revision = lifecycleRevisions.getOrPut(workspaceId) { AtomicLong() }.get()
         val viewEpoch = workspaceRepository.runtimeGate.currentViewEpoch(workspaceId)
         if (workspaceRepository.runtimeGate.snapshot(workspaceId).let { it.sealed || it.closed }) {
             throw BadRequestException("Workspace configuration is changing or unavailable")
@@ -120,32 +127,64 @@ class WebWorkspaceTerminalManager(
             throw BadRequestException("Workspace rootfs is not installed")
         }
 
-        return mutex.withLock {
-            if (sessions.size >= MAX_SESSIONS_TOTAL ||
-                sessions.values.count { it.workspaceId == workspaceId } >= MAX_SESSIONS_PER_WORKSPACE
-            ) {
+        val sessionId = UUID.randomUUID().toString()
+        val clampedCols = cols.coerceIn(20, 300)
+        val clampedRows = rows.coerceIn(8, 120)
+        val revision: Long
+        val closeGen: Long
+
+        // Reserve quota under short stateLock, then release BEFORE slow local/SSH openShell I/O.
+        synchronized(stateLock) {
+            val pendingList = pendingCloses.pending()
+            val totalCount = sessions.size + pendingReservations.size + pendingList.size
+            val wsCount = sessions.values.count { it.workspaceId == workspaceId } +
+                pendingReservations.values.count { it == workspaceId } +
+                pendingList.count { it.workspaceId == workspaceId }
+            if (totalCount >= MAX_SESSIONS_TOTAL || wsCount >= MAX_SESSIONS_PER_WORKSPACE) {
                 throw TooManyRequestsException("Too many terminal sessions")
             }
-            val sessionId = UUID.randomUUID().toString()
-            // The repository resolves the full mount selection (exposed mounts + validated
-            // device directories); the backend re-validates device sources, failing instead
-            // of silently dropping a mount.
+            revision = lifecycleRevisions[workspaceId] ?: 0L
+            closeGen = globalCloseGeneration
+            pendingReservations[sessionId] = workspaceId
+        }
+
+        var createdPty: WorkspacePty? = null
+        var published = false
+        var orphanSession: LiveSession? = null
+        try {
             val pty = workspaceRepository.openShell(
-                workspaceId,
-                WorkspaceShellRequest(
-                    rows = rows.coerceIn(8, 120),
-                    columns = cols.coerceIn(20, 300),
+                workspaceId = workspaceId,
+                request = WorkspaceShellRequest(
+                    rows = clampedRows,
+                    columns = clampedCols,
                     patchOptions = RootfsPatchOptionsSpec(nameservers = appContext.activeDnsServers()),
                 ),
+                onCreated = { createdPty = it },
             )
+            currentCoroutineContext().ensureActive()
             val live = LiveSession(
                 id = sessionId,
                 workspaceId = workspaceId,
                 createdAt = System.currentTimeMillis(),
-                cols = cols.coerceIn(20, 300),
-                rows = rows.coerceIn(8, 120),
+                cols = clampedCols,
+                rows = clampedRows,
                 pty = pty,
             )
+            synchronized(stateLock) {
+                if (globalCloseGeneration != closeGen ||
+                    (lifecycleRevisions[workspaceId] ?: 0L) != revision ||
+                    workspaceRepository.runtimeGate.currentViewEpoch(workspaceId) != viewEpoch ||
+                    workspaceRepository.runtimeGate.snapshot(workspaceId).let { it.sealed || it.closed }
+                ) {
+                    pendingReservations.remove(sessionId)
+                    pendingCloses.record(live)
+                    orphanSession = live
+                    throw BadRequestException("Workspace terminal creation became stale")
+                }
+                sessions[sessionId] = live
+                pendingReservations.remove(sessionId)
+                published = true
+            }
             // 60s 内没有 WS 接手就关掉, 避免僵尸 PTY 常驻
             live.attachTimeoutJob = scope.launch {
                 delay(ATTACH_TIMEOUT_MS)
@@ -154,30 +193,41 @@ class WebWorkspaceTerminalManager(
                     close(sessionId)
                 }
             }
-            try {
-                currentCoroutineContext().ensureActive()
-                synchronized(lifecycleLock) {
-                    if (lifecycleRevisions.getValue(workspaceId).get() != revision ||
-                        workspaceRepository.runtimeGate.currentViewEpoch(workspaceId) != viewEpoch ||
-                        workspaceRepository.runtimeGate.snapshot(workspaceId).let { it.sealed || it.closed }
-                    ) throw BadRequestException("Workspace terminal creation became stale")
-                    sessions[sessionId] = live
-                }
-                ensureReaperRunning()
-                live
-            } catch (failure: Throwable) {
-                live.attachTimeoutJob?.cancel()
-                live.pty.close()
-                // 创建作废的孤儿也有界等待真退出，退出超时 suppressed 到原异常上
-                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                    if (!live.pty.awaitClosed(SESSION_CLOSE_AWAIT_MS)) {
-                        failure.addSuppressed(
-                            IllegalStateException("terminal session did not exit within ${SESSION_CLOSE_AWAIT_MS}ms")
-                        )
+            ensureReaperRunning()
+            return live
+        } catch (failure: Throwable) {
+            if (!published) {
+                val orphan = synchronized(stateLock) {
+                    pendingReservations.remove(sessionId)
+                    orphanSession ?: createdPty?.let { pty ->
+                        LiveSession(
+                            id = sessionId,
+                            workspaceId = workspaceId,
+                            createdAt = System.currentTimeMillis(),
+                            cols = clampedCols,
+                            rows = clampedRows,
+                            pty = pty,
+                        ).also { pendingCloses.record(it) }
                     }
                 }
-                throw failure
+                if (orphan != null) {
+                    withContext(NonCancellable) {
+                        orphan.attachTimeoutJob?.cancel()
+                        runCatching { orphan.pty.close() }.onFailure { failure.addSuppressed(it) }
+                        val exited = runCatching { orphan.pty.awaitClosed(SESSION_CLOSE_AWAIT_MS) }.getOrDefault(false)
+                        if (exited) {
+                            pendingCloses.complete(orphan)
+                        } else {
+                            failure.addSuppressed(
+                                IllegalStateException("terminal session did not exit within ${SESSION_CLOSE_AWAIT_MS}ms")
+                            )
+                            drainPendingClose(orphan)
+                            ensureReaperRunning()
+                        }
+                    }
+                }
             }
+            throw failure
         }
     }
 
@@ -198,19 +248,32 @@ class WebWorkspaceTerminalManager(
      * 仍能等到它。
      */
     fun close(sessionId: String) {
-        val peek = sessions[sessionId] ?: return
-        // remove 与 pendingCloses.record 必须在同一把 workspace 锁内：否则
-        // closeWorkspaceAndAwait 快照可能在 remove 之后、record 之前漏掉这条会话
-        val session = synchronized(lifecycleLocks.getOrPut(peek.workspaceId) { Any() }) {
+        val session = synchronized(stateLock) {
             sessions.remove(sessionId)?.also { pendingCloses.record(it) }
         } ?: return
         ensureReaperRunning()
         session.attachTimeoutJob?.cancel()
-        session.pty.close()
+        runCatching { session.pty.close() }
+        drainPendingClose(session)
+    }
+
+    private fun drainPendingClose(session: LiveSession) {
+        if (!session.drainActive.compareAndSet(false, true)) return
         scope.launch {
-            // drain：等到 PTY 真退出才把记录出 pendingCloses
-            runCatching { session.pty.awaitExit() }
-            pendingCloses.complete(session)
+            var completed = false
+            try {
+                session.pty.awaitExit()
+                pendingCloses.complete(session)
+                completed = true
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Throwable) {
+                Log.w(TAG, "Waiting for terminal session ${session.id} exit failed", e)
+            } finally {
+                if (!completed) {
+                    session.drainActive.set(false)
+                }
+            }
         }
     }
 
@@ -222,15 +285,16 @@ class WebWorkspaceTerminalManager(
     suspend fun closeWorkspace(workspaceId: String) = closeWorkspaceAndAwait(workspaceId)
 
     suspend fun closeWorkspaceAndAwait(workspaceId: String) {
-        val stale = synchronized(lifecycleLocks.getOrPut(workspaceId) { Any() }) {
-            lifecycleRevisions.getOrPut(workspaceId) { AtomicLong() }.incrementAndGet()
-            sessions.values.filter { it.workspaceId == workspaceId }.mapNotNull { live ->
+        val stale = synchronized(stateLock) {
+            lifecycleRevisions[workspaceId] = (lifecycleRevisions[workspaceId] ?: 0L) + 1L
+            val active = sessions.values.filter { it.workspaceId == workspaceId }.mapNotNull { live ->
                 sessions.remove(live.id, live).takeIf { it }?.let {
                     pendingCloses.record(live)
                     live
                 }
-            } + pendingCloses.pending().filter { it.workspaceId == workspaceId }
-        }.distinct()
+            }
+            (active + pendingCloses.pending().filter { it.workspaceId == workspaceId }).distinct()
+        }
         val failures = mutableListOf<Throwable>()
         for (live in stale) {
             runCatching {
@@ -241,8 +305,15 @@ class WebWorkspaceTerminalManager(
                         "terminal session ${live.id} did not exit within ${SESSION_CLOSE_AWAIT_MS}ms"
                     )
                 }
-            }.onSuccess { pendingCloses.complete(live) }
-                .onFailure { failures += it }
+            }.onSuccess {
+                pendingCloses.complete(live)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                failures += err
+                // Keep waiting in background so once the PTY actually exits, pendingCloses is drained cleanly.
+                drainPendingClose(live)
+                ensureReaperRunning()
+            }
         }
         if (failures.isNotEmpty()) {
             throw WorkspaceGateCleanupException(
@@ -254,19 +325,51 @@ class WebWorkspaceTerminalManager(
     }
 
     fun closeAll() {
-        (sessions.keys.toList()).forEach { close(it) }
+        val snapshot = synchronized(stateLock) {
+            globalCloseGeneration++
+            val all = sessions.values.toList()
+            sessions.clear()
+            all.forEach { pendingCloses.record(it) }
+            all
+        }
+        if (snapshot.isNotEmpty()) ensureReaperRunning()
+        snapshot.forEach { session ->
+            session.attachTimeoutJob?.cancel()
+            runCatching { session.pty.close() }
+            drainPendingClose(session)
+        }
     }
 
     private fun reapDeadSessions() {
-        sessions.values
-            .filter { it.pty.exitCode != null }
-            .forEach { session ->
-                Log.d(TAG, "Reaping dead terminal session ${session.id}")
-                close(session.id)
+        for (session in sessions.values.toList()) {
+            try {
+                if (session.pty.exitCode != null) {
+                    Log.d(TAG, "Reaping dead terminal session ${session.id}")
+                    close(session.id)
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Throwable) {
+                Log.w(TAG, "Reaping dead terminal session ${session.id} failed", e)
             }
+        }
+        for (session in pendingCloses.pending()) {
+            try {
+                if (session.pty.exitCode != null) {
+                    pendingCloses.complete(session)
+                } else if (!session.drainActive.get()) {
+                    drainPendingClose(session)
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Throwable) {
+                Log.w(TAG, "Sweeping pending terminal close ${session.id} failed", e)
+            }
+        }
     }
 
-    data class LiveSession(
+    // Regular class (identity equality/hashCode) so mutable fields never corrupt WorkspacePendingCloses LinkedHashSet.
+    class LiveSession(
         val id: String,
         val workspaceId: String,
         val createdAt: Long,
@@ -274,6 +377,8 @@ class WebWorkspaceTerminalManager(
         val rows: Int,
         val pty: WorkspacePty,
         val attached: AtomicBoolean = AtomicBoolean(false),
-        var attachTimeoutJob: Job? = null,
-    )
+        @Volatile var attachTimeoutJob: Job? = null,
+    ) {
+        internal val drainActive = AtomicBoolean(false)
+    }
 }

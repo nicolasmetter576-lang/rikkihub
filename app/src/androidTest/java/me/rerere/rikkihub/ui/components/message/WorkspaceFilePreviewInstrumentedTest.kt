@@ -195,6 +195,26 @@ class WorkspaceFilePreviewInstrumentedTest {
     }
 
     @Test
+    fun previewStillOpensAfterTheAssistantWorkspaceChangesAndComesBack() {
+        val other = runBlocking { workspaces.create("preview-itest-other-$assistantId") }
+        try {
+            fun bindWorkspace(id: String) = runBlocking {
+                settings.update { s -> s.copy(assistants = s.assistants.map {
+                    if (it.id == assistantId) it.copy(workspaceId = Uuid.parse(id)) else it
+                }) }
+            }
+            bindWorkspace(other.id)
+            SystemClock.sleep(500)
+            bindWorkspace(workspaceId)
+            SystemClock.sleep(500)
+            openPreview()
+            assertEquals(text, field().text.toString())
+        } finally {
+            runBlocking { workspaces.delete(other.id) }
+        }
+    }
+
+    @Test
     fun fileOutsideTheConversationScopeIsNotDisplayed() {
         click(node { it.text?.toString() == "private.txt" })
         node { it.text?.toString() in setOf("Retry", "重试") }

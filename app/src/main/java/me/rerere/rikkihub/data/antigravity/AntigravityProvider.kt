@@ -96,6 +96,7 @@ class AntigravityProvider(
                 customHeaders = providerSetting.mergeCustomHeaders(params.customHeaders),
                 userAgentVersion = providerSetting.clientVersion,
                 toolSchemas = params.tools.associate { it.name to schemaOf(it) },
+                sensitiveContent = params.sensitiveContent,
             )
         ).catch { error ->
             (error as? HttpException)?.let { handleFailure(account.id, it) }

@@ -15,6 +15,7 @@ sealed interface ThinkingStep {
 
     data class ToolStep(
         val tool: UIMessagePart.Tool,
+        val partIndex: Int = -1,
     ) : ThinkingStep
 
     data class ServerToolStep(
@@ -61,7 +62,7 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
                     flushThinkingSteps()
                     result.add(MessagePartBlock.ChartBlock(chart, part, index))
                 } else {
-                    currentThinkingSteps.add(ThinkingStep.ToolStep(part))
+                    currentThinkingSteps.add(ThinkingStep.ToolStep(part, partIndex = index))
                 }
             }
 

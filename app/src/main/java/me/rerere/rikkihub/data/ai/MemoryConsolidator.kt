@@ -13,6 +13,7 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.metadataAs
 import me.rerere.common.android.Logging
 import me.rerere.rikkihub.data.ai.prompts.MemoryConsolidationConversation
 import me.rerere.rikkihub.data.ai.prompts.buildMemoryConsolidationInput
@@ -23,6 +24,7 @@ import me.rerere.rikkihub.data.ai.tools.applyBuiltinConcurrency
 import me.rerere.rikkihub.data.ai.tools.buildMemoryTools
 import me.rerere.rikkihub.data.ai.tools.createMemoryConversationTools
 import me.rerere.rikkihub.data.ai.tools.dialogueMessages
+import me.rerere.rikkihub.data.ai.tools.acpMemoryWrite
 import me.rerere.rikkihub.data.ai.tools.memoryWritePath
 import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
 import me.rerere.rikkihub.data.datastore.Settings
@@ -158,7 +160,6 @@ class MemoryConsolidator(
     override suspend fun pendingOf(conversation: Conversation): PendingMemoryConversation? =
         withContext(Dispatchers.IO) {
             ensureLegacyReconciled()
-            if (conversation.cliSession != null) return@withContext null
             val assistant = settings().getAssistantById(conversation.assistantId)
                 ?.takeIf { it.enableMemory } ?: return@withContext null
             val memoryId = assistant.memoryId
@@ -300,7 +301,7 @@ class MemoryConsolidator(
         } else {
             conversationIds
                 .mapNotNull { conversationRepo.getConversationById(it) }
-                .filter { it.assistantId in assistantIds && it.cliSession == null }
+                .filter { it.assistantId in assistantIds }
                 .sortedByDescending { it.updateAt }
                 .mapNotNull { conversation ->
                     val pending = loadPendingTurns(conversation, memoryId)
@@ -315,7 +316,10 @@ class MemoryConsolidator(
             ?.let { id -> assistants.find { it.id == id } }
             ?: assistants.firstOrNull()
             ?: Assistant()
-        val model = settings.consolidationModel(assistant) ?: error("No model available for memory dreaming")
+        val model = settings.consolidationModel(assistant) ?: run {
+            if (!fullReview) return null
+            error("No model available for memory dreaming")
+        }
         // 自动整理只增改；删文件只在用户手动要求清理整个记忆库时才允许
         val conversationTools = if (assistantIds.isEmpty()) {
             emptyList()
@@ -343,11 +347,15 @@ class MemoryConsolidator(
             batch.pending.consolidatedThrough?.let { advance(batch.conversation.id, memoryId, it) } == true
         }
 
-        // 整理用的工具没有改名，按默认名认
+        // 整理用的工具没有改名，按默认名认；同时收集 Codemode 脚本内执行过的记忆写路径
         val touched = messages
             .filter { it.role == MessageRole.ASSISTANT }
             .flatMap { it.getTools() }
-            .mapNotNull { it.memoryWritePath() }
+            .flatMap { tool ->
+                val direct = listOfNotNull(tool.memoryWritePath())
+                val nested = tool.metadataAs<me.rerere.ai.ui.CodemodeMetadata>()?.memoryWritePaths.orEmpty()
+                direct + nested
+            }
             .map { MemoryFile.normalizePath(it) ?: it }
             .distinct()
         val remaining = memoryRepository.getFiles(memoryId).associateBy { it.path }
@@ -378,12 +386,16 @@ class MemoryConsolidator(
     }
 
     // 返回进度是否写进去了
-    private suspend fun advance(conversationId: Uuid, memoryId: String, consolidatedAt: Long): Boolean = runCatching {
+    private suspend fun advance(conversationId: Uuid, memoryId: String, consolidatedAt: Long): Boolean = try {
         consolidationDao.upsert(MemoryConsolidationEntity(conversationId.toString(), memoryId, consolidatedAt))
-    }.onFailure {
+        true
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Throwable) {
         // 对话在整理期间被删掉时外键约束会拒绝写入
-        Logging.log(TAG, "advance $conversationId ($memoryId): $it")
-    }.isSuccess
+        Logging.log(TAG, "advance $conversationId ($memoryId): $e")
+        false
+    }
 }
 
 private class Batch(
@@ -553,10 +565,16 @@ internal fun List<IndexedValue<UIMessage>>.toMemoryTranscript(
     flatMap { (position, message) ->
         val maxLength = if (message.role == MessageRole.USER) userLength else assistantLength
         val text = message.toText().trim().let { if (it.length > maxLength) it.take(maxLength) + "..." else it }
-        val memoryWrites = message.getTools().mapNotNull { tool ->
-            tool.memoryWritePath(toolOverrides)?.let { path ->
-                "[assistant updated memory: ${resolveBuiltinToolId(tool.toolName, toolOverrides)} $path]"
+        val memoryWrites = message.getTools().flatMap { tool ->
+            val direct = tool.memoryWritePath(toolOverrides)?.let { path ->
+                listOf("[assistant updated memory: ${resolveBuiltinToolId(tool.toolName, toolOverrides)} $path]")
+            } ?: tool.acpMemoryWrite()?.let { (toolId, path) ->
+                listOf("[assistant updated memory: $toolId $path]")
+            }.orEmpty()
+            val nested = tool.metadataAs<me.rerere.ai.ui.CodemodeMetadata>()?.memoryWritePaths.orEmpty().map { path ->
+                "[assistant updated memory: codemode $path]"
             }
+            direct + nested
         }
         listOfNotNull("[${message.role.name} #$position]: $text".takeIf { text.isNotEmpty() }) + memoryWrites
     }.joinToString("\n\n")

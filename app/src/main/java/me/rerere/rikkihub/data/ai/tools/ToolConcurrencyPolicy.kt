@@ -67,13 +67,15 @@ object ToolConcurrencyDefaults {
         else -> null
     }
 
-    /** 设置里能切换的内置工具（排除只是系统提示的条目）。 */
-    fun configurableIds(): List<String> = BuiltinToolCatalog.all.filter { it.isTool }.map { it.id }
+    /** 设置里能切换的内置工具（排除只是系统提示的条目以及强制独占的 codemode）。 */
+    fun configurableIds(): List<String> = BuiltinToolCatalog.all
+        .filter { it.isTool && it.id != BuiltinToolIds.CODEMODE }
+        .map { it.id }
 }
 
-/** 内置工具 [id] 当前是否可并行（用户覆盖优先，其次默认分类）。 */
+/** 内置工具 [id] 当前是否可并行（用户覆盖优先，其次默认分类；codemode 永远独占）。 */
 fun ToolExecutionConfig.isBuiltinParallel(id: String): Boolean =
-    parallelOverrides[id] ?: (id in ToolConcurrencyDefaults.PARALLEL_BY_DEFAULT)
+    if (id == BuiltinToolIds.CODEMODE) false else (parallelOverrides[id] ?: (id in ToolConcurrencyDefaults.PARALLEL_BY_DEFAULT))
 
 /** 内置工具 [id] 的最终调度策略。 */
 fun ToolExecutionConfig.builtinConcurrency(id: String): ToolConcurrency {

@@ -63,6 +63,7 @@ private val WEB_SECRET_STRING_FIELDS = setOf(
     "secretAccessKey",
     "accessKeyId",
     "webServerAccessPassword",
+    "deepSeekTitleApiKey",
 )
 
 /** Object-valued keys whose value is itself a secret-bearing structure. */
@@ -126,10 +127,12 @@ private fun cachedLorebookSummary(book: Lorebook): JsonObject {
 
 /** Project a full Settings snapshot for events/REST: secret-free. */
 fun projectSettingsForWeb(settings: Settings): JsonObject {
-    val stripped = if (settings.lorebooks.isEmpty() && settings.qubagu.packs.isEmpty()) {
+    // 自定义提示词模板的正文可能很大，快照里不带；设置页走 /api/prompt-templates
+    val stripped = if (settings.lorebooks.isEmpty() && settings.qubagu.packs.isEmpty() && settings.promptTemplates.isEmpty()) {
         settings
     } else {
         settings.copy(
+            promptTemplates = emptyList(),
             lorebooks = emptyList(),
             qubagu = if (settings.qubagu.packs.isEmpty()) {
                 settings.qubagu

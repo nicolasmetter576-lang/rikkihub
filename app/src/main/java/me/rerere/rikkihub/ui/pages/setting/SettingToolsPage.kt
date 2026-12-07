@@ -24,6 +24,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -40,7 +41,9 @@ import me.rerere.rikkihub.data.ai.tools.ToolConcurrencyDefaults
 import me.rerere.rikkihub.data.ai.tools.ToolExecutionConfig
 import me.rerere.rikkihub.data.ai.tools.isBuiltinParallel
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
+import me.rerere.rikkihub.data.ai.prompts.promptTexts
 import me.rerere.rikkihub.data.ai.tools.resolvedDescription
+import me.rerere.rikkihub.data.ai.tools.resolvedSystemPrompt
 import me.rerere.rikkihub.data.ai.tools.resolvedName
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
@@ -53,6 +56,7 @@ import org.koin.androidx.compose.koinViewModel
 fun SettingToolsPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
+    val texts = remember(settings) { settings.promptTexts() }
 
     Scaffold(
         topBar = {
@@ -132,7 +136,7 @@ fun SettingToolsPage(vm: SettingVM = koinViewModel()) {
                                 },
                                 supportingContent = {
                                     Text(
-                                        text = spec.resolvedDescription(settings.toolOverrides),
+                                        text = spec.resolvedDescription(settings.toolOverrides, texts),
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -178,8 +182,9 @@ fun SettingToolDetailPage(id: String, vm: SettingVM = koinViewModel()) {
 
         val override = settings.toolOverrides[spec.id]
         val name = override?.name ?: spec.defaultName
-        val description = override?.description ?: spec.defaultDescription
-        val systemPrompt = override?.systemPrompt ?: spec.defaultSystemPrompt.orEmpty()
+        val texts = remember(settings) { settings.promptTexts() }
+        val description = override?.description ?: spec.resolvedDescription(emptyMap(), texts)
+        val systemPrompt = override?.systemPrompt ?: spec.resolvedSystemPrompt(emptyMap(), texts)
 
         fun save(next: ToolOverride?) {
             // 在最新的覆盖表上只改这一个工具

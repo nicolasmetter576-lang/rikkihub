@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.service.accessibility
 
 import android.text.InputType
+import android.view.accessibility.AccessibilityEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
@@ -46,6 +47,32 @@ class AssistiveSelectionCaptureTest {
 
         capture()
         store.onWindowChanged("other.app", 1, "me.rerere.rikkihub")
+        assertNull(store.current())
+    }
+
+    @Test
+    fun `same-app non-fullscreen selection toolbar popups keep the selection while dialogs, activities and other apps still clear it`() {
+        capture()
+        val token = requireNotNull(store.freezeForGesture())
+
+        // Android floating Cut/Copy/Paste toolbar and selection handles report FrameLayout/PopupWindow with fullScreen=false
+        store.onWindowChanged("source.app", 19, "me.rerere.rikkihub", "android.widget.FrameLayout", fullScreen = false)
+        store.onWindowChanged("source.app", 20, "me.rerere.rikkihub", "android.widget.PopupWindow\$PopupDecorView", fullScreen = false)
+        assertEquals("picked", store.current()?.text)
+
+        // Same-app full-screen transition still clears
+        store.onWindowChanged("source.app", 21, "me.rerere.rikkihub", "android.widget.FrameLayout", fullScreen = true)
+        assertNull(store.current())
+        assertNull(store.consumeFrozenForGesture(token))
+
+        // Same-app Dialog still clears
+        capture()
+        store.onWindowChanged("source.app", 22, "me.rerere.rikkihub", "android.app.AlertDialog", fullScreen = false)
+        assertNull(store.current())
+
+        // Different app popup still clears
+        capture()
+        store.onWindowChanged("other.app", 23, "me.rerere.rikkihub", "android.widget.FrameLayout", fullScreen = false)
         assertNull(store.current())
     }
 
@@ -104,6 +131,98 @@ class AssistiveSelectionCaptureTest {
         store.capture("later", "source.app", 1)
         now += AssistiveSelectionStore.GESTURE_TTL_MS
         assertEquals("later", store.consumeForGesture()?.text)
+    }
+
+    @Test
+    fun `a frozen token reads the first selection once even after a new selection arrives`() {
+        capture()
+        val token = requireNotNull(store.freezeForGesture())
+        store.capture("later", "source.app", 1)
+
+        assertEquals("picked", store.consumeFrozenForGesture(token)?.text)
+        assertNull(store.consumeFrozenForGesture(token))
+        assertEquals("later", store.current()?.text)
+    }
+
+    @Test
+    fun `missing or invalidated tokens never read a newly captured selection`() {
+        val empty = store.freezeForGesture()
+        assertNull(empty)
+        capture()
+        assertNull(store.consumeFrozenForGesture(empty))
+
+        val token = requireNotNull(store.freezeForGesture())
+        store.onWindowChanged("other.app", 2, "me.rerere.rikkihub")
+        store.capture("later", "other.app", 2)
+        assertNull(store.consumeFrozenForGesture(token))
+
+        val newToken = requireNotNull(store.freezeForGesture())
+        assertNull(store.consumeFrozenForGesture(token))
+        assertEquals("later", store.consumeFrozenForGesture(newToken)?.text)
+    }
+
+    @Test
+    fun `expired and cleared frozen tokens never fall back to live selections`() {
+        capture()
+        val expired = requireNotNull(store.freezeForGesture())
+        now += AssistiveSelectionStore.GESTURE_TTL_MS
+        store.capture("later", "source.app", 1)
+        assertNull(store.consumeFrozenForGesture(expired))
+
+        val cleared = requireNotNull(store.freezeForGesture())
+        store.clear()
+        capture()
+        assertNull(store.consumeFrozenForGesture(cleared))
+    }
+
+    @Test
+    fun `TYPE_WINDOWS_CHANGED with null packageName never clears captured cross-app selection`() {
+        capture()
+        val token = requireNotNull(store.freezeForGesture())
+
+        // Global TYPE_WINDOWS_CHANGED events carry packageName == null in AOSP and must not wipe selection
+        assertFalse(
+            handleSelectionEventMetadata(
+                store = store,
+                eventType = AccessibilityEvent.TYPE_WINDOWS_CHANGED,
+                eventPackageName = null,
+                windowId = -1,
+                ownPackageName = "me.rerere.rikkihub",
+                className = null,
+                isFullScreen = false,
+            ),
+        )
+        assertEquals("picked", store.current()?.text)
+        assertEquals("picked", store.consumeFrozenForGesture(token)?.text)
+
+        // TYPE_WINDOW_STATE_CHANGED with null packageName still clears defensively
+        capture()
+        assertFalse(
+            handleSelectionEventMetadata(
+                store = store,
+                eventType = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+                eventPackageName = null,
+                windowId = 2,
+                ownPackageName = "me.rerere.rikkihub",
+                className = null,
+                isFullScreen = true,
+            ),
+        )
+        assertNull(store.current())
+
+        // TYPE_VIEW_TEXT_SELECTION_CHANGED with valid package proceeds to source extraction
+        capture()
+        assertTrue(
+            handleSelectionEventMetadata(
+                store = store,
+                eventType = AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED,
+                eventPackageName = "source.app",
+                windowId = 1,
+                ownPackageName = "me.rerere.rikkihub",
+                className = "android.widget.EditText",
+                isFullScreen = false,
+            ),
+        )
     }
 
     private fun capture() = store.capture("picked", "source.app", 1)

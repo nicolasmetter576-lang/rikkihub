@@ -279,23 +279,24 @@ class BookHistoryScanTest {
     }
 
     @Test
-    fun `passive scanAll avoids orphan manual objects while watching persists head for shell recovery`() {
+    fun `after a passive scanAll, an outside delete trashes and an outside edit keeps the latest handwritten text`() {
         seed("a.md", "v0")
+        seed("b.md", "v0")
         fs.writeTextWithRevision(files, "a.md", "h1", fs.readTextSnapshot(files, "a.md").revision)
-        history.flush("w")
-        run { history.scanAll() }
-        now += 1_000
-        fs.writeTextWithRevision(files, "a.md", "h2", fs.readTextSnapshot(files, "a.md").revision)
+        fs.writeTextWithRevision(files, "b.md", "h1", fs.readTextSnapshot(files, "b.md").revision)
         history.flush("w")
         run { history.scanAll() }
 
-        // 被动回前台巡检不会把 10 分钟手写中间态 h1/h2 刷成孤儿 .gz
-        assertEquals(setOf(BookHistoryStore.sha256("v0".toByteArray()) + ".gz"), objects().map { it.name }.toSet())
+        shell {
+            File(files, "a.md").delete()
+            File(files, "b.md").writeText("from the PC")
+        }
+        run { history.scanAll() }
 
-        // 外部命令动手前的 watching 扫描会强制落盘当前 Head，确保命令误删后可从回收站找回最新 h2
-        run { history.watching("w") { shell { File(files, "a.md").delete() } } }
         val trashed = run { history.trashed("w") }.single()
-        assertEquals("h2", File(files.parentFile, "history/trash/${trashed.key}/${trashed.name}").readText())
+        assertEquals("a.md", trashed.path)
+        assertEquals("h1", File(files.parentFile, "history/trash/${trashed.key}/${trashed.name}").readText())
+        assertEquals(listOf("v0", "h1"), versions("b.md").map { it.first })
     }
 
     @Test

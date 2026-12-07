@@ -61,9 +61,12 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 不透明度
   - 贴边自动隐藏 [switch]
   - 生成时顶部滚动横条 [switch]
+  - 锁定悬浮面板 [switch]
+  - 面板外盖遮罩 [switch]
   - 自动隐藏页面
   - 九宫格
   - 长按
+  - 双击
   - 便签贴入对话方式
   - 授予悬浮窗权限
   - 快捷指令
@@ -106,8 +109,15 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 
 - 默认模型
   - 自动生成对话标题 [switch]
+  - DeepSeek 原生标题 [switch]
   - 启用聊天建议 [switch]
   - 思考预算
+- 翻译
+  - 截图识别方式
+  - 识图模型
+  - 离线识别
+  - 截屏途径
+  - 自动识图翻译
 - 提供商
 - 搜索服务
 - 语音服务
@@ -156,6 +166,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 - Agent Skills
 - 工具
   - 并行执行工具调用
+- 提示词模板
 
 ## 写作
 
@@ -201,3 +212,6 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - HTTPS 证书信任
   - 导出公开 CA 证书
   - 轮换本地证书
+- 关于与开源许可
+  - 应用版本
+  - 开源许可

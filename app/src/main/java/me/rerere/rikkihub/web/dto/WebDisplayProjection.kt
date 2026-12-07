@@ -55,20 +55,19 @@ class WebDisplayProjector(
         streamingCache.clear()
     }
 
-    /** 有带深度范围的「仅显示」脚本时，会话多了或少了节点，所有节点的深度都变了，要整份重发。CLI 会话不跑显示正则。 */
+    /** 有带深度范围的「仅显示」脚本时，会话多了或少了节点，所有节点的深度都变了，要整份重发。 */
     suspend fun dependsOnDepth(conversation: Conversation): Boolean =
-        if (conversation.cliSession != null) false else dependsOnDepth(conversation.assistantId, conversation.characterId)
+        dependsOnDepth(conversation.assistantId, conversation.characterId)
 
     suspend fun dependsOnDepth(assistantId: Uuid, characterId: Uuid? = null): Boolean =
         contextFor(assistantId, characterId)?.depthMatters == true
 
-    /** 整个会话：每个节点按它离末尾的距离算。CLI 会话不跑酒馆显示正则。 */
+    /** 整个会话：每个节点按它离末尾的距离算。 */
     suspend fun project(
         dto: ConversationDto,
         conversation: Conversation,
         isGenerating: Boolean = dto.isGenerating,
     ): ConversationDto {
-        if (conversation.cliSession != null) return dto
         val context = contextFor(conversation.assistantId, conversation.characterId) ?: return dto
         val last = dto.messages.lastIndex
         return dto.copy(
@@ -78,17 +77,15 @@ class WebDisplayProjector(
         )
     }
 
-    /** 一个节点（流式更新用）：CLI 会话不跑酒馆显示正则。 */
+    /** 一个节点（流式更新用）。 */
     suspend fun projectNode(
         node: MessageNodeDto,
         conversation: Conversation,
         nodeIndex: Int,
         nodeCount: Int = conversation.messageNodes.size,
         isGenerating: Boolean = false,
-    ): MessageNodeDto {
-        if (conversation.cliSession != null) return node
-        return projectNode(node, nodeIndex, nodeCount, conversation.assistantId, conversation.characterId, isGenerating)
-    }
+    ): MessageNodeDto =
+        projectNode(node, nodeIndex, nodeCount, conversation.assistantId, conversation.characterId, isGenerating)
 
     /** 一个节点（流式更新用）：[nodeIndex] 是它在会话里的下标，[nodeCount] 是节点总数。 */
     suspend fun projectNode(

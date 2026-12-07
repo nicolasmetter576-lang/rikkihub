@@ -145,8 +145,7 @@ internal fun createMemoryConversationTools(
                     .getOrNull()
                     ?.let { id -> getConversationById(id) }
                 conversation != null &&
-                    conversation.assistantId in assistantIds &&
-                    conversation.cliSession == null
+                    conversation.assistantId in assistantIds
             }
             if (allowed) {
                 filtered.add(result)
@@ -190,7 +189,7 @@ internal fun createMemoryConversationTools(
             val conversation = args["conversation_id"]?.jsonPrimitive?.contentOrNull
                 ?.let { id -> runCatching { Uuid.parse(id) }.getOrNull() }
                 ?.let { id -> getConversationById(id) }
-                ?.takeIf { conversation -> conversation.assistantId in assistantIds && conversation.cliSession == null }
+                ?.takeIf { conversation -> conversation.assistantId in assistantIds }
                 ?: error("conversation not found")
             val offset = (args["offset"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
             val limit = (args["limit"]?.jsonPrimitive?.intOrNull ?: READ_DEFAULT_LIMIT).coerceIn(1, READ_MAX_LIMIT)

@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.ai
 
 import me.rerere.ai.util.CredentialLogTag
+import me.rerere.ai.util.SensitiveBodyLogTag
 import me.rerere.common.android.LogEntry
 import me.rerere.common.android.Logging
 import okhttp3.Interceptor
@@ -23,12 +24,15 @@ class RequestLoggingInterceptor : Interceptor {
 
         val request = chain.request()
         val startTime = System.currentTimeMillis()
+        val sensitive = request.tag(SensitiveBodyLogTag::class.java) != null
 
         val requestHeaders = request.headers.toRedactedMap()
-        val requestBody = if (request.url.host == "oauth2.googleapis.com" && request.url.encodedPath == "/token") {
-            "[token exchange body not captured]"
-        } else {
-            request.body?.let { body -> loggedRequestBody(body, MAX_LOGGED_BODY_BYTES) }
+        val requestBody = when {
+            sensitive -> "[sensitive content not captured]"
+            request.url.host == "oauth2.googleapis.com" && request.url.encodedPath == "/token" -> {
+                "[token exchange body not captured]"
+            }
+            else -> request.body?.let { body -> loggedRequestBody(body, MAX_LOGGED_BODY_BYTES) }
         }
 
         val loggedUrl = redactLoggedUrl(request.url.toString())
@@ -40,7 +44,7 @@ class RequestLoggingInterceptor : Interceptor {
         try {
             response = chain.proceed(request)
         } catch (e: Exception) {
-            error = e.message
+            error = if (sensitive) e.javaClass.simpleName else e.message
             Logging.logRequest(
                 LogEntry.RequestLog(
                     tag = "HTTP",

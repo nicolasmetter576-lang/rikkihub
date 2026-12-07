@@ -136,12 +136,27 @@ class MemoryConsolidationScheduler(
     private val isAppVisible: () -> Boolean = { true },
     private val config: () -> MemoryDreamConfig = { MemoryDreamConfig() },
 ) {
-    private val lock = Any()
+    private data class PendingSlot(
+        val item: PendingMemoryConversation,
+        val revision: Long,
+    )
 
-    // memoryId -> (conversationId -> 待整理的对话)
-    private val pending = mutableMapOf<String, Map<Uuid, PendingMemoryConversation>>()
+    private class SingleCloseHold(private val delegate: AutoCloseable) : AutoCloseable {
+        private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+        override fun close() {
+            if (closed.compareAndSet(false, true)) delegate.close()
+        }
+    }
+
+    private val lock = Any()
+    private val seqCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val pendingRevisionCounter = java.util.concurrent.atomic.AtomicLong(0L)
+
+    // memoryId -> (conversationId -> 待整理的对话及其版本号)
+    private val pending = mutableMapOf<String, MutableMap<Uuid, PendingSlot>>()
     private val timers = mutableMapOf<String, Job>()
     private val activeJobs = mutableMapOf<String, Job>()
+    private val cancelSeq = mutableMapOf<String, Long>()
     private val runLocks = mutableMapOf<String, Mutex>()
     private var backgroundFlushJob: Job? = null
 
@@ -155,28 +170,46 @@ class MemoryConsolidationScheduler(
 
     fun isRunning(memoryId: String): Boolean = status.value[memoryId]?.running == true
 
+    fun isAnyRunning(): Boolean = status.value.values.any { it.running }
+
     /** 一轮对话结束：空闲一段时间后整理，攒够轮数就不再等 */
     fun onTurnFinished(conversation: Conversation, allowAutoHold: Boolean = true) {
+        val eventSeq = seqCounter.incrementAndGet()
         // 应用不在前台时，聊天生成的前台服务一释放进程就可能被冻结，空闲计时走不完。
         // 所以趁它还在先把保活占住，一直占到这次整理结束；关了自动做梦或助手未开自动整理就不用占
-        val hold = if (!allowAutoHold || isAppVisible() || !config().autoDream) null else keepAlive.acquire()
-        scope.launch {
-            var handedOver = false
+        val hold = if (!allowAutoHold || isAppVisible() || !config().autoDream) {
+            null
+        } else {
+            SingleCloseHold(keepAlive.acquire())
+        }
+        val handedOver = java.util.concurrent.atomic.AtomicBoolean(false)
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val item = worker.pendingOf(conversation) ?: return@launch
                 markPending(item)
-                val config = config()
-                if (!item.automatic || !config.autoDream) return@launch
-                if (item.turns >= config.effectiveMaxPendingTurns) {
-                    runAutomatically(item.memoryId)
+                val cfg = config()
+                if (!item.automatic || !cfg.autoDream) return@launch
+                val cancelledSinceEvent = synchronized(lock) { (cancelSeq[item.memoryId] ?: 0L) > eventSeq }
+                if (cancelledSinceEvent) return@launch
+                if (item.turns >= cfg.effectiveMaxPendingTurns) {
+                    if (launchAutoRun(item.memoryId, expectedCancelSeq = eventSeq, handoffHold = hold)) {
+                        handedOver.set(true)
+                    }
                 } else {
-                    restartTimer(item.memoryId, hold)
-                    handedOver = true
+                    if (restartTimer(item.memoryId, hold, expectedSeq = eventSeq)) {
+                        handedOver.set(true)
+                    }
                 }
             } finally {
-                if (!handedOver) hold?.close()
+                if (!handedOver.get()) hold?.close()
             }
         }
+        if (hold != null) {
+            job.invokeOnCompletion {
+                if (!handedOver.get()) hold.close()
+            }
+        }
+        job.start()
     }
 
     /** [fork] 是从另一个对话分叉出来的：复制过来的轮次由原对话负责整理，这里不再整理一遍 */
@@ -187,17 +220,23 @@ class MemoryConsolidationScheduler(
     /** 应用被切到后台：短防抖过滤瞬时切应用/弹窗，确认为持续退后台后立即开始整理（落在系统 15s FGS 宽限期内） */
     fun onAppHidden() {
         if (!config().let { it.autoDream && it.dreamOnBackground }) return
+        val eventSeq = seqCounter.incrementAndGet()
         val job = scope.launch(start = CoroutineStart.LAZY) {
             delay(BACKGROUND_DEBOUNCE_MS)
             val self = currentCoroutineContext().job
             synchronized(lock) { if (backgroundFlushJob === self) backgroundFlushJob = null }
             if (!config().let { it.autoDream && it.dreamOnBackground }) return@launch
-            synchronized(lock) { pending.filterValues { it.hasAutomatic() }.keys.toList() }.forEach(::launchRun)
+            val targets = synchronized(lock) {
+                pending.filterValues { it.hasAutomaticSlots() }.keys.toList()
+            }
+            targets.forEach { memoryId ->
+                launchAutoRun(memoryId, expectedCancelSeq = eventSeq)
+            }
         }
-        synchronized(lock) {
-            backgroundFlushJob?.cancel()
-            backgroundFlushJob = job
+        val old = synchronized(lock) {
+            backgroundFlushJob.also { backgroundFlushJob = job }
         }
+        old?.cancel()
         job.start()
     }
 
@@ -209,10 +248,11 @@ class MemoryConsolidationScheduler(
     /** 用户离开了对话，不会马上再有新消息，不用等到空闲 */
     fun onConversationLeft(conversationId: Uuid) {
         if (!config().let { it.autoDream && it.dreamOnLeave }) return
+        val eventSeq = seqCounter.incrementAndGet()
         val memoryId = synchronized(lock) {
-            pending.entries.firstOrNull { it.value[conversationId]?.automatic == true }?.key
+            pending.entries.firstOrNull { it.value[conversationId]?.item?.automatic == true }?.key
         } ?: return
-        launchRun(memoryId)
+        launchAutoRun(memoryId, expectedCancelSeq = eventSeq)
     }
 
     /**
@@ -235,12 +275,13 @@ class MemoryConsolidationScheduler(
      */
     fun onAssistantMemoryScopeChanged(assistantId: Uuid, oldMemoryId: String, newMemoryId: String) {
         if (oldMemoryId == newMemoryId) return
-        val remainingOld = synchronized(lock) {
-            val filtered = pending[oldMemoryId].orEmpty().filterValues { it.assistantId != assistantId }
+        synchronized(lock) {
+            val filtered = pending[oldMemoryId].orEmpty()
+                .filterValues { it.item.assistantId != assistantId }
+                .toMutableMap()
             pending[oldMemoryId] = filtered
-            filtered
+            publishPendingTurnsLocked(oldMemoryId)
         }
-        updateStatus(oldMemoryId) { it.copy(pendingTurns = remainingOld.values.sumOf { item -> item.turns }) }
         scope.launch {
             runCatching {
                 mergePending(newMemoryId, worker.findPending(newMemoryId))
@@ -252,14 +293,13 @@ class MemoryConsolidationScheduler(
     suspend fun syncMarksToGlobal(assistantId: Uuid) {
         worker.copyMarksToGlobal(assistantId)
         val refreshed = worker.findPending(MemoryRepository.GLOBAL_MEMORY_ID)
-        val conversations = synchronized(lock) {
-            val keptOther = pending[MemoryRepository.GLOBAL_MEMORY_ID].orEmpty()
-                .filterValues { it.assistantId != assistantId }
-            (keptOther + refreshed.associateBy { it.conversationId })
-                .also { pending[MemoryRepository.GLOBAL_MEMORY_ID] = it }
-        }
-        updateStatus(MemoryRepository.GLOBAL_MEMORY_ID) {
-            it.copy(pendingTurns = conversations.values.sumOf { item -> item.turns })
+        synchronized(lock) {
+            val map = pending.getOrPut(MemoryRepository.GLOBAL_MEMORY_ID) { mutableMapOf() }
+            map.entries.removeAll { it.value.item.assistantId == assistantId }
+            refreshed.forEach { item ->
+                map[item.conversationId] = PendingSlot(item, pendingRevisionCounter.incrementAndGet())
+            }
+            publishPendingTurnsLocked(MemoryRepository.GLOBAL_MEMORY_ID)
         }
     }
 
@@ -268,32 +308,39 @@ class MemoryConsolidationScheduler(
 
     /** 停止 [memoryId] 正在进行的做梦或回溯整理，未完成批次不会推进进度 */
     fun cancel(memoryId: String) {
-        cancelTimer(memoryId)
-        synchronized(lock) { activeJobs.remove(memoryId) }?.cancel()
+        val (oldTimer, oldActive) = synchronized(lock) {
+            cancelSeq[memoryId] = seqCounter.incrementAndGet()
+            timers.remove(memoryId) to activeJobs[memoryId]
+        }
+        oldTimer?.cancel()
+        oldActive?.cancel()
     }
 
     /** 用户手动整理整个记忆库：先处理所有待整理的对话，再把记忆库清理一遍 */
     fun organize(memoryId: String) {
+        var oldTimer: Job? = null
         val job = synchronized(lock) {
-            // 查数据库要一会儿，先标成进行中，免得这期间连点几下排上好几次整理
-            if (activeJobs[memoryId]?.isActive == true || status.value[memoryId]?.running == true) return
+            if (isSlotBusyLocked(memoryId) || status.value[memoryId]?.running == true) return
+            val runSeq = cancelSeq[memoryId] ?: 0L
+            oldTimer = timers.remove(memoryId)
             updateStatus(memoryId) { it.copy(running = true) }
-            timers.remove(memoryId)?.cancel()
             scope.launch(start = CoroutineStart.LAZY) {
-                var started = false
-                try {
-                    // 进程重启后内存里的待整理列表可能是空的，把数据库里的也算上
-                    mergePending(memoryId, worker.findPending(memoryId))
-                    started = true
-                    run(memoryId, manual = true)
-                } finally {
-                    val self = currentCoroutineContext().job
-                    synchronized(lock) { if (activeJobs[memoryId] === self) activeJobs.remove(memoryId) }
-                    // run 自己会收尾，这里只管没走到它的情况
-                    if (!started) updateStatus(memoryId) { it.copy(running = false) }
+                // 进程重启后内存里的待整理列表可能是空的，把数据库里的也算上
+                mergePending(memoryId, worker.findPending(memoryId))
+                run(memoryId, manual = true, expectedCancelSeq = runSeq)
+            }.also { created ->
+                activeJobs[memoryId] = created
+                created.invokeOnCompletion {
+                    synchronized(lock) {
+                        if (activeJobs[memoryId] === created) {
+                            activeJobs.remove(memoryId)
+                            updateStatus(memoryId) { it.copy(running = false) }
+                        }
+                    }
                 }
-            }.also { activeJobs[memoryId] = it }
+            }
         }
+        oldTimer?.cancel()
         job.start()
     }
 
@@ -306,67 +353,148 @@ class MemoryConsolidationScheduler(
         sinceMs: Long,
         maxConversations: Int = MAX_BACKFILL_CONVERSATIONS,
     ) {
+        var oldTimer: Job? = null
         val job = synchronized(lock) {
-            if (activeJobs[memoryId]?.isActive == true || status.value[memoryId]?.running == true) return
+            if (isSlotBusyLocked(memoryId) || status.value[memoryId]?.running == true) return
+            val runSeq = cancelSeq[memoryId] ?: 0L
+            oldTimer = timers.remove(memoryId)
             updateStatus(memoryId) { it.copy(running = true) }
-            timers.remove(memoryId)?.cancel()
             scope.launch(start = CoroutineStart.LAZY) {
-                var started = false
-                try {
-                    val candidates = worker.findPending(memoryId, sinceMs = sinceMs, limit = maxConversations)
-                        .take(maxConversations)
-                    started = true
-                    runBackfill(memoryId, candidates.map { it.conversationId }.toSet())
-                } finally {
-                    val self = currentCoroutineContext().job
-                    synchronized(lock) { if (activeJobs[memoryId] === self) activeJobs.remove(memoryId) }
-                    if (!started) updateStatus(memoryId) { it.copy(running = false) }
+                val candidates = worker.findPending(memoryId, sinceMs = sinceMs, limit = maxConversations)
+                    .take(maxConversations)
+                if (candidates.isNotEmpty()) {
+                    mergePending(memoryId, candidates)
                 }
-            }.also { activeJobs[memoryId] = it }
+                runBackfill(
+                    memoryId = memoryId,
+                    initialCandidates = candidates,
+                    sinceMs = sinceMs,
+                    maxConversations = maxConversations,
+                    expectedCancelSeq = runSeq,
+                )
+            }.also { created ->
+                activeJobs[memoryId] = created
+                created.invokeOnCompletion {
+                    synchronized(lock) {
+                        if (activeJobs[memoryId] === created) {
+                            activeJobs.remove(memoryId)
+                            updateStatus(memoryId) { it.copy(running = false) }
+                        }
+                    }
+                }
+            }
         }
+        oldTimer?.cancel()
         job.start()
     }
 
-    private fun launchRun(memoryId: String) {
-        scope.launch { runAutomatically(memoryId) }
-    }
+    private fun launchAutoRun(
+        memoryId: String,
+        expectedCancelSeq: Long,
+        handoffHold: SingleCloseHold? = null,
+    ): Boolean {
+        var oldTimer: Job? = null
+        val job = synchronized(lock) {
+            if ((cancelSeq[memoryId] ?: 0L) > expectedCancelSeq) return false
+            if (!config().autoDream) return false
+            if (memoryId in failed) return false
+            if (pendingOfLocked(memoryId, manual = false).isEmpty()) return false
+            if (isSlotBusyLocked(memoryId) || status.value[memoryId]?.running == true) return false
 
-    private suspend fun runAutomatically(memoryId: String) {
-        cancelTimer(memoryId)
-        val self = currentCoroutineContext().job
-        synchronized(lock) {
-            if (activeJobs[memoryId]?.isActive != true) activeJobs[memoryId] = self
+            val runSeq = cancelSeq[memoryId] ?: 0L
+            oldTimer = timers.remove(memoryId)
+            updateStatus(memoryId) { it.copy(running = true) }
+            scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    run(memoryId, manual = false, expectedCancelSeq = runSeq)
+                } finally {
+                    handoffHold?.close()
+                }
+            }.also { created ->
+                activeJobs[memoryId] = created
+                created.invokeOnCompletion {
+                    handoffHold?.close()
+                    synchronized(lock) {
+                        if (activeJobs[memoryId] === created) {
+                            activeJobs.remove(memoryId)
+                            updateStatus(memoryId) { it.copy(running = false) }
+                        }
+                    }
+                }
+            }
         }
-        try {
-            run(memoryId, manual = false)
-        } finally {
-            synchronized(lock) { if (activeJobs[memoryId] === self) activeJobs.remove(memoryId) }
-        }
+        oldTimer?.cancel()
+        job.start()
+        return true
     }
 
     private suspend fun runBackfill(
         memoryId: String,
-        targetIds: Set<Uuid>,
+        initialCandidates: List<PendingMemoryConversation>,
+        sinceMs: Long,
+        maxConversations: Int,
+        expectedCancelSeq: Long,
     ): MemoryConsolidationRun? = synchronized(lock) { runLocks.getOrPut(memoryId) { Mutex() } }.withLock {
-        if (targetIds.isEmpty()) {
+        if (initialCandidates.isEmpty()) {
             updateStatus(memoryId) { it.copy(running = false) }
             return null
         }
         updateStatus(memoryId) { it.copy(running = true) }
         var run: MemoryConsolidationRun? = null
+        var hadError = false
+        var madeProgress = false
         val hold = keepAlive.acquire()
         try {
-            var remaining = targetIds
-            while (remaining.isNotEmpty()) {
-                val pass = runOnce(memoryId, remaining, fullReview = false)
+            val remainingTurns = initialCandidates.associate { it.conversationId to it.turns }.toMutableMap()
+            while (remainingTurns.isNotEmpty()) {
+                val batchIds = remainingTurns.keys.toSet()
+                val beforeRevisions = synchronized(lock) {
+                    batchIds.associateWith { pending[memoryId]?.get(it)?.revision }
+                }
+                val pass = runOnce(memoryId, batchIds, fullReview = false, beforeRevisions = beforeRevisions)
                 if (pass != null) run = run?.let { it + pass } ?: pass
-                if (pass?.error != null) break
+                if (pass?.error != null) {
+                    hadError = true
+                    break
+                }
                 val advanced = pass?.advancedConversations.orEmpty()
                 if (advanced.isEmpty()) break
-                remaining = remaining - advanced
+                madeProgress = true
+
+                // Reconcile advanced conversations against the same bounded backfill window so partially-advanced
+                // multi-batch conversations (e.g. 20 turns -> 8 remaining) stay tracked in pending & pendingTurns.
+                val refreshedById = worker.findPending(memoryId, sinceMs = sinceMs, limit = maxConversations)
+                    .associateBy { it.conversationId }
+                synchronized(lock) {
+                    val map = pending.getOrPut(memoryId) { mutableMapOf() }
+                    for (id in advanced) {
+                        val latest = refreshedById[id]
+                        val prevTurns = remainingTurns[id]
+                        if (latest != null) {
+                            val currentSlot = map[id]
+                            if (currentSlot == null || currentSlot.revision == beforeRevisions[id]) {
+                                map[id] = PendingSlot(latest, pendingRevisionCounter.incrementAndGet())
+                            }
+                            if (prevTurns != null && latest.turns < prevTurns) {
+                                remainingTurns[id] = latest.turns
+                            } else {
+                                remainingTurns.remove(id)
+                            }
+                        } else {
+                            if (map[id]?.revision == beforeRevisions[id]) {
+                                map.remove(id)
+                            }
+                            remainingTurns.remove(id)
+                        }
+                    }
+                    publishPendingTurnsLocked(memoryId)
+                }
             }
             val automaticLeft = mergePending(memoryId, worker.findPending(memoryId))
-            if (automaticLeft && config().autoDream) restartTimer(memoryId)
+            val notCancelled = synchronized(lock) { (cancelSeq[memoryId] ?: 0L) == expectedCancelSeq }
+            if (notCancelled && !hadError && madeProgress && automaticLeft && config().autoDream) {
+                restartTimer(memoryId, expectedSeq = expectedCancelSeq)
+            }
         } finally {
             hold.close()
             updateStatus(memoryId) { it.copy(running = false, lastRun = run ?: it.lastRun) }
@@ -383,6 +511,7 @@ class MemoryConsolidationScheduler(
     private suspend fun run(
         memoryId: String,
         manual: Boolean,
+        expectedCancelSeq: Long,
     ): MemoryConsolidationRun? = synchronized(lock) { runLocks.getOrPut(memoryId) { Mutex() } }.withLock {
         // 设置里关了自动做梦：已经排上的定时器和触发都不再整理，待整理的内容留给手动
         if (!manual && !config().autoDream) return null
@@ -397,15 +526,24 @@ class MemoryConsolidationScheduler(
         try {
             var fullReview = manual
             while (true) {
-                val pass = runOnce(memoryId, pendingOf(memoryId, manual).keys, fullReview)
+                val (batchIds, beforeRevisions) = synchronized(lock) {
+                    val eligible = pendingOfLocked(memoryId, manual)
+                    eligible.keys.toSet() to eligible.mapValues { it.value.revision }
+                }
+                val pass = runOnce(memoryId, batchIds, fullReview, beforeRevisions)
                 if (pass != null) run = run?.let { it + pass } ?: pass
                 if (pass?.error != null) break
-                // 有对话可能因为超出长度预算被留到下一次，从数据库里再找一遍
+                // 有对话可能因为超出长度预算或单对话轮数上限被留到下一次，从数据库里再找一遍
                 val automaticLeft = mergePending(memoryId, worker.findPending(memoryId))
                 // 一批没推进任何对话（进度写不进数据库）就停下，否则同一批会一直被交给模型
                 val advanced = pass?.advancedConversations.orEmpty().isNotEmpty()
                 if (!manual || !advanced || pendingOf(memoryId, manual).isEmpty()) {
-                    if (automaticLeft && config().autoDream) restartTimer(memoryId)
+                    val shouldReschedule = synchronized(lock) {
+                        val stillValid = (cancelSeq[memoryId] ?: 0L) == expectedCancelSeq
+                        val hasLatestAuto = automaticLeft || pending[memoryId].orEmpty().hasAutomaticSlots()
+                        stillValid && hasLatestAuto && memoryId !in failed && config().autoDream && (advanced || pass == null)
+                    }
+                    if (shouldReschedule) restartTimer(memoryId, expectedSeq = expectedCancelSeq)
                     break
                 }
                 fullReview = false
@@ -417,11 +555,12 @@ class MemoryConsolidationScheduler(
         run
     }
 
-    // 整理一批，失败时记下来并返回带 error 的结果；整理完的对话从待整理列表里拿掉，有剩下的由调用方重新找
+    // 整理一批，失败时记下来并返回带 error 的结果；仅移除实际推进且期间无新轮次的对话，保留未处理对话
     private suspend fun runOnce(
         memoryId: String,
         ids: Set<Uuid>,
         fullReview: Boolean,
+        beforeRevisions: Map<Uuid, Long?>,
     ): MemoryConsolidationRun? {
         val started = TimeSource.Monotonic.markNow()
         val result = try {
@@ -441,28 +580,73 @@ class MemoryConsolidationScheduler(
                 failed += memoryId
             } else {
                 failed -= memoryId
-                pending[memoryId] = pending[memoryId].orEmpty() - ids
+                val map = pending[memoryId]
+                if (map != null) {
+                    val candidatesToRemove = if (result == null) ids else result.advancedConversations
+                    for (id in candidatesToRemove) {
+                        if (map[id]?.revision == beforeRevisions[id]) {
+                            map.remove(id)
+                        }
+                    }
+                }
+                publishPendingTurnsLocked(memoryId)
             }
         }
         return result
     }
 
+    private fun isSlotBusyLocked(memoryId: String): Boolean =
+        activeJobs[memoryId]?.let { !it.isCompleted } == true
+
+    private fun pendingOfLocked(memoryId: String, manual: Boolean): Map<Uuid, PendingSlot> =
+        pending[memoryId].orEmpty().filterValues { manual || it.item.automatic }
+
     private fun pendingOf(memoryId: String, manual: Boolean): Map<Uuid, PendingMemoryConversation> =
-        synchronized(lock) { pending[memoryId].orEmpty().filterValues { manual || it.automatic } }
+        synchronized(lock) { pendingOfLocked(memoryId, manual).mapValues { it.value.item } }
 
     // [hold] 交给定时器管：占到整理结束，定时器被取消或被新的顶掉时放开
-    private fun restartTimer(memoryId: String, hold: AutoCloseable? = null) {
+    private fun restartTimer(
+        memoryId: String,
+        hold: SingleCloseHold? = null,
+        expectedSeq: Long? = null,
+    ): Boolean {
         val idleDelay = config().idleDelay
+        val scheduledSeq = synchronized(lock) {
+            val currentCancel = cancelSeq[memoryId] ?: 0L
+            if (expectedSeq != null && currentCancel > expectedSeq) return false
+            currentCancel
+        }
+        val handedToRun = java.util.concurrent.atomic.AtomicBoolean(false)
         val timer = scope.launch(start = CoroutineStart.LAZY) {
             delay(idleDelay)
-            // 整理开始时会取消还在等的定时器，先把自己摘出来，免得被自己取消
+            // 整理开始时会取消还在等的定时器，先校验自身身份并摘出来，免得被自己取消或晚于 cancel 触发
             val self = currentCoroutineContext().job
-            synchronized(lock) { if (timers[memoryId] === self) timers.remove(memoryId) }
-            runAutomatically(memoryId)
+            val valid = synchronized(lock) {
+                if (timers[memoryId] !== self) {
+                    false
+                } else {
+                    timers.remove(memoryId)
+                    (cancelSeq[memoryId] ?: 0L) == scheduledSeq
+                }
+            }
+            if (valid && launchAutoRun(memoryId, expectedCancelSeq = scheduledSeq, handoffHold = hold)) {
+                handedToRun.set(true)
+            }
         }
-        if (hold != null) timer.invokeOnCompletion { hold.close() }
-        synchronized(lock) { timers.put(memoryId, timer) }?.cancel()
+        if (hold != null) {
+            timer.invokeOnCompletion {
+                if (!handedToRun.get()) hold.close()
+            }
+        }
+        val previous = synchronized(lock) {
+            if (expectedSeq != null && (cancelSeq[memoryId] ?: 0L) > expectedSeq) {
+                return false
+            }
+            timers.put(memoryId, timer)
+        }
+        previous?.cancel()
         timer.start()
+        return true
     }
 
     private fun cancelTimer(memoryId: String) {
@@ -470,8 +654,12 @@ class MemoryConsolidationScheduler(
     }
 
     private fun markPending(item: PendingMemoryConversation) {
-        synchronized(lock) { failed -= item.memoryId }
-        mergePending(item.memoryId, listOf(item))
+        synchronized(lock) {
+            failed -= item.memoryId
+            val map = pending.getOrPut(item.memoryId) { mutableMapOf() }
+            map[item.conversationId] = PendingSlot(item, pendingRevisionCounter.incrementAndGet())
+            publishPendingTurnsLocked(item.memoryId)
+        }
     }
 
     /**
@@ -480,15 +668,22 @@ class MemoryConsolidationScheduler(
      * 不能整个换掉：[items] 是从数据库查出来的，查询期间结束的轮次不在里面，换掉会把它们刚记下的待整理弄丢。
      */
     private fun mergePending(memoryId: String, items: List<PendingMemoryConversation>): Boolean {
-        val conversations = synchronized(lock) {
-            (pending[memoryId].orEmpty() + items.associateBy { it.conversationId })
-                .also { pending[memoryId] = it }
+        return synchronized(lock) {
+            val map = pending.getOrPut(memoryId) { mutableMapOf() }
+            items.forEach { item ->
+                map[item.conversationId] = PendingSlot(item, pendingRevisionCounter.incrementAndGet())
+            }
+            publishPendingTurnsLocked(memoryId)
+            map.hasAutomaticSlots()
         }
-        updateStatus(memoryId) { it.copy(pendingTurns = conversations.values.sumOf { it.turns }) }
-        return conversations.hasAutomatic()
     }
 
-    private fun Map<Uuid, PendingMemoryConversation>.hasAutomatic() = values.any { it.automatic }
+    private fun publishPendingTurnsLocked(memoryId: String) {
+        val total = pending[memoryId]?.values?.sumOf { it.item.turns } ?: 0
+        updateStatus(memoryId) { it.copy(pendingTurns = total) }
+    }
+
+    private fun Map<Uuid, PendingSlot>.hasAutomaticSlots() = values.any { it.item.automatic }
 
     private fun updateStatus(memoryId: String, transform: (MemoryConsolidationStatus) -> MemoryConsolidationStatus) {
         status.update { it + (memoryId to transform(it[memoryId] ?: MemoryConsolidationStatus())) }

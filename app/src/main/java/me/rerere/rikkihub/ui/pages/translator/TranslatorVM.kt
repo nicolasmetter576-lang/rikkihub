@@ -17,7 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import me.rerere.rikkihub.data.ai.TranslationHandler
+import me.rerere.rikkihub.data.ai.TranslationRunner
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.entity.TranslationHistoryEntity
@@ -28,7 +28,7 @@ private const val TAG = "TranslatorVM"
 
 class TranslatorVM(
     private val settingsStore: SettingsStore,
-    private val translationHandler: TranslationHandler,
+    private val translationRunner: TranslationRunner,
     private val historyRepository: TranslationHistoryRepository,
 ) : ViewModel() {
     val settings: StateFlow<Settings> = settingsStore.settingsFlow
@@ -104,52 +104,55 @@ class TranslatorVM(
         val inputText = _inputText.value
         if (inputText.isBlank()) return
 
-        // 取消当前任务
-        currentJob?.cancel()
-
         // 设置翻译中状态
         _translating.value = true
         _translatedText.value = ""
 
-        // 先记下 job 再启动，finally 里才能和 currentJob 比较
+        // 先替换 currentJob 再取消旧任务，确保旧任务的回调/finally 不会污染新任务
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val activeJob = coroutineContext[Job]
             try {
-                // 开始时取定设置和语言，翻译中途切换不影响这一次的结果与记录
-                val settings = settings.value
-                val targetLanguage = targetLanguage.value
-                translationHandler.translateText(
-                    settings = settings,
+                val result = translationRunner.translate(
                     sourceText = inputText,
-                    targetLanguage = targetLanguage
-                ) { translatedText ->
-                    // Update translation in real-time
-                    _translatedText.value = translatedText
-                }.collect { /* Final translation already handled in onStreamUpdate */ }
-
-                historyRepository.add(
-                    sourceText = inputText,
-                    translatedText = _translatedText.value,
-                    targetLanguage = targetLanguage.toLanguageTag(),
-                    modelId = settings.translateModeId,
+                    onStreamUpdate = { translatedText ->
+                        if (currentJob === activeJob) _translatedText.value = translatedText
+                    },
+                    beforeCommit = { finalText ->
+                        if (currentJob === activeJob) {
+                            _translatedText.value = finalText
+                            _translating.value = false
+                            currentJob = null
+                            true
+                        } else {
+                            false
+                        }
+                    },
                 )
+                result?.historySaveError?.let { errorFlow.emit(it) }
             } catch (e: CancellationException) {
                 // 被新的翻译替换或用户取消，不是错误
                 throw e
             } catch (e: Exception) {
                 e.printStackTrace()
-                errorFlow.emit(e)
+                if (currentJob === activeJob) errorFlow.emit(e)
             } finally {
                 // 被新任务替换时不能把新任务的「翻译中」状态改掉
-                if (currentJob == coroutineContext[Job]) _translating.value = false
+                if (currentJob === activeJob) {
+                    currentJob = null
+                    _translating.value = false
+                }
             }
         }
+        val previous = currentJob
         currentJob = job
+        previous?.cancel()
         job.start()
     }
 
     fun cancelTranslation() {
-        currentJob?.cancel()
+        val previous = currentJob
         currentJob = null
         _translating.value = false
+        previous?.cancel()
     }
 }

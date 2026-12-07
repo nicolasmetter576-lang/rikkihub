@@ -155,6 +155,8 @@ class AcpSession(
         }) as JsonObject
         val capabilities = result.obj("agentCapabilities")
         val sessionCapabilities = capabilities?.obj("sessionCapabilities")
+        val agySystemPromptAppend = capabilities?.obj("_meta")?.obj("antigravity")?.obj("systemPrompt")
+            ?.get("append") == JsonPrimitive(true)
         agent = AcpAgentInfo(
             name = result.obj("agentInfo")?.str("name").orEmpty(),
             version = result.obj("agentInfo")?.str("version").orEmpty(),
@@ -166,9 +168,11 @@ class AcpSession(
                 val obj = method as? JsonObject ?: return@mapNotNull null
                 AcpChoice(obj.str("id") ?: return@mapNotNull null, obj.str("name").orEmpty(), obj.str("description"))
             },
-            agySystemPromptAppend = capabilities?.obj("_meta")?.obj("antigravity")?.obj("systemPrompt")
-                ?.get("append") == JsonPrimitive(true),
-            mcpHttp = capabilities?.obj("mcpCapabilities")?.get("http") == JsonPrimitive(true),
+            agySystemPromptAppend = agySystemPromptAppend,
+            // agy 1.5.24 supports HTTP mcpServers in session/new even though initialize omits mcpCapabilities.http.
+            mcpHttp = capabilities?.obj("mcpCapabilities")?.get("http") == JsonPrimitive(true) ||
+                capabilities?.obj("mcp_capabilities")?.get("http") == JsonPrimitive(true) ||
+                agySystemPromptAppend,
         )
         return agent
     }

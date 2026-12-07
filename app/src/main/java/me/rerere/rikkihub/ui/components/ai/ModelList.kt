@@ -123,20 +123,48 @@ internal enum class ModelListEmptyReason {
 internal fun modelListEmptyReason(
     allProviders: List<ProviderSetting>,
     type: ModelType,
+    modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
 ): ModelListEmptyReason? {
     if (allProviders.isEmpty()) return ModelListEmptyReason.NO_PROVIDERS
     val enabledProviders = allProviders.fastFilter { it.enabled }
     if (enabledProviders.isEmpty()) return ModelListEmptyReason.ALL_DISABLED
     for (provider in allProviders) {
-        if (provider.enabled && provider.models.fastAny { it.type == type }) return null
+        if (provider.enabled && provider.models.fastAny { it.type == type && (modelFilter == null || modelFilter(it, provider)) }) {
+            return null
+        }
     }
     return ModelListEmptyReason.NO_MATCHING_MODELS
+}
+
+/** 模型选择里列出的提供商：已启用、且有符合条件模型（悬浮面板的模型列表也用它） */
+internal fun List<ProviderSetting>.selectableFor(
+    type: ModelType,
+    modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
+): List<ProviderSetting> =
+    fastFilter { provider ->
+        provider.enabled && provider.models.fastAny { model ->
+            model.type == type && (modelFilter == null || modelFilter(model, provider))
+        }
+    }
+
+internal fun reorderFavoriteModelsById(
+    favorites: List<Uuid>,
+    fromId: Uuid,
+    toId: Uuid,
+): List<Uuid> {
+    val fromIdx = favorites.indexOf(fromId)
+    val toIdx = favorites.indexOf(toId)
+    if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) return favorites
+    return favorites.toMutableList().apply {
+        add(toIdx, removeAt(fromIdx))
+    }
 }
 
 class ModelListState internal constructor(
     modelId: Uuid?,
     providers: List<ProviderSetting>,
     type: ModelType,
+    modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
 ) {
     var modelId by mutableStateOf(modelId)
         private set
@@ -145,6 +173,9 @@ class ModelListState internal constructor(
         private set
 
     var type by mutableStateOf(type)
+        private set
+
+    var modelFilter by mutableStateOf(modelFilter)
         private set
 
     var visible by mutableStateOf(false)
@@ -157,9 +188,7 @@ class ModelListState internal constructor(
         get() = modelId?.let { providers.findModelById(it) }
 
     val filteredProviders: List<ProviderSetting>
-        get() = providers.fastFilter { provider ->
-            provider.enabled && provider.models.fastAny { model -> model.type == type }
-        }
+        get() = providers.selectableFor(type, modelFilter)
 
     fun open() {
         visible = true
@@ -173,10 +202,12 @@ class ModelListState internal constructor(
         modelId: Uuid?,
         providers: List<ProviderSetting>,
         type: ModelType,
+        modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
     ) {
         this.modelId = modelId
         this.providers = providers
         this.type = type
+        this.modelFilter = modelFilter
     }
 }
 
@@ -185,18 +216,21 @@ fun rememberModelListState(
     modelId: Uuid?,
     providers: List<ProviderSetting>,
     type: ModelType,
+    modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
 ): ModelListState {
     return remember {
         ModelListState(
             modelId = modelId,
             providers = providers,
             type = type,
+            modelFilter = modelFilter,
         )
     }.also {
         it.update(
             modelId = modelId,
             providers = providers,
             type = type,
+            modelFilter = modelFilter,
         )
     }
 }
@@ -209,12 +243,15 @@ fun ModelSelector(
     modifier: Modifier = Modifier,
     onlyIcon: Boolean = false,
     allowClear: Boolean = false,
+    onClear: (() -> Unit)? = null,
+    modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
     onSelect: (Model) -> Unit
 ) {
     val state = rememberModelListState(
         modelId = modelId,
         providers = providers,
         type = type,
+        modelFilter = modelFilter,
     )
 
     ModelSelectorButton(
@@ -222,7 +259,7 @@ fun ModelSelector(
         modifier = modifier,
         onlyIcon = onlyIcon,
         allowClear = allowClear,
-        onClear = { onSelect(Model()) },
+        onClear = onClear ?: { onSelect(Model()) },
     )
 
     ModelListSheet(
@@ -268,7 +305,7 @@ internal fun ModelSelectorButton(
                     style = MaterialTheme.typography.bodySmall
                 )
             }
-            if (allowClear && model != null) {
+            if (allowClear && (model != null || state.modelId != null)) {
                 IconButton(
                     onClick = onClear,
                 ) {
@@ -348,6 +385,7 @@ fun ModelListSheet(
                 providers = state.filteredProviders,
                 allProviders = state.providers,
                 modelType = state.type,
+                modelFilter = state.modelFilter,
                 onSelect = {
                     onSelect(it)
                     dismiss()
@@ -366,6 +404,7 @@ private fun ColumnScope.ModelList(
     providers: List<ProviderSetting>,
     allProviders: List<ProviderSetting>,
     modelType: ModelType,
+    modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
     onSelect: (Model) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -380,7 +419,7 @@ private fun ColumnScope.ModelList(
         settingsValue.favoriteModels.toSet()
     }
 
-    val favoriteModels = remember(settingsValue.favoriteModels, settingsValue.providers, modelType) {
+    val favoriteModels = remember(settingsValue.favoriteModels, settingsValue.providers, modelType, modelFilter) {
         // modelId → model 和 modelId → provider 的索引，避免每个收藏项都线性扫描全部 provider
         val modelsById = buildMap<Uuid, Model> {
             settingsValue.providers.forEach { p ->
@@ -398,6 +437,7 @@ private fun ColumnScope.ModelList(
             // 停用 provider 的模型在选择器中隐藏，收藏里同样不可选
             val provider = providerByModelId[modelId]?.takeIf { it.enabled }
                 ?: return@mapNotNull null
+            if (modelFilter != null && !modelFilter(model, provider)) return@mapNotNull null
             model to provider
         }
     }
@@ -423,19 +463,21 @@ private fun ColumnScope.ModelList(
         )
     }
 
-    val searchFilteredModelsByProvider = remember(providers, modelType, searchKeywords) {
+    val searchFilteredModelsByProvider = remember(providers, modelType, modelFilter, searchKeywords) {
         providers.associate { provider ->
-            provider.id to provider.models.fastFilter { it.type == modelType }.filterByKeywords(searchKeywords)
+            provider.id to provider.models
+                .fastFilter { it.type == modelType && (modelFilter == null || modelFilter(it, provider)) }
+                .filterByKeywords(searchKeywords)
         }
     }
 
-    val emptyReason = modelListEmptyReason(allProviders, modelType)
+    val emptyReason = modelListEmptyReason(allProviders, modelType, modelFilter)
     // 调用方 settings 还没加载完（VM 初始值 providers=emptyList）时显示加载态，
     // 避免闪现"没有可用AI提供商"
     val isLoading = settingsValue.init ||
         (allProviders.isEmpty() && settingsValue.providers.isNotEmpty())
     val disabledProviders = allProviders.fastFilter { provider ->
-        !provider.enabled && provider.models.fastAny { it.type == modelType }
+        !provider.enabled && provider.models.fastAny { it.type == modelType && (modelFilter == null || modelFilter(it, provider)) }
     }
     val prefixItemCount = (if (isLoading || emptyReason != null) 1 else 0) +
         (if (disabledProviders.isEmpty()) 0 else 1 + disabledProviders.size)
@@ -464,16 +506,17 @@ private fun ColumnScope.ModelList(
         val fromIndex = from.index - favoriteStartIndex
         val toIndex = to.index - favoriteStartIndex
 
-        // 只处理favorite models范围内的拖拽
+        // 只处理favorite models范围内的拖拽，按 ID 在最新收藏里定位重排
         if (fromIndex >= 0 && toIndex >= 0 &&
             fromIndex < favoriteModels.size && toIndex < favoriteModels.size
         ) {
-            val newFavoriteModels = settings.value.favoriteModels.toMutableList().apply {
-                add(toIndex, removeAt(fromIndex))
-            }
+            val fromId = favoriteModels[fromIndex].first.id
+            val toId = favoriteModels[toIndex].first.id
             coroutineScope.launch {
                 settingsStore.tryUpdate { oldSettings ->
-                    oldSettings.copy(favoriteModels = newFavoriteModels)
+                    oldSettings.copy(
+                        favoriteModels = reorderFavoriteModelsById(oldSettings.favoriteModels, fromId, toId)
+                    )
                 }
             }
         }

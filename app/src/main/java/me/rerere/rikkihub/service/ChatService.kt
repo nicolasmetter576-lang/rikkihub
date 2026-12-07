@@ -1,9 +1,24 @@
 package me.rerere.rikkihub.service
 
+import me.rerere.ai.ui.CodemodeApprovalGrant
+import me.rerere.ai.ui.CodemodeMetadata
+import me.rerere.ai.ui.canResumeUnexecuted
+import me.rerere.ai.ui.extractMessageTitle
+import me.rerere.ai.ui.metadataAs
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeToolRunner
 import me.rerere.rikkihub.data.book.history.BookHistory
+import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.ai.tools.promptLanguage
+import me.rerere.rikkihub.data.ai.prompts.promptTexts
+import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.ai.tools.BookLockPrompts
 import me.rerere.rikkihub.data.book.history.HistorySource
+import me.rerere.ai.provider.providers.deepseek.willInjectDeepSeekNativeTitle
+import me.rerere.rikkihub.data.ai.executeDeepSeekNativeTitle
+import me.rerere.rikkihub.data.ai.fallbackTruncatedTitle
+import me.rerere.rikkihub.data.ai.resolveDeepSeekTitleSource
+import me.rerere.rikkihub.data.ai.selectMessagesForDeepSeekTitle
 import me.rerere.rikkihub.data.ai.wrapOrSelf
 import me.rerere.rikkihub.data.ai.UsageTag
 import me.rerere.rikkihub.data.ai.UsageSource
@@ -49,20 +64,35 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.data.cli.AcpException
-import me.rerere.rikkihub.data.cli.AcpMcpGateway
+import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AcpOpenResult
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.cli.AcpPermissionOutcome
 import me.rerere.rikkihub.data.cli.AcpPermissionRequest
 import me.rerere.rikkihub.data.cli.AcpSession
 import me.rerere.rikkihub.data.cli.AcpSessionManager
+import me.rerere.rikkihub.data.cli.ActiveTurnContext
+import me.rerere.rikkihub.data.cli.AgyContextPreview
+import me.rerere.rikkihub.data.cli.AgyGuardConfig
+import me.rerere.rikkihub.data.cli.AgyGuardConfigStore
+import me.rerere.rikkihub.data.cli.AgyGuardEvalContext
+import me.rerere.rikkihub.data.cli.AgyGuardEvaluator
+import me.rerere.rikkihub.data.cli.AgyProfileMode
+import me.rerere.rikkihub.data.cli.AgyProfileStore
+import me.rerere.rikkihub.data.cli.AgySelfTestItem
+import me.rerere.rikkihub.data.cli.AgySelfTestReport
+import me.rerere.rikkihub.data.cli.AgyTranscriptTrace
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliApprovalDecision
 import me.rerere.rikkihub.data.cli.CliBusyException
+import me.rerere.rikkihub.data.cli.CliHistory
+import me.rerere.rikkihub.data.cli.CliHookDependencyMissingException
 import me.rerere.rikkihub.data.cli.CliLaunch
 import me.rerere.rikkihub.data.cli.CliNotInstalledException
 import me.rerere.rikkihub.data.cli.CliPermissionMode
 import me.rerere.rikkihub.data.cli.CliPrompts
+import me.rerere.rikkihub.data.cli.CliRemoteWorkspaceUnsupportedException
+import me.rerere.rikkihub.data.cli.CliTavernAdapter
 import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.ai.ui.stripMessageTitle
 import me.rerere.ai.ui.displayTextOf
@@ -123,6 +153,7 @@ import me.rerere.ai.util.encodeLocalImageBase64
 import me.rerere.rikkihub.data.ai.transformers.Base64ImageToLocalFileTransformer
 import me.rerere.rikkihub.data.ai.transformers.DocumentAsPromptTransformer
 import me.rerere.rikkihub.data.ai.transformers.TransformerContext
+import me.rerere.rikkihub.data.ai.transformers.VisualPass
 import me.rerere.rikkihub.data.ai.transformers.readBoundedDocumentText
 import me.rerere.rikkihub.data.workspace.resolveCliGuestPath
 import me.rerere.rikkihub.data.workspace.resolveSafeLocalFile
@@ -291,6 +322,7 @@ internal fun createForkConversation(
     source: Conversation,
     messageNodes: List<MessageNode>,
     existingTitles: Set<String> = emptySet(),
+    remoteWorkspace: Boolean = false,
 ): Conversation = Conversation(
     id = Uuid.random(),
     assistantId = source.assistantId,
@@ -302,8 +334,8 @@ internal fun createForkConversation(
     workspaceCwd = source.workspaceCwd,
     workspaceCwdScoped = source.workspaceCwdScoped,
     folderId = source.folderId,
-    // 同一个 CLI、权限和模型设置，但另开 CLI 会话（带上复制过来的前文），两个分叉互不干扰
-    cliSession = source.cliSession?.reset(),
+    // 同一个 CLI、权限和模型设置，但另开 CLI 会话（带上复制过来的前文），两个分叉互不干扰；远程工作区直接落普通对话
+    cliSession = if (remoteWorkspace) null else source.cliSession?.reset(),
 )
 
 internal fun createCompressedConversation(
@@ -458,6 +490,8 @@ class ChatService(
     /** 作品的版本史：一轮生成结束后收尾逐处审阅的记录（null：测试里不开作品）。 */
     private val bookHistory: BookHistory? = null,
     private val noteRepository: NoteRepository,
+    private val agyGuardConfigStore: AgyGuardConfigStore = AgyGuardConfigStore(),
+    private val agyProfileStore: AgyProfileStore? = null,
 ) {
     // workspace 系统提示注入 (依赖 workspaceRepository, 故在类内构造)
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
@@ -477,11 +511,12 @@ class ChatService(
     private val tavernInput = TavernInputProcessor(tavernRuntime)
     private val qubagu = Qubagu(tavernRuntime.regexFactory)
     private val qubaguRefiner = QubaguRefiner(qubagu, providerManager, usageRecorder)
+    private val tavernRegexOutputTransformer = TavernRegexOutputTransformer(tavernRuntime)
     private val outputTransformers = listOf(
         ThinkTagTransformer,
         MessageTitleTransformer,
         Base64ImageToLocalFileTransformer,
-        TavernRegexOutputTransformer(tavernRuntime),
+        tavernRegexOutputTransformer,
         QubaguOutputTransformer(qubagu, qubaguRefiner),
     )
 
@@ -491,6 +526,8 @@ class ChatService(
             conversationRepo.deletedConversationIds.collect { id ->
                 stopCacheWarm(id, "conversation deleted")
                 clearConversationErrors(id)
+                runCatching { acpSessionManager?.closeConversation(id) }
+                runCatching { agyProfileStore?.delete(id.toString()) }
             }
         }
 
@@ -588,17 +625,30 @@ class ChatService(
 
     private fun onSettingsPossiblyChanged(old: Settings, new: Settings) {
         val overridesChanged = old.toolOverrides != new.toolOverrides
+        val mcpChanged = old.mcpServers != new.mcpServers
+        val globalPromptChanged = old.promptTemplateId != new.promptTemplateId || old.promptTemplates != new.promptTemplates ||
+            old.displaySetting.userNickname != new.displaySetting.userNickname
         sessions.values.forEach { session ->
             val assistantId = session.state.value.assistantId
-            val oldWs = old.getAssistantById(assistantId)?.workspaceId
-            val newWs = new.getAssistantById(assistantId)?.workspaceId
+            val oldAssistant = old.getAssistantById(assistantId)
+            val newAssistant = new.getAssistantById(assistantId)
+            val oldWs = oldAssistant?.workspaceId
+            val newWs = newAssistant?.workspaceId
+            val assistantMcpChanged = oldAssistant?.mcpServers != newAssistant?.mcpServers
+            // 提示词模板影响所有请求（不只绑定了工作区的）：复核保活，模板指纹变了才会停。
+            if (globalPromptChanged || oldAssistant?.promptTemplateId != newAssistant?.promptTemplateId) {
+                session.cacheWarmer?.revalidate()
+            }
             val bound = newWs != null || oldWs != null
             if (!bound) return@forEach
-            if (oldWs != newWs || overridesChanged) {
+            if (oldWs != newWs || overridesChanged || mcpChanged || assistantMcpChanged) {
                 session.cacheWarmer?.stop(
                     "workspace binding changed",
                     blockGeneration = true,
                 )
+                if (mcpChanged || assistantMcpChanged) {
+                    scheduleWorkspacePendingRepair(session.id, "mcp config changed")
+                }
                 // 归属改绑（不只是 overrides 改名）：本会话在途的生成/工具
                 // 仍按旧工作区签发，必须终止——同 bound 面只精确到"会话级"，
                 // 不动绑定同一旧工作区的其他会话。用政策取消原因使
@@ -612,13 +662,18 @@ class ChatService(
                     )
                     appScope.launch {
                         acpSessionManager?.closeConversation(session.id)
+                        val newWsRemote = newWs?.let { isRemoteWorkspace(it) } == true
                         updateSessionMetadata(
                             session.id,
                             update = { current ->
                                 current.copy(
                                     workspaceCwd = null,
                                     workspaceCwdScoped = true,
-                                    cliSession = if (newWs != null) current.cliSession?.reset() else current.cliSession,
+                                    cliSession = when {
+                                        newWs == null -> current.cliSession
+                                        newWsRemote -> null
+                                        else -> current.cliSession?.reset()
+                                    },
                                 )
                             },
                             persist = { updated ->
@@ -675,6 +730,10 @@ class ChatService(
         sessions[conversationId]?.cacheWarmer?.revalidate()
     }
 
+    /** 一次请求用到两个作用域的模板：助手的（外层工具说明、系统提示）和全局的（搜索工具、每轮标题、持久化默认文本）。 */
+    private fun promptFingerprint(settings: Settings, assistant: Assistant): String =
+        "${settings.promptTexts(assistant).fingerprint}/${settings.promptTexts(null).fingerprint}"
+
     /**
      * 上下文有效性：返回 null 表示基线仍适用，否则返回失效原因。
      * 结合 rikki 的内容/版本（消息 id/角色/parts 前缀比较）与会话当前的
@@ -699,6 +758,8 @@ class ChatService(
         // epoch 只覆盖 Room 触发的 enablement，不覆盖 workspaceId 改绑与
         // toolOverrides 改名，这两项必须在本闭包内与实际值比较。
         requestToolOverrides: Map<String, ToolOverride>,
+        // 本次请求用到的提示词模板指纹（助手作用域加全局作用域）；模板或用到的昵称变了，旧请求不再适用。
+        requestPromptFingerprint: String,
     ): () -> String? = check@{
         val session = sessions[conversationId] ?: return@check "session released"
         val conversation = session.state.value
@@ -733,6 +794,9 @@ class ChatService(
                 capturedOverridesFingerprint) || settings.toolOverrides != requestToolOverrides
         ) {
             return@check "tool overrides changed"
+        }
+        if (promptFingerprint(settings, assistant) != requestPromptFingerprint) {
+            return@check "prompt template changed"
         }
         // 捕获 policyEpoch 与当前 epoch 等值比对（warmer/observer 只比
         // policyEpoch）。无捕获（无工作区请求）→ 跳过；策略已换代 → 停任务并封轮次。
@@ -906,7 +970,7 @@ class ChatService(
     }
 
     fun getGenerationJobStateFlow(conversationId: Uuid): Flow<Job?> =
-        observeSessionGenerationJob(_sessionsVersion) { sessions[conversationId] }
+        observeSession(_sessionsVersion, ConversationSession::generationJob) { sessions[conversationId] }
 
     fun getProcessingStatusFlow(conversationId: Uuid): StateFlow<String?> {
         return getOrCreateSession(conversationId).processingStatus
@@ -930,8 +994,8 @@ class ChatService(
         }
     }
 
-    internal fun assistiveReplyStartedAt(conversationId: Uuid): StateFlow<Long?> =
-        getOrCreateSession(conversationId).assistiveReplyStartedAt
+    internal fun assistiveReplyStartedAt(conversationId: Uuid): Flow<Long?> =
+        observeSession(_sessionsVersion, { it.assistiveReplyStartedAt }) { sessions[conversationId] }
 
     private val activeReplyJobs = MutableStateFlow<Map<Uuid, Uuid>>(emptyMap())
     private val pendingApprovalSessions = MutableStateFlow<Set<ConversationSession>>(emptySet())
@@ -1023,18 +1087,29 @@ class ChatService(
         return try { block(session) } finally { session.release() }
     }
 
-    private suspend fun initializeSession(session: ConversationSession, characterId: Uuid? = null) {
+    private suspend fun initializeSession(
+        session: ConversationSession,
+        characterId: Uuid? = null,
+        preferredAssistantId: Uuid? = null,
+    ) {
         session.initialize {
             conversationRepo.getConversationById(session.id) ?: run {
                 val settings = settingsStore.settingsFlowRaw.first()
-                val assistant = settings.getCurrentAssistant()
+                val assistant = preferredAssistantId?.let { id ->
+                    settings.assistants.firstOrNull { it.id == id && it.enabled }
+                } ?: settings.getCurrentAssistant()
                 val character = characterRepository?.let { ActiveCharacter.resolve(it, settings, characterId) }
                 val override = pendingNewCliSessions.remove(session.id)
+                val remoteWorkspace = assistant.workspaceId?.let { isRemoteWorkspace(it) } == true
+                val sharedCliAvailable = assistant.workspaceId == null &&
+                    workspaceRepository.resolveSharedCliWorkspaceId(settings.sharedCliWorkspaceId) != null
                 val blank = Conversation.ofId(session.id, assistantId = assistant.id, newConversation = true).copy(
                     cliSession = resolveInitialCliSession(
                         hasCharacter = character != null,
                         override = override,
                         assistant = assistant,
+                        remoteWorkspace = remoteWorkspace,
+                        sharedCliAvailable = sharedCliAvailable,
                     ),
                 )
                 if (character == null) {
@@ -1069,9 +1144,9 @@ class ChatService(
             scheduleWorkspacePendingRepair(conversationId, "conversation loaded")
         }
 
-    internal suspend fun prepareAssistivePanelConversation(conversationId: Uuid) =
+    internal suspend fun prepareAssistivePanelConversation(conversationId: Uuid, assistantId: Uuid? = null) =
         withConversationSession(conversationId) { session ->
-            initializeSession(session)
+            initializeSession(session, preferredAssistantId = assistantId)
             scheduleStaleCliCleanup(conversationId)
             scheduleWorkspacePendingRepair(conversationId, "conversation loaded")
         }
@@ -1129,6 +1204,12 @@ class ChatService(
         return id
     }
 
+    /** 悬浮面板里给绑定了模型的会话换模型：只改这个会话接下来用的模型，不动助手的默认模型。 */
+    internal fun rebindAssistiveModel(conversationId: Uuid, modelId: Uuid) {
+        synchronized(assistiveBoundModelMap) { assistiveBoundModelMap[conversationId] = modelId }
+        sessions[conversationId]?.let { session -> synchronized(session) { session.bindModel(modelId) } }
+    }
+
     internal fun assistiveModelOverrideId(conversationId: Uuid): Uuid? =
         sessions[conversationId]?.modelOverrideId
             ?: synchronized(assistiveBoundModelMap) { assistiveBoundModelMap[conversationId] }
@@ -1158,6 +1239,10 @@ class ChatService(
      */
     fun getMessageQueueStateIfLoaded(conversationId: Uuid): MessageQueueState? =
         sessions[conversationId]?.messageQueue?.state?.value
+
+    /** 只读探针：session 未加载时返回 null，不创建占位 session。 */
+    fun getConversationIfLoaded(conversationId: Uuid): Conversation? =
+        sessions[conversationId]?.state?.value
 
     /**
      * 全部活跃 session 的本地附件 URL 只读快照（file:// URI 字符串集合）：
@@ -1370,13 +1455,37 @@ class ChatService(
                 val overrideModel = queued.modelOverrideId?.let { requireOverrideModel(settings, it) }
                 val cli = currentConversation.cliSession != null && !queued.literalInput
                 val newConversation = if (cli) {
-                    // CLI 对话：正文原样交给 CLI，不过酒馆正则/宏，也不附首条文件列表（CLI 自己会看）
-                    check(assistant.workspaceId != null) { context.getString(R.string.cli_error_no_workspace) }
+                    if (answer) {
+                        val (wsId, _) = resolveCliWorkspace(assistant, settings)
+                        if (workspaceRepository.getById(wsId)?.remoteEnabled == true) {
+                            throw CliRemoteWorkspaceUnsupportedException(
+                                context.getString(R.string.cli_error_remote_workspace),
+                            )
+                        }
+                    }
+                    val cliModel = cliVirtualModel(currentConversation.cliSession!!)
+                    val sent = queued.processInput {
+                        tavernInput.processSend(
+                            parts = content,
+                            assistant = assistant,
+                            settings = settings,
+                            model = cliModel,
+                            conversationId = conversationId,
+                            metadata = currentConversation.tavernMetadata,
+                            history = currentConversation.currentMessages,
+                            ownMacros = RikkihubMacros.resolvers(context, settings, cliModel, assistant),
+                            character = activeCharacterOf(currentConversation, settings),
+                        )
+                    }
+                    sent.globalVariables?.let { updated ->
+                        settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updated)) }
+                    }
                     currentConversation.copy(
                         messageNodes = currentConversation.messageNodes + UIMessage(
                             role = MessageRole.USER,
-                            parts = importAttachmentsIntoScope(content, currentConversation, assistant),
+                            parts = importAttachmentsIntoScope(sent.parts, currentConversation, assistant),
                         ).toMessageNode(),
+                        tavernMetadata = sent.metadata ?: currentConversation.tavernMetadata,
                     )
                 } else {
                     // 用户输入先过 USER_INPUT 正则再求宏，结果存进消息（宏求值有副作用：变量写进会话/设置）
@@ -1441,7 +1550,9 @@ class ChatService(
                 e.printStackTrace()
                 if (e is CancellationException) throw e
                 synchronized(session) {
-                    if (e is AssistiveBindingException && session.submittingMessage?.id == queued.id) {
+                    if ((e is AssistiveBindingException || e is CliRemoteWorkspaceUnsupportedException) &&
+                        session.submittingMessage?.id == queued.id
+                    ) {
                         session.messageQueue.returnToFront(queued)
                     }
                     session.messageQueue.pause()
@@ -1498,7 +1609,11 @@ class ChatService(
         val workspaceId = assistant.workspaceId?.toString() ?: return parts
         if (conversation.currentMessages.any { it.role == MessageRole.USER }) return parts
         val snapshot = try {
-            workspaceRepository.fileSnapshotForFirstMessage(workspaceId, conversation.workspaceCwd)
+            workspaceRepository.fileSnapshotForFirstMessage(
+                workspaceId,
+                conversation.workspaceCwd,
+                conversation.workspaceCwdScoped,
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (e: Exception) {
@@ -1543,6 +1658,15 @@ class ChatService(
                 val conversation = session.state.value
 
                 if (conversation.cliSession != null && (message.role == MessageRole.USER || regenerateAssistantMsg)) {
+                    // 截断历史落库前先校验本地工作区：避免远程工作区截断历史后再报错
+                    val settings = settingsStore.settingsFlow.first()
+                    val wsId = settings.getAssistantById(conversation.assistantId)?.workspaceId?.toString()
+                        ?: throw IllegalStateException(context.getString(R.string.cli_error_no_workspace))
+                    if (workspaceRepository.getById(wsId)?.remoteEnabled == true) {
+                        throw CliRemoteWorkspaceUnsupportedException(
+                            context.getString(R.string.cli_error_remote_workspace),
+                        )
+                    }
                     // CLI 对话不留分支：截回到那条用户消息再跑一轮；历史变了，下一轮自动换新会话并带上前文
                     val nodeIndex = conversation.messageNodes.indexOf(conversation.getMessageNodeByMessage(message))
                     val keep = if (message.role == MessageRole.USER) nodeIndex + 1 else nodeIndex
@@ -1593,12 +1717,199 @@ class ChatService(
 
     // ---- 处理工具调用审批 ----
 
+    enum class ToolApprovalSubmitStatus {
+        ACCEPTED,
+        STALE_OR_NOT_FOUND,
+        SCRIPT_HASH_MISMATCH,
+    }
+
+    /**
+     * 同步精确审批提交（供 Web API 精确返回 200/409 及 App / FloatingX 复用）：
+     * - 支持按 `(conversationId, messageId, partIndex, expectedScriptSha256)` 精确四元组寻址；
+     * - 审批通过 Codemode 卡片时，在同一更新中原子签发落盘 [CodemodeApprovalGrant]；
+     * - 同步写库后再异步续跑生成，绝不把过时/误点审批静默当成功。
+     */
+    suspend fun submitToolApproval(
+        conversationId: Uuid,
+        toolCallId: String,
+        approved: Boolean,
+        reason: String = "",
+        answer: String? = null,
+        messageId: Uuid? = null,
+        partIndex: Int? = null,
+        expectedScriptSha256: String? = null,
+    ): ToolApprovalSubmitStatus {
+        val session = getOrCreateSession(conversationId)
+        synchronized(session) {
+            requireNotCompressing(session)
+        }
+        // CLI 审批卡快路径
+        val cliTool = session.state.value.currentMessages.asSequence().flatMap { it.getTools() }
+            .firstOrNull { it.toolCallId == toolCallId && it.isPending && AcpParts.isAcpTool(it) }
+        if (cliTool != null) {
+            val decision = if (approved) CliApprovalDecision.Approve() else CliApprovalDecision.Deny(reason)
+            if (acpSessionManager?.tryDeliverPermissionDecision(conversationId, toolCallId, decision) == true) {
+                return ToolApprovalSubmitStatus.ACCEPTED
+            }
+            if (synchronized(session) { session.getJob() != null }) return ToolApprovalSubmitStatus.ACCEPTED
+            val job = launchGenerationJob(conversationId, keepAliveInBackground = false) {
+                try {
+                    finishStaleCliTools(conversationId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    Log.w(TAG, "stale CLI cleanup failed for $conversationId", failure)
+                }
+            }
+            synchronized(session) { session.setJob(job, cancelPrevious = false) }
+            return ToolApprovalSubmitStatus.ACCEPTED
+        }
+
+        val previousJob = synchronized(session) { session.getJob() }
+        previousJob?.join()
+        reconcileWorkspacePendingTools(conversationId)
+        val conversation = session.state.value
+        val located = locatePendingToolTarget(conversation, toolCallId, messageId, partIndex)
+            ?: return ToolApprovalSubmitStatus.STALE_OR_NOT_FOUND
+        val (targetNodeIndex, targetMessageId, targetPartIndex, targetTool) = located
+        val existingCmMeta = targetTool.metadataAs<CodemodeMetadata>()
+        if (expectedScriptSha256 != null) {
+            val actualSha = existingCmMeta?.scriptSha256 ?: existingCmMeta?.pendingSnapshot?.scriptSha256
+            if (actualSha != expectedScriptSha256) {
+                return ToolApprovalSubmitStatus.SCRIPT_HASH_MISMATCH
+            }
+        }
+        session.generationModelOverrideId()?.let { requireOverrideModel(settingsStore.settingsFlow.value, it) }
+        val newApprovalState = when {
+            answer != null -> ToolApprovalState.Answered(answer)
+            approved -> ToolApprovalState.Approved
+            else -> ToolApprovalState.Denied(reason)
+        }
+        val updatedMetadata = if (approved && existingCmMeta != null) {
+            val snap = existingCmMeta.pendingSnapshot
+            val subagentGated = snap?.displayedSubagentGatedStableIds.orEmpty()
+            val approvedIds = buildList {
+                addAll(snap?.displayedGatedStableIds.orEmpty())
+                addAll(subagentGated)
+                if (subagentGated.isNotEmpty()) add(me.rerere.rikkihub.data.ai.tools.BuiltinToolIds.SUBAGENT)
+            }.distinct().sorted()
+            val grant = CodemodeApprovalGrant(
+                conversationId = conversationId.toString(),
+                messageId = targetMessageId.toString(),
+                partIndex = targetPartIndex,
+                scriptSha256 = snap?.scriptSha256 ?: existingCmMeta.scriptSha256,
+                workspaceId = snap?.workspaceId,
+                filesScope = snap?.filesScope,
+                approvedStableIds = approvedIds,
+                dynamicApprovedCapabilityDigest = snap?.displayedCapabilityDigest,
+                dynamicAccessApproved = snap?.displayedDynamicAccess,
+                approvalPolicyAtGrant = snap?.approvalPolicy,
+            )
+            CodemodeRunLogStore.mergeCodemodeMetadataPreservingOthers(
+                existing = targetTool.metadata,
+                updated = existingCmMeta.copy(codemodeStatus = "approved", approvalGrant = grant),
+            )
+        } else if (!approved && answer == null && existingCmMeta != null) {
+            CodemodeRunLogStore.mergeCodemodeMetadataPreservingOthers(
+                existing = targetTool.metadata,
+                updated = existingCmMeta.copy(codemodeStatus = "denied"),
+            )
+        } else {
+            targetTool.metadata
+        }
+
+        val targetNode = conversation.messageNodes[targetNodeIndex]
+        val updatedNodes = conversation.messageNodes.toMutableList().apply {
+            set(
+                targetNodeIndex,
+                targetNode.copy(
+                    messages = targetNode.messages.map { msg ->
+                        if (msg.id != targetMessageId) {
+                            msg
+                        } else {
+                            msg.copy(
+                                parts = msg.parts.mapIndexed { idx, part ->
+                                    if (idx == targetPartIndex && part is UIMessagePart.Tool && part.isPending) {
+                                        part.copy(approvalState = newApprovalState, metadata = updatedMetadata)
+                                    } else {
+                                        part
+                                    }
+                                }
+                            )
+                        }
+                    }
+                )
+            )
+        }
+        val updatedConversation = conversation.copy(messageNodes = updatedNodes)
+        saveConversation(conversationId, updatedConversation)
+
+        val hasPendingTools = updatedNodes.any { node ->
+            node.currentMessage.parts.any { part ->
+                part is UIMessagePart.Tool && part.isPending
+            }
+        }
+        val resumeJob = launchGenerationJob(
+            conversationId = conversationId,
+            keepAliveInBackground = !hasPendingTools,
+        ) {
+            try {
+                if (!hasPendingTools) {
+                    clearConversationErrors(conversationId)
+                    handleMessageComplete(conversationId)
+                }
+                _generationDoneFlow.emit(conversationId)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                session.messageQueue.pause()
+                addError(e, conversationId, title = context.getString(R.string.error_title_tool_approval))
+            }
+        }
+        synchronized(session) { session.setJob(resumeJob, cancelPrevious = false) }
+        return ToolApprovalSubmitStatus.ACCEPTED
+    }
+
+    private data class LocatedPendingTool(
+        val nodeIndex: Int,
+        val messageId: Uuid,
+        val partIndex: Int,
+        val tool: UIMessagePart.Tool,
+    )
+
+    private fun locatePendingToolTarget(
+        conversation: Conversation,
+        toolCallId: String,
+        messageId: Uuid?,
+        partIndex: Int?,
+    ): LocatedPendingTool? {
+        conversation.messageNodes.forEachIndexed { nodeIdx, node ->
+            val msg = node.currentMessage
+            if (messageId != null && msg.id != messageId) return@forEachIndexed
+            if (partIndex != null) {
+                val p = msg.parts.getOrNull(partIndex) as? UIMessagePart.Tool
+                if (p != null && p.isPending && (toolCallId.isEmpty() || p.toolCallId == toolCallId)) {
+                    return LocatedPendingTool(nodeIdx, msg.id, partIndex, p)
+                }
+            } else {
+                msg.parts.forEachIndexed { idx, part ->
+                    if (part is UIMessagePart.Tool && part.isPending && part.toolCallId == toolCallId) {
+                        return LocatedPendingTool(nodeIdx, msg.id, idx, part)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     fun handleToolApproval(
         conversationId: Uuid,
         toolCallId: String,
         approved: Boolean,
         reason: String = "",
         answer: String? = null,
+        messageId: Uuid? = null,
+        partIndex: Int? = null,
+        expectedScriptSha256: String? = null,
     ) = synchronized(getOrCreateSession(conversationId)) {
         val session = getOrCreateSession(conversationId)
         requireNotCompressing(session)
@@ -1625,8 +1936,13 @@ class ChatService(
         }
 
         val hasOtherPendingTools = session.state.value.messageNodes.any { node ->
-            node.currentMessage.parts.any { part ->
-                part is UIMessagePart.Tool && part.isPending && part.toolCallId != toolCallId
+            val msg = node.currentMessage
+            msg.parts.withIndex().any { (idx, part) ->
+                part is UIMessagePart.Tool && part.isPending &&
+                    !(
+                        (messageId == null || msg.id == messageId) &&
+                            (partIndex == null && part.toolCallId == toolCallId || partIndex == idx)
+                        )
             }
         }
 
@@ -1636,49 +1952,74 @@ class ChatService(
         ) {
             try {
                 afterPreviousGeneration(previousJob) {
-                    // 审批落点之前先复核残留 workspace pending——已被修成
-                    // unavailable 的调用不再 isPending，下面的过期审批检查自然放行。
                     reconcileWorkspacePendingTools(conversationId)
                     val conversation = session.state.value
-                    // Ignore double taps and stale approvals for completed or inactive tools.
-                    if (conversation.currentMessages.none { message ->
-                            message.getTools().any { it.toolCallId == toolCallId && it.isPending }
-                        }) return@afterPreviousGeneration
+                    val located = locatePendingToolTarget(conversation, toolCallId, messageId, partIndex)
+                        ?: return@afterPreviousGeneration
+                    val (targetNodeIndex, targetMessageId, targetPartIndex, targetTool) = located
+                    val existingCmMeta = targetTool.metadataAs<CodemodeMetadata>()
+                    if (expectedScriptSha256 != null) {
+                        val actualSha = existingCmMeta?.scriptSha256 ?: existingCmMeta?.pendingSnapshot?.scriptSha256
+                        if (actualSha != expectedScriptSha256) return@afterPreviousGeneration
+                    }
                     session.generationModelOverrideId()?.let { requireOverrideModel(settingsStore.settingsFlow.value, it) }
                     val newApprovalState = when {
                         answer != null -> ToolApprovalState.Answered(answer)
                         approved -> ToolApprovalState.Approved
                         else -> ToolApprovalState.Denied(reason)
                     }
-
-                    // Update the tool approval state (local update on the owning node)
-                    val targetNodeIndex = conversation.messageNodes.indexOfFirst { node ->
-                        node.currentMessage.getTools().any {
-                            it.toolCallId == toolCallId && it.isPending
-                        }
+                    val updatedMetadata = if (approved && existingCmMeta != null) {
+                        val snap = existingCmMeta.pendingSnapshot
+                        val subagentGated = snap?.displayedSubagentGatedStableIds.orEmpty()
+                        val approvedIds = buildList {
+                            addAll(snap?.displayedGatedStableIds.orEmpty())
+                            addAll(subagentGated)
+                            if (subagentGated.isNotEmpty()) add(me.rerere.rikkihub.data.ai.tools.BuiltinToolIds.SUBAGENT)
+                        }.distinct().sorted()
+                        val grant = CodemodeApprovalGrant(
+                            conversationId = conversationId.toString(),
+                            messageId = targetMessageId.toString(),
+                            partIndex = targetPartIndex,
+                            scriptSha256 = snap?.scriptSha256 ?: existingCmMeta.scriptSha256,
+                            workspaceId = snap?.workspaceId,
+                            filesScope = snap?.filesScope,
+                            approvedStableIds = approvedIds,
+                            dynamicApprovedCapabilityDigest = snap?.displayedCapabilityDigest,
+                            dynamicAccessApproved = snap?.displayedDynamicAccess,
+                            approvalPolicyAtGrant = snap?.approvalPolicy,
+                        )
+                        CodemodeRunLogStore.mergeCodemodeMetadataPreservingOthers(
+                            existing = targetTool.metadata,
+                            updated = existingCmMeta.copy(codemodeStatus = "approved", approvalGrant = grant),
+                        )
+                    } else if (!approved && answer == null && existingCmMeta != null) {
+                        CodemodeRunLogStore.mergeCodemodeMetadataPreservingOthers(
+                            existing = targetTool.metadata,
+                            updated = existingCmMeta.copy(codemodeStatus = "denied"),
+                        )
+                    } else {
+                        targetTool.metadata
                     }
-                    if (targetNodeIndex < 0) return@afterPreviousGeneration
+
                     val targetNode = conversation.messageNodes[targetNodeIndex]
                     val updatedNodes = conversation.messageNodes.toMutableList().apply {
                         set(
                             targetNodeIndex,
                             targetNode.copy(
                                 messages = targetNode.messages.map { msg ->
-                                    msg.copy(
-                                        parts = msg.parts.map { part ->
-                                            when {
-                                                // 只更新仍待审批的调用: 同 id 复用已执行 call
-                                                // 的历史 part (output 非空) 不被审批结果改写。
-                                                part is UIMessagePart.Tool &&
-                                                    part.toolCallId == toolCallId &&
-                                                    part.isPending -> {
-                                                    part.copy(approvalState = newApprovalState)
+                                    if (msg.id != targetMessageId) {
+                                        msg
+                                    } else {
+                                        msg.copy(
+                                            parts = msg.parts.mapIndexed { idx, part ->
+                                                if (idx == targetPartIndex && part is UIMessagePart.Tool && part.isPending) {
+                                                    part.copy(approvalState = newApprovalState, metadata = updatedMetadata)
+                                                } else {
+                                                    part
                                                 }
-
-                                                else -> part
                                             }
-                                        }
-                                    )
+                                        )
+                                    }
                                 }
                             )
                         )
@@ -1686,14 +2027,12 @@ class ChatService(
                     val updatedConversation = conversation.copy(messageNodes = updatedNodes)
                     saveConversation(conversationId, updatedConversation)
 
-                    // Check if there are still pending tools
                     val hasPendingTools = updatedNodes.any { node ->
                         node.currentMessage.parts.any { part ->
                             part is UIMessagePart.Tool && part.isPending
                         }
                     }
 
-                    // Only continue generation when all pending tools are handled
                     if (!hasPendingTools) {
                         clearConversationErrors(conversationId)
                         handleMessageComplete(conversationId)
@@ -1747,6 +2086,9 @@ class ChatService(
         workspaceId: Uuid?,
         model: Model,
         modelOverrideId: Uuid? = null,
+        /** 本次生成入口取的提示词模板快照；整次生成共用，不随设置热变。 */
+        texts: PromptTexts,
+        globalTexts: PromptTexts,
     ): suspend () -> ChatToolSnapshot = {
         val freshSettings = settingsStore.settingsFlow.value
         modelOverrideId?.let { requireOverrideModel(freshSettings, it) }
@@ -1776,6 +2118,15 @@ class ChatService(
             workspace = null,
             conversationId = conversationId,
             workspaceCwdScoped = freshConversation.workspaceCwdScoped,
+            texts = texts,
+            globalTexts = globalTexts,
+            readActiveMessages = { getConversationFlow(conversationId).value.currentMessages },
+            readCurrentToolPart = { msgId, pIdx ->
+                if (msgId == null || pIdx < 0) null
+                else getConversationFlow(conversationId).value.currentMessages
+                    .firstOrNull { it.id.toString() == msgId }
+                    ?.parts?.getOrNull(pIdx) as? UIMessagePart.Tool
+            },
         )
     }
 
@@ -1821,6 +2172,15 @@ class ChatService(
             model.displayName
         }
         val useExternalWebSearch = shouldUseExternalWebSearch(assistant, model)
+        // 提示词模板在这次生成的入口取一次快照，整次生成（包括工具循环里的每个请求）共用；
+        // 之后用户切模板，从下一次生成才生效。
+        val runTexts = settings.promptTexts(assistant)
+        val runGlobalTexts = settings.promptTexts(null)
+        val runPromptFingerprint = promptFingerprint(settings, assistant)
+        var nativeTitleBaselineTitle = initialConversation.title
+        var nativeTitleBaselineGeneration = initialConversation.generation
+        var nativeTitleActuallyRequested = false
+        var nativeConversationTitle: String? = null
 
         runCatching {
 
@@ -1883,6 +2243,8 @@ class ChatService(
                 workspaceId = initialWorkspaceId,
                 model = model,
                 modelOverrideId = modelOverrideId,
+                texts = runTexts,
+                globalTexts = runGlobalTexts,
             )
 
             val initialSnapshot = try {
@@ -1943,8 +2305,14 @@ class ChatService(
             // claudelife：每次用户发起的生成（发送/重新生成/审批后继续）一个轮次号；
             // 保活因失败/上下文变化停止后，本轮次后续请求不再重建任务。
             val cacheWarmGeneration = session.cacheWarmer?.newGeneration() ?: 0L
+            nativeTitleBaselineTitle = session.state.value.title
+            nativeTitleBaselineGeneration = session.state.value.generation
+            val requestNativeTitle = settings.enableAutoTitle && nativeTitleBaselineTitle.isBlank()
+            nativeTitleActuallyRequested = false
+            nativeConversationTitle = null
             // Hand off tool results before a following provider failure can cancel the stream.
             generationLoop.generateTextObserved(
+                promptTexts = runTexts,
                 settings = settings,
                 model = model,
                 processingStatus = session.processingStatus,
@@ -1961,9 +2329,21 @@ class ChatService(
                 outputTransformers = outputTransformers,
                 tools = initialSnapshot.tools,
                 toolSnapshotProvider = toolSnapshotProvider,
+                requestConversationTitle = requestNativeTitle,
+                persistToolCheckpoint = { checkpointMessages ->
+                    val tagged = ActivationRecord.attach(checkpointMessages, knownMessageIds, activationRecord)
+                    val current = getConversationFlow(conversationId).value
+                    val merged = preserveMonotonicToolCheckpoints(current.currentMessages, tagged)
+                    val updatedConv = current.updateCurrentMessages(merged)
+                    updateConversation(conversationId, updatedConv, checkFileRefs = false)
+                    session.withPersistence { persistConversationSnapshot(session.state.value) }
+                },
                 // claudelife：每次真实 provider 请求开始侧（含重试 attempt）
                 // 以本次完整构建输入建立/替换本会话的保活任务，旧任务与在途重放同时取消。
                 requestObserver = ProviderRequestObserver { providerSetting, requestMessages, params, contextMessages ->
+                    if (willInjectDeepSeekNativeTitle(providerSetting, params)) {
+                        nativeTitleActuallyRequested = true
+                    }
                     val end = contextMessages.lastOrNull()
                     requestEndMessageId = end?.id
                     midTurnAfterToolExecution = end != null && end.role == MessageRole.ASSISTANT &&
@@ -1992,6 +2372,7 @@ class ChatService(
                             // isCurrent 闭包与 gate/最新 settings 实际比较。
                             requestPolicy = params.workspaceToolPolicy,
                             requestToolOverrides = settingsStore.settingsFlow.value.toolOverrides,
+                            requestPromptFingerprint = runPromptFingerprint,
                         ),
                     )
                 },
@@ -2027,10 +2408,11 @@ class ChatService(
                         when (chunk) {
                             is GenerationChunk.Messages -> {
                                 val chunkMessages = ActivationRecord.attach(chunk.messages, knownMessageIds, activationRecord)
-                                val updatedConversation = getConversationFlow(conversationId).value
-                                    .updateCurrentMessages(chunkMessages)
+                                val currentConv = getConversationFlow(conversationId).value
+                                val monotonicMessages = preserveMonotonicToolCheckpoints(currentConv.currentMessages, chunkMessages)
+                                val updatedConversation = currentConv.updateCurrentMessages(monotonicMessages)
                                 updateConversation(conversationId, updatedConversation, checkFileRefs = false)
-                                val reply = chunkMessages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
+                                val reply = monotonicMessages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
                                 reply?.let {
                                     lastGeneratedReplyId = it.id
                                     session.replyMessageId.value = it.id
@@ -2052,6 +2434,9 @@ class ChatService(
                             // 主聊天 UI 以消息列表为准；步结束记录最后一步 finishReason 并落库。
                             is GenerationChunk.StepFinished -> {
                                 lastStepFinishReason = chunk.finishReason
+                                chunk.conversationTitle?.takeIf { it.isNotBlank() }?.let { title ->
+                                    nativeConversationTitle = title
+                                }
                                 saveMidTurn(session)
                             }
                             is GenerationChunk.GenerationEnd -> {
@@ -2184,8 +2569,54 @@ class ChatService(
                 }
             }
 
-            launchWithConversationReference(conversationId) {
-                generateTitle(conversationId, finalConversation)
+            when (generationEnd) {
+                GenerationChunk.GenerationEnd.Reason.COMPLETED -> {
+                    val nativeTitle = nativeConversationTitle?.trim()?.takeIf { it.isNotEmpty() }
+                    when {
+                        nativeTitle != null -> {
+                            launchWithConversationReference(conversationId) {
+                                commitGeneratedTitleIfUnchanged(
+                                    conversationId = conversationId,
+                                    expectedGeneration = nativeTitleBaselineGeneration,
+                                    expectedTitle = nativeTitleBaselineTitle,
+                                    newTitle = nativeTitle,
+                                    onlyWhenBlank = true,
+                                )
+                            }
+                        }
+                        nativeTitleActuallyRequested -> {
+                            // 方案二已在 DeepSeek 官方接口上请求原生标题，回合完成仍未返回时直接截字兜底，不补发快速模型
+                            fallbackTruncatedTitle(finalConversation.currentMessages)?.let { truncated ->
+                                launchWithConversationReference(conversationId) {
+                                    commitGeneratedTitleIfUnchanged(
+                                        conversationId = conversationId,
+                                        expectedGeneration = nativeTitleBaselineGeneration,
+                                        expectedTitle = nativeTitleBaselineTitle,
+                                        newTitle = truncated,
+                                        onlyWhenBlank = true,
+                                    )
+                                }
+                            }
+                        }
+                        else -> {
+                            launchAutoTitleGeneration(conversationId, finalConversation)
+                        }
+                    }
+                }
+                GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL -> {
+                    // 方案一或方案二生效时等待审批恢复并完成本轮再命名，避免在工具审批前过早截字
+                    val latestSettings = settingsStore.settingsFlow.value
+                    if (!latestSettings.enableDeepSeekTitle && !nativeTitleActuallyRequested) {
+                        launchAutoTitleGeneration(conversationId, finalConversation)
+                    }
+                }
+                else -> {
+                    // STEP_LIMIT / 未完成不启动新的原生标题任务；老逻辑在方案一/二都未启用时保持不变
+                    val latestSettings = settingsStore.settingsFlow.value
+                    if (!latestSettings.enableDeepSeekTitle && !nativeTitleActuallyRequested) {
+                        launchAutoTitleGeneration(conversationId, finalConversation)
+                    }
+                }
             }
             launchWithConversationReference(conversationId) {
                 generateSuggestion(conversationId, finalConversation)
@@ -2196,7 +2627,7 @@ class ChatService(
                 session.lastOverflowFailure == null && !session.isCompressing
             }
             val assistant = settingsStore.settingsFlow.value.getAssistantById(finalConversation.assistantId)
-            if (mayConsolidate && assistant?.enableMemory == true && finalConversation.cliSession == null) {
+            if (mayConsolidate && assistant?.enableMemory == true) {
                 memoryConsolidationScheduler.onTurnFinished(
                     finalConversation,
                     allowAutoHold = assistant.autoConsolidateMemory,
@@ -2249,31 +2680,376 @@ class ChatService(
             if (cliSession == null) PendingCliOverride.Disabled else PendingCliOverride.Enabled(cliSession)
     }
 
+    private suspend fun isRemoteWorkspace(workspaceId: Uuid?): Boolean =
+        workspaceId?.let { workspaceRepository.getById(it.toString())?.remoteEnabled == true } == true
+
+    internal fun observeWorkspaceRemote(workspaceId: Uuid?): kotlinx.coroutines.flow.Flow<Boolean> =
+        if (workspaceId == null) flowOf(false)
+        else workspaceRepository.getByIdFlow(workspaceId.toString()).map { it?.remoteEnabled == true }.distinctUntilChanged()
+
+    /**
+     * Resolves `(workspaceId, usesSharedWorkspace)` for a CLI session:
+     * - Bound assistant: uses its own local workspace (`usesSharedWorkspace = false`).
+     * - Unbound assistant: borrows the global `sharedCliWorkspaceId` (`usesSharedWorkspace = true`).
+     */
+    private suspend fun resolveCliWorkspace(assistant: Assistant?, settings: Settings): Pair<String, Boolean> {
+        val ownWs = assistant?.workspaceId?.toString()
+        if (ownWs != null) {
+            if (workspaceRepository.getById(ownWs)?.remoteEnabled == true) {
+                throw CliRemoteWorkspaceUnsupportedException(
+                    context.getString(R.string.cli_error_remote_workspace),
+                )
+            }
+            return ownWs to false
+        }
+        val sharedWs = workspaceRepository.resolveSharedCliWorkspaceId(settings.sharedCliWorkspaceId)
+            ?: throw IllegalStateException(context.getString(R.string.cli_error_no_workspace))
+        return sharedWs to true
+    }
+
+    private suspend fun requireLocalWorkspaceForCli(conversation: Conversation): String {
+        val settings = settingsStore.settingsFlow.first()
+        val assistant = settings.getAssistantById(conversation.assistantId)
+        return resolveCliWorkspace(assistant, settings).first
+    }
+
     /** Turns the CLI of an (empty) conversation on, off, or to another agent. */
-    suspend fun setConversationCli(conversationId: Uuid, agentId: String?) {
-        val currentConversation = getConversationFlow(conversationId).value
+    suspend fun setConversationCli(conversationId: Uuid, agentId: String?) = withConversationSession(conversationId) { session ->
+        initializeSession(session)
+        val currentConversation = session.state.value
+        var usesShared = false
         if (agentId != null) {
-            require(currentConversation.characterId == null) { "Character conversations cannot enable CLI" }
+            val settings = settingsStore.settingsFlow.first()
+            val assistant = settings.getAssistantById(currentConversation.assistantId)
+            usesShared = resolveCliWorkspace(assistant, settings).second
         }
         val current = currentConversation.cliSession
-        if (current?.agentId == agentId) return
+        if (current?.agentId == agentId && current?.usesSharedWorkspace == usesShared) return@withConversationSession
         acpSessionManager?.closeConversation(conversationId)
-        updateSessionMetadata(
-            conversationId,
+        session.updateMetadata(
             update = { conversation ->
                 conversation.copy(cliSession = agentId?.let {
-                    ConversationCliSession(agentId = it, permissionMode = current?.permissionMode ?: CliPermissionMode.ASK)
+                    ConversationCliSession(
+                        agentId = it,
+                        permissionMode = current?.permissionMode ?: CliPermissionMode.ASK,
+                        usesSharedWorkspace = usesShared,
+                        profileMode = if (usesShared) AgyProfileMode.NATIVE_ALIGNED else current?.profileMode,
+                    )
                 })
             },
             persist = { conversationRepo.updateCliSession(conversationId, it.cliSession) },
         )
     }
 
-    /** Exits CLI mode in place for an existing conversation, keeping its message history for ordinary chat. */
-    suspend fun exitCliToOrdinaryChat(conversationId: Uuid) {
+    /**
+     * Atomic Web API entry for `POST /api/conversations/{id}/cli`: loads the real conversation first,
+     * validates all requested fields against its assistant/workspace before writing anything, and allows
+     * explicit `agentId = null` exit even on remote workspaces.
+     */
+    suspend fun updateConversationCliFromApi(
+        conversationId: Uuid,
+        hasAgentId: Boolean,
+        agentId: String?,
+        permissionMode: CliPermissionMode?,
+        modelId: String?,
+        modeId: String?,
+        hasProfileMode: Boolean = false,
+        profileMode: AgyProfileMode? = null,
+        hasWorkspaceAgentName: Boolean = false,
+        workspaceAgentName: String? = null,
+        replaceWorkspaceAgentBody: Boolean? = null,
+    ) = withConversationSession(conversationId) { session ->
+        initializeSession(session)
+        val conversation = session.state.value
+        val settings = settingsStore.settingsFlow.first()
+        val assistant = settings.getAssistantById(conversation.assistantId)
+        val wsId = assistant?.workspaceId
+        val remote = isRemoteWorkspace(wsId)
+        val usesShared = wsId == null
+        val hasCliOptions = permissionMode != null || !modelId.isNullOrBlank() || !modeId.isNullOrBlank() ||
+            hasProfileMode || hasWorkspaceAgentName || replaceWorkspaceAgentBody != null
+
+        if (hasAgentId && agentId == null) {
+            if (remote && hasCliOptions) {
+                throw CliRemoteWorkspaceUnsupportedException(
+                    context.getString(R.string.cli_error_remote_workspace),
+                )
+            }
+            acpSessionManager?.closeConversation(conversationId)
+            session.updateMetadata(
+                update = { it.copy(cliSession = null) },
+                persist = { conversationRepo.updateCliSession(conversationId, null) },
+            )
+            return@withConversationSession
+        }
+
+        if (remote) {
+            throw CliRemoteWorkspaceUnsupportedException(
+                context.getString(R.string.cli_error_remote_workspace),
+            )
+        }
+        if (hasAgentId && agentId != null) {
+            if (usesShared && workspaceRepository.resolveSharedCliWorkspaceId(settings.sharedCliWorkspaceId) == null) {
+                throw IllegalArgumentException(context.getString(R.string.cli_error_no_workspace))
+            }
+        }
+
+        val current = conversation.cliSession
+        val agentChanged = hasAgentId && current?.agentId != agentId
+        val profileChanged = (hasProfileMode && current?.profileMode != profileMode) ||
+            (hasWorkspaceAgentName && current?.workspaceAgentName != workspaceAgentName) ||
+            (replaceWorkspaceAgentBody != null && current?.replaceWorkspaceAgentBody != replaceWorkspaceAgentBody) ||
+            (current != null && current.usesSharedWorkspace != usesShared)
+        if (agentChanged || profileChanged) {
+            acpSessionManager?.closeConversation(conversationId)
+        }
+        val effectiveBase = when {
+            hasAgentId && agentId != null && current?.agentId != agentId ->
+                ConversationCliSession(
+                    agentId = agentId,
+                    permissionMode = permissionMode ?: current?.permissionMode ?: CliPermissionMode.ASK,
+                    usesSharedWorkspace = usesShared,
+                    profileMode = if (usesShared) AgyProfileMode.NATIVE_ALIGNED else null,
+                )
+            else -> current
+        }
+        if (effectiveBase != null && !profileChanged) {
+            if (!modelId.isNullOrBlank()) liveCliSession(conversationId)?.setModel(modelId)
+            if (!modeId.isNullOrBlank()) liveCliSession(conversationId)?.setMode(modeId)
+        }
+        session.updateMetadata(
+            update = { conv ->
+                val base = when {
+                    hasAgentId && agentId != null && conv.cliSession?.agentId != agentId ->
+                        ConversationCliSession(
+                            agentId = agentId,
+                            permissionMode = conv.cliSession?.permissionMode ?: CliPermissionMode.ASK,
+                            usesSharedWorkspace = usesShared,
+                            profileMode = if (usesShared) AgyProfileMode.NATIVE_ALIGNED else null,
+                        )
+                    else -> conv.cliSession
+                }
+                if (base == null) conv else {
+                    val effectiveProfileMode = if (usesShared) {
+                        AgyProfileMode.NATIVE_ALIGNED
+                    } else if (hasProfileMode) {
+                        profileMode
+                    } else {
+                        base.profileMode
+                    }
+                    val updated = base.copy(
+                        permissionMode = permissionMode ?: base.permissionMode,
+                        modelId = modelId?.takeIf { it.isNotBlank() } ?: base.modelId,
+                        modeId = modeId?.takeIf { it.isNotBlank() } ?: base.modeId,
+                        profileMode = effectiveProfileMode,
+                        workspaceAgentName = if (usesShared) null else if (hasWorkspaceAgentName) workspaceAgentName?.trim()?.takeIf { it.isNotEmpty() } else base.workspaceAgentName,
+                        replaceWorkspaceAgentBody = replaceWorkspaceAgentBody ?: base.replaceWorkspaceAgentBody,
+                        usesSharedWorkspace = usesShared,
+                        agentProfileHash = if (profileChanged) null else base.agentProfileHash,
+                    )
+                    conv.copy(cliSession = updated)
+                }
+            },
+            persist = { conversationRepo.updateCliSession(conversationId, it.cliSession) },
+        )
+    }
+
+    /** Updates `agy` profile mode / workspace agent options on an active CLI conversation. */
+    suspend fun setCliProfileOptions(
+        conversationId: Uuid,
+        profileMode: AgyProfileMode? = null,
+        workspaceAgentName: String? = null,
+        clearWorkspaceAgentName: Boolean = false,
+        replaceWorkspaceAgentBody: Boolean? = null,
+    ) = withConversationSession(conversationId) { session ->
+        initializeSession(session)
+        val current = session.state.value.cliSession ?: return@withConversationSession
+        val nextMode = profileMode ?: current.profileMode
+        val nextAgentName = when {
+            clearWorkspaceAgentName -> null
+            workspaceAgentName != null -> workspaceAgentName.trim().takeIf { it.isNotEmpty() }
+            else -> current.workspaceAgentName
+        }
+        val nextReplace = replaceWorkspaceAgentBody ?: current.replaceWorkspaceAgentBody
+        val changed = nextMode != current.profileMode ||
+            nextAgentName != current.workspaceAgentName ||
+            nextReplace != current.replaceWorkspaceAgentBody
+        if (!changed) return@withConversationSession
         acpSessionManager?.closeConversation(conversationId)
-        updateSessionMetadata(
-            conversationId,
+        session.updateMetadata(
+            update = { conv ->
+                conv.cliSession?.let { cli ->
+                    conv.copy(
+                        cliSession = cli.copy(
+                            profileMode = nextMode,
+                            workspaceAgentName = nextAgentName,
+                            replaceWorkspaceAgentBody = nextReplace,
+                            agentProfileHash = null,
+                        ),
+                    )
+                } ?: conv
+            },
+            persist = { conversationRepo.updateCliSession(conversationId, it.cliSession) },
+        )
+    }
+
+    /** Strictly read-only pre-send composition preview + parsed host `transcript.jsonl` trace for `AgyGuardSheet` & Web API. */
+    suspend fun buildAgyContextPreview(conversationId: Uuid): Pair<AgyContextPreview, AgyTranscriptTrace>? {
+        val profileStore = agyProfileStore ?: return null
+        val conversation = sessions[conversationId]?.state?.value
+            ?: conversationRepo.getConversationById(conversationId)
+            ?: return null
+        val cli = conversation.cliSession ?: return null
+        if (cli.agentId != CliAgent.AGY) return null
+        val settings = settingsStore.settingsFlow.first()
+        val assistant = settings.getAssistantById(conversation.assistantId) ?: return null
+        val (workspaceId, usesShared) = runCatching { resolveCliWorkspace(assistant, settings) }.getOrNull() ?: return null
+        val workspace = workspaceRepository.getById(workspaceId) ?: return null
+        if (workspace.remoteEnabled) return null
+        val filesScope = if (!usesShared && conversation.workspaceCwdScoped) {
+            me.rerere.workspace.WorkspaceFilesScope.normalize(conversation.workspaceCwd)
+        } else null
+        val exposedTargets = if (usesShared) emptySet() else workspaceRepository.executionMounts(workspaceId, filesScope).exposedTargets
+        val rootfsEnv = if (usesShared) null else workspaceRepository.rootfsEnvironment(workspace)
+        val localWsDir = workspaceRepository.localWorkspaceDir(workspaceId)
+        val localFilesDir = if (usesShared) null else workspaceRepository.localFilesDir(workspaceId)
+        val localLinuxDir = workspaceRepository.localLinuxDir(workspaceId)
+        val guardConfig = localWsDir?.let { agyGuardConfigStore.load(it) } ?: AgyGuardConfig()
+        val nativeTools = AcpLocalBridge.nativeToolsToBridge(
+            chatToolFactory.buildCliNativeTools(settings, assistant, usesSharedWorkspace = usesShared),
+        )
+        val exposedTools = AcpLocalBridge.buildExposedTools(
+            nativeTools = nativeTools,
+            externalTools = AcpLocalBridge.externalToolsForAssistant(mcpManager, assistant),
+        )
+        val memoryFiles = if (assistant.enableMemory) memoryRepository.getFiles(assistant.memoryId) else emptyList()
+        val cheatSheet = AcpLocalBridge.buildToolCheatSheet(exposedTools).takeIf { it.isNotBlank() }
+        val cliModel = cliVirtualModel(cli)
+        val previewTurn = prepareTurn(
+            conversation = conversation,
+            assistant = assistant,
+            model = cliModel,
+            messages = conversation.currentMessages,
+            generationType = GenerationType.NORMAL,
+            dryRun = true,
+        )
+        val appendix = CliPrompts.rikkihubAppendix(
+            assistant = assistant,
+            settings = settings,
+            exposedTargets = exposedTargets,
+            filesScope = filesScope,
+            rootfsEnvironment = rootfsEnv,
+            allSkills = skillManager?.listSkills().orEmpty(),
+            usesSharedWorkspace = usesShared,
+            memoryFiles = memoryFiles,
+            bookPromptLanguage = if (usesShared) null else workspace.promptLanguage(),
+            bridgedToolCheatSheet = cheatSheet,
+        )
+        val prompt = CliTavernAdapter.buildStablePrompt(previewTurn, appendix)
+        val baseBuiltin = profileStore.resolveAllowedBuiltinTools(workspace, assistant, guardConfig, usesShared)
+        val projectedSubagents = if (usesShared) emptyList() else AgyProfileStore.projectWorkspaceSubagentPresets(workspace, baseBuiltin)
+        val prepared = withContext(Dispatchers.IO) {
+            profileStore.prepareProfile(
+                conversationId = conversationId,
+                cliSession = cli,
+                workspace = workspace,
+                hostFilesDir = localFilesDir,
+                filesScope = filesScope,
+                assistant = assistant,
+                guardConfig = guardConfig,
+                stableSystemPrompt = prompt,
+                bridgedMcpTools = exposedTools.keys.toList(),
+                projectedSubagents = projectedSubagents,
+                usesSharedWorkspace = usesShared,
+                writeToDisk = false,
+            )
+        }
+        val trace = withContext(Dispatchers.IO) {
+            AgyProfileStore.readTranscriptTrace(localLinuxDir, cli.acpSessionId)
+        }
+        return prepared.preview to trace
+    }
+
+    /**
+     * Runs the built-in `AgyGuardEvaluator` self-test suite plus an end-to-end loopback `curl -> /hook`
+     * connectivity & dual-token isolation probe inside the workspace container.
+     */
+    suspend fun runAgyGuardSelfTest(workspaceId: String): AgySelfTestReport {
+        val workspace = workspaceRepository.getById(workspaceId)
+            ?: throw NoSuchElementException("Workspace not found: $workspaceId")
+        val localWsDir = workspaceRepository.localWorkspaceDir(workspaceId)
+        val localFilesDir = workspaceRepository.localFilesDir(workspaceId)
+        val guardConfig = localWsDir?.let { agyGuardConfigStore.load(it) } ?: AgyGuardConfig()
+        val allowedSubagents = (guardConfig.allowedWorkspaceSubagents + guardConfig.customAllowedSubagents)
+            .map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        val evalCtx = AgyGuardEvalContext(
+            workspaceId = workspaceId,
+            hostFilesDir = localFilesDir,
+            isBookWorkspace = workspace.bookMode,
+            bookPromptLanguage = workspace.promptLanguage() ?: me.rerere.rikkihub.data.ai.tools.BookPromptLanguage.ZH,
+            config = guardConfig,
+            allowedBuiltinTools = setOf("read_file", "write_file", "edit_file", "run_command", "invoke_subagent"),
+            allowedSubagents = allowedSubagents,
+        )
+        val liveProbe: suspend () -> AgySelfTestItem = {
+            if (workspace.remoteEnabled) {
+                AgySelfTestItem(
+                    id = "live_hook_probe",
+                    name = "curl_hook_bridge",
+                    passed = false,
+                    expected = "allow",
+                    actual = "remote_unsupported",
+                    detail = context.getString(R.string.cli_error_remote_workspace),
+                )
+            } else if (!workspaceRepository.hasRootfsCurl(workspaceId)) {
+                AgySelfTestItem(
+                    id = "live_hook_probe",
+                    name = "curl_hook_bridge",
+                    passed = false,
+                    expected = "allow",
+                    actual = "missing_curl",
+                    detail = context.getString(R.string.cli_error_curl_missing),
+                )
+            } else {
+                val bridge = AcpLocalBridge(ActiveTurnContext(guardContext = evalCtx.copy(config = guardConfig.copy(logDenied = false)))).start()
+                try {
+                    val escapedToken = bridge.hookToken.replace("'", "'\\''")
+                    val hookUrl = bridge.hookEndpointUrl
+                    val mcpUrl = bridge.mcpEndpointUrl
+                    val script = buildString {
+                        appendLine("umask 077")
+                        appendLine("CFG=\$(mktemp /tmp/.rikki-st.XXXXXX)")
+                        appendLine("trap 'rm -f \"\$CFG\"' EXIT")
+                        appendLine("printf 'header = \"Authorization: Bearer %s\"\\nheader = \"Content-Type: application/json\"\\n' '$escapedToken' > \"\$CFG\"")
+                        appendLine("HOOK_RESP=\$(curl -fsS --noproxy '*' --connect-timeout 2 --max-time 5 -K \"\$CFG\" --data-binary '{\"hookEventName\":\"PreToolUse\",\"toolCall\":{\"id\":\"selftest\",\"name\":\"read_file\",\"args\":{\"Path\":\"/workspace/README.md\"}}}' '$hookUrl' 2>&1 || true)")
+                        appendLine("MCP_CODE=\$(curl -sS --noproxy '*' --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' -K \"\$CFG\" --data-binary '{}' '$mcpUrl' 2>/dev/null || echo 000)")
+                        appendLine("printf 'HOOK=%s\\nMCP=%s\\n' \"\$HOOK_RESP\" \"\$MCP_CODE\"")
+                    }
+                    val res = workspaceRepository.executeLocalCommand(workspaceId, script, timeoutMillis = 15_000L)
+                    val hookLine = res.stdout.lines().firstOrNull { it.startsWith("HOOK=") }?.removePrefix("HOOK=").orEmpty()
+                    val mcpCode = res.stdout.lines().firstOrNull { it.startsWith("MCP=") }?.removePrefix("MCP=").orEmpty().trim()
+                    val ok = hookLine.contains("\"allow\"") && mcpCode == "401"
+                    AgySelfTestItem(
+                        id = "live_hook_probe",
+                        name = "curl_hook_bridge",
+                        passed = ok,
+                        expected = "hook=allow, mcp_with_hook_token=401",
+                        actual = "hook=$hookLine, mcp=$mcpCode",
+                        detail = if (ok) "curl --noproxy '*' loopback & dual-token isolation OK" else res.stderr.take(200),
+                    )
+                } finally {
+                    bridge.close()
+                }
+            }
+        }
+        return AgyGuardEvaluator.runSelfTest(evalCtx, liveHookProbe = liveProbe)
+    }
+
+    /** Exits CLI mode in place for an existing conversation, keeping its message history for ordinary chat. */
+    suspend fun exitCliToOrdinaryChat(conversationId: Uuid) = withConversationSession(conversationId) { session ->
+        initializeSession(session)
+        acpSessionManager?.closeConversation(conversationId)
+        session.updateMetadata(
             update = { it.copy(cliSession = null) },
             persist = { conversationRepo.updateCliSession(conversationId, null) },
         )
@@ -2299,9 +3075,21 @@ class ChatService(
     }
 
     /** Ends the agent process; the next message starts a new agent session carrying the chat so far. */
-    suspend fun restartCliSession(conversationId: Uuid) {
+    suspend fun restartCliSession(conversationId: Uuid) = withConversationSession(conversationId) { session ->
+        initializeSession(session)
+        val conversation = session.state.value
+        val settings = settingsStore.settingsFlow.first()
+        val wsId = settings.getAssistantById(conversation.assistantId)?.workspaceId
         acpSessionManager?.closeConversation(conversationId)
-        updateCliSession(conversationId) { it.reset() }
+        if (isRemoteWorkspace(wsId)) {
+            throw CliRemoteWorkspaceUnsupportedException(
+                context.getString(R.string.cli_error_remote_workspace),
+            )
+        }
+        session.updateMetadata(
+            update = { conv -> conv.cliSession?.let { conv.copy(cliSession = it.reset()) } ?: conv },
+            persist = { conversationRepo.updateCliSession(conversationId, it.cliSession) },
+        )
     }
 
     fun cliStderrTail(conversationId: Uuid): String? =
@@ -2318,9 +3106,7 @@ class ChatService(
         initializeSession(session)
         val conversation = session.state.value
         val cli = conversation.cliSession ?: return@withConversationSession
-        val settings = settingsStore.settingsFlow.first()
-        val workspaceId = settings.getAssistantById(conversation.assistantId)?.workspaceId?.toString()
-            ?: throw IllegalStateException(context.getString(R.string.cli_error_no_workspace))
+        val workspaceId = requireLocalWorkspaceForCli(conversation)
         val filesScope = if (conversation.workspaceCwdScoped) {
             me.rerere.workspace.WorkspaceFilesScope.normalize(conversation.workspaceCwd)
         } else null
@@ -2380,31 +3166,142 @@ class ChatService(
         val conversation = session.state.value
         val cli = conversation.cliSession ?: return
         val assistant = settings.getAssistantById(conversation.assistantId)
-        val workspaceId = assistant?.workspaceId?.toString()
             ?: throw IllegalStateException(context.getString(R.string.cli_error_no_workspace))
+        val (workspaceId, usesSharedWorkspace) = resolveCliWorkspace(assistant, settings)
+        val workspace = workspaceRepository.getById(workspaceId)
+        if (workspace?.remoteEnabled == true) {
+            throw CliRemoteWorkspaceUnsupportedException(
+                context.getString(R.string.cli_error_remote_workspace),
+            )
+        }
         val agent = CliAgent.find(settings, cli.agentId)
             ?: throw IllegalStateException(context.getString(R.string.cli_error_agent_missing))
-        val filesScope = if (conversation.workspaceCwdScoped) {
-            me.rerere.workspace.WorkspaceFilesScope.normalize(conversation.workspaceCwd)
-        } else null
-        val cwd = conversation.workspaceCwd
-            ?: filesScope?.let(me.rerere.workspace.WorkspaceFilesScope::guestPath)
-            ?: me.rerere.workspace.WorkspaceManager.ROOTFS_WORKSPACE_DIR
-        val mounts = workspaceRepository.executionMounts(workspaceId, filesScope)
-        val rootfsEnv = workspaceRepository.getById(workspaceId)?.let { workspaceRepository.rootfsEnvironment(it) }
-        val prompt = CliPrompts.systemPrompt(
-            assistant = assistant,
-            conversation = conversation,
-            settings = settings,
-            exposedTargets = mounts.exposedTargets,
-            filesScope = filesScope,
-            rootfsEnvironment = rootfsEnv,
-            allSkills = skillManager?.listSkills().orEmpty(),
-        )
-        val promptHash = CliPrompts.hash(prompt)
         val messages = conversation.currentMessages
         val userMessage = messages.lastOrNull()?.takeIf { it.role == MessageRole.USER } ?: return
         val history = messages.dropLast(1)
+
+        val filesScope = if (!usesSharedWorkspace && conversation.workspaceCwdScoped) {
+            me.rerere.workspace.WorkspaceFilesScope.normalize(conversation.workspaceCwd)
+        } else null
+        val cwd = if (usesSharedWorkspace) {
+            me.rerere.workspace.WorkspaceManager.ROOTFS_WORKSPACE_DIR
+        } else {
+            conversation.workspaceCwd
+                ?: filesScope?.let(me.rerere.workspace.WorkspaceFilesScope::guestPath)
+                ?: me.rerere.workspace.WorkspaceManager.ROOTFS_WORKSPACE_DIR
+        }
+        val hasUploadAttachments = messages.any { msg ->
+            msg.parts.any { it is UIMessagePart.Image || it is UIMessagePart.Document || it is UIMessagePart.Audio || it is UIMessagePart.Video }
+        }
+        val exposedTargets = if (usesSharedWorkspace) {
+            buildSet { if (hasUploadAttachments) add("/upload") }
+        } else {
+            workspaceRepository.executionMounts(workspaceId, filesScope).exposedTargets
+        }
+        val exposeUpload = "/upload" in exposedTargets
+        val rootfsEnv = if (usesSharedWorkspace) null else workspace?.let { workspaceRepository.rootfsEnvironment(it) }
+
+        val localWorkspaceDir = workspaceRepository.localWorkspaceDir(workspaceId)
+        val localFilesDir = if (usesSharedWorkspace) null else workspaceRepository.localFilesDir(workspaceId)
+        val guardConfig = localWorkspaceDir?.let { agyGuardConfigStore.load(it) } ?: AgyGuardConfig()
+        val baseBuiltinTools = agyProfileStore?.resolveAllowedBuiltinTools(workspace, assistant, guardConfig, usesSharedWorkspace).orEmpty()
+        val projectedSubagents = if (usesSharedWorkspace) {
+            emptyList()
+        } else {
+            AgyProfileStore.projectWorkspaceSubagentPresets(workspace, baseBuiltinTools)
+        }
+        val hasReadFileTool = if (agent.id == CliAgent.AGY && agyProfileStore != null) {
+            val effectiveMode = agyProfileStore.resolveEffectiveMode(cli, guardConfig, usesSharedWorkspace)
+            effectiveMode == AgyProfileMode.RAW_AGY || "read_file" in baseBuiltinTools
+        } else {
+            !usesSharedWorkspace
+        }
+
+        val transcript = if (history.isNotEmpty()) {
+            CliPrompts.transcript(history, filesScope = filesScope, exposeUpload = exposeUpload)
+        } else {
+            emptyList()
+        }
+        val userNotes = if (history.isNotEmpty()) {
+            withContext(Dispatchers.IO) { manager.history.readUserNotes(conversationId) }
+        } else null
+        val inlineHistory = if (!hasReadFileTool && transcript.isNotEmpty()) {
+            CliHistory.buildInlineHistory(transcript, userNotes = userNotes)
+        } else null
+
+        val nativeTools = buildList {
+            addAll(
+                AcpLocalBridge.nativeToolsToBridge(
+                    chatToolFactory.buildCliNativeTools(settings, assistant, usesSharedWorkspace = usesSharedWorkspace),
+                ),
+            )
+            if (inlineHistory?.truncated == true) {
+                add(AcpLocalBridge.buildHistoryReadTool(transcript))
+            }
+        }
+        val exposedTools = AcpLocalBridge.buildExposedTools(
+            nativeTools = nativeTools,
+            externalTools = AcpLocalBridge.externalToolsForAssistant(mcpManager, assistant),
+        )
+        val cheatSheet = AcpLocalBridge.buildToolCheatSheet(exposedTools).takeIf { it.isNotBlank() }
+        val memoryFiles = if (assistant.enableMemory) memoryRepository.getFiles(assistant.memoryId) else emptyList()
+        val cliModel = cliVirtualModel(cli)
+        val character = activeCharacterOf(conversation, settings)
+        val preparedTurn = turnPreparation.prepare(
+            TurnRequest(
+                assistant = assistant,
+                settings = settings,
+                model = cliModel,
+                conversationId = conversation.id,
+                metadata = conversation.tavernMetadata,
+                conversationLibraryEntryIds = conversation.modeInjectionIds,
+                conversationLorebookIds = conversation.lorebookIds,
+                customSystemPrompt = conversation.customSystemPrompt,
+                messages = messages,
+                generationType = GenerationType.NORMAL,
+                dryRun = false,
+                userName = RikkihubMacros.userName(settings),
+                charName = RikkihubMacros.charName(assistant, character),
+                character = character,
+                ownMacros = RikkihubMacros.resolvers(context, settings, cliModel, assistant),
+            ),
+        )
+        val appendix = CliPrompts.rikkihubAppendix(
+            assistant = assistant,
+            settings = settings,
+            exposedTargets = exposedTargets,
+            filesScope = filesScope,
+            rootfsEnvironment = rootfsEnv,
+            allSkills = skillManager?.listSkills().orEmpty(),
+            usesSharedWorkspace = usesSharedWorkspace,
+            memoryFiles = memoryFiles,
+            bookPromptLanguage = if (usesSharedWorkspace) null else workspace?.promptLanguage(),
+            bridgedToolCheatSheet = cheatSheet,
+        )
+        val prompt = CliTavernAdapter.buildStablePrompt(preparedTurn, appendix)
+        val promptHash = CliPrompts.hash(prompt)
+
+        val preparedAgy = if (agent.id == CliAgent.AGY && agyProfileStore != null) {
+            withContext(Dispatchers.IO) {
+                agyProfileStore.prepareProfile(
+                    conversationId = conversationId,
+                    cliSession = cli,
+                    workspace = workspace,
+                    hostFilesDir = localFilesDir,
+                    filesScope = filesScope,
+                    assistant = assistant,
+                    guardConfig = guardConfig,
+                    stableSystemPrompt = prompt,
+                    bridgedMcpTools = exposedTools.keys.toList(),
+                    projectedSubagents = projectedSubagents,
+                    usesSharedWorkspace = usesSharedWorkspace,
+                    writeToDisk = true,
+                )
+            }
+        } else null
+        val isManagedAgy = preparedAgy != null && preparedAgy.effectiveMode != AgyProfileMode.RAW_AGY
+        val effectiveProfileHash = preparedAgy?.agentProfileHash ?: promptHash
+
         val launch = CliLaunch(
             conversationId = conversationId,
             agent = agent,
@@ -2412,6 +3309,11 @@ class ChatService(
             filesScope = filesScope,
             cwd = cwd,
             promptFileText = prompt.takeIf { agent.usesPromptFile },
+            agyProfileMountSource = preparedAgy?.profileMountSource,
+            agyAgentName = preparedAgy?.resolvedAgentName,
+            useLocalBridge = isManagedAgy || exposedTools.isNotEmpty(),
+            usesSharedWorkspace = usesSharedWorkspace,
+            exposedTargetsOverride = exposedTargets,
         )
 
         val lock = Any()
@@ -2435,38 +3337,106 @@ class ChatService(
         var cause: Throwable? = null
         var started = false
         var prompted = false
+        var cliShouldRunDeepSeekTitle = false
+        val activeBookHistory = bookHistory ?: runCatching {
+            org.koin.java.KoinJavaComponent.getKoin().get<BookHistory>()
+        }.getOrNull()
         try {
+            val turnHistorySource = HistorySource.Ai(conversationId.toString(), reply.id.toString())
             // 作品版本史：这一回合 CLI 改的文件算在这条回复上
-            withContext(BookHistory.sourceElement(HistorySource.Ai(conversationId.toString(), reply.id.toString()))) { manager.withAgent(launch) { live ->
+            withContext(BookHistory.sourceElement(turnHistorySource)) { manager.withAgent(launch) { live ->
                 val acp = live.session
+                val profileDiverged = when {
+                    cli.agentProfileHash != null -> cli.agentProfileHash != effectiveProfileHash
+                    isManagedAgy && cli.acpSessionId != null -> true
+                    else -> false
+                }
                 val diverged = cli.needsHistorySeed || cli.systemPromptHash != promptHash ||
-                    cli.historyFingerprint != CliPrompts.fingerprint(history)
+                    profileDiverged || cli.historyFingerprint != CliPrompts.fingerprint(history)
                 val saved = cli.acpSessionId.takeUnless { diverged }
                 if (diverged) cli.acpSessionId?.let { acp.closeSession(it) }
-                val meta = if (acp.agent.agySystemPromptAppend && prompt.isNotBlank()) {
-                    buildJsonObject { putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", prompt) } } }
+
+                val appendText = if (isManagedAgy) preparedAgy.systemPromptAppend else prompt
+                val meta = if (acp.agent.agySystemPromptAppend && appendText.isNotBlank()) {
+                    buildJsonObject { putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", appendText) } } }
                 } else null
-                var gateway: AcpMcpGateway? = null
+
+                val guardContext = if (isManagedAgy) {
+                    val bookLang = workspace?.promptLanguage() ?: me.rerere.rikkihub.data.ai.tools.BookPromptLanguage.ZH
+                    AgyGuardEvalContext(
+                        workspaceId = workspaceId,
+                        hostFilesDir = localFilesDir,
+                        filesScope = filesScope,
+                        cwd = cwd,
+                        usesSharedWorkspace = usesSharedWorkspace,
+                        isBookWorkspace = !usesSharedWorkspace && workspace?.bookMode == true,
+                        bookPromptLanguage = bookLang,
+                        turnKey = "$conversationId:${reply.id}",
+                        config = guardConfig,
+                        allowedBuiltinTools = preparedAgy.allowedBuiltinTools,
+                        allowedMcpToolNames = exposedTools.keys,
+                        allowedSubagents = preparedAgy.allowedSubagents,
+                        exposedTargets = exposedTargets,
+                        sessionStartMessage = preparedAgy.sessionStartMessage,
+                        lockedBookPaths = if (usesSharedWorkspace) emptySet() else activeBookHistory?.activeLockedPaths(workspaceId).orEmpty(),
+                        bookHasActiveLock = { rel -> activeBookHistory?.hasActiveLock(workspaceId, rel) == true },
+                        bookLockPreviewer = { rel, proposed -> activeBookHistory?.previewWriteLock(workspaceId, rel, proposed) },
+                        onDenied = { entry -> localWorkspaceDir?.let { agyGuardConfigStore.appendLog(it, entry) } },
+                    )
+                } else null
+
+                live.bridge?.updateTurnContext(
+                    ActiveTurnContext(
+                        exposedTools = exposedTools,
+                        guardContext = guardContext,
+                        historySource = turnHistorySource,
+                    ),
+                )
                 try {
                     val opened = if (saved != null && acp.sessionId == saved) {
                         AcpOpenResult.Resumed(saved)
                     } else {
                         val mcpServers = if (
-                            assistant != null &&
                             acp.agent.mcpHttp &&
-                            mcpManager.getAllAvailableTools(assistant).isNotEmpty()
+                            exposedTools.isNotEmpty() &&
+                            live.bridge != null
                         ) {
-                            AcpMcpGateway.forAssistant(mcpManager, assistant).apply { start() }.also {
-                                gateway = it
-                            }.let { JsonArray(listOf(it.toAcpMcpServerJson())) }
+                            JsonArray(listOf(live.bridge.toAcpMcpServerJson()))
                         } else {
                             JsonArray(emptyList())
                         }
-                        acp.open(saved, cwd, meta, mcpServers)
+                        // Empirically verified on agy 1.5.24 (P1-2 gate): on a freshly started process with
+                        // HTTP MCP servers, `session/resume` drops `call_mcp_tool` from tool validation even
+                        // after re-syncing `tools/list`. Open a fresh session and restore prior chat via history.
+                        val reopenId = saved.takeUnless {
+                            isManagedAgy && mcpServers.isNotEmpty() && acp.sessionId != saved
+                        }
+                        acp.open(reopenId, cwd, meta, mcpServers)
                     }
                     val fresh = opened is AcpOpenResult.Created
+                    // Dual-track adaptive history: always keep CliHistory folder synced for FileManager/notes.md;
+                    // Track 2 (no read_file) or short 1-message Track 1 inlines `<earlier_conversation>` directly.
+                    val historyGuide = if (fresh && transcript.isNotEmpty()) {
+                        val written = withContext(Dispatchers.IO) { manager.history.write(conversationId, transcript) }
+                        if (written) fileManager?.changed(me.rerere.rikkihub.data.files.FileManagerRoot.Library)
+                        val isShortSingle = transcript.size == 1 &&
+                            (transcript.first().body.toByteArray(Charsets.UTF_8).size +
+                                (userNotes?.toByteArray(Charsets.UTF_8)?.size ?: 0)) <= CliHistory.SINGLE_MESSAGE_INLINE_MAX_BYTES
+                        when {
+                            inlineHistory != null -> inlineHistory.blockText.takeIf { it.isNotBlank() }
+                            isShortSingle -> CliHistory.buildInlineHistory(transcript, userNotes = userNotes).blockText.takeIf { it.isNotBlank() }
+                            written -> CliHistory.GUIDE
+                            else -> null
+                        }
+                    } else null
                     updateCliSession(conversationId) {
-                        it.copy(acpSessionId = opened.sessionId, systemPromptHash = promptHash, needsHistorySeed = false)
+                        it.copy(
+                            acpSessionId = opened.sessionId,
+                            systemPromptHash = promptHash,
+                            agentProfileHash = effectiveProfileHash,
+                            usesSharedWorkspace = usesSharedWorkspace,
+                            needsHistorySeed = false,
+                        )
                     }
                     if (fresh) applyCliChoices(acp, cli)
                     if (opened is AcpOpenResult.Created && opened.previousLost && !diverged) {
@@ -2478,24 +3448,49 @@ class ChatService(
                         )
                     }
 
-                    val exposeUpload = "/upload" in mounts.exposedTargets
                     val allowedImageDirs = listOf(filesManager.uploadDir())
-                    // 定稿锁：CLI 的系统提示词里没有作品提示词，只在需要的回合把锁和上一回合的放回交代一遍
-                    val bookLocks = runCatching {
+                    val bookLocks = if (usesSharedWorkspace) null else runCatching {
                         val language = workspaceRepository.getById(workspaceId)?.promptLanguage() ?: return@runCatching null
-                        org.koin.java.KoinJavaComponent.getKoin().get<BookHistory>()
-                            .cliLockNews(workspaceId, conversationId.toString(), fresh)
+                        activeBookHistory
+                            ?.cliLockNews(workspaceId, conversationId.toString(), fresh)
                             ?.let { (locks, notices) -> BookLockPrompts.cliBlock(language, locks, notices) { "${me.rerere.workspace.WorkspaceManager.ROOTFS_WORKSPACE_DIR}/$it" } }
                     }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+                    val firstFileSnapshotBlock = if (
+                        !usesSharedWorkspace &&
+                        history.none { it.role == MessageRole.USER } &&
+                        workspace?.firstMessageFileSnapshot == true
+                    ) {
+                        runCatching {
+                            workspaceRepository.fileSnapshotForFirstMessage(
+                                workspaceId,
+                                conversation.workspaceCwd,
+                                conversation.workspaceCwdScoped,
+                            )
+                        }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+                    } else null
+                    val timeReminderBlock = if (assistant.enableTimeReminder) {
+                        CliPrompts.buildTimeReminderBlock(
+                            history = history,
+                            currentUserMessage = userMessage,
+                            intervalMinutes = assistant.timeReminderIntervalMinutes,
+                        )
+                    } else null
+                    val dynamicTavern = CliTavernAdapter.buildDynamicLayer(
+                        turn = preparedTurn,
+                        alreadyInjectedHashes = live.worldInfoInjectedSnapshot(opened.sessionId),
+                        userMessageCount = messages.count { it.role == MessageRole.USER && !it.isSynthetic },
+                    )
                     val blocks = buildList {
                         if (fresh) {
-                            if (meta == null && !agent.usesPromptFile && prompt.isNotBlank()) {
-                                add(cliTextBlock("<assistant_instructions>\n$prompt\n</assistant_instructions>"))
+                            if (!isManagedAgy && meta == null && !agent.usesPromptFile && prompt.isNotBlank()) {
+                                add(cliContextBlock("<assistant_instructions>\n$prompt\n</assistant_instructions>"))
                             }
-                            CliPrompts.historySeed(history, filesScope = filesScope, exposeUpload = exposeUpload)
-                                ?.let { add(cliTextBlock(it)) }
+                            historyGuide?.let { add(cliContextBlock(it)) }
                         }
-                        bookLocks?.let { add(cliTextBlock(it)) }
+                        bookLocks?.let { add(cliContextBlock(it)) }
+                        firstFileSnapshotBlock?.let { add(cliContextBlock(it)) }
+                        timeReminderBlock?.let { add(cliContextBlock(it)) }
+                        dynamicTavern.blockText?.let { add(cliContextBlock(it)) }
                         addAll(
                             cliPromptBlocks(
                                 message = userMessage,
@@ -2505,6 +3500,35 @@ class ChatService(
                                 allowedImageDirs = allowedImageDirs,
                             )
                         )
+                    }
+                    val systemTextForCap = if (isManagedAgy) {
+                        buildString {
+                            if (!preparedAgy.usesWorkspaceAgentOwnBody) append(prompt)
+                            if (appendText.isNotBlank()) {
+                                if (isNotEmpty()) append('\n')
+                                append(appendText)
+                            }
+                        }
+                    } else {
+                        prompt.takeIf { meta != null }.orEmpty()
+                    }
+                    when (val over = cliPromptOverCap(agent, systemTextForCap, blocks)) {
+                        is CliPromptOverCap.Turn -> throw IllegalStateException(
+                            context.getString(R.string.cli_error_turn_too_long, agent.name, over.bytes / 3, over.cap / 3),
+                        )
+                        is CliPromptOverCap.Message -> throw IllegalStateException(
+                            context.getString(R.string.cli_error_message_too_long, agent.name, over.bytes / 3, over.cap / 3),
+                        )
+                        null -> Unit
+                    }
+                    // Commit WorldInfo timed effects and macro variables only once the real turn clears pre-send checks.
+                    val newTavernMeta = preparedTurn.newConversationState().toMetadata()
+                    if (newTavernMeta != session.state.value.tavernMetadata) {
+                        updateConversationState(conversationId) { it.copy(tavernMetadata = newTavernMeta) }
+                    }
+                    if (preparedTurn.globalVariablesChanged) {
+                        val updatedGlobals = preparedTurn.newGlobalVariables()
+                        settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updatedGlobals)) }
                     }
                     started = true
                     publish { it }
@@ -2532,6 +3556,7 @@ class ChatService(
                             midTurnSaves.cancel()
                         }
                     }
+                    live.recordInjectedWorldInfo(opened.sessionId, dynamicTavern.newlyInjectedWorldInfoHashes)
                     val generationTimeMs = (System.currentTimeMillis() - startTime - permissionWaitMs).coerceAtLeast(0L)
                     val runtime = acp.runtime.value
                     val modelSnapshot = ModelSnapshot(
@@ -2573,6 +3598,22 @@ class ChatService(
                             )
                         }
                     }
+                    // An internal failure ends the turn normally: agy reports it as one line of reply text, others may send nothing.
+                    val failedInside = agent.internalErrorMarker?.let { marker ->
+                        synchronized(lock) { reply.parts.any { it is UIMessagePart.Text && marker in it.text } }
+                    } == true
+                    val silentReply = synchronized(lock) { isSilentCliReply(reply) }
+                    if (failedInside) {
+                        addError(
+                            IllegalStateException(context.getString(R.string.cli_error_internal, agent.name, agent.logDir.orEmpty())),
+                            conversationId,
+                            title = agent.name,
+                        )
+                    } else if (result.stopReason == "end_turn" && silentReply) {
+                        val message = agent.logDir?.let { context.getString(R.string.cli_error_empty_turn_log, agent.name, it) }
+                            ?: context.getString(R.string.cli_error_empty_turn, agent.name)
+                        addError(IllegalStateException(message), conversationId, title = agent.name)
+                    }
                     if (tokenUsage != null) {
                         usageRecorder?.recordCliUsage(
                             agentId = agent.id,
@@ -2582,11 +3623,20 @@ class ChatService(
                             usage = tokenUsage,
                         )
                     }
-                    acp.runtime.value.title?.takeIf { session.state.value.title.isBlank() }?.let { title ->
-                        updateConversationState(conversationId) { it.copy(title = title) }
+                    val latestTitleSettings = settingsStore.settingsFlow.value
+                    val preferDeepSeekTitle = latestTitleSettings.enableAutoTitle &&
+                        latestTitleSettings.enableDeepSeekTitle &&
+                        result.stopReason == "end_turn" &&
+                        !failedInside &&
+                        !silentReply
+                    if (!preferDeepSeekTitle) {
+                        acp.runtime.value.title?.takeIf { session.state.value.title.isBlank() }?.let { title ->
+                            updateConversationState(conversationId) { it.copy(title = title) }
+                        }
                     }
+                    cliShouldRunDeepSeekTitle = preferDeepSeekTitle
                 } finally {
-                    gateway?.close()
+                    live.bridge?.clearActiveTurn()
                 }
             } }
         } catch (error: Throwable) {
@@ -2594,10 +3644,40 @@ class ChatService(
             throw cliError(error, agent, workspaceId)
         } finally {
             if (started) withContext(NonCancellable) {
-                publish {
-                    AcpParts.finishTools(it, context.getString(R.string.cli_tool_cancelled))
+                val finishedBase = synchronized(lock) {
+                    AcpParts.finishTools(reply, context.getString(R.string.cli_tool_cancelled))
                         .copy(finishedAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()))
                 }
+                val regexed = runCatching {
+                    tavernRegexOutputTransformer.visualTransform(
+                        TransformerContext(
+                            context = context,
+                            model = cliModel,
+                            assistant = assistant,
+                            settings = settings,
+                            turn = preparedTurn,
+                            visualPass = VisualPass.FINAL,
+                        ),
+                        listOf(finishedBase),
+                    ).single()
+                }.getOrElse { finishedBase }
+                val titled = regexed.extractMessageTitle()?.let { extracted -> regexed.copy(title = extracted) } ?: regexed
+                val activationRecord = ActivationRecord.encode(preparedTurn.activations)
+                val finalReply = if (activationRecord != null) {
+                    val knownIds = messages.mapTo(HashSet()) { it.id }
+                    ActivationRecord.attach(messages + titled, knownIds, activationRecord).last()
+                } else {
+                    titled
+                }
+                val postMeta = preparedTurn.newConversationState().toMetadata()
+                if (postMeta != session.state.value.tavernMetadata) {
+                    updateConversationState(conversationId) { it.copy(tavernMetadata = postMeta) }
+                }
+                if (preparedTurn.globalVariablesChanged) {
+                    val updatedGlobals = preparedTurn.newGlobalVariables()
+                    settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updatedGlobals)) }
+                }
+                publish { finalReply }
                 session.finishGenerationAfterStream(
                     cause = cause,
                     save = ::persistConversationSnapshot,
@@ -2613,6 +3693,12 @@ class ChatService(
                     }
                 }
                 appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, agent.name, reply.toText().take(50).trim()))
+                if (cause == null && cliShouldRunDeepSeekTitle) {
+                    val finalConversation = session.state.value
+                    if (finalConversation.title.isBlank()) {
+                        launchAutoTitleGeneration(conversationId, finalConversation)
+                    }
+                }
             }
         }
     }
@@ -2630,6 +3716,10 @@ class ChatService(
             ?: request.options.firstOrNull { it.kind.startsWith("reject") }
         val mode = sessions[conversationId]?.state?.value?.cliSession?.permissionMode
         if (mode == CliPermissionMode.AUTO && allow != null) return AcpPermissionOutcome.Selected(allow.optionId)
+        if (allow != null && CliHistory.isHistoryRead(request.toolCall)) return AcpPermissionOutcome.Selected(allow.optionId)
+        if (allow != null && isAutoAllowedBridgeToolCall(manager.liveBridge(conversationId), request.toolCall)) {
+            return AcpPermissionOutcome.Selected(allow.optionId)
+        }
 
         fun setCard(state: ToolApprovalState, output: String? = null) = publish { message ->
             message.copy(parts = message.parts.map { part ->
@@ -2680,6 +3770,21 @@ class ChatService(
 
     private fun JsonObject.cliInt(key: String): Int = (this[key] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
 
+    /**
+     * Authoritative approval check for `call_mcp_tool` calls targeting `rikkihub-mcp`:
+     * never trusts name prefixes alone; queries [AcpLocalBridge.needsApproval] (fail-closed true on unknown).
+     */
+    private fun isAutoAllowedBridgeToolCall(bridge: AcpLocalBridge?, toolCall: JsonObject): Boolean {
+        if (bridge == null) return false
+        val rawInput = (toolCall["rawInput"] as? JsonObject) ?: return false
+        val server = (rawInput["ServerName"] ?: rawInput["serverName"] ?: rawInput["server_name"])
+            ?.let { (it as? JsonPrimitive)?.content } ?: return false
+        if (server != AcpLocalBridge.SERVER_NAME) return false
+        val tool = (rawInput["ToolName"] ?: rawInput["toolName"] ?: rawInput["tool_name"])
+            ?.let { (it as? JsonPrimitive)?.content } ?: return false
+        return !bridge.needsApproval(tool)
+    }
+
     /** User-facing error for a failed CLI turn; cancellation passes through. */
     private fun cliError(error: Throwable, agent: CliAgent, workspaceId: String): Throwable = when {
         error is CancellationException -> error
@@ -2687,6 +3792,10 @@ class ChatService(
         error is CliNotInstalledException -> CliTurnException(
             context.getString(R.string.cli_error_not_installed, agent.name),
             ChatErrorSolution.CliInstall, workspaceId, agent.installCommand, error,
+        )
+        error is CliHookDependencyMissingException -> CliTurnException(
+            context.getString(R.string.cli_error_curl_missing),
+            ChatErrorSolution.CliInstall, workspaceId, error.installCommand, error,
         )
         error is AcpException && error.code == AcpException.AUTH_REQUIRED -> CliTurnException(
             context.getString(R.string.cli_error_login_required, agent.name) + "\n" + error.message.orEmpty(),
@@ -2771,16 +3880,29 @@ class ChatService(
         //   - 节点结构/selectIndex/非当前分支消息一律保留。
         val awaitingBatchId = awaitingToolBatchMessageId(conversation.currentMessages)
         val patchedNodes = conversation.messageNodes.map { node ->
-            var changed = false
+            var nodeChanged = false
             val messages = node.messages.map { message ->
-                if (message.id == awaitingBatchId) return@map message
+                var msgChanged = false
+                val isAwaitingBatch = message.id == awaitingBatchId
                 val parts = message.parts.map { part ->
-                    if (part is UIMessagePart.Tool &&
-                        !part.isExecuted &&
-                        part.approvalState !is ToolApprovalState.Pending &&
-                        !part.approvalState.canResumeToolExecution()
+                    if (part !is UIMessagePart.Tool || part.isExecuted) {
+                        return@map part
+                    }
+                    // 已开始执行（startedAt != null）却未产生结果：无论审批态（含 Approved）或同批有无 Pending，
+                    // 一律结算为 interrupted/outcome_unknown，绝不重启重跑！
+                    if (part.startedAt != null) {
+                        msgChanged = true
+                        return@map CodemodeToolRunner.finishInterruptedCodemodeTool(part, context.filesDir)
+                            ?: finishInterruptedSubagentTool(part, File(context.filesDir, FileFolders.SUBAGENT_RUNS))
+                            ?: part.copy(output = closedPendingToolOutput(part, UNRESUMABLE_TOOL_CALL_REASON))
+                    }
+                    if (isAwaitingBatch) {
+                        return@map part
+                    }
+                    if (part.approvalState !is ToolApprovalState.Pending &&
+                        !part.canResumeUnexecuted()
                     ) {
-                        changed = true
+                        msgChanged = true
                         part.copy(
                             output = closedPendingToolOutput(part, UNRESUMABLE_TOOL_CALL_REASON)
                         )
@@ -2788,9 +3910,14 @@ class ChatService(
                         part
                     }
                 }
-                if (changed) message.copy(parts = parts) else message
+                if (msgChanged) {
+                    nodeChanged = true
+                    message.copy(parts = parts)
+                } else {
+                    message
+                }
             }
-            if (changed) node.copy(messages = messages) else node
+            if (nodeChanged) node.copy(messages = messages) else node
         }
 
         updateConversation(
@@ -2808,7 +3935,8 @@ class ChatService(
         val lastMessage = lastNode.currentMessage
         val updatedMessage = withContext(Dispatchers.IO) {
             lastMessage.finishPendingTools { tool ->
-                finishInterruptedSubagentTool(tool, File(context.filesDir, FileFolders.SUBAGENT_RUNS))
+                CodemodeToolRunner.finishInterruptedCodemodeTool(tool, context.filesDir)
+                    ?: finishInterruptedSubagentTool(tool, File(context.filesDir, FileFolders.SUBAGENT_RUNS))
                     ?: cancelToolByUser(tool)
             }
         }
@@ -2981,23 +4109,114 @@ class ChatService(
 
     // ---- 生成标题 ----
 
+    private fun launchAutoTitleGeneration(
+        conversationId: Uuid,
+        conversation: Conversation,
+    ) {
+        appScope.launch {
+            generateTitle(conversationId, conversation, force = false)
+        }
+    }
+
+    /**
+     * 条件写回标题：在持久化锁内确认会话未被删除重建、标题未被用户手动改写后，再通过 DAO
+     * `WHERE generation = :expectedGeneration AND title = :expectedTitle` 原子更新，防止并发覆盖手动改名。
+     */
+    private suspend fun commitGeneratedTitleIfUnchanged(
+        conversationId: Uuid,
+        expectedGeneration: Long,
+        expectedTitle: String,
+        newTitle: String,
+        onlyWhenBlank: Boolean,
+    ): Boolean {
+        val cleaned = newTitle.trim()
+        if (cleaned.isEmpty()) return false
+        return withConversationSession(conversationId) { session ->
+            initializeSession(session)
+            session.withPersistence {
+                withContext(NonCancellable) {
+                    val current = session.state.value
+                    if (current.generation != expectedGeneration) return@withContext false
+                    if (onlyWhenBlank && current.title.isNotBlank()) return@withContext false
+                    if (current.title != expectedTitle) return@withContext false
+                    val applied = conversationRepo.updateTitleIfUnchanged(
+                        conversationId = conversationId,
+                        expectedGeneration = expectedGeneration,
+                        expectedTitle = expectedTitle,
+                        title = cleaned,
+                    )
+                    if (applied) {
+                        session.updateState { it.copy(title = cleaned) }
+                        revalidateCacheWarm(conversationId)
+                        adoptDurableVersion(conversationId)
+                    }
+                    applied
+                }
+            }
+        }
+    }
+
     suspend fun generateTitle(
         conversationId: Uuid,
         conversation: Conversation,
         force: Boolean = false
-    ) = withContext(Dispatchers.IO) {
+    ) {
         val shouldGenerate = when {
             force -> true
             conversation.title.isBlank() -> true
             else -> false
         }
-        if (!shouldGenerate) return@withContext
+        if (!shouldGenerate) return
 
         val settings = settingsStore.settingsFlow.first()
         // 关掉自动生成后只跳过对话结束时的自动调用，手动重新生成照常执行
-        if (!force && !settings.enableAutoTitle) return@withContext
+        if (!force && !settings.enableAutoTitle) return
 
-        runCatching {
+        val session = getOrCreateSession(conversationId)
+        val trackedJob = appScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            addConversationReference(conversationId)
+            try {
+                generateTitleInternal(
+                    conversationId = conversationId,
+                    conversation = conversation,
+                    settings = settings,
+                    force = force,
+                )
+            } finally {
+                removeConversationReference(conversationId)
+            }
+        }
+        if (!session.registerTitleJob(trackedJob, replaceExisting = force)) return
+        trackedJob.start()
+        try {
+            trackedJob.join()
+        } catch (cancel: CancellationException) {
+            trackedJob.cancel(cancel)
+            throw cancel
+        }
+    }
+
+    private suspend fun generateTitleInternal(
+        conversationId: Uuid,
+        conversation: Conversation,
+        settings: Settings,
+        force: Boolean,
+    ) {
+        val expectedTitle = conversation.title
+        val expectedGeneration = conversation.generation
+        if (settings.enableDeepSeekTitle) {
+            generateTitleWithDeepSeek(
+                conversationId = conversationId,
+                conversation = conversation,
+                settings = settings,
+                expectedGeneration = expectedGeneration,
+                expectedTitle = expectedTitle,
+                force = force,
+            )
+            return
+        }
+
+        try {
             val (model, provider) = requireTitleGenerationTarget(
                 model = settings.findModelById(settings.fastModelId),
                 providerForModel = { it.findProvider(settings.providers) },
@@ -3022,22 +4241,116 @@ class ChatService(
                 params = backgroundTextGenerationParams(model, conversationId, settings.fastModelReasoningLevel),
             )
 
-            // 生成完，conversation可能不是最新了：标题走单列更新，
-            // 内存态只覆盖 title 字段，不回读整行避免覆盖并发写入的其他字段
+            currentCoroutineContext().ensureActive()
             val title = result.message.toText().trim()
-            updateSessionMetadata(
-                conversationId,
-                update = { it.copy(title = title) },
-                persist = { conversationRepo.updateTitle(conversationId, it.title) },
+            commitGeneratedTitleIfUnchanged(
+                conversationId = conversationId,
+                expectedGeneration = expectedGeneration,
+                expectedTitle = expectedTitle,
+                newTitle = title,
+                onlyWhenBlank = !force,
             )
-        }.onFailure {
-            it.printStackTrace()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Throwable) {
+            error.printStackTrace()
             addError(
-                error = it,
+                error = error,
                 conversationId = conversationId,
                 title = context.getString(R.string.error_title_generate_title),
                 solution = ChatErrorSolution.CheckFastModelSettings,
                 affectsReply = false,
+            )
+        }
+    }
+
+    private suspend fun generateTitleWithDeepSeek(
+        conversationId: Uuid,
+        conversation: Conversation,
+        settings: Settings,
+        expectedGeneration: Long,
+        expectedTitle: String,
+        force: Boolean,
+    ) {
+        val selectedMessages = selectMessagesForDeepSeekTitle(conversation.currentMessages)
+        val fallbackTitle = fallbackTruncatedTitle(conversation.currentMessages)
+        if (selectedMessages.isEmpty()) {
+            if (fallbackTitle != null) {
+                commitGeneratedTitleIfUnchanged(
+                    conversationId = conversationId,
+                    expectedGeneration = expectedGeneration,
+                    expectedTitle = expectedTitle,
+                    newTitle = fallbackTitle,
+                    onlyWhenBlank = !force,
+                )
+            }
+            return
+        }
+
+        val source = resolveDeepSeekTitleSource(settings)
+        if (source == null) {
+            addError(
+                error = IllegalStateException(context.getString(R.string.error_deepseek_title_key_not_found)),
+                conversationId = conversationId,
+                title = context.getString(R.string.error_title_generate_title),
+                solution = null,
+                affectsReply = false,
+            )
+            if (!force || expectedTitle.isBlank()) {
+                fallbackTitle?.let {
+                    commitGeneratedTitleIfUnchanged(
+                        conversationId = conversationId,
+                        expectedGeneration = expectedGeneration,
+                        expectedTitle = expectedTitle,
+                        newTitle = it,
+                        onlyWhenBlank = !force,
+                    )
+                }
+            }
+            return
+        }
+
+        val outcome = executeDeepSeekNativeTitle(
+            providerManager = providerManager,
+            usageRecorder = usageRecorder,
+            conversation = conversation,
+            source = source,
+            messages = selectedMessages,
+        )
+        currentCoroutineContext().ensureActive()
+
+        val generated = outcome.title?.trim()?.takeIf { it.isNotEmpty() }
+        if (generated != null) {
+            commitGeneratedTitleIfUnchanged(
+                conversationId = conversationId,
+                expectedGeneration = expectedGeneration,
+                expectedTitle = expectedTitle,
+                newTitle = generated,
+                onlyWhenBlank = !force,
+            )
+            return
+        }
+
+        val failure = outcome.failure
+        if (failure != null && outcome.isCredentialOrBillingFailure) {
+            addError(
+                error = failure,
+                conversationId = conversationId,
+                title = context.getString(R.string.error_title_generate_title),
+                solution = null,
+                affectsReply = false,
+            )
+            if (force && expectedTitle.isNotBlank()) return
+        }
+
+        // 未返回标题（拒答/超时/端点异常等）直接截字兜底，不回退快速模型
+        fallbackTitle?.let {
+            commitGeneratedTitleIfUnchanged(
+                conversationId = conversationId,
+                expectedGeneration = expectedGeneration,
+                expectedTitle = expectedTitle,
+                newTitle = it,
+                onlyWhenBlank = !force,
             )
         }
     }
@@ -3871,6 +5184,8 @@ class ChatService(
                             assistantId = snapshot.assistantId,
                             workspaceId = conversationAssistant?.workspaceId,
                             model = model,
+                            texts = settings.promptTexts(assistant),
+                            globalTexts = settings.promptTexts(null),
                         ),
                         compressPrompt = singlePassPrompt,
                         conversationSystemPrompt = snapshot.customSystemPrompt,
@@ -4185,6 +5500,8 @@ class ChatService(
         var toolsSkillsCount = 0
         var toolsWorkspaceCount = 0
 
+        var codemodeManagedToolCount = 0
+        var codemodeDeferredMcpCount = 0
         if (model != null) {
             val workspace = conversationAssistant?.workspaceId?.toString()?.let { workspaceRepository.getById(it) }
             val snapshot = runCatching {
@@ -4200,6 +5517,8 @@ class ChatService(
             }.getOrNull()
 
             if (snapshot != null) {
+                codemodeManagedToolCount = snapshot.workspaceCapabilities?.codemodeManagedToolCount ?: 0
+                codemodeDeferredMcpCount = snapshot.workspaceCapabilities?.codemodeDeferredMcpCount ?: 0
                 snapshot.tools.forEach { tool ->
                     val tokens = estimateToolTokens(tool, model, activeMessages)
                     when (snapshot.toolCategories[tool.name] ?: ToolCategory.LOCAL) {
@@ -4221,7 +5540,7 @@ class ChatService(
                         }
                     }
                 }
-                parallelToolCallsPrompt(settings.toolExecution, snapshot.tools)
+                parallelToolCallsPrompt(settings.toolExecution, snapshot.tools, snapshot.texts)
                     ?.takeIf { it.isNotBlank() }
                     ?.let { systemPromptTokens += TokenCounter.count(it) }
             }
@@ -4276,6 +5595,7 @@ class ChatService(
                         exposeUpload = workspace?.exposeUpload != false,
                         workspaceCapabilities = snapshot?.workspaceCapabilities,
                         turn = turn,
+                        workspaceCwdScoped = conversation.workspaceCwdScoped,
                     ),
                     emptyList(),
                 )
@@ -4360,6 +5680,8 @@ class ChatService(
             attachmentCount = attachmentCount,
             activeLorebookCount = activeLorebookCount,
             memoryFileCount = memories.size,
+            codemodeManagedToolCount = codemodeManagedToolCount,
+            codemodeDeferredMcpCount = codemodeDeferredMcpCount,
         )
     }
 
@@ -4446,11 +5768,13 @@ class ChatService(
     suspend fun moveConversationToAssistant(conversationId: Uuid, assistantId: Uuid) {
         val settings = settingsStore.settingsFlow.first()
         val newWs = settings.getAssistantById(assistantId)?.workspaceId
+        val newWsRemote = isRemoteWorkspace(newWs)
         withConversationSession(conversationId) { session ->
             initializeSession(session)
             val oldWs = settings.getAssistantById(session.state.value.assistantId)?.workspaceId
             val workspaceChanged = oldWs != newWs
-            if (workspaceChanged) {
+            val clearingCli = newWsRemote && session.state.value.cliSession != null
+            if (workspaceChanged || clearingCli) {
                 session.cancelJobs().forEach { it.join() }
                 acpSessionManager?.closeConversation(conversationId)
             }
@@ -4461,6 +5785,7 @@ class ChatService(
                         targetAssistantId = assistantId,
                         workspaceChanged = workspaceChanged,
                         newWorkspaceId = newWs,
+                        newWorkspaceRemote = newWsRemote,
                     )
                 },
                 persist = { updated ->
@@ -4472,6 +5797,7 @@ class ChatService(
                         workspaceCwd = updated.workspaceCwd,
                         workspaceCwdScoped = updated.workspaceCwdScoped,
                         cliSession = updated.cliSession,
+                        updateCliSession = workspaceChanged || clearingCli,
                     )
                     adoptDurableVersion(conversationId)
                 },
@@ -4690,6 +6016,7 @@ class ChatService(
     private fun removeSessionAfterDelete(conversationId: Uuid) {
         sessions[conversationId]?.let { session ->
             session.cancelJobs()
+            session.cancelTitleJob()
             if (!session.isInUse && sessions.remove(conversationId, session)) {
                 session.cleanup()
                 pendingApprovalSessions.update { it - session }
@@ -4861,7 +6188,7 @@ class ChatService(
             ?: settings.getCurrentAssistant()
         val isCli = currentConversation.cliSession != null
         val processedParts = importAttachmentsIntoScope(
-            if (isCli) parts else tavernInput.processEdit(parts, assistant, settings, activeCharacterOf(currentConversation, settings)),
+            tavernInput.processEdit(parts, assistant, settings, activeCharacterOf(currentConversation, settings)),
             currentConversation, assistant,
         )
         persistConversationUpdate(conversationId, invalidateOverflow = true) { latest ->
@@ -4902,7 +6229,14 @@ class ChatService(
             }
 
         val existingTitles = conversationRepo.getConversationTitlesOfAssistant(currentConversation.assistantId)
-        val forkConversation = createForkConversation(currentConversation, copiedNodes, existingTitles)
+        val settings = settingsStore.settingsFlow.first()
+        val forkRemote = isRemoteWorkspace(settings.getAssistantById(currentConversation.assistantId)?.workspaceId)
+        val forkConversation = createForkConversation(
+            currentConversation,
+            copiedNodes,
+            existingTitles,
+            remoteWorkspace = forkRemote,
+        )
 
         saveConversation(forkConversation.id, forkConversation)
         // 复制过来的轮次由原对话负责整理
@@ -5178,9 +6512,53 @@ class ChatService(
 internal fun awaitingToolBatchMessageId(currentMessages: List<UIMessage>): Uuid? {
     val last = currentMessages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT } ?: return null
     val awaiting = last.getTools().any { tool ->
-        !tool.isExecuted && (tool.isPending || tool.approvalState.canResumeToolExecution())
+        !tool.isExecuted && tool.startedAt == null && (tool.isPending || tool.canResumeUnexecuted())
     }
     return if (awaiting) last.id else null
+}
+
+/**
+ * 单调合并：防止后到达的旧预览帧擦除已经同步落盘的 `startedAt`、`codemode_run_id` 与 `codemode_approval_grant`。
+ */
+internal fun preserveMonotonicToolCheckpoints(
+    existing: List<UIMessage>,
+    incoming: List<UIMessage>,
+): List<UIMessage> {
+    if (existing.isEmpty() || incoming.isEmpty()) return incoming
+    val existingById = existing.associateBy { it.id }
+    return incoming.map { msg ->
+        val prev = existingById[msg.id] ?: return@map msg
+        var changed = false
+        val mergedParts = msg.parts.mapIndexed { idx, part ->
+            val prevTool = prev.parts.getOrNull(idx) as? UIMessagePart.Tool
+            if (part is UIMessagePart.Tool && prevTool != null && prevTool.toolCallId == part.toolCallId) {
+                var next = part
+                if (next.startedAt == null && prevTool.startedAt != null) {
+                    next = next.copy(startedAt = prevTool.startedAt)
+                    changed = true
+                }
+                val prevMeta = prevTool.metadata
+                if (prevMeta != null) {
+                    val curMeta = next.metadata.orEmpty()
+                    val preservedKeys = buildMap {
+                        listOf("codemode_run_id", "codemode_approval_grant").forEach { key ->
+                            if (key !in curMeta && key in prevMeta) {
+                                put(key, prevMeta[key]!!)
+                            }
+                        }
+                    }
+                    if (preservedKeys.isNotEmpty()) {
+                        next = next.copy(metadata = JsonObject(curMeta + preservedKeys))
+                        changed = true
+                    }
+                }
+                next
+            } else {
+                part
+            }
+        }
+        if (changed) msg.copy(parts = mergedParts) else msg
+    }
 }
 
 /**
@@ -5198,17 +6576,32 @@ internal sealed interface PendingCliOverride {
     data object Disabled : PendingCliOverride
 }
 
+internal fun cliVirtualModel(cli: ConversationCliSession, contextTokens: Int = 200_000): Model =
+    Model(
+        modelId = cli.modelId?.takeIf { it.isNotBlank() } ?: cli.agentId,
+        displayName = cli.modelId?.takeIf { it.isNotBlank() } ?: cli.agentId,
+        contextLength = contextTokens.coerceAtLeast(1),
+    )
+
 internal fun resolveInitialCliSession(
-    hasCharacter: Boolean,
+    hasCharacter: Boolean = false,
     override: PendingCliOverride?,
     assistant: Assistant,
+    remoteWorkspace: Boolean = false,
+    sharedCliAvailable: Boolean = false,
 ): ConversationCliSession? {
-    if (hasCharacter) return null
+    if (remoteWorkspace) return null
     return when (override) {
         is PendingCliOverride.Enabled -> override.session
         PendingCliOverride.Disabled -> null
-        null -> assistant.defaultCliAgentId?.takeIf { assistant.workspaceId != null }?.let {
-            ConversationCliSession(agentId = it, permissionMode = assistant.defaultCliPermissionMode)
+        null -> assistant.defaultCliAgentId?.takeIf { assistant.workspaceId != null || sharedCliAvailable }?.let {
+            val usesShared = assistant.workspaceId == null
+            ConversationCliSession(
+                agentId = it,
+                permissionMode = assistant.defaultCliPermissionMode,
+                usesSharedWorkspace = usesShared,
+                profileMode = if (usesShared) AgyProfileMode.NATIVE_ALIGNED else null,
+            )
         }
     }
 }
@@ -5218,13 +6611,16 @@ internal fun applyMoveConversationToAssistant(
     targetAssistantId: Uuid,
     workspaceChanged: Boolean,
     newWorkspaceId: Uuid?,
+    newWorkspaceRemote: Boolean = false,
 ): Conversation {
     val moved = current.copy(assistantId = targetAssistantId, folderId = null)
-    if (!workspaceChanged) return moved
+    if (!workspaceChanged) {
+        return if (newWorkspaceRemote) moved.copy(cliSession = null) else moved
+    }
     return moved.copy(
         workspaceCwd = null,
         workspaceCwdScoped = true,
-        cliSession = if (newWorkspaceId == null) null else current.cliSession?.reset(),
+        cliSession = if (newWorkspaceId == null || newWorkspaceRemote) null else current.cliSession?.reset(),
     )
 }
 
@@ -5238,11 +6634,12 @@ internal fun applyEditedMessageNodes(
     val updated = nodes.map { node ->
         val original = node.messages.firstOrNull { it.id == messageId } ?: return@map node
         edited = true
+        val safeParts = sanitizeEditedCodemodeParts(original.parts, processedParts)
         if (original.isContextCheckpoint) {
             // 摘要原地改写：新建分支会丢掉检查点标记，删除摘要时还会露出旧版本
             return@map node.copy(
                 messages = node.messages.map { message ->
-                    if (message.id == messageId) message.copy(parts = processedParts) else message
+                    if (message.id == messageId) message.copy(parts = safeParts) else message
                 }
             )
         }
@@ -5253,7 +6650,7 @@ internal fun applyEditedMessageNodes(
                     UIMessage(
                         id = Uuid.random(),
                         role = node.role,
-                        parts = processedParts,
+                        parts = safeParts,
                         createdAt = original.createdAt,
                         modelId = original.modelId,
                         modelSnapshot = original.modelSnapshot,
@@ -5265,7 +6662,7 @@ internal fun applyEditedMessageNodes(
         node.copy(
             messages = node.messages + UIMessage(
                 role = node.role,
-                parts = processedParts,
+                parts = safeParts,
                 // 编辑的是原消息的内容，来源仍是生成它的模型
                 modelId = original.modelId,
                 modelSnapshot = original.modelSnapshot,
@@ -5276,10 +6673,99 @@ internal fun applyEditedMessageNodes(
     return updated to edited
 }
 
+/** 保护服务端所有权：编辑消息绝不允许客户端伪造/篡改 `codemode_approval_grant`、`codemode_store_writes`、`codemode_pending_snapshot` 或擅自提升 `Pending` 审批态。 */
+private fun sanitizeEditedCodemodeParts(
+    originalParts: List<UIMessagePart>,
+    incomingParts: List<UIMessagePart>,
+): List<UIMessagePart> {
+    val uniqueOrigToolsById = originalParts.filterIsInstance<UIMessagePart.Tool>()
+        .filter { it.toolCallId.isNotBlank() }
+        .groupBy { it.toolCallId }
+        .mapValues { (_, list) -> list.singleOrNull() }
+    return incomingParts.mapIndexed { idx, part ->
+        if (part !is UIMessagePart.Tool) return@mapIndexed part
+        val meta = part.metadata
+        val origAtIdx = (originalParts.getOrNull(idx) as? UIMessagePart.Tool)
+            ?.takeIf { it.toolCallId == part.toolCallId }
+        val origTool = origAtIdx ?: uniqueOrigToolsById[part.toolCallId]
+        val origMeta = origTool?.metadata
+        // Never let a client edit elevate a Pending tool's approvalState out of Pending
+        val safeApprovalState = if (origTool?.approvalState is ToolApprovalState.Pending &&
+            part.approvalState !is ToolApprovalState.Pending
+        ) {
+            origTool.approvalState
+        } else {
+            part.approvalState
+        }
+        val unchangedTool = origTool != null &&
+            origTool.toolName == part.toolName &&
+            origTool.input == part.input &&
+            origTool.approvalState == safeApprovalState
+        val origStoreWrites = origMeta?.get("codemode_store_writes")
+        val origGrant = if (unchangedTool) origMeta?.get("codemode_approval_grant") else null
+        val origPendingSnap = if (unchangedTool) origMeta?.get("codemode_pending_snapshot") else null
+        if (meta == null && origStoreWrites == null && origGrant == null && origPendingSnap == null &&
+            safeApprovalState == part.approvalState
+        ) {
+            return@mapIndexed part
+        }
+        val cleaned = (meta?.toMutableMap() ?: mutableMapOf()).apply {
+            remove("codemode_approval_grant")
+            remove("codemode_store_writes")
+            remove("codemode_pending_snapshot")
+            if (origStoreWrites != null) put("codemode_store_writes", origStoreWrites)
+            if (origGrant != null) put("codemode_approval_grant", origGrant)
+            if (origPendingSnap != null) put("codemode_pending_snapshot", origPendingSnap)
+        }
+        val nextMeta = if (cleaned.isEmpty()) null else JsonObject(cleaned)
+        if (nextMeta == meta && safeApprovalState == part.approvalState) {
+            part
+        } else {
+            part.copy(approvalState = safeApprovalState, metadata = nextMeta)
+        }
+    }
+}
+
 internal fun cliTextBlock(text: String) = buildJsonObject {
     put("type", "text")
     put("text", text)
 }
+
+/** A prompt over one of the agent's caps, sizes in UTF-8 bytes. */
+internal sealed interface CliPromptOverCap {
+    val bytes: Int
+    val cap: Int
+
+    /** The system prompt and this prompt together are over [CliAgent.maxTurnBytes]: the turn would fail. */
+    data class Turn(override val bytes: Int, override val cap: Int) : CliPromptOverCap
+
+    /** This prompt is over [CliAgent.maxMessageBytes]: the agent would cut it. */
+    data class Message(override val bytes: Int, override val cap: Int) : CliPromptOverCap
+}
+
+/** Whether [blocks] (agy joins them into one message) are over a cap, given the [systemPrompt] the session carries. */
+internal fun cliPromptOverCap(agent: CliAgent, systemPrompt: String, blocks: List<JsonObject>): CliPromptOverCap? {
+    val message = blocks.sumOf { (it["text"] as? JsonPrimitive)?.content?.toByteArray()?.size ?: 0 }
+    val turn = message + systemPrompt.toByteArray().size
+    agent.maxTurnBytes?.let { cap -> if (turn > cap) return CliPromptOverCap.Turn(turn, cap) }
+    agent.maxMessageBytes?.let { cap -> if (message > cap) return CliPromptOverCap.Message(message, cap) }
+    return null
+}
+
+/** A CLI reply with nothing in it: no text, thinking, tool call or file. */
+internal fun isSilentCliReply(reply: UIMessage): Boolean = reply.parts.all { part ->
+    when (part) {
+        is UIMessagePart.Text -> part.text.isBlank()
+        is UIMessagePart.Reasoning -> part.reasoning.isBlank()
+        else -> false
+    }
+}
+
+/**
+ * A text block that goes before the user's words: agy joins the blocks of a prompt end to end, so each
+ * of these ends with a blank line to keep the next block from running on in the same line.
+ */
+internal fun cliContextBlock(text: String) = cliTextBlock(text.trimEnd() + "\n\n")
 
 /** The user's message as ACP content: text, images when the agent takes them, other files by workspace path or bounded inline text. */
 internal suspend fun cliPromptBlocks(

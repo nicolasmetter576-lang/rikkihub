@@ -121,6 +121,8 @@ class WorkspacePtySession(
     /** Duplicate of the PTY master for handing the terminal to the host process. */
     fun dupMaster(): ParcelFileDescriptor = master.dup()
 
+    override fun attachTerminalFd(): ParcelFileDescriptor = dupMaster()
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         if (pid > 0) {

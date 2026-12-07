@@ -134,6 +134,8 @@ export default function SettingsAssistantDetailPage() {
     try {
       const saved = await api.put<AssistantProfile>(`assistants/${assistant.id}`, {
         ...draft,
+        // 模板在「提示词模板」页单独设置；带回页面打开时的旧值会覆盖别处的选择
+        promptTemplateId: undefined,
         // 归一化后写回；后端按字段 presence 处理，旧客户端缺键不会清空
         localTools: normalizeLocalTools(draft.localTools) ?? [],
         chatModelId: draft.chatModelId || null,

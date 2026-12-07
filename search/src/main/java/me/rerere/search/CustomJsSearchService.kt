@@ -67,7 +67,8 @@ object CustomJsSearchService : SearchService<SearchServiceOptions.CustomJsOption
 
             val resultJson = executeScript(
                 userScript = script,
-                invocation = "search(${JsonPrimitive(query)}, ${commonOptions.resultSize})"
+                invocation = "search(${JsonPrimitive(query)}, ${commonOptions.resultSize})",
+                ssrfPolicy = SsrfPolicy.BLOCK_LOOPBACK_ONLY,
             )
 
             json.decodeFromString<SearchResult>(resultJson)
@@ -85,7 +86,8 @@ object CustomJsSearchService : SearchService<SearchServiceOptions.CustomJsOption
 
             val resultJson = executeScript(
                 userScript = script,
-                invocation = "scrape($urlsJson)"
+                invocation = "scrape($urlsJson)",
+                ssrfPolicy = SsrfPolicy.FULL_PUBLIC_ONLY,
             )
 
             json.decodeFromString<ScrapedResult>(resultJson)
@@ -96,8 +98,10 @@ object CustomJsSearchService : SearchService<SearchServiceOptions.CustomJsOption
         userScript: String,
         invocation: String,
         timeoutMillis: Long = JS_EXECUTION_TIMEOUT_MS,
+        ssrfPolicy: SsrfPolicy = SsrfPolicy.FULL_PUBLIC_ONLY,
     ): String =
         try {
+            val guardedClient = SsrfGuard.buildGuardedClient(httpClient, ssrfPolicy)
             withTimeoutOrNull(timeoutMillis) {
                 quickJs(Dispatchers.IO) {
                     memoryLimit = 64L * 1024 * 1024
@@ -105,7 +109,7 @@ object CustomJsSearchService : SearchService<SearchServiceOptions.CustomJsOption
                     evaluationTimeoutMillis = timeoutMillis
                     // The previous runtime supplied console even without a log listener.
                     evaluate<Unit>("globalThis.console = { log() {}, info() {}, warn() {}, error() {}, debug() {} }; void 0;")
-                    injectFetch(httpClient)
+                    injectFetch(guardedClient)
                     evaluate<Unit>(userScript + "\n;void 0;")
 
                     // Await and serialize inside the interruptible engine. Do not transfer

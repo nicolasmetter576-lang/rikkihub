@@ -86,8 +86,8 @@ android {
         applicationId = if (coexist) "me.rerere.rikkihub.subagent" else "me.rerere.rikkihub"
         minSdk = 26
         targetSdk = 37
-        versionCode = 277
-        versionName = "2.69.0"
+        versionCode = 298
+        versionName = "2.82.0"
 
         // 各变体应用名：共存包 RikkiTomo / 发布包 RikkiRana / debug RikkiUmi
         manifestPlaceholders["appName"] = "Rikkihub"
@@ -311,6 +311,7 @@ dependencies {
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.androidx.browser)
     implementation(libs.androidx.exifinterface)
+    implementation(libs.onnxruntime.android)
 
     // media3（媒体创作里播放生成的视频）
     implementation(libs.androidx.media3.exoplayer)
@@ -478,6 +479,8 @@ dependencies {
     testImplementation(kotlin("test"))
     // Route-level JVM tests for the web boundary (auth gate, origin, files).
     testImplementation("io.ktor:ktor-server-test-host:${libs.versions.ktor.get()}")
+    testImplementation(libs.sshd.core)
+    testImplementation(libs.sshd.sftp)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.room.testing)

@@ -16,8 +16,10 @@ class WorkspaceWriteEntriesTest {
     private val reviewed = mapOf(
         "app/src/main/java/me/rerere/rikkihub/data/book/BookReplacer.kt" to 6, // 撤销记录（.txt.gz 流式压缩与截断标记），在 noBackupFilesDir
         "app/src/main/java/me/rerere/rikkihub/data/book/BookStore.kt" to 3, // 导出的临时文件、索引缓存
+        "app/src/main/java/me/rerere/rikkihub/data/book/history/BookBranchActions.kt" to 2, // 平行稿建档失败回滚：核对 SHA 一致后清理刚新建的草稿与空目录
         "app/src/main/java/me/rerere/rikkihub/data/book/history/BookBranchTable.kt" to 2, // history/branches.json 与备份
-        "app/src/main/java/me/rerere/rikkihub/data/book/history/BookHistoryStore.kt" to 19, // 历史与回收站、手写索引脏标记；清理未完成的平行稿文件和空目录
+        "app/src/main/java/me/rerere/rikkihub/data/book/history/BookHistory.kt" to 1, // 回收站恢复失败回滚：删除刚拷出的未提交目标文件（保留回收站槽位）
+        "app/src/main/java/me/rerere/rikkihub/data/book/history/BookHistoryStore.kt" to 24, // 历史与回收站、原子修复损坏历史对象、手写索引脏标记；清理未完成的平行稿文件和空目录
         "app/src/main/java/me/rerere/rikkihub/data/book/history/BookLockTable.kt" to 2, // history/locks.json 与备份
         "app/src/main/java/me/rerere/rikkihub/data/book/history/BookTurnTable.kt" to 5, // history/turns/ 审阅记录
         "app/src/main/java/me/rerere/rikkihub/data/book/transfer/BookImportSource.kt" to 2, // 导入的临时文件
@@ -34,6 +36,9 @@ class WorkspaceWriteEntriesTest {
         "workspace/src/main/java/me/rerere/workspace/WorkspaceTextSnapshot.kt" to 3, // 原子保存，调用方已通知
         "workspace/src/main/java/me/rerere/workspace/WorkspaceTransfer.kt" to 3, // 已通知；拷贝只新建
         "workspace/src/main/java/me/rerere/workspace/WorkspaceTreeImport.kt" to 3, // 只新建
+        "workspace/src/main/java/me/rerere/workspace/ssh/RoutingWorkspaceBackend.kt" to 1, // 跨后端传输的暂存目录清理，落盘走目标 backend 的 importFromHost
+        "workspace/src/main/java/me/rerere/workspace/ssh/SshWorkspaceBackend.kt" to 9, // 非作品直连 SFTP 临时文件与压缩/解压/复制 staging
+        "workspace/src/main/java/me/rerere/workspace/ssh/SyncedBookSshBackend.kt" to 23, // 拉取/单文件轮询流式落外部临时文件再替换镜像：删除/覆盖前经 beforePullReplaces 让历史补存当前版，事后 onRemotePulled 扫描；外部临时文件、未推送拒写回滚备份与空目录恢复、同步状态文件失效与冲突符号链接清理
     )
 
     @Test

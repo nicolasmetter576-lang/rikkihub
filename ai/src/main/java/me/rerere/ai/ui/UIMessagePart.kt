@@ -44,6 +44,13 @@ fun ToolApprovalState.canResumeToolExecution(): Boolean {
 }
 
 /**
+ * 只有尚未开始执行（`startedAt == null`）且审批状态允许恢复的工具卡片才可冷启动续跑；
+ * 任何已开始执行（`startedAt != null`，含 `Approved`）的未完成卡片严禁自动重跑。
+ */
+fun UIMessagePart.Tool.canResumeUnexecuted(): Boolean =
+    startedAt == null && approvalState.canResumeToolExecution()
+
+/**
  * 服务端工具调用的通用生命周期状态。
  *
  * Provider 返回的更细粒度状态应保存在 [UIMessagePart.ServerTool.metadata] 中，避免在通用层绑定具体协议。

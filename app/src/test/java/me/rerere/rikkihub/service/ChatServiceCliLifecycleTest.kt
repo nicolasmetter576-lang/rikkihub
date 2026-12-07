@@ -70,15 +70,58 @@ class ChatServiceCliLifecycleTest {
     }
 
     @Test
-    fun `character conversation ignores defaultCliAgentId and enabled override`() {
+    fun `character conversation inherits defaultCliAgentId and enabled override`() {
         val assistant = Assistant(
             workspaceId = Uuid.random(),
             defaultCliAgentId = "claude",
         )
         val override = PendingCliOverride.Enabled(ConversationCliSession(agentId = "codex"))
 
-        assertNull(resolveInitialCliSession(hasCharacter = true, override = null, assistant = assistant))
-        assertNull(resolveInitialCliSession(hasCharacter = true, override = override, assistant = assistant))
+        assertEquals("claude", resolveInitialCliSession(hasCharacter = true, override = null, assistant = assistant)?.agentId)
+        assertEquals("codex", resolveInitialCliSession(hasCharacter = true, override = override, assistant = assistant)?.agentId)
+    }
+
+    @Test
+    fun `1B-8 remote workspace blocks initial CLI session, clears CLI on move, and forks as ordinary chat`() {
+        val ws = Uuid.random()
+        val assistant = Assistant(
+            workspaceId = ws,
+            defaultCliAgentId = "claude",
+            defaultCliPermissionMode = CliPermissionMode.AUTO,
+        )
+        val override = PendingCliOverride.Enabled(ConversationCliSession(agentId = "codex"))
+
+        assertNull(resolveInitialCliSession(hasCharacter = false, override = null, assistant = assistant, remoteWorkspace = true))
+        assertNull(resolveInitialCliSession(hasCharacter = false, override = override, assistant = assistant, remoteWorkspace = true))
+
+        val cliConv = Conversation(
+            assistantId = assistant.id,
+            messageNodes = emptyList(),
+            workspaceCwd = "sub",
+            workspaceCwdScoped = false,
+            cliSession = ConversationCliSession(agentId = "claude", acpSessionId = "acp-1"),
+        )
+        val movedCross = applyMoveConversationToAssistant(
+            current = cliConv,
+            targetAssistantId = Uuid.random(),
+            workspaceChanged = true,
+            newWorkspaceId = Uuid.random(),
+            newWorkspaceRemote = true,
+        )
+        assertNull(movedCross.cliSession)
+
+        val movedSameRemote = applyMoveConversationToAssistant(
+            current = cliConv,
+            targetAssistantId = Uuid.random(),
+            workspaceChanged = false,
+            newWorkspaceId = ws,
+            newWorkspaceRemote = true,
+        )
+        assertNull(movedSameRemote.cliSession)
+        assertEquals("sub", movedSameRemote.workspaceCwd)
+
+        val forkedRemote = createForkConversation(cliConv, emptyList(), remoteWorkspace = true)
+        assertNull(forkedRemote.cliSession)
     }
 
     @Test
@@ -456,8 +499,8 @@ class ChatServiceCliLifecycleTest {
         // Idempotence: second pass returns exact same instance.
         assertSame(cleaned, cleaned.finishStaleCliState(interrupted, now = reopenedAt))
 
-        // History seed & EditedFiles contract checks.
-        val seed = CliPrompts.historySeed(cleaned.currentMessages)!!
+        // History transcript & EditedFiles contract checks.
+        val seed = CliPrompts.transcript(cleaned.currentMessages).joinToString("\n\n") { it.body }
         assertTrue("seed should report interrupted, got:\n$seed", seed.contains("[Tool edit_file `edit main.kt`: interrupted]"))
         assertFalse("seed must never report denied for interrupted tools, got:\n$seed", seed.contains(": denied]"))
         assertTrue("ask_question keeps pending status in seed, got:\n$seed", seed.contains("[Tool ask_question `Pick an option`: pending]"))

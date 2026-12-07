@@ -61,9 +61,12 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Deckkraft
   - Am Rand automatisch ausblenden [switch]
   - Laufleiste beim Generieren [switch]
+  - Schwebendes Panel sperren [switch]
+  - Bereich außerhalb des Panels abdecken [switch]
   - Auf diesen Seiten ausblenden
   - Raster
   - Langes Drücken
+  - Doppeltippen
   - Notizen in den Chat einfügen
   - Anzeige über anderen Apps erlauben
   - Schnellanweisungen
@@ -106,8 +109,15 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 
 - Standardmodell
   - Gesprächstitel automatisch generieren [switch]
+  - DeepSeek-Nativer Titel [switch]
   - Chat-Vorschläge aktivieren [switch]
   - Denkbudget
+- Übersetzung
+  - Screenshot-Erkennung
+  - Vision-Modell
+  - Offline-Erkennung
+  - Screenshot-Methode
+  - Auto-Bildschirmübersetzung
 - Anbieter
 - Suchdienst
 - Sprachdienste
@@ -156,6 +166,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - Agent-Skills
 - Tools
   - Tool-Aufrufe parallel ausführen
+- Prompt-Vorlagen
 
 ## Schreiben
 
@@ -201,3 +212,6 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Vertrauen in das HTTPS-Zertifikat
   - Öffentliches CA-Zertifikat exportieren
   - Lokales Zertifikat erneuern
+- Über & Lizenzen
+  - App-Version
+  - Open-Source-Lizenzen

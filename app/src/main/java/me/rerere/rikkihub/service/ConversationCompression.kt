@@ -1499,6 +1499,8 @@ data class ContextUsageBreakdown(
     val attachmentCount: Int,
     val activeLorebookCount: Int,
     val memoryFileCount: Int,
+    val codemodeManagedToolCount: Int = 0,
+    val codemodeDeferredMcpCount: Int = 0,
 )
 
 internal fun estimateToolTokens(tool: Tool, model: Model, messages: List<UIMessage>): Int {

@@ -75,8 +75,12 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<Encoded
 
         this.url.startsWith("data:") -> {
             // 从 data URL 提取 mime type
-            val mimeType = url.substringAfter("data:").substringBefore(";")
-            EncodedImage(base64 = url, mimeType = mimeType)
+            val mimeType = url.substringAfter("data:").substringBefore(";").ifBlank { "image/png" }
+            val rawBase64 = url.substringAfter("base64,", url)
+            EncodedImage(
+                base64 = if (withPrefix) url else rawBase64,
+                mimeType = mimeType,
+            )
         }
         this.url.startsWith("http") -> {
             // HTTP URL 无法确定 mime type，默认使用 image/png

@@ -86,6 +86,12 @@ data class BookDto(
 )
 
 @Serializable
+data class BookInitializeMissingResponse(
+    val book: BookDto,
+    val createdPaths: List<String>,
+)
+
+@Serializable
 data class BookEditDto(
     val op: String,
     val id: String? = null,
@@ -317,6 +323,15 @@ fun Route.bookRoutes(repository: WorkspaceRepository, services: WebBookServices)
         post("/rebuild") {
             val id = bookWorkspaceId(call, repository)
             call.respond(bookApi { store.rebuild(id) }.dto(id))
+        }
+        post("/initialize") {
+            val id = bookWorkspaceId(call, repository)
+            call.respond(bookApi { store.initialize(id) }.dto(id))
+        }
+        post("/initialize-missing") {
+            val id = bookWorkspaceId(call, repository)
+            val res = bookApi { store.initializeMissingFiles(id) }
+            call.respond(BookInitializeMissingResponse(res.book.dto(id), res.createdPaths))
         }
         bookTransferRoutes(repository, services)
         bookOutlineRoutes(repository, services)

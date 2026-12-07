@@ -284,6 +284,7 @@ internal suspend fun measureWorkspaceSelection(
         } catch (error: IllegalArgumentException) {
             -1L
         } catch (error: IllegalStateException) {
+            if (sshApiErrorOrNull(error) != null) throw error
             -1L
         }
         if (size >= 0) {
@@ -326,35 +327,43 @@ internal data class WorkspaceBatchError(
 internal fun workspaceBatchError(
     error: Throwable,
     workspaceRootName: String,
-): WorkspaceBatchError = when (error) {
-    is CancellationException -> throw error
-    is WorkspaceSelectionLimitException -> WorkspaceBatchError(
-        HttpStatusCode.PayloadTooLarge,
-        sanitizeWorkspaceHostPaths(error.message, workspaceRootName)
-            .ifBlank { "Selection too large" },
-    )
-    is WorkspaceArchiveOutputLimitException -> WorkspaceBatchError(
-        HttpStatusCode.PayloadTooLarge,
-        sanitizeWorkspaceHostPaths(error.message, workspaceRootName)
-            .ifBlank { "Archive too large" },
-    )
-    is ApiException -> WorkspaceBatchError(
-        error.status,
-        sanitizeWorkspaceHostPaths(error.message, workspaceRootName)
-            .ifBlank { "Invalid request" },
-    )
-    is IllegalArgumentException -> WorkspaceBatchError(
-        HttpStatusCode.BadRequest,
-        sanitizeWorkspaceHostPaths(error.message, workspaceRootName)
-            .ifBlank { "Invalid selection" },
-    )
-    is IllegalStateException ->
-        if (error.message?.contains("not found", ignoreCase = true) == true) {
-            WorkspaceBatchError(HttpStatusCode.NotFound, "Workspace not found")
-        } else {
-            WorkspaceBatchError(HttpStatusCode.InternalServerError, "Workspace operation failed")
-        }
-    else -> WorkspaceBatchError(HttpStatusCode.InternalServerError, "Workspace operation failed")
+): WorkspaceBatchError {
+    if (error is CancellationException) throw error
+    sshApiErrorOrNull(error)?.let { mapped ->
+        return WorkspaceBatchError(mapped.status, mapped.message.ifBlank { "SSH connection failed" })
+    }
+    if (error is UnsupportedOperationException) {
+        return WorkspaceBatchError(HttpStatusCode.BadRequest, "Operation is not supported for this workspace area")
+    }
+    return when (error) {
+        is WorkspaceSelectionLimitException -> WorkspaceBatchError(
+            HttpStatusCode.PayloadTooLarge,
+            sanitizeWorkspaceHostPaths(error.message, workspaceRootName)
+                .ifBlank { "Selection too large" },
+        )
+        is WorkspaceArchiveOutputLimitException -> WorkspaceBatchError(
+            HttpStatusCode.PayloadTooLarge,
+            sanitizeWorkspaceHostPaths(error.message, workspaceRootName)
+                .ifBlank { "Archive too large" },
+        )
+        is ApiException -> WorkspaceBatchError(
+            error.status,
+            sanitizeWorkspaceHostPaths(error.message, workspaceRootName)
+                .ifBlank { "Invalid request" },
+        )
+        is IllegalArgumentException -> WorkspaceBatchError(
+            HttpStatusCode.BadRequest,
+            sanitizeWorkspaceHostPaths(error.message, workspaceRootName)
+                .ifBlank { "Invalid selection" },
+        )
+        is IllegalStateException ->
+            if (error.message?.contains("not found", ignoreCase = true) == true) {
+                WorkspaceBatchError(HttpStatusCode.NotFound, "Workspace not found")
+            } else {
+                WorkspaceBatchError(HttpStatusCode.InternalServerError, "Workspace operation failed")
+            }
+        else -> WorkspaceBatchError(HttpStatusCode.InternalServerError, "Workspace operation failed")
+    }
 }
 
 /**

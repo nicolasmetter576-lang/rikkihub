@@ -168,6 +168,76 @@ class BackupManagerTest {
         assertArrayEquals(mdBytes, File(filesDir, "skills/demo/SKILL.md").readBytes())
     }
 
+    @Test
+    fun `1A-11 applyPendingRestore with database clears workspace remote secrets`() = runBlocking {
+        val root = temp.newFolder("backup-remote-secret-env")
+        val filesDir = File(root, "files").apply { mkdirs() }
+        val cacheDir = File(root, "cache").apply { mkdirs() }
+        val noBackupDir = File(root, "no_backup").apply { mkdirs() }
+        val dbDir = File(root, "databases").apply { mkdirs() }
+
+        val context = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = filesDir
+            override fun getCacheDir(): File = cacheDir
+            override fun getNoBackupFilesDir(): File = noBackupDir
+            override fun getDatabasePath(name: String): File = File(dbDir, name)
+        }
+
+        // Pre-existing noBackup secrets from the current device installation
+        val activationFile = File(noBackupDir, "workspace_device_mount_activations.enc").apply { writeText("old-act") }
+        val remoteSecretsDir = File(noBackupDir, "workspace_remote_secrets").apply { mkdirs() }
+        val remoteSecretFile = File(remoteSecretsDir, "ws-1.enc").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+
+        // Stage a pending database-only restore (no settings.json so DataStore is untouched)
+        val pendingDb = File(noBackupDir, "backup-restore/pending/payload/database/rikka_hub").apply {
+            parentFile!!.mkdirs()
+            writeBytes("restored-db".toByteArray())
+        }
+        assertTrue(pendingDb.isFile)
+
+        val applied = BackupManager.applyPendingRestore(context, JsonInstant)
+        assertTrue(applied)
+        assertFalse("Device mount activation should be cleared", activationFile.exists())
+        assertFalse("Remote SSH secret must be cleared on database restore", remoteSecretFile.exists())
+        assertFalse("Remote SSH secrets dir must be cleared on database restore", remoteSecretsDir.exists())
+    }
+
+    @Test
+    fun `1A-11 PendingRestore rollback restores stashed workspace remote secrets`() = runBlocking {
+        val root = temp.newFolder("backup-remote-secret-rollback")
+        val filesDir = File(root, "files").apply { mkdirs() }
+        val noBackupDir = File(root, "no_backup").apply { mkdirs() }
+        val dbDir = File(root, "databases").apply { mkdirs() }
+        val dbFile = File(dbDir, "rikka_hub").apply { writeBytes("original-db".toByteArray()) }
+
+        val remoteSecretsDir = File(noBackupDir, "workspace_remote_secrets").apply { mkdirs() }
+        val remoteSecretFile = File(remoteSecretsDir, "ws-1.enc").apply { writeBytes(byteArrayOf(7, 8, 9)) }
+
+        val pendingRoot = File(noBackupDir, "backup-restore")
+        File(pendingRoot, "pending/payload/database/rikka_hub").apply {
+            parentFile!!.mkdirs()
+            writeBytes("new-db".toByteArray())
+        }
+        File(pendingRoot, "pending/settings.json").writeText("{}")
+
+        val restore = PendingRestore(
+            root = pendingRoot,
+            databaseFile = dbFile,
+            filesDir = filesDir,
+            clearDirectoriesOnDatabaseRestore = listOf(remoteSecretsDir),
+        )
+        try {
+            restore.apply { throw IllegalStateException("simulated settings failure") }
+            org.junit.Assert.fail("Expected RestoreFailedException")
+        } catch (_: RestoreFailedException) {
+            // expected
+        }
+        assertArrayEquals("original-db".toByteArray(), dbFile.readBytes())
+        assertTrue("Rollback must restore stashed remote SSH secret", remoteSecretFile.isFile)
+        assertArrayEquals(byteArrayOf(7, 8, 9), remoteSecretFile.readBytes())
+    }
+
     private class UnusedAppDatabase : AppDatabase() {
         override fun clearAllTables() = Unit
         override fun createInvalidationTracker(): InvalidationTracker =
@@ -183,6 +253,7 @@ class BackupManagerTest {
         override fun favoriteDao() = error("unused")
         override fun workspaceDao() = error("unused")
         override fun workspaceDeviceMountDao() = error("unused")
+        override fun workspaceRemoteConfigDao(): me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO = error("unused")
         override fun subagentPresetLibraryDao() = error("unused")
         override fun folderDao() = error("unused")
         override fun operationReceiptDao() = error("unused")

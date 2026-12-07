@@ -10,6 +10,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.providers.deepseek.extractJsonTitleString
 import me.rerere.ai.provider.stream.DecodeResult
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.provider.stream.StreamChunkDecoder
@@ -60,6 +61,7 @@ internal class ChatCompletionsStreamDecoder(
     private var responseId: String? = null
     private var responseModel: String? = null
     private var finishReason: String? = null
+    private var conversationTitle: String? = null
     private var finished = false
 
     override fun accept(event: SseEvent): DecodeResult {
@@ -84,6 +86,7 @@ internal class ChatCompletionsStreamDecoder(
 
                     payload["choices"]?.jsonArrayOrNull?.firstOrNull()?.jsonObjectOrNull?.let { choice ->
                         (choice["delta"]?.jsonObjectOrNull ?: choice["message"]?.jsonObjectOrNull)?.let { message ->
+                            extractJsonTitleString(message["title"])?.let { conversationTitle = it }
                             val messageWithoutTools = JsonObject(message.filterKeys { it != "tool_calls" })
                             addAll(streamState.append(parseMessage(messageWithoutTools), responseId))
 
@@ -207,7 +210,7 @@ internal class ChatCompletionsStreamDecoder(
                     add(StreamChunk.ToolCallEnd(call.streamKey))
                 }
             }
-            addAll(streamState.finish(finishReason, responseId, responseModel))
+            addAll(streamState.finish(finishReason, responseId, responseModel, conversationTitle))
         }
     }
 
@@ -360,9 +363,14 @@ internal class ChatCompletionsStreamDecoder(
             addAll(closeText()); addAll(closeReasoning()); addAll(closeImage())
         }
 
-        fun finish(reason: String?, responseId: String?, model: String?): List<StreamChunk> = buildList {
+        fun finish(
+            reason: String?,
+            responseId: String?,
+            model: String?,
+            conversationTitle: String? = null,
+        ): List<StreamChunk> = buildList {
             addAll(closeText()); addAll(closeReasoning()); addAll(closeImage())
-            add(StreamChunk.Finish(reason, responseId, model))
+            add(StreamChunk.Finish(reason, responseId, model, conversationTitle))
         }
 
         private fun closeText() = textId?.let { textId = null; listOf(StreamChunk.TextEnd(it)) }.orEmpty()

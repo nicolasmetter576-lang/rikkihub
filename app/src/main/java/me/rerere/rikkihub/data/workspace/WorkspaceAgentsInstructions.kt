@@ -12,11 +12,20 @@ internal const val MAX_AGENTS_BYTES = 65_536
  * Guest paths only. Reject traversal before normalization, including backslash aliases.
  * Confined to [filesScope]: the workspace-root AGENTS.md is outside it and is not read.
  */
-internal fun workspaceAgentsPaths(cwd: String?, filesScope: String? = null): List<String> {
+internal fun workspaceAgentsPaths(
+    cwd: String?,
+    filesScope: String? = null,
+    includeRootAgents: Boolean = true,
+): List<String> {
     if (filesScope != null) {
-        return listOf("/root/.agents/AGENTS.md", "${me.rerere.workspace.WorkspaceFilesScope.guestPath(filesScope)}/AGENTS.md")
+        return buildList {
+            if (includeRootAgents) add("/root/.agents/AGENTS.md")
+            add("${me.rerere.workspace.WorkspaceFilesScope.guestPath(filesScope)}/AGENTS.md")
+        }
     }
-    val paths = linkedSetOf("/root/.agents/AGENTS.md", "/workspace/AGENTS.md")
+    val paths = linkedSetOf<String>()
+    if (includeRootAgents) paths.add("/root/.agents/AGENTS.md")
+    paths.add("/workspace/AGENTS.md")
     val directory = cwd?.takeIf { it.isNotBlank() }.orEmpty().replace('\\', '/')
     if ('\u0000' in directory || directory.split('/').any { it == ".." }) return paths.toList()
     val absolute = if (directory.startsWith('/')) directory else "/workspace/$directory"
@@ -58,9 +67,10 @@ internal suspend fun readBoundedAgentsText(
 internal suspend fun workspaceAgentsInstructions(
     cwd: String?,
     filesScope: String? = null,
+    includeRootAgents: Boolean = true,
     read: suspend (String) -> String,
 ): String {
-    val sources = workspaceAgentsPaths(cwd, filesScope).mapNotNull { path ->
+    val sources = workspaceAgentsPaths(cwd, filesScope, includeRootAgents).mapNotNull { path ->
         currentCoroutineContext().ensureActive()
         try {
             val text = read(path)

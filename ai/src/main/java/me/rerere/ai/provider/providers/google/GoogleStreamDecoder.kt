@@ -123,8 +123,9 @@ internal class GoogleStreamDecoder(
                             if (reason.content == "MALFORMED_FUNCTION_CALL" || reason.content == "UNEXPECTED_TOOL_CALL") {
                                 toolCallRejected = true
                                 throw ToolStreamProtocolException(
-                                    "google_incomplete_tool_call",
-                                    "Vertex stream rejected a tool call (finishReason=${reason.content})",
+                                    code = "google_incomplete_tool_call",
+                                    message = "Vertex stream rejected a tool call (finishReason=${reason.content})",
+                                    rawFinishReason = reason.content,
                                 )
                             }
                         }

@@ -35,7 +35,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import android.view.View
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -302,8 +304,30 @@ private fun WorkspaceTerminalTabContent(
     }
     var controlDown by remember(tab.id) { mutableStateOf(false) }
     var altDown by remember(tab.id) { mutableStateOf(false) }
+    val currentTab by rememberUpdatedState(tab)
+    var appliedTextSizePx by remember { mutableStateOf(-1) }
+    var appliedTypeface by remember { mutableStateOf<Typeface?>(null) }
+    val layoutListener = remember {
+        View.OnLayoutChangeListener { view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left == oldRight - oldLeft && bottom - top == oldBottom - oldTop) return@OnLayoutChangeListener
+            val termView = view as? TerminalView ?: return@OnLayoutChangeListener
+            val active = currentTab
+            if (termView.currentSession === active.session) {
+                active.client.syncEmulatorSize(active.session)
+            }
+        }
+    }
     val viewClient = remember(tab.id) {
-        WorkspaceTerminalViewClient(context)
+        WorkspaceTerminalViewClient(
+            context = context,
+            onEmulatorSizeChanged = {
+                val active = currentTab
+                val termView = active.client.terminalView
+                if (termView != null && termView.currentSession === active.session) {
+                    active.client.syncEmulatorSize(active.session)
+                }
+            },
+        )
     }
     viewClient.controlDown = controlDown
     viewClient.altDown = altDown
@@ -329,13 +353,20 @@ private fun WorkspaceTerminalTabContent(
                     TerminalView(viewContext, null).apply {
                         isFocusable = true
                         isFocusableInTouchMode = true
-                        setTextSize(terminalTextSizePx)
-                        setTypeface(terminalTypeface)
                         setTerminalViewClient(viewClient)
-                        attachSession(tab.session)
                         tab.client.terminalView = this
                         viewClient.terminalView = this
+                        attachSession(tab.session)
+                        setTextSize(terminalTextSizePx)
+                        setTypeface(terminalTypeface)
+                        appliedTextSizePx = terminalTextSizePx
+                        appliedTypeface = terminalTypeface
+                        addOnLayoutChangeListener(layoutListener)
                         post {
+                            val active = currentTab
+                            if (currentSession === active.session) {
+                                active.client.syncEmulatorSize(active.session)
+                            }
                             viewClient.focusAndShowKeyboard()
                         }
                     }
@@ -343,13 +374,34 @@ private fun WorkspaceTerminalTabContent(
                 update = { terminalView ->
                     terminalView.isFocusable = true
                     terminalView.isFocusableInTouchMode = true
-                    terminalView.setTextSize(terminalTextSizePx)
-                    terminalView.setTypeface(terminalTypeface)
+                    // Bind client & session BEFORE textSize/typeface so updateSize() never targets a stale tab.
                     terminalView.setTerminalViewClient(viewClient)
                     tab.client.terminalView = terminalView
                     viewClient.terminalView = terminalView
-                    terminalView.attachSession(tab.session)
+                    val sessionChanged = terminalView.currentSession !== tab.session
+                    if (sessionChanged) {
+                        terminalView.attachSession(tab.session)
+                    }
+                    if (appliedTextSizePx != terminalTextSizePx) {
+                        terminalView.setTextSize(terminalTextSizePx)
+                        appliedTextSizePx = terminalTextSizePx
+                    }
+                    if (appliedTypeface !== terminalTypeface) {
+                        terminalView.setTypeface(terminalTypeface)
+                        appliedTypeface = terminalTypeface
+                    }
+                    if (sessionChanged) {
+                        terminalView.post {
+                            val active = currentTab
+                            if (terminalView.currentSession === active.session) {
+                                active.client.syncEmulatorSize(active.session)
+                            }
+                        }
+                    }
                     terminalView.onScreenUpdated()
+                },
+                onRelease = { terminalView ->
+                    terminalView.removeOnLayoutChangeListener(layoutListener)
                 },
             )
             if (tab.finished) {

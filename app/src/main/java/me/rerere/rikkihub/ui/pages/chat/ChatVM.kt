@@ -33,6 +33,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.datastore.withAssistantModel
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
@@ -116,6 +117,10 @@ class ChatVM(
     val processingStatus: StateFlow<String?> =
         chatService
             .getProcessingStatusFlow(_conversationId)
+
+    val replyMessageId: StateFlow<Uuid?> =
+        chatService
+            .getReplyMessageIdFlow(_conversationId)
 
     /** 缓存保活状态：输入框提示区域显示。 */
     val cacheWarmStatus: StateFlow<CacheWarmStatus> = chatService
@@ -242,18 +247,7 @@ class ChatVM(
     // 设置聊天模型
     fun setChatModel(assistant: Assistant, model: Model) {
         viewModelScope.launch {
-            settingsStore.tryUpdate { settings ->
-                settings.copy(
-                    assistants = settings.assistants.map {
-                        if (it.id == assistant.id) {
-                            it.copy(
-                                chatModelId = model.id
-                            )
-                        } else {
-                            it
-                        }
-                    })
-            }
+            settingsStore.tryUpdate { it.withAssistantModel(assistant.id, model.id) }
         }
     }
 
@@ -434,14 +428,23 @@ class ChatVM(
     fun selectCli(agentId: String?): Uuid? {
         val current = conversation.value
         if (current.messageNodes.isEmpty()) {
-            viewModelScope.launch { chatService.setConversationCli(_conversationId, agentId) }
+            viewModelScope.launch {
+                runCatching { chatService.setConversationCli(_conversationId, agentId) }
+                    .onFailure {
+                        if (it is kotlinx.coroutines.CancellationException) throw it
+                        chatService.addError(it, _conversationId, title = context.getString(me.rerere.rikkihub.R.string.error_title_cli))
+                    }
+            }
             return null
         }
         val newId = Uuid.random()
+        val usesShared = settings.value.assistants.firstOrNull { it.id == current.assistantId }?.workspaceId == null
         chatService.prepareNewCliConversation(newId, agentId?.let {
             me.rerere.rikkihub.data.cli.ConversationCliSession(
                 agentId = it,
                 permissionMode = current.cliSession?.permissionMode ?: me.rerere.rikkihub.data.cli.CliPermissionMode.ASK,
+                usesSharedWorkspace = usesShared,
+                profileMode = if (usesShared) me.rerere.rikkihub.data.cli.AgyProfileMode.NATIVE_ALIGNED else null,
             )
         })
         return newId
@@ -474,8 +477,44 @@ class ChatVM(
         }
     }
 
+    fun setCliProfileMode(mode: me.rerere.rikkihub.data.cli.AgyProfileMode) {
+        viewModelScope.launch {
+            runCatching { chatService.setCliProfileOptions(_conversationId, profileMode = mode) }
+                .onFailure { chatService.addError(it, _conversationId, title = context.getString(me.rerere.rikkihub.R.string.error_title_cli)) }
+        }
+    }
+
+    fun setCliWorkspaceAgent(name: String?) {
+        viewModelScope.launch {
+            runCatching {
+                chatService.setCliProfileOptions(
+                    _conversationId,
+                    workspaceAgentName = name,
+                    clearWorkspaceAgentName = name == null,
+                )
+            }.onFailure { chatService.addError(it, _conversationId, title = context.getString(me.rerere.rikkihub.R.string.error_title_cli)) }
+        }
+    }
+
+    fun setCliReplaceWorkspaceAgentBody(replace: Boolean) {
+        viewModelScope.launch {
+            runCatching { chatService.setCliProfileOptions(_conversationId, replaceWorkspaceAgentBody = replace) }
+                .onFailure { chatService.addError(it, _conversationId, title = context.getString(me.rerere.rikkihub.R.string.error_title_cli)) }
+        }
+    }
+
+    suspend fun buildAgyContextPreview() = chatService.buildAgyContextPreview(_conversationId)
+
+    suspend fun runAgyGuardSelfTest(workspaceId: String) = chatService.runAgyGuardSelfTest(workspaceId)
+
     fun restartCliSession() {
-        viewModelScope.launch { chatService.restartCliSession(_conversationId) }
+        viewModelScope.launch {
+            runCatching { chatService.restartCliSession(_conversationId) }
+                .onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    chatService.addError(it, _conversationId, title = context.getString(me.rerere.rikkihub.R.string.error_title_cli))
+                }
+        }
     }
 
     fun cliStderrTail(): String? = chatService.cliStderrTail(_conversationId)

@@ -13,7 +13,9 @@ import me.rerere.rikkihub.web.routes.StorageProtectionReason
  *
  * - still referenced → the entry is dropped and the file stays (it is live again);
  * - leased / recently created / check failed → kept for the next sweep (fail closed);
- * - unreferenced → file + managed row deleted, then the entry is removed.
+ * - unreferenced → file + managed row deleted, then the entry is removed. [deleteFile] runs the
+ *   in-memory part of the check again under the lease lock right before the disk delete, since the
+ *   batch snapshot is taken once for the whole sweep.
  */
 class AttachmentRetentionSweeper(
     private val expired: suspend (now: Long) -> List<AttachmentRetentionEntity>,
@@ -22,7 +24,7 @@ class AttachmentRetentionSweeper(
     private val leaseExpiry: (relativePath: String) -> Long?,
     private val canonicalUrl: (relativePath: String) -> String,
     private val createdAt: suspend (relativePath: String) -> Long?,
-    private val deleteFile: suspend (relativePath: String) -> Boolean,
+    private val deleteFile: suspend (relativePath: String, stillFree: () -> Boolean) -> Boolean,
     private val nowMillis: () -> Long = System::currentTimeMillis,
 ) {
     data class Result(val deleted: Int, val revived: Int, val kept: Int)
@@ -50,7 +52,9 @@ class AttachmentRetentionSweeper(
             when {
                 reasons.any { it in REFERENCED } -> { release(entry.relativePath); revived++ }
                 reasons.isNotEmpty() -> kept++
-                deleteFile(entry.relativePath) -> { release(entry.relativePath); deleted++ }
+                deleteFile(entry.relativePath) {
+                    evaluator.evaluateInMemory(facts.copy(leaseExpiresAt = leaseExpiry(entry.relativePath))).isEmpty()
+                } -> { release(entry.relativePath); deleted++ }
                 else -> kept++
             }
         }

@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.datastore.ConversationSortOrder
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
@@ -187,13 +188,16 @@ class ConversationRepository(
         }
     }
 
+    private fun encodeBoundedNodeMessages(messages: List<UIMessage>): String =
+        CodemodeRunLogStore.enforceNodeUtf8Budget(filesManager.filesDir(), messages).second
+
     private fun nodeEntities(conversationId: String, nodes: List<MessageNode>): List<MessageNodeEntity> =
         nodes.mapIndexed { index, node ->
             MessageNodeEntity(
                 id = node.id.toString(),
                 conversationId = conversationId,
                 nodeIndex = index,
-                messages = JsonInstant.encodeToString(node.messages),
+                messages = encodeBoundedNodeMessages(node.messages),
                 selectIndex = node.selectIndex,
             )
         }
@@ -324,6 +328,15 @@ class ConversationRepository(
     suspend fun hasStorageFileReference(fileUrl: String, relativePath: String): Boolean {
         for (needle in storageFileReferenceNeedles(fileUrl, relativePath)) {
             if (messageNodeDAO.hasRawFileReference(needle)) return true
+        }
+        val trimmedRel = relativePath.trim()
+        if (trimmedRel.startsWith("upload/")) {
+            return hasReferencedUploadPathInActiveRows(
+                relativePath = trimmedRel,
+                fetchPage = { afterRowId, limit ->
+                    messageNodeDAO.getActiveUploadMessageRowsAfter(afterRowId, limit)
+                },
+            )
         }
         return false
     }
@@ -584,11 +597,13 @@ class ConversationRepository(
         val id = conversation.id.toString()
         val (_, mySeq) = beginBaselineWrite(id)
         var candidateLogs: Set<String> = emptySet()
+        var candidateCodemodeLogs: Set<String> = emptySet()
         try {
             database.withTransaction {
                 val existing = conversationDAO.getConversationByIdIncludingDeleted(id)
                 if (existing?.deletedAt != null) {
                     candidateLogs = collectSubagentLogNames(listOf(id))
+                    candidateCodemodeLogs = collectCodemodeLogNames(listOf(id))
                     conversationDAO.delete(existing)
                     messageFtsManager.deleteConversationSync(id)
                     favoriteDAO.deleteOrphanNodeFavorites()
@@ -600,8 +615,9 @@ class ConversationRepository(
         }
         dirtyConversationIds.remove(id)
         dirtyNodeSignatures.remove(id)
-        if (!database.inTransaction() && candidateLogs.isNotEmpty()) {
-            cleanupOrphanSubagentLogs(candidateLogs)
+        if (!database.inTransaction()) {
+            if (candidateLogs.isNotEmpty()) cleanupOrphanSubagentLogs(candidateLogs)
+            if (candidateCodemodeLogs.isNotEmpty()) cleanupOrphanCodemodeLogs(candidateCodemodeLogs)
         }
     }
 
@@ -679,6 +695,7 @@ class ConversationRepository(
         var newRevision = conversation.revision
         var committed = false
         var nextBaseline: PersistedConversationBaseline? = null
+        val detachedCodemodeLogs = LinkedHashSet<String>()
         try {
             database.withTransaction {
                 val existing = conversationDAO.getConversationByIdIncludingDeleted(conversationId)
@@ -753,6 +770,11 @@ class ConversationRepository(
                     conversation.messageNodes.forEach { currentNodeIds.add(it.id.toString()) }
                     val removedNodeIds = prevBaseline.nodes.keys.filter { it !in currentNodeIds }
                     if (removedNodeIds.isNotEmpty()) {
+                        for (removedId in removedNodeIds) {
+                            prevBaseline.nodes[removedId]?.messages?.let {
+                                detachedCodemodeLogs.addAll(CodemodeRunLogStore.extractFileNamesFromMessages(it))
+                            }
+                        }
                         removedNodeIds.chunked(SQL_IN_CHUNK).forEach { chunk ->
                             messageNodeDAO.deleteByIds(conversationId, chunk)
                         }
@@ -772,12 +794,19 @@ class ConversationRepository(
                         val sameMessages = prev != null &&
                             (prev.messages === node.messages || prev.messages == node.messages)
                         if (!sameMessages) {
+                            if (prev != null) {
+                                val oldRefs = CodemodeRunLogStore.extractFileNamesFromMessages(prev.messages)
+                                if (oldRefs.isNotEmpty()) {
+                                    val newRefs = CodemodeRunLogStore.extractFileNamesFromMessages(node.messages)
+                                    detachedCodemodeLogs.addAll(oldRefs - newRefs)
+                                }
+                            }
                             contentUpsertEntities.add(
                                 MessageNodeEntity(
                                     id = nodeId,
                                     conversationId = conversationId,
                                     nodeIndex = index,
-                                    messages = JsonInstant.encodeToString(node.messages),
+                                    messages = encodeBoundedNodeMessages(node.messages),
                                     selectIndex = node.selectIndex,
                                 )
                             )
@@ -832,6 +861,9 @@ class ConversationRepository(
             committed = true
         } finally {
             finishBaselineWrite(conversationId, mySeq, committed, nextBaseline)
+        }
+        if (committed && !database.inTransaction() && detachedCodemodeLogs.isNotEmpty()) {
+            cleanupOrphanCodemodeLogs(detachedCodemodeLogs)
         }
         return newRevision
     }
@@ -950,6 +982,7 @@ class ConversationRepository(
         var purged = 0
         var expiredIds: List<String> = emptyList()
         var candidateLogs: Set<String> = emptySet()
+        var candidateCodemodeLogs: Set<String> = emptySet()
         val writeTokens = mutableListOf<Pair<String, Long>>()
         try {
             database.withTransaction {
@@ -960,6 +993,7 @@ class ConversationRepository(
                 }
                 if (expiredIds.isNotEmpty()) {
                     candidateLogs = collectSubagentLogNames(expiredIds)
+                    candidateCodemodeLogs = collectCodemodeLogNames(expiredIds)
                 }
                 purged = conversationDAO.purgeDeletedBefore(cutoff)
                 favoriteDAO.deleteOrphanNodeFavorites()
@@ -973,8 +1007,9 @@ class ConversationRepository(
             dirtyConversationIds.remove(id)
             dirtyNodeSignatures.remove(id)
         }
-        if (!database.inTransaction() && candidateLogs.isNotEmpty()) {
-            cleanupOrphanSubagentLogs(candidateLogs)
+        if (!database.inTransaction()) {
+            if (candidateLogs.isNotEmpty()) cleanupOrphanSubagentLogs(candidateLogs)
+            if (candidateCodemodeLogs.isNotEmpty()) cleanupOrphanCodemodeLogs(candidateCodemodeLogs)
         }
         return purged
     }
@@ -994,11 +1029,13 @@ class ConversationRepository(
         val id = conversationId.toString()
         val (_, mySeq) = beginBaselineWrite(id)
         var candidateLogs: Set<String> = emptySet()
+        var candidateCodemodeLogs: Set<String> = emptySet()
         try {
             database.withTransaction {
                 val entity = conversationDAO.getConversationByIdIncludingDeleted(id) ?: return@withTransaction
                 if (entity.deletedAt != null) {
                     candidateLogs = collectSubagentLogNames(listOf(id))
+                    candidateCodemodeLogs = collectCodemodeLogNames(listOf(id))
                     conversationDAO.delete(entity)
                     messageFtsManager.deleteConversationSync(id)
                     favoriteDAO.deleteOrphanNodeFavorites()
@@ -1009,8 +1046,9 @@ class ConversationRepository(
         }
         dirtyConversationIds.remove(id)
         dirtyNodeSignatures.remove(id)
-        if (!database.inTransaction() && candidateLogs.isNotEmpty()) {
-            cleanupOrphanSubagentLogs(candidateLogs)
+        if (!database.inTransaction()) {
+            if (candidateLogs.isNotEmpty()) cleanupOrphanSubagentLogs(candidateLogs)
+            if (candidateCodemodeLogs.isNotEmpty()) cleanupOrphanCodemodeLogs(candidateCodemodeLogs)
         }
     }
 
@@ -1073,6 +1111,62 @@ class ConversationRepository(
             if (!stillReferenced) {
                 runCatching { File(dir, name).delete() }
             }
+        }
+    }
+
+    private suspend fun collectCodemodeLogNames(conversationIds: List<String>): Set<String> {
+        if (conversationIds.isEmpty()) return emptySet()
+        val names = LinkedHashSet<String>()
+        for (chunk in conversationIds.chunked(SQL_IN_CHUNK)) {
+            val messagesList = readNodePageOrSkip(
+                read = { messageNodeDAO.getCodemodeReferencingMessages(chunk) },
+                onSkip = { e ->
+                    Log.w(TAG, "collectCodemodeLogNames: oversized batch, skipping", e)
+                },
+            )
+            if (messagesList != null) {
+                for (messages in messagesList) {
+                    names.addAll(CodemodeRunLogStore.extractFileNamesFromRawJson(messages))
+                }
+            }
+        }
+        return names
+    }
+
+    private suspend fun cleanupOrphanCodemodeLogs(candidateNames: Set<String>) {
+        if (candidateNames.isEmpty()) return
+        val dir = CodemodeRunLogStore.runsDir(filesManager.filesDir())
+        if (!dir.isDirectory) return
+        val activeRunIds = CodemodeRunLogStore.activeRunIds
+        for (name in candidateNames) {
+            if (!CodemodeRunLogStore.isValidLogFileName(name)) continue
+            val stem = name.substringBefore('.')
+            if (stem in activeRunIds) continue
+            val stillReferenced = try {
+                messageNodeDAO.hasRawFileReference("/${FileFolders.CODEMODE_RUNS}/$name")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "cleanupOrphanCodemodeLogs: reference check failed for $name (fail-closed)", e)
+                true
+            }
+            if (!stillReferenced) {
+                runCatching { File(dir, name).delete() }
+            }
+        }
+    }
+
+    /** 冷启动孤儿清扫：仅在无 dirty 会话、未在运行且数据库引用检查明确返回 false（fail-closed）时才删除。 */
+    suspend fun sweepOrphanCodemodeLogs() {
+        if (dirtyConversationIds.isNotEmpty()) return
+        val dir = CodemodeRunLogStore.runsDir(filesManager.filesDir())
+        if (!dir.isDirectory) return
+        val candidates = dir.listFiles()
+            ?.filter { it.isFile && CodemodeRunLogStore.isValidLogFileName(it.name) }
+            ?.mapTo(LinkedHashSet()) { it.name }
+            .orEmpty()
+        if (candidates.isNotEmpty()) {
+            cleanupOrphanCodemodeLogs(candidates)
         }
     }
 
@@ -1256,6 +1350,7 @@ class ConversationRepository(
         workspaceCwd: String? = null,
         workspaceCwdScoped: Boolean = true,
         cliSession: me.rerere.rikkihub.data.cli.ConversationCliSession? = null,
+        updateCliSession: Boolean = resetWorkspaceFields,
     ) {
         val id = conversationId.toString()
         database.withTransaction {
@@ -1263,6 +1358,8 @@ class ConversationRepository(
             if (resetWorkspaceFields) {
                 conversationDAO.updateWorkspaceCwd(id, workspaceCwd ?: "")
                 conversationDAO.updateWorkspaceCwdScoped(id, workspaceCwdScoped)
+            }
+            if (updateCliSession) {
                 conversationDAO.updateCliSession(
                     id = id,
                     cliSession = cliSession?.let { JsonInstant.encodeToString(it) }.orEmpty(),
@@ -1277,6 +1374,18 @@ class ConversationRepository(
     suspend fun updateTitle(conversationId: Uuid, title: String) {
         conversationDAO.updateTitle(conversationId.toString(), title)
     }
+
+    suspend fun updateTitleIfUnchanged(
+        conversationId: Uuid,
+        expectedGeneration: Long,
+        expectedTitle: String,
+        title: String,
+    ): Boolean = conversationDAO.updateTitleIfUnchanged(
+        id = conversationId.toString(),
+        expectedGeneration = expectedGeneration,
+        expectedTitle = expectedTitle,
+        title = title,
+    ) == 1
 
     /**
      * 单列更新会话的聊天建议，避免整行 + 节点重建。
@@ -1621,12 +1730,56 @@ private const val ANDROID_URI_SEGMENT_ALLOW = "_-!.~'()*"
 private const val RFC3986_SEGMENT_ALLOW = "_-.~"
 private val STANDARD_UPLOAD_NAME_REGEX = Regex("^[A-Za-z0-9._-]+$")
 
+internal suspend fun hasReferencedUploadPathInActiveRows(
+    relativePath: String,
+    pageSize: Int = UPLOAD_SCAN_PAGE_SIZE,
+    fetchPage: suspend (afterRowId: Long, limit: Int) -> List<ActiveMessageNodeRow>,
+): Boolean {
+    val trimmed = relativePath.trim()
+    if (!trimmed.startsWith("upload/")) return false
+    val unusualCandidates = buildUnusualCandidateNameVariantMap(listOf(trimmed))
+    val found = HashSet<String>()
+    var afterRowId = 0L
+    while (true) {
+        val page = try {
+            fetchPage(afterRowId, pageSize)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: SQLiteBlobTooBigException) {
+            null
+        }
+
+        if (page == null) {
+            repeat(pageSize) {
+                val single = fetchPage(afterRowId, 1)
+                if (single.isEmpty()) return false
+                val row = single[0]
+                found.clear()
+                extractReferencedUploadPathsInto(row.messages, unusualCandidates, found)
+                if (trimmed in found) return true
+                afterRowId = row.rowId
+            }
+            continue
+        }
+
+        if (page.isEmpty()) break
+        for (row in page) {
+            found.clear()
+            extractReferencedUploadPathsInto(row.messages, unusualCandidates, found)
+            if (trimmed in found) return true
+            afterRowId = row.rowId
+        }
+        if (page.size < pageSize) break
+    }
+    return false
+}
+
 internal suspend fun scanActiveUploadMessageRows(
     candidateRelativePaths: Collection<String> = emptyList(),
     pageSize: Int = UPLOAD_SCAN_PAGE_SIZE,
     fetchPage: suspend (afterRowId: Long, limit: Int) -> List<ActiveMessageNodeRow>,
 ): Set<String> {
-    val unusualCandidates = buildUnusualCandidateNeedleMap(candidateRelativePaths)
+    val unusualCandidates = buildUnusualCandidateNameVariantMap(candidateRelativePaths)
     val referenced = HashSet<String>()
     var afterRowId = 0L
     while (true) {
@@ -1665,43 +1818,47 @@ internal fun extractReferencedUploadPathsFromMessages(
     messages: String,
     candidateRelativePaths: Collection<String> = emptyList(),
 ): Set<String> {
-    val unusual = buildUnusualCandidateNeedleMap(candidateRelativePaths)
+    val unusual = buildUnusualCandidateNameVariantMap(candidateRelativePaths)
     return HashSet<String>().also { out ->
         extractReferencedUploadPathsInto(messages, unusual, out)
     }
 }
 
-internal fun buildUnusualCandidateNeedleMap(
+internal fun buildUnusualCandidateNameVariantMap(
     candidateRelativePaths: Collection<String>,
 ): Map<String, List<String>> {
     if (candidateRelativePaths.isEmpty()) return emptyMap()
     val map = LinkedHashMap<String, List<String>>()
     for (rawPath in candidateRelativePaths) {
         val trimmed = rawPath.trim()
-        val needles = buildUnusualUploadCandidateNeedles(trimmed)
-        if (needles.isNotEmpty()) {
-            map[trimmed] = needles
+        val variants = buildUnusualUploadNameVariants(trimmed)
+        if (variants.isNotEmpty()) {
+            map[trimmed] = variants
         }
     }
     return map
 }
 
-internal fun buildUnusualUploadCandidateNeedles(relativePath: String): List<String> {
+internal fun buildUnusualUploadNameVariants(relativePath: String): List<String> {
     val trimmed = relativePath.trim()
     if (!trimmed.startsWith("upload/")) return emptyList()
     val name = trimmed.removePrefix("upload/")
     if (name.isEmpty() || STANDARD_UPLOAD_NAME_REGEX.matches(name)) return emptyList()
 
-    val rawVariants = buildSet {
+    return buildSet {
         add(name)
         add(JsonInstant.encodeToString(name).removeSurrounding("\""))
         add(encodeUploadPercentUtf8(name, ANDROID_URI_SEGMENT_ALLOW))
         add(encodeUploadPercentUtf8(name, RFC3986_SEGMENT_ALLOW))
         add(encodeUploadPercentUtf8(name, "$ANDROID_URI_SEGMENT_ALLOW+"))
-    }
+    }.filter { it.isNotEmpty() }
+}
+
+internal fun buildUnusualUploadCandidateNeedles(relativePath: String): List<String> {
+    val rawVariants = buildUnusualUploadNameVariants(relativePath)
+    if (rawVariants.isEmpty()) return emptyList()
     return buildList {
         for (variant in rawVariants) {
-            if (variant.isEmpty()) continue
             add("upload/$variant")
             add("upload\\/$variant")
             add("upload\\\\/$variant")
@@ -1712,7 +1869,7 @@ internal fun buildUnusualUploadCandidateNeedles(relativePath: String): List<Stri
 
 internal fun extractReferencedUploadPathsInto(
     messages: String,
-    unusualCandidates: Map<String, List<String>>,
+    unusualCandidateVariants: Map<String, List<String>>,
     out: MutableSet<String>,
 ) {
     val len = messages.length
@@ -1741,16 +1898,15 @@ internal fun extractReferencedUploadPathsInto(
                 out.add("upload/$decoded")
             }
         }
-        fromIndex = nameStart
-    }
-
-    if (unusualCandidates.isNotEmpty()) {
-        for ((candidateRelPath, needles) in unusualCandidates) {
-            if (candidateRelPath in out) continue
-            if (needles.any { messages.contains(it) }) {
-                out.add(candidateRelPath)
+        if (unusualCandidateVariants.isNotEmpty()) {
+            for ((candidateRelPath, variants) in unusualCandidateVariants) {
+                if (candidateRelPath in out) continue
+                if (variants.any { messages.startsWith(it, nameStart) }) {
+                    out.add(candidateRelPath)
+                }
             }
         }
+        fromIndex = nameStart
     }
 }
 

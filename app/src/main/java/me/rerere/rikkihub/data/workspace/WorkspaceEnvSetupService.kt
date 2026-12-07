@@ -113,7 +113,7 @@ class WorkspaceEnvSetupService(
 
     /** What the READY workspace has now (one short PRoot command). */
     suspend fun check(workspaceId: String): WorkspaceEnvStatus {
-        val result = repository.executeCommand(workspaceId, WorkspaceEnvSetup.checkScript(), timeoutMillis = 30_000)
+        val result = repository.executeLocalCommand(workspaceId, WorkspaceEnvSetup.checkScript(), timeoutMillis = 30_000)
         return WorkspaceEnvSetup.parseCheck(result.stdout)
     }
 
@@ -151,7 +151,7 @@ class WorkspaceEnvSetupService(
 
     private suspend fun runSetup(workspaceId: String, items: Set<WorkspaceEnvItem>, mirror: WorkspaceEnvMirror) {
         val script = WorkspaceEnvSetup.setupScript(items, mirror, TimeZone.getDefault().id)
-        val process = repository.openSubprocess(
+        val process = repository.openLocalSubprocess(
             workspaceId,
             WorkspaceSubprocessRequest(command = listOf("bash", "-c", script), cwd = "/root"),
         )

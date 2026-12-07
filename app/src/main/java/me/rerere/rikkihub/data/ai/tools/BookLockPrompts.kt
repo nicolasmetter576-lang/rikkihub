@@ -58,9 +58,9 @@ object BookLockPrompts {
         append(if (zh) "\n锁定的段落原文：" else "\nLocked passages, verbatim:")
         quoted.forEachIndexed { i, text -> append("\n[${i + 1}]\n$text") }
         if (quoted.size < error.issues.size) {
-            append(if (zh) "\n（还有 ${error.issues.size - quoted.size} 处，请先用 book_read 读这一章。）" else "\n(${error.issues.size - quoted.size} more; read the chapter with book_read first.)")
+            append(if (zh) "\n（还有 ${error.issues.size - quoted.size} 处，请先完整读取这一章。）" else "\n(${error.issues.size - quoted.size} more; read the full chapter first.)")
         }
-        append(if (zh) "\n只改其他部分时，建议用 workspace_edit_file 局部替换。" else "\nTo change only other parts, prefer workspace_edit_file for targeted replacements.")
+        append(if (zh) "\n只改其他部分时，建议用文件局部编辑工具精确替换。" else "\nTo change only other parts, prefer a targeted file edit tool instead of rewriting the whole file.")
     }
 
     private fun issueText(zh: Boolean, n: Int, kind: BookLocks.IssueKind): String = when (kind) {

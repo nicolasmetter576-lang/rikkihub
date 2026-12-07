@@ -15,6 +15,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 import java.util.zip.Deflater
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
@@ -34,7 +35,7 @@ private const val TAG = "BookHistoryStore"
  * 方法都拿这本书自己的锁，调用方可能持有存储根的锁：顺序固定为“存储根锁 → 历史锁”，这里不能反过来调文件 API。
  */
 internal class BookHistoryStore(
-    private val filesDir: File,
+    val filesDir: File,
     private val clock: () -> Long,
     private val freeSpace: (File) -> Long = { it.usableSpace },
     /** 锁表变了（加锁、解锁、跟随、提醒）：界面据此刷新。 */
@@ -52,7 +53,7 @@ internal class BookHistoryStore(
     private var index: Map<String, Tracked>? = null
     private var persistedIndex: Map<String, Tracked>? = null
     private val dirtyManualPaths = LinkedHashSet<String>()
-    private var recoveredManualDirtyPaths: Set<String>? = null
+    private var recoveredManualDirtyPaths: MutableSet<String>? = null
 
     private val lockTable = BookLockTable(dir)
 
@@ -87,11 +88,25 @@ internal class BookHistoryStore(
         val follows: Map<String, Pair<PassageLock, BookLocks.Follow>>,
     )
 
-    private data class FileAttrStamp(
+    internal data class FileAttrStamp(
         val size: Long,
         val lastModifiedTime: FileTime,
+        val ctimeNanos: Long?,
         val fileKey: Any?,
-    )
+        val ctimeMillis: Long?,
+    ) {
+        fun sameIdentity(other: FileAttrStamp): Boolean =
+            size == other.size &&
+                lastModifiedTime == other.lastModifiedTime &&
+                ctimeNanos == other.ctimeNanos &&
+                fileKey == other.fileKey
+
+        fun isStableAt(nowWallMs: Long): Boolean =
+            fileKey != null &&
+                ctimeNanos != null &&
+                ctimeMillis != null &&
+                (nowWallMs - ctimeMillis) >= ATTR_STAMP_STABILITY_MS
+    }
 
     private data class VerifiedStamp(
         val fileAttr: FileAttrStamp,
@@ -448,6 +463,32 @@ internal class BookHistoryStore(
     fun locksOf(path: String): FileLocks? = locks()[path]
 
     /**
+     * 严格只读的定稿锁写入预演（供 CLI `PreToolUse` 实时前置守卫调用）：
+     * 绝不修改 `pendingFollows`、绝不写锁表、绝不发提醒。
+     * 文件超出 [MAX_BYTES] 且存在活跃锁时按 fail-closed 拒绝，避免内存暴涨或绕过校验。
+     */
+    @Synchronized
+    fun previewWriteLock(relativePath: String, proposedText: String): BookLockedException? {
+        val locks = locksOf(relativePath) ?: return null
+        if (locks.chapter != null) return BookLockedException(relativePath, BookLockedException.Reason.CHAPTER)
+        val activePassages = locks.passages.filter { it.dormantSince == null }
+        if (activePassages.isEmpty()) return null
+        val file = resolve(relativePath) ?: return null
+        if (!file.isFile) return null
+        if (file.length() > MAX_BYTES) {
+            return BookLockedException(
+                relativePath,
+                BookLockedException.Reason.PASSAGES,
+                activePassages.map { BookLocks.Issue(it, BookLocks.IssueKind.CHANGED) },
+            )
+        }
+        val old = BookLocks.Doc(file.readBytes().decodeToString())
+        val new = BookLocks.Doc(proposedText)
+        val issues = BookLocks.issues(old, new, activePassages)
+        return if (issues.isNotEmpty()) BookLockedException(relativePath, BookLockedException.Reason.PASSAGES, issues) else null
+    }
+
+    /**
      * 给 [file] 加整章锁：[bytes] 是磁盘上现在的内容（调用方在存储根锁里按版本号读出，所以中间不会被改）。
      * 全文存成永久版本（不受剩余空间门槛限制），存不下就不加锁。返回加锁前的锁（撤销用）。
      */
@@ -713,16 +754,20 @@ internal class BookHistoryStore(
     }
 
     @Synchronized
-    fun abortBranch(id: String) {
+    fun abortBranch(id: String, deleteFile: Boolean = true) {
         inFlightReserves -= id
         val records = branches()
         val record = records.firstOrNull { it.id == id && it.pending } ?: return
+        if (deleteFile) {
+            val file = File(filesDir, record.path)
+            if (Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                if (!file.delete() && file.exists()) {
+                    throw IOException("Could not remove unfinished branch file: ${record.path}")
+                }
+                pruneBranchParent(record.path, records - record)
+            }
+        }
         saveBranches(records - record)
-        val file = File(filesDir, record.path)
-        runCatching {
-            if (Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) file.delete()
-            pruneBranchParent(record.path, records - record)
-        }.onFailure { Log.w(TAG, "Could not remove an unfinished branch", it) }
         val files = index()
         if (record.path in files) save(files - record.path)
     }
@@ -882,12 +927,7 @@ internal class BookHistoryStore(
      * [only] 只看这一个文件（外部 App 写完时）。
      */
     @Synchronized
-    fun scan(
-        source: HistorySource,
-        only: File? = null,
-        attribute: Boolean? = null,
-        ensureHeadObjects: Boolean = true,
-    ): List<ScanChange> {
+    fun scan(source: HistorySource, only: File? = null, attribute: Boolean? = null): List<ScanChange> {
         // 有命令在进行时，别的扫描只留底、不归属：改动留给命令收尾的扫描（命令自己的扫描显式传 [attribute]）
         val attributing = attribute ?: watches.isEmpty()
         val turn = (source as? HistorySource.Ai)?.turn
@@ -915,20 +955,21 @@ internal class BookHistoryStore(
             if (size > MAX_BYTES) continue
             val tracked = files[path]
             val head = tracked?.head
-            if (head != null && head.size >= 0 && head.modifiedAt > 0 && head.size == size && head.modifiedAt == modifiedAt &&
-                (!ensureHeadObjects || objectOf(head.sha).exists())
+            val recoverDirty = !branch && head != null && head.source == HistorySource.Manual && isRecoveredManualDirty(path)
+            if (!recoverDirty && head != null && head.size >= 0 && head.modifiedAt > 0 && head.size == size && head.modifiedAt == modifiedAt &&
+                objectOf(head.sha).exists()
             ) continue
             val bytes = file.readBytes()
             val sha = sha256(bytes)
             when {
                 tracked == null -> if (attributing) appeared += Triple(path, Head(sha, HistorySource.Initial, modifiedAt, modifiedAt, size, modifiedAt), bytes)
                 head != null && head.sha == sha -> {
-                    if (ensureHeadObjects) store(sha, bytes)
+                    store(sha, bytes)
                     files[path] = tracked.copy(head = head.copy(size = size, modifiedAt = modifiedAt))
                 }
                 !branch && head != null && head.source == HistorySource.Manual && isRecoveredManualDirty(path) -> {
                     if (!head.kept && objectOf(head.sha).exists()) keep(tracked.key, path, head, null)
-                    if (ensureHeadObjects) store(sha, bytes)
+                    store(sha, bytes)
                     files[path] = tracked.copy(head = Head(sha, HistorySource.Manual, modifiedAt, head.since, size, modifiedAt))
                 }
                 attributing -> {
@@ -985,6 +1026,7 @@ internal class BookHistoryStore(
             if (turn != null && !branch) touchTurn(turn, key, path, before = null, created = true)
         }
         save(files)
+        consumeRecoveredManualDirty(only?.let(::relative))
         syncBranches {
             if (attributing) {
                 val newFiles = LinkedHashMap<String, Tracked>()
@@ -1067,36 +1109,65 @@ internal class BookHistoryStore(
         if (watches.isNotEmpty() || lockTable.broken) return false
         val stamp = verifiedStamps[key] ?: return false
         if (stamp.locks != locks) return false
+        val nowMs = System.currentTimeMillis()
+        if (!stamp.fileAttr.isStableAt(nowMs)) return false
         val currentFileAttr = readFileAttrStamp(file) ?: return false
-        if (currentFileAttr != stamp.fileAttr) return false
+        if (!currentFileAttr.isStableAt(nowMs) || !currentFileAttr.sameIdentity(stamp.fileAttr)) return false
         if (locks.chapter != null) {
             val baseStamp = stamp.chapterBaseAttr ?: return false
+            if (!baseStamp.isStableAt(nowMs)) return false
             val currentBaseAttr = readFileAttrStamp(objectOf(locks.chapter.sha)) ?: return false
-            if (currentBaseAttr != baseStamp) return false
+            if (!currentBaseAttr.isStableAt(nowMs) || !currentBaseAttr.sameIdentity(baseStamp)) return false
         }
         return true
     }
 
-    /** 全量核对的结果：整章锁的底稿丢了但文件没变就补存；变了的记提醒（已处理过的同一状态不再记）。 */
     @Synchronized
-    fun verified(key: String, path: String, locks: FileLocks, bytes: ByteArray, file: File? = null) {
+    fun invalidateVerifiedStamp(key: String) {
+        verifiedStamps.remove(key)
+    }
+
+    /** 全量核对的结果：整章锁的底稿丢了或损坏但文件没变就原子补存；变了的记提醒（锁内复核路径、锁与属性防竞态）。 */
+    @Synchronized
+    fun verified(
+        key: String,
+        path: String,
+        locks: FileLocks,
+        bytes: ByteArray,
+        file: File? = null,
+        expectedFileAttr: FileAttrStamp? = null,
+    ) {
         // 命令进行中：它收尾时会扫描、放回，这时记的提醒会和放回后的状态重复
         if (watches.isNotEmpty()) return
+        if (index()[path]?.key != key || activeLocks()[key] != locks) {
+            verifiedStamps.remove(key)
+            return
+        }
         val targetFile = file ?: resolve(path)
+        if (expectedFileAttr != null) {
+            val currentAttr = targetFile?.let(::readFileAttrStamp)
+            if (expectedFileAttr.size != bytes.size.toLong() ||
+                currentAttr == null ||
+                !currentAttr.sameIdentity(expectedFileAttr)
+            ) {
+                verifiedStamps.remove(key)
+                return
+            }
+        }
         val sha = sha256(bytes)
         val chapter = locks.chapter
         if (chapter != null) {
             val baseMissing = read(chapter.sha) == null
             when {
                 sha == chapter.sha && baseMissing -> {
-                    if (store(sha, bytes, force = true)) {
-                        recordVerifiedStamp(key, targetFile, bytes.size, locks)
+                    if (store(sha, bytes, force = true, overwrite = true) && read(chapter.sha) != null) {
+                        recordVerifiedStamp(key, targetFile, bytes.size, locks, expectedFileAttr)
                     } else {
                         verifiedStamps.remove(key)
                     }
                 }
                 sha == chapter.sha -> {
-                    recordVerifiedStamp(key, targetFile, bytes.size, locks)
+                    recordVerifiedStamp(key, targetFile, bytes.size, locks, expectedFileAttr)
                 }
                 baseMissing -> {
                     verifiedStamps.remove(key)
@@ -1114,18 +1185,34 @@ internal class BookHistoryStore(
             verifiedStamps.remove(key)
             notice(key, path, LockNotice.Kind.CHANGED, locks.passages.firstOrNull()?.sha, sha.takeIf { store(it, bytes) }, currentSha = sha)
         } else {
-            recordVerifiedStamp(key, targetFile, bytes.size, locks)
+            recordVerifiedStamp(key, targetFile, bytes.size, locks, expectedFileAttr)
         }
     }
 
-    private fun recordVerifiedStamp(key: String, file: File?, expectedSize: Int, locks: FileLocks) {
-        val resolved = file ?: return
-        val fileAttr = readFileAttrStamp(resolved)?.takeIf { it.size == expectedSize.toLong() } ?: run {
+    private fun recordVerifiedStamp(
+        key: String,
+        file: File?,
+        expectedSize: Int,
+        locks: FileLocks,
+        expectedFileAttr: FileAttrStamp?,
+    ) {
+        val resolved = file ?: run {
+            verifiedStamps.remove(key)
+            return
+        }
+        if (expectedFileAttr == null) {
+            verifiedStamps.remove(key)
+            return
+        }
+        val nowMs = System.currentTimeMillis()
+        val fileAttr = readFileAttrStamp(resolved)?.takeIf {
+            it.size == expectedSize.toLong() && it.sameIdentity(expectedFileAttr) && it.isStableAt(nowMs)
+        } ?: run {
             verifiedStamps.remove(key)
             return
         }
         val baseAttr = if (locks.chapter != null) {
-            readFileAttrStamp(objectOf(locks.chapter.sha)) ?: run {
+            readFileAttrStamp(objectOf(locks.chapter.sha))?.takeIf { it.isStableAt(nowMs) } ?: run {
                 verifiedStamps.remove(key)
                 return
             }
@@ -1133,10 +1220,23 @@ internal class BookHistoryStore(
         verifiedStamps[key] = VerifiedStamp(fileAttr, locks, baseAttr)
     }
 
-    private fun readFileAttrStamp(file: File): FileAttrStamp? = try {
-        val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-        if (!attrs.isRegularFile) null
-        else FileAttrStamp(attrs.size(), attrs.lastModifiedTime(), attrs.fileKey())
+    internal fun readFileAttrStamp(file: File): FileAttrStamp? = try {
+        val path = file.toPath()
+        val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (!attrs.isRegularFile) {
+            null
+        } else {
+            val ctime = runCatching {
+                Files.getAttribute(path, "unix:ctime", LinkOption.NOFOLLOW_LINKS) as? FileTime
+            }.getOrNull()
+            FileAttrStamp(
+                size = attrs.size(),
+                lastModifiedTime = attrs.lastModifiedTime(),
+                ctimeNanos = ctime?.to(TimeUnit.NANOSECONDS),
+                fileKey = attrs.fileKey(),
+                ctimeMillis = ctime?.toMillis(),
+            )
+        }
     } catch (_: Exception) {
         null
     }
@@ -1192,9 +1292,22 @@ internal class BookHistoryStore(
 
     // ---- 回收站与清理（只在用户操作或后台空闲时） -------------------------------------------------
 
-    /** 放回原路径（重名时 “名字 (n)”），返回放回的路径；回收站里已经没有就返回 null。 */
+    internal data class PreparedRestore(
+        val key: String,
+        val name: String,
+        val path: String,
+        val branch: Boolean,
+        val restoringBranchId: String?,
+        val source: File,
+        val target: File,
+    )
+
+    /**
+     * 放回第一步（不消费回收站原槽、不提交索引/锁/分支表）：以独占方式把回收站文件复制到空位，
+     * 供远程作品先写穿推回电脑，推送确认后再调用 [commitRestore]。
+     */
     @Synchronized
-    fun restore(key: String, name: String): String? {
+    internal fun prepareRestore(key: String, name: String): PreparedRestore? {
         val entry = readList(key).filterIsInstance<HistoryEntry.Deleted>().lastOrNull { it.trash == name } ?: return null
         val source = File(trash, "$key/$name").takeIf { it.isFile } ?: return null
         val folder = entry.path.substringBeforeLast('/', "")
@@ -1216,7 +1329,7 @@ internal class BookHistoryStore(
                     it.chapterKey == chapterKey && it.name.equals(restoredName, ignoreCase = true)) })
             if (!clashes) {
                 try {
-                    Files.move(source.toPath(), File(filesDir, path).toPath())
+                    Files.copy(source.toPath(), File(filesDir, path).toPath())
                     break
                 } catch (_: FileAlreadyExistsException) {
                     // 并发写入抢先用了这个名字。
@@ -1225,19 +1338,41 @@ internal class BookHistoryStore(
             restoredName = "$stem (${++n})"
             path = (if (folder.isEmpty()) "" else "$folder/") + "$restoredName.$extension"
         }
-        val file = File(filesDir, path)
+        return PreparedRestore(
+            key = key,
+            name = name,
+            path = path,
+            branch = branch,
+            restoringBranchId = restoring?.id,
+            source = source,
+            target = File(filesDir, path),
+        )
+    }
+
+    /** 放回第二步（远端写穿确认后提交）：记录历史、恢复分支与锁，并消费回收站原槽。 */
+    @Synchronized
+    internal fun commitRestore(prepared: PreparedRestore): String {
+        val file = prepared.target
         val bytes = file.readBytes()
         val now = clock()
         val head = Head(sha256(bytes), HistorySource.Restore, now, 0, file.length(), file.lastModified(), kept = bytes.size <= MAX_BYTES)
-        if (bytes.size <= MAX_BYTES) keep(key, path, head, bytes)
-        if (!branch && bytes.size <= MAX_BYTES && storeTurn(head.sha, bytes)) restoredShas[key] = head.sha
-        save(index() + (path to Tracked(key, head)))
-        if (restoring != null) syncBranches { current ->
-            current.map { if (it.id == restoring.id) it.atPath(path).copy(trashed = null) else it }
+        if (bytes.size <= MAX_BYTES) keep(prepared.key, prepared.path, head, bytes)
+        if (!prepared.branch && bytes.size <= MAX_BYTES && storeTurn(head.sha, bytes)) restoredShas[prepared.key] = head.sha
+        save(index() + (prepared.path to Tracked(prepared.key, head)))
+        if (prepared.restoringBranchId != null) syncBranches { current ->
+            current.map { if (it.id == prepared.restoringBranchId) it.atPath(prepared.path).copy(trashed = null) else it }
         }
         // 随文件进了回收站的锁恢复
-        relocateLock(key) { locks -> if (locks.trashed == name) locks.copy(path = path, trashed = null) else locks }
-        return path
+        relocateLock(prepared.key) { locks -> if (locks.trashed == prepared.name) locks.copy(path = prepared.path, trashed = null) else locks }
+        runCatching { prepared.source.delete() }
+        return prepared.path
+    }
+
+    /** 放回原路径（重名时 “名字 (n)”），返回放回的路径；回收站里已经没有就返回 null。 */
+    @Synchronized
+    fun restore(key: String, name: String): String? {
+        val prepared = prepareRestore(key, name) ?: return null
+        return commitRestore(prepared)
     }
 
     @Synchronized
@@ -1681,19 +1816,51 @@ internal class BookHistoryStore(
         return Head(sha, if (tracked.head == null) HistorySource.Initial else HistorySource.External, at, at)
     }
 
-    private fun isRecoveredManualDirty(path: String): Boolean {
-        if (dirtyManualPaths.isNotEmpty()) return false
-        val recovered = recoveredManualDirtyPaths ?: run {
+    private fun loadRecoveredManualDirty(): MutableSet<String> =
+        recoveredManualDirtyPaths ?: run {
             val loaded = if (manualDirtyFile.isFile) {
                 runCatching {
-                    val lines = manualDirtyFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-                    lines.ifEmpty { setOf("*") }
-                }.getOrDefault(setOf("*"))
-            } else emptySet()
+                    val lines = manualDirtyFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
+                    if (lines.isEmpty()) linkedSetOf("*") else lines.toCollection(LinkedHashSet())
+                }.getOrElse { linkedSetOf("*") }
+            } else LinkedHashSet()
             recoveredManualDirtyPaths = loaded
             loaded
         }
+
+    private fun isRecoveredManualDirty(path: String): Boolean {
+        val recovered = loadRecoveredManualDirty()
         return "*" in recovered || path in recovered
+    }
+
+    private fun persistManualDirtyMarker() {
+        val pending = LinkedHashSet<String>()
+        pending.addAll(loadRecoveredManualDirty())
+        pending.addAll(dirtyManualPaths)
+        if (pending.isEmpty()) {
+            if (manualDirtyFile.exists()) manualDirtyFile.delete()
+            return
+        }
+        runCatching {
+            dir.mkdirs()
+            val temp = File(dir, ".index_manual_dirty.tmp")
+            temp.writeText(pending.joinToString("\n"))
+            if (!temp.renameTo(manualDirtyFile)) {
+                manualDirtyFile.writeText(pending.joinToString("\n"))
+                temp.delete()
+            }
+        }
+    }
+
+    private fun consumeRecoveredManualDirty(onlyPath: String?) {
+        val recovered = loadRecoveredManualDirty()
+        if (recovered.isEmpty()) return
+        if (onlyPath == null) {
+            recovered.clear()
+        } else {
+            recovered.remove(onlyPath)
+        }
+        persistManualDirtyMarker()
     }
 
     /** 同一段手写（10 分钟内）、同一轮对话里的连续写入只留第一次之前的。 */
@@ -1710,9 +1877,9 @@ internal class BookHistoryStore(
     }
 
     /** 存全文对象；空间不够时不存（返回 false），历史暂停。[force]：加锁时的永久版本不受剩余空间门槛限制。 */
-    private fun store(sha: String, bytes: ByteArray, force: Boolean = false): Boolean {
+    private fun store(sha: String, bytes: ByteArray, force: Boolean = false, overwrite: Boolean = false): Boolean {
         val target = objectOf(sha)
-        if (target.exists()) return true
+        if (!overwrite && target.exists()) return true
         objects.mkdirs()
         if (!force && freeSpace(objects) < MIN_FREE_BYTES) {
             paused = true
@@ -1721,7 +1888,14 @@ internal class BookHistoryStore(
         try {
             val temp = File(objects, ".$sha.tmp")
             fastGzip(temp.outputStream()).use { it.write(bytes) }
-            if (!temp.renameTo(target)) throw IOException("Cannot store a version")
+            if (!temp.renameTo(target)) {
+                if (overwrite && target.exists() && target.delete() && temp.renameTo(target)) {
+                    // replaced corrupted object
+                } else {
+                    temp.delete()
+                    throw IOException("Cannot store a version")
+                }
+            }
         } catch (error: IOException) {
             paused = true
             throw error
@@ -1803,28 +1977,13 @@ internal class BookHistoryStore(
     private fun deferManualIndexSave(path: String, files: Map<String, Tracked>) {
         index = files
         if (dirtyManualPaths.add(path)) {
-            runCatching {
-                dir.mkdirs()
-                manualDirtyFile.writeText(dirtyManualPaths.joinToString("\n"))
-            }
-        }
-    }
-
-    private fun clearManualDirtyMarker() {
-        dirtyManualPaths.clear()
-        recoveredManualDirtyPaths = emptySet()
-        if (manualDirtyFile.exists()) {
-            manualDirtyFile.delete()
+            persistManualDirtyMarker()
         }
     }
 
     @Synchronized
     fun flushIndex() {
-        val current = index
-        if (current == null) {
-            clearManualDirtyMarker()
-            return
-        }
+        val current = index ?: return
         save(current)
     }
 
@@ -1847,7 +2006,10 @@ internal class BookHistoryStore(
     private fun save(files: Map<String, Tracked>) {
         index = files
         if (files == persistedIndex && indexFile.exists()) {
-            clearManualDirtyMarker()
+            if (dirtyManualPaths.isNotEmpty()) {
+                dirtyManualPaths.clear()
+                persistManualDirtyMarker()
+            }
             return
         }
         dir.mkdirs()
@@ -1855,7 +2017,10 @@ internal class BookHistoryStore(
         temp.writeText(JsonInstant.encodeToString(files))
         if (!temp.renameTo(indexFile)) throw IOException("Cannot save the history index")
         persistedIndex = files
-        clearManualDirtyMarker()
+        if (dirtyManualPaths.isNotEmpty()) {
+            dirtyManualPaths.clear()
+            persistManualDirtyMarker()
+        }
     }
 
     private fun relative(file: File): String? =
@@ -1863,6 +2028,7 @@ internal class BookHistoryStore(
 
     companion object {
         private const val MAX_BYTES = BookStore.MAX_TEXT_BYTES
+        private const val ATTR_STAMP_STABILITY_MS = 2_500L
         private const val MANUAL_WINDOW_MS = 10 * 60 * 1000L
         private const val GRACE_MS = 60 * 60 * 1000L
         private const val HOUR_MS = 60 * 60 * 1000L

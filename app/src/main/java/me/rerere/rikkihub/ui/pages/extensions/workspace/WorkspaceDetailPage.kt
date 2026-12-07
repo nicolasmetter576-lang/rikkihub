@@ -89,10 +89,20 @@ import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
 import me.rerere.rikkihub.data.ai.tools.workspaceToolApprovalItemsFor
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
+import androidx.compose.material3.rememberBottomSheetState
+import androidx.compose.ui.semantics.Role
+import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
+import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.ui.components.ai.ModelSelector
 import me.rerere.rikkihub.ui.components.nav.BackButton
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalSettings
 import kotlin.uuid.Uuid
@@ -142,19 +152,48 @@ fun WorkspaceDetailPage(id: String) {
         snapshotFlow { pagerState.settledPage }.collect { shownTab = tabs.getOrNull(it) }
     }
     val scope = rememberCoroutineScope()
-    var confirmBookOff by remember { mutableStateOf(false) }
+    var pendingBookOffMode by remember { mutableStateOf<WorkspaceMode?>(null) }
+    var pendingActiveModeSwitch by remember { mutableStateOf<WorkspaceMode?>(null) }
+    var confirmCodemodeOffActive by remember { mutableStateOf(false) }
+    var showCodemodeApprovalSheet by remember { mutableStateOf(false) }
     me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog(
-        show = confirmBookOff,
+        show = pendingBookOffMode != null,
         title = stringResource(R.string.book_lock_mode_off_title),
         confirmText = stringResource(R.string.book_lock_mode_off_confirm),
         dismissText = stringResource(R.string.common_cancel),
         onConfirm = {
-            confirmBookOff = false
-            vm.setBookMode(false)
+            val target = pendingBookOffMode
+            pendingBookOffMode = null
+            if (target != null) vm.setMode(target)
         },
-        onDismiss = { confirmBookOff = false },
+        onDismiss = { pendingBookOffMode = null },
     ) { Text(stringResource(R.string.book_lock_mode_off_text)) }
+    me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog(
+        show = pendingActiveModeSwitch != null,
+        title = stringResource(R.string.workspace_mode_switch_active_title),
+        confirmText = stringResource(R.string.workspace_mode_switch_confirm),
+        dismissText = stringResource(R.string.common_cancel),
+        onConfirm = {
+            val target = pendingActiveModeSwitch
+            pendingActiveModeSwitch = null
+            if (target != null) vm.setMode(target)
+        },
+        onDismiss = { pendingActiveModeSwitch = null },
+    ) { Text(stringResource(R.string.workspace_mode_switch_active_text)) }
+    me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog(
+        show = confirmCodemodeOffActive,
+        title = stringResource(R.string.workspace_mode_switch_active_title),
+        confirmText = stringResource(R.string.workspace_mode_switch_confirm),
+        dismissText = stringResource(R.string.common_cancel),
+        onConfirm = {
+            confirmCodemodeOffActive = false
+            vm.setCodemodeMode(CodemodeMode.OFF)
+        },
+        onDismiss = { confirmCodemodeOffActive = false },
+    ) { Text(stringResource(R.string.workspace_codemode_off_active_text)) }
     var showInstallDialog by remember { mutableStateOf(false) }
+    var showRemoteDialog by remember { mutableStateOf(false) }
+    val remoteStatus by vm.remoteStatus.collectAsStateWithLifecycle()
 
     BackHandler(enabled = tabs.getOrNull(pagerState.currentPage) == WorkspaceDetailTab.FILES && state.path.isNotBlank()) {
         vm.goUp()
@@ -178,7 +217,7 @@ fun WorkspaceDetailPage(id: String) {
                     }) {
                         Icon(HugeIcons.Refresh01, contentDescription = null)
                     }
-                    if (state.workspace?.shellStatus != WorkspaceShellStatus.DISABLED.name) {
+                    if (state.workspace?.remoteEnabled == true || state.workspace?.shellStatus != WorkspaceShellStatus.DISABLED.name) {
                         IconButton(onClick = { navController.navigate(Screen.WorkspaceTerminal(id)) }) {
                             Icon(HugeIcons.ComputerTerminal01, contentDescription = null)
                         }
@@ -213,6 +252,8 @@ fun WorkspaceDetailPage(id: String) {
 
                 WorkspaceDetailTab.BASIC -> WorkspaceBasicPage(
                     workspace = state.workspace,
+                    remoteStatus = remoteStatus,
+                    onOpenRemoteConfig = { showRemoteDialog = true },
                     presetVm = vm,
                     installProgress = installProgress,
                     onInstallRootfs = { showInstallDialog = true },
@@ -234,11 +275,27 @@ fun WorkspaceDetailPage(id: String) {
                     onSubagentModelChange = vm::setSubagentModel,
                     onSubagentAllowContextChange = vm::setSubagentAllowContext,
                     hostMountEntries = vm::hostMountEntries,
-                    // 有定稿锁时关作品模式：先说明关掉期间锁不生效
-                    onBookModeChange = { enabled ->
-                        if (enabled) vm.setBookMode(true)
-                        else scope.launch { if (vm.bookLockedOrNoticed()) confirmBookOff = true else vm.setBookMode(false) }
+                    onModeChange = { target ->
+                        val current = state.workspace?.mode ?: return@WorkspaceBasicPage
+                        if (target == current) return@WorkspaceBasicPage
+                        scope.launch {
+                            when {
+                                current == WorkspaceMode.BOOK && vm.bookLockedOrNoticed() -> pendingBookOffMode = target
+                                vm.hasActiveModeSwitchImpact(isStructuralModeChange = true) -> pendingActiveModeSwitch = target
+                                else -> vm.setMode(target)
+                            }
+                        }
                     },
+                    onCodemodeModeChange = { target ->
+                        val current = state.workspace?.resolvedCodemodeMode ?: return@WorkspaceBasicPage
+                        if (target == current) return@WorkspaceBasicPage
+                        if (target == CodemodeMode.OFF && vm.hasActiveModeSwitchImpact(isStructuralModeChange = false)) {
+                            confirmCodemodeOffActive = true
+                        } else {
+                            vm.setCodemodeMode(target)
+                        }
+                    },
+                    onOpenCodemodeApproval = { showCodemodeApprovalSheet = true },
                     onBookPromptLanguageChange = vm::setBookPromptLanguage,
                 )
 
@@ -263,6 +320,30 @@ fun WorkspaceDetailPage(id: String) {
                 },
             )
         }
+        if (showCodemodeApprovalSheet) {
+            CodemodeApprovalSheet(
+                selected = workspace.resolvedCodemodeApproval,
+                onSelect = { policy ->
+                    vm.setCodemodeApproval(policy)
+                    showCodemodeApprovalSheet = false
+                },
+                onDismiss = { showCodemodeApprovalSheet = false },
+            )
+        }
+    }
+
+    if (showRemoteDialog) {
+        val ws = state.workspace
+        WorkspaceRemoteConfigDialog(
+            title = stringResource(R.string.workspace_remote_title),
+            workspaceId = id,
+            initialStatus = remoteStatus,
+            allowUnbind = ws?.remoteEnabled == true,
+            onTestAndBrowse = vm::testAndBrowseRemote,
+            onSave = vm::saveRemote,
+            onUnbind = if (ws?.remoteEnabled == true) vm::unbindRemote else null,
+            onDismiss = { showRemoteDialog = false },
+        )
     }
 
     if (showEnvSheet) {
@@ -312,6 +393,8 @@ fun WorkspaceDetailPage(id: String) {
 @Composable
 private fun WorkspaceBasicPage(
     workspace: WorkspaceEntity?,
+    remoteStatus: me.rerere.rikkihub.data.workspace.WorkspaceRemoteStatus?,
+    onOpenRemoteConfig: () -> Unit,
     presetVm: WorkspaceDetailVM,
     installProgress: RootfsInstallProgress?,
     onInstallRootfs: () -> Unit,
@@ -330,10 +413,13 @@ private fun WorkspaceBasicPage(
     onSubagentModelChange: (String?) -> Unit,
     onSubagentAllowContextChange: (Boolean) -> Unit,
     hostMountEntries: (String) -> List<WorkspaceFileEntry>,
-    onBookModeChange: (Boolean) -> Unit,
+    onModeChange: (WorkspaceMode) -> Unit,
+    onCodemodeModeChange: (CodemodeMode) -> Unit,
+    onOpenCodemodeApproval: () -> Unit,
     onBookPromptLanguageChange: (BookPromptLanguage) -> Unit,
 ) {
     val shellStatus = workspace?.shellStatus
+    val isRemote = workspace?.remoteEnabled == true
     val installing = installProgress != null || shellStatus == WorkspaceShellStatus.INSTALLING.name
     val rootfsReady = shellStatus == WorkspaceShellStatus.READY.name
     val installButtonText = when {
@@ -363,67 +449,167 @@ private fun WorkspaceBasicPage(
                     },
                 )
                 item(
-                    headlineContent = { Text(stringResource(R.string.workspace_detail_shell_status)) },
+                    onClick = if (workspace != null) onOpenRemoteConfig else null,
+                    headlineContent = { Text(stringResource(R.string.workspace_remote_title)) },
                     supportingContent = {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(workspace?.shellStatus?.toShellStatusLabel() ?: "-")
-                            installProgress?.let { RootfsProgress(it) }
-                        }
+                        val cfg = remoteStatus?.config
+                        Text(
+                            if (isRemote && cfg != null) {
+                                stringResource(
+                                    R.string.workspace_remote_desc_connected,
+                                    "${cfg.username}@${cfg.host}:${cfg.port}",
+                                    cfg.remotePath,
+                                )
+                            } else {
+                                stringResource(R.string.workspace_remote_desc_disconnected)
+                            },
+                        )
                     },
-                    trailingContent = {
-                        if (installProgress != null) {
-                            // 安装在服务级跑（App/Web 共用），任意一端都能取消
-                            OutlinedButton(
-                                onClick = onCancelInstall,
-                                contentPadding = ButtonDefaults.SmallContentPadding,
-                                shape = MaterialTheme.shapes.medium,
-                            ) {
-                                Text(stringResource(R.string.common_cancel))
-                            }
-                        } else {
-                            FilledTonalButton(
-                                onClick = onInstallRootfs,
-                                enabled = workspace != null && !installing,
-                                contentPadding = ButtonDefaults.SmallContentPadding
-                            ) {
-                                Text(installButtonText)
-                            }
-                        }
-                    },
-                )
-                item(
-                    headlineContent = { Text(stringResource(R.string.workspace_env_title)) },
-                    supportingContent = { Text(workspaceEnvRowText(rootfsReady, envSetup, envStatus)) },
                     trailingContent = {
                         FilledTonalButton(
-                            onClick = onOpenEnvSetup,
-                            enabled = envSetup != null || (rootfsReady && !installing),
+                            onClick = onOpenRemoteConfig,
+                            enabled = workspace != null,
                             contentPadding = ButtonDefaults.SmallContentPadding,
-                            modifier = Modifier.testTag("workspace_env_open")
                         ) {
-                            Text(stringResource(R.string.workspace_env_configure))
+                            Text(
+                                stringResource(
+                                    if (isRemote) R.string.workspace_remote_action_edit
+                                    else R.string.workspace_remote_action_connect,
+                                ),
+                            )
                         }
                     },
                 )
-                if (workspace == null || workspace.mode == WorkspaceMode.HARNESS_MINIMAL) {
+                if (!isRemote) {
                     item(
-                        headlineContent = { Text(stringResource(R.string.workspace_detail_tool_surface)) },
+                        headlineContent = { Text(stringResource(R.string.workspace_detail_shell_status)) },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(workspace?.shellStatus?.toShellStatusLabel() ?: "-")
+                                installProgress?.let { RootfsProgress(it) }
+                            }
+                        },
                         trailingContent = {
-                            WorkspaceRowValue(
-                                stringResource(
-                                    if (workspace == null) R.string.workspace_detail_tool_surface_default
-                                    else R.string.workspace_page_harness_minimal_badge
-                                )
-                            )
+                            if (installProgress != null) {
+                                // 安装在服务级跑（App/Web 共用），任意一端都能取消
+                                OutlinedButton(
+                                    onClick = onCancelInstall,
+                                    contentPadding = ButtonDefaults.SmallContentPadding,
+                                    shape = MaterialTheme.shapes.medium,
+                                ) {
+                                    Text(stringResource(R.string.common_cancel))
+                                }
+                            } else {
+                                FilledTonalButton(
+                                    onClick = onInstallRootfs,
+                                    enabled = workspace != null && !installing,
+                                    contentPadding = ButtonDefaults.SmallContentPadding
+                                ) {
+                                    Text(installButtonText)
+                                }
+                            }
                         },
                     )
-                } else {
-                    switchItem(
-                        checked = workspace.bookMode,
-                        onCheckedChange = onBookModeChange,
-                        supportingContent = { Text(stringResource(R.string.workspace_mode_book_switch_desc)) },
-                        headlineContent = { Text(stringResource(R.string.workspace_mode_book_switch)) },
+                    item(
+                        headlineContent = { Text(stringResource(R.string.workspace_env_title)) },
+                        supportingContent = { Text(workspaceEnvRowText(rootfsReady, envSetup, envStatus)) },
+                        trailingContent = {
+                            FilledTonalButton(
+                                onClick = onOpenEnvSetup,
+                                enabled = envSetup != null || (rootfsReady && !installing),
+                                contentPadding = ButtonDefaults.SmallContentPadding,
+                                modifier = Modifier.testTag("workspace_env_open")
+                            ) {
+                                Text(stringResource(R.string.workspace_env_configure))
+                            }
+                        },
                     )
+                }
+                if (workspace != null) {
+                    val modeOptions = listOf(
+                        WorkspaceMode.NORMAL to R.string.workspace_mode_short_normal,
+                        WorkspaceMode.BOOK to R.string.workspace_mode_short_book,
+                        WorkspaceMode.HARNESS_MINIMAL to R.string.workspace_mode_short_minimal,
+                    )
+                    item(
+                        headlineContent = { Text(stringResource(R.string.workspace_detail_mode_title)) },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(stringResource(R.string.workspace_detail_mode_desc))
+                                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                                    modeOptions.forEachIndexed { index, (option, labelRes) ->
+                                        SegmentedButton(
+                                            selected = workspace.mode == option,
+                                            onClick = { onModeChange(option) },
+                                            shape = SegmentedButtonDefaults.itemShape(index, modeOptions.size),
+                                            icon = {},
+                                            contentPadding = PaddingValues(horizontal = 6.dp),
+                                        ) {
+                                            Text(
+                                                text = stringResource(labelRes),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    val codemodeOptions = listOf(
+                        CodemodeMode.OFF to R.string.workspace_codemode_short_off,
+                        CodemodeMode.HYBRID to R.string.workspace_codemode_short_hybrid,
+                        CodemodeMode.ONLY to R.string.workspace_codemode_short_only,
+                    )
+                    item(
+                        headlineContent = { Text(stringResource(R.string.workspace_codemode_title)) },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(stringResource(R.string.workspace_codemode_desc))
+                                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                                    codemodeOptions.forEachIndexed { index, (option, labelRes) ->
+                                        SegmentedButton(
+                                            selected = workspace.resolvedCodemodeMode == option,
+                                            onClick = { onCodemodeModeChange(option) },
+                                            shape = SegmentedButtonDefaults.itemShape(index, codemodeOptions.size),
+                                            icon = {},
+                                            contentPadding = PaddingValues(horizontal = 6.dp),
+                                        ) {
+                                            Text(
+                                                text = stringResource(labelRes),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (workspace.bookMode && workspace.resolvedCodemodeMode == CodemodeMode.ONLY) {
+                                    Text(
+                                        text = stringResource(R.string.workspace_codemode_book_only_tip),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                        },
+                    )
+                    if (workspace.resolvedCodemodeMode != CodemodeMode.OFF) {
+                        item(
+                            onClick = onOpenCodemodeApproval,
+                            headlineContent = { Text(stringResource(R.string.workspace_codemode_approval_title)) },
+                            trailingContent = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    WorkspaceRowValue(stringResource(workspace.resolvedCodemodeApproval.labelRes()))
+                                    Icon(HugeIcons.ArrowRight01, contentDescription = null)
+                                }
+                            },
+                        )
+                    }
                 }
                 if (workspace?.bookMode == true) {
                     item(
@@ -482,13 +668,15 @@ private fun WorkspaceBasicPage(
                         },
                     )
                 }
-                item(
-                    onClick = onOpenDeviceDirectory,
-                    leadingContent = { Icon(HugeIcons.FolderSymlink, contentDescription = null) },
-                    headlineContent = { Text(stringResource(R.string.workspace_device_title)) },
-                    supportingContent = { Text(stringResource(R.string.workspace_device_entry_desc)) },
-                    trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
-                )
+                if (!isRemote) {
+                    item(
+                        onClick = onOpenDeviceDirectory,
+                        leadingContent = { Icon(HugeIcons.FolderSymlink, contentDescription = null) },
+                        headlineContent = { Text(stringResource(R.string.workspace_device_title)) },
+                        supportingContent = { Text(stringResource(R.string.workspace_device_entry_desc)) },
+                        trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                    )
+                }
             }
         }
 
@@ -536,23 +724,26 @@ private fun WorkspaceBasicPage(
             WorkspaceToolApprovalGroup(
                 workspace = workspace,
                 onToolApprovalChange = onToolApprovalChange,
+                onOpenCodemodeApproval = onOpenCodemodeApproval,
                 modifier = groupModifier,
             )
         }
 
-        item {
-            CardGroup(modifier = groupModifier) {
-                item(
-                    headlineContent = { Text(stringResource(R.string.workspace_detail_compatibility_mode)) },
-                    supportingContent = { Text(stringResource(R.string.workspace_detail_compatibility_mode_desc)) },
-                    trailingContent = {
-                        Switch(
-                            checked = workspace?.shellCompatibilityMode ?: false,
-                            onCheckedChange = onShellCompatibilityModeChange,
-                            enabled = workspace != null,
-                        )
-                    },
-                )
+        if (!isRemote) {
+            item {
+                CardGroup(modifier = groupModifier) {
+                    item(
+                        headlineContent = { Text(stringResource(R.string.workspace_detail_compatibility_mode)) },
+                        supportingContent = { Text(stringResource(R.string.workspace_detail_compatibility_mode_desc)) },
+                        trailingContent = {
+                            Switch(
+                                checked = workspace?.shellCompatibilityMode ?: false,
+                                onCheckedChange = onShellCompatibilityModeChange,
+                                enabled = workspace != null,
+                            )
+                        },
+                    )
+                }
             }
         }
     }
@@ -591,11 +782,16 @@ private fun WorkspaceExposedMountsGroup(
     modifier: Modifier = Modifier,
 ) {
     var previewTarget by remember { mutableStateOf<String?>(null) }
-    val mounts = listOf(
+    val allMounts = listOf(
         Triple("/upload", R.string.workspace_detail_mount_upload, R.string.workspace_detail_mount_upload_desc),
         Triple("/skills", R.string.workspace_detail_mount_skills, R.string.workspace_detail_mount_skills_desc),
         Triple("/tool_outputs", R.string.workspace_detail_mount_tool_outputs, R.string.workspace_detail_mount_tool_outputs_desc),
     )
+    val mounts = if (workspace?.remoteEnabled == true) {
+        allMounts.filter { it.first == "/tool_outputs" }
+    } else {
+        allMounts
+    }
 
     CardGroup(
         modifier = modifier,
@@ -781,6 +977,7 @@ private fun workspaceToolLabel(toolId: String): String = when (toolId) {
 private fun WorkspaceToolApprovalGroup(
     workspace: WorkspaceEntity?,
     onToolApprovalChange: (String, Boolean) -> Unit,
+    onOpenCodemodeApproval: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val overrides = workspace?.toolApprovalOverrides().orEmpty()
@@ -795,18 +992,110 @@ private fun WorkspaceToolApprovalGroup(
             )
         },
     ) {
+        if (workspace != null && workspace.resolvedCodemodeMode != CodemodeMode.OFF) {
+            val bannerRes = when (workspace.resolvedCodemodeApproval) {
+                CodemodeApprovalPolicy.FOLLOW_TOOLS -> R.string.workspace_codemode_approval_banner_follow
+                CodemodeApprovalPolicy.ALWAYS -> R.string.workspace_codemode_approval_banner_always
+                CodemodeApprovalPolicy.NEVER -> R.string.workspace_codemode_approval_banner_never
+            }
+            item(
+                onClick = onOpenCodemodeApproval,
+                headlineContent = {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = stringResource(bannerRes),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
+                },
+            )
+        }
         items.forEach { toolName ->
             item(
                 headlineContent = { Text(workspaceToolLabel(toolName)) },
                 supportingContent = { Text(toolName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 trailingContent = {
                     Switch(
-                        checked = resolveWorkspaceToolApproval(toolName, overrides),
+                        checked = resolveWorkspaceToolApproval(
+                            toolName,
+                            overrides,
+                            remoteEnabled = workspace?.remoteEnabled == true,
+                        ),
                         onCheckedChange = { onToolApprovalChange(toolName, it) },
                         enabled = workspace != null,
                     )
                 },
             )
+        }
+    }
+}
+
+@StringRes
+private fun CodemodeApprovalPolicy.labelRes(): Int = when (this) {
+    CodemodeApprovalPolicy.FOLLOW_TOOLS -> R.string.workspace_codemode_approval_follow
+    CodemodeApprovalPolicy.ALWAYS -> R.string.workspace_codemode_approval_always
+    CodemodeApprovalPolicy.NEVER -> R.string.workspace_codemode_approval_never
+}
+
+@Composable
+private fun CodemodeApprovalSheet(
+    selected: CodemodeApprovalPolicy,
+    onSelect: (CodemodeApprovalPolicy) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val options = listOf(
+        Triple(CodemodeApprovalPolicy.FOLLOW_TOOLS, R.string.workspace_codemode_approval_follow, R.string.workspace_codemode_approval_follow_desc),
+        Triple(CodemodeApprovalPolicy.ALWAYS, R.string.workspace_codemode_approval_always, R.string.workspace_codemode_approval_always_desc),
+        Triple(CodemodeApprovalPolicy.NEVER, R.string.workspace_codemode_approval_never, R.string.workspace_codemode_approval_never_desc),
+    )
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.workspace_codemode_approval_title),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            options.forEach { (policy, titleRes, descRes) ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .selectable(
+                            selected = selected == policy,
+                            role = Role.RadioButton,
+                            onClick = { onSelect(policy) },
+                        )
+                        .padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(selected = selected == policy, onClick = null)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(text = stringResource(titleRes), style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            text = stringResource(descRes),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
         }
     }
 }

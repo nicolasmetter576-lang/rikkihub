@@ -16,6 +16,7 @@ const NAV_GROUPS: ReadonlyArray<{ title?: string; items: ReadonlyArray<{ to: str
       { to: "/settings/subagent-presets", key: "nav.subagent_presets" },
       { to: "/settings/cache-keep-alive", key: "nav.cache_keep_alive" },
       { to: "/settings/tool-execution", key: "nav.tool_execution" },
+      { to: "/settings/prompt-templates", key: "nav.prompt_templates" },
       { to: "/settings/prompt-polish", key: "nav.prompt_polish" },
       { to: "/settings/global-memory", key: "nav.global_memory" },
       { to: "/settings/compression", key: "nav.compression" },

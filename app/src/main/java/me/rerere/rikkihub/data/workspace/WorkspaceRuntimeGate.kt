@@ -125,6 +125,57 @@ class WorkspaceRuntimeGate(
                 quarantined = false, 0, 0, emptyMap(),
             )
 
+    /** 无锁只读：工作区当前是否有活跃的 AI 模型工具/生成/子代理操作（绝不误报交互终端、CLI 与手动文件操作）。 */
+    fun hasActiveModelExecution(workspaceId: String): Boolean {
+        val byClass = snapshot(workspaceId).activeOperationsByHandleClass
+        return (byClass[WorkspaceHandleClass.MODEL_EXECUTION] ?: 0) > 0 ||
+            (byClass[WorkspaceHandleClass.CHILD] ?: 0) > 0
+    }
+
+    /** 无锁只读：工作区当前是否有正在生成的 CLI 回合（仅统计活跃 GENERATION，不含空闲常驻进程）。 */
+    fun hasActiveCliGeneration(workspaceId: String): Boolean =
+        snapshot(workspaceId).activeCliGenerations > 0
+
+    /** 供 Codemode 沙箱安全捕获当前协程的运行归属上下文，不暴露私有 [WorkspaceOpElement]。 */
+    internal fun captureOperationContext(ctx: CoroutineContext): CoroutineContext =
+        ctx[WorkspaceOpElement] ?: kotlin.coroutines.EmptyCoroutineContext
+
+    /**
+     * 按工作区互斥的写准入（全局无环锁序：CodemodeRwBarrier -> WorkspaceWriteMutex -> BookStore.locks -> withOperation）。
+     * 已持有同一工作区写许可的子代理协程自动继承，不重入死锁。
+     */
+    suspend fun <T> withWorkspaceWriteAdmission(workspaceId: String, block: suspend () -> T): T {
+        val held = coroutineContext[WorkspaceWritePermitElement]
+        if (held != null && workspaceId in held.workspaceIds) {
+            return block()
+        }
+        val gate = gate(workspaceId)
+        return gate.writeMutex.withLock {
+            val nextSet = (held?.workspaceIds.orEmpty()) + workspaceId
+            withContext(WorkspaceWritePermitElement(nextSet)) {
+                block()
+            }
+        }
+    }
+
+    /** 非阻塞尝试取得工作区写许可；若 AI 脚本正在写入则返回 null 供 UI 友好提示“请稍候”。 */
+    suspend fun <T> tryWithWorkspaceWriteAdmission(workspaceId: String, block: suspend () -> T): T? {
+        val held = coroutineContext[WorkspaceWritePermitElement]
+        if (held != null && workspaceId in held.workspaceIds) {
+            return block()
+        }
+        val gate = gate(workspaceId)
+        if (!gate.writeMutex.tryLock()) return null
+        return try {
+            val nextSet = (held?.workspaceIds.orEmpty()) + workspaceId
+            withContext(WorkspaceWritePermitElement(nextSet)) {
+                block()
+            }
+        } finally {
+            gate.writeMutex.unlock()
+        }
+    }
+
     fun epochsFlow(workspaceId: String): StateFlow<WorkspaceEpochs> = gate(workspaceId).epochsFlow
 
     fun eventsFlow(workspaceId: String): StateFlow<WorkspaceConfigChangeEvent?> = gate(workspaceId).eventsFlow
@@ -1209,6 +1260,7 @@ class WorkspaceRuntimeGate(
     private class PerWorkspace(val workspaceId: String) {
         val admissionMutex = Mutex()
         val changeMutex = Mutex()
+        val writeMutex = Mutex()
         /** 单调信号：seal 时读 token，unseal 时 +1 唤醒等待者。 */
         val openSignal = MutableStateFlow(0)
         val epochsFlow = MutableStateFlow(WorkspaceEpochs())
@@ -1245,6 +1297,12 @@ class WorkspaceRuntimeGate(
                     activeOperations = operations.size,
                     activeOperationsByKind = operations.values
                         .groupingBy { it.kind }.eachCount(),
+                    activeOperationsByHandleClass = operations.values
+                        .groupingBy { it.handleClass }.eachCount(),
+                    activeCliGenerations = operations.values.count {
+                        it.handleClass == WorkspaceHandleClass.CLI_SESSION &&
+                            it.kind == WorkspaceOperationKind.GENERATION
+                    },
                     registeredHandles = handles.size,
                     // 快照里给调用方的是有效值（base+offset），可直接与捕获比对
                     toolEpochs = toolEpochsRef.get().mapValues { it.value + base },
@@ -1325,6 +1383,11 @@ class WorkspaceRuntimeGate(
         AbstractCoroutineContextElement(WorkspacePublishElement) {
         companion object Key : CoroutineContext.Key<WorkspacePublishElement>
     }
+
+    private class WorkspaceWritePermitElement(val workspaceIds: Set<String>) :
+        AbstractCoroutineContextElement(WorkspaceWritePermitElement) {
+        companion object Key : CoroutineContext.Key<WorkspaceWritePermitElement>
+    }
 }
 
 // ------------------------------------------------------------------ 公共类型
@@ -1373,6 +1436,10 @@ data class WorkspaceGateSnapshot(
     val toolEpochs: Map<String, Long>,
     /** 按 kind 分类的活跃操作数（诊断/设备配置 busy 判定用，默认空=零值快照）。 */
     val activeOperationsByKind: Map<WorkspaceOperationKind, Int> = emptyMap(),
+    /** 按 handleClass 分类的活跃操作数（无锁判断模型执行活跃态，不误报交互终端）。 */
+    val activeOperationsByHandleClass: Map<WorkspaceHandleClass, Int> = emptyMap(),
+    /** 正在生成中的 CLI 回合数（handleClass=CLI_SESSION && kind=GENERATION，不含空闲常驻进程）。 */
+    val activeCliGenerations: Int = 0,
 )
 
 /**

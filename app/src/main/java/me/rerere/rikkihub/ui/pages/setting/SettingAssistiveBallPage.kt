@@ -101,6 +101,7 @@ import me.rerere.rikkihub.ui.floating.assistive.AssistiveGridMenu
 import me.rerere.rikkihub.ui.floating.assistive.icon
 import me.rerere.rikkihub.ui.floating.assistive.label
 import me.rerere.rikkihub.ui.floating.assistive.title
+import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
@@ -108,6 +109,8 @@ import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
+
+private enum class GesturePick { LONG_PRESS, DOUBLE_TAP }
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
@@ -124,6 +127,7 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
     val foreground by AssistiveKeepAliveService.state.collectAsStateWithLifecycle()
     val instructions = config.quickInstructions
     var instructionEdit by remember { mutableStateOf<AssistiveQuickInstruction?>(null) }
+    var generatingQuickSend by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val clip = LocalClipboardManager.current
     val toaster = LocalToaster.current
@@ -132,7 +136,7 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
     var hasPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var batteryExempt by remember { mutableStateOf(coordinator.batteryExempt()) }
     var inApp by rememberSaveable { mutableStateOf(true) }
-    var pickingLongPress by remember { mutableStateOf(false) }
+    var pickingGesture by remember { mutableStateOf<GesturePick?>(null) }
     var importEpoch by remember { mutableStateOf(0) }
     var imported by remember { mutableStateOf<AssistiveBallImport?>(null) }
     var colorOsGuide by rememberSaveable { mutableStateOf(false) }
@@ -257,6 +261,13 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
                         searchKey = R.string.assistive_auto_hide) { Text(stringResource(R.string.assistive_auto_hide)) }
                     switchItem(config.stripWhileGenerating, { value -> vm.updateAssistiveBall { it.copy(stripWhileGenerating = value) } },
                         searchKey = R.string.assistive_strip) { Text(stringResource(R.string.assistive_strip)) }
+                    switchItem(config.panelLocked, { value -> vm.updateAssistiveBall { it.copy(panelLocked = value) } },
+                        supportingContent = { Text(stringResource(R.string.assistive_panel_locked_desc)) },
+                        searchKey = R.string.assistive_panel_locked) { Text(stringResource(R.string.assistive_panel_locked)) }
+                    switchItem(config.panelOutsideScrim, { value -> vm.updateAssistiveBall { it.copy(panelOutsideScrim = value) } },
+                        enabled = !config.panelLocked,
+                        supportingContent = { Text(stringResource(R.string.assistive_panel_scrim_desc)) },
+                        searchKey = R.string.assistive_panel_scrim) { Text(stringResource(R.string.assistive_panel_scrim)) }
                     item(
                         onClick = ::requestPermission,
                         supportingContent = { Text(stringResource(
@@ -392,7 +403,7 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
                         }
                     }
                     item(
-                        onClick = { pickingLongPress = true },
+                        onClick = { pickingGesture = GesturePick.LONG_PRESS },
                         trailingContent = {
                             Text(
                                 profile.gestures.longPress?.title(instructions) ?: stringResource(R.string.assistive_unbound),
@@ -401,6 +412,16 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
                         },
                         searchKey = R.string.assistive_long_press,
                     ) { Text(stringResource(R.string.assistive_long_press)) }
+                    item(
+                        onClick = { pickingGesture = GesturePick.DOUBLE_TAP },
+                        trailingContent = {
+                            Text(
+                                profile.gestures.doubleTap?.title(instructions) ?: stringResource(R.string.assistive_unbound),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        },
+                        searchKey = R.string.assistive_double_tap,
+                    ) { Text(stringResource(R.string.assistive_double_tap)) }
                 }
             }
             item {
@@ -467,9 +488,14 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
                                 }
                             }
                         }
-                        TextButton(onClick = {
-                            instructionEdit = AssistiveQuickInstruction(Uuid.random().toString(), "", "")
-                        }) { Text(stringResource(R.string.assistive_instruction_add)) }
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+                            TextButton(onClick = {
+                                instructionEdit = AssistiveQuickInstruction(Uuid.random().toString(), "", "")
+                            }) { Text(stringResource(R.string.assistive_instruction_add)) }
+                            TextButton(onClick = { generatingQuickSend = true }) {
+                                Text(stringResource(R.string.assistive_instruction_quick_send))
+                            }
+                        }
                     }
                 }
             }
@@ -519,15 +545,40 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
             instructionEdit = null
         }
     }
-    if (pickingLongPress) {
+    if (generatingQuickSend) {
+        AssistiveQuickSendDialog(settings, onDismiss = { generatingQuickSend = false }) { assistantId, modelId ->
+            val currentSettings = vm.settings.value
+            val assistant = currentSettings.assistants.firstOrNull { it.id == assistantId && it.enabled }
+                ?: return@AssistiveQuickSendDialog
+            if (modelId != null && currentSettings.assistiveChatModel(modelId) == null) return@AssistiveQuickSendDialog
+            val assistantName = assistant.name.ifBlank { context.getString(R.string.assistant_page_default_assistant) }
+            val created = AssistiveQuickInstruction(
+                id = Uuid.random().toString(),
+                name = context.getString(R.string.assistive_instruction_send_to_name, assistantName),
+                template = AssistivePlaceholder.SELECTION.token,
+                assistantId = assistant.id.toString(),
+                modelId = modelId?.toString(),
+                postAction = AssistivePostAction.NONE,
+            )
+            vm.updateAssistiveBall { latest -> latest.copy(quickInstructions = latest.quickInstructions + created) }
+            generatingQuickSend = false
+        }
+    }
+    pickingGesture?.let { gesture ->
         AssistiveActionPicker(
             inApp = inApp,
             instructions = instructions,
             allowUnbound = true,
-            onDismiss = { pickingLongPress = false },
+            onDismiss = { pickingGesture = null },
             select = { action ->
-                changeProfile { previous -> previous.copy(gestures = previous.gestures.copy(longPress = action)) }
-                pickingLongPress = false
+                changeProfile { previous ->
+                    val bindings = previous.gestures
+                    previous.copy(gestures = when (gesture) {
+                        GesturePick.LONG_PRESS -> bindings.copy(longPress = action)
+                        GesturePick.DOUBLE_TAP -> bindings.copy(doubleTap = action)
+                    })
+                }
+                pickingGesture = null
             },
         )
     }
@@ -899,6 +950,82 @@ private fun AssistiveActionPicker(
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
+}
+
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun AssistiveQuickSendDialog(
+    settings: AppSettings,
+    onDismiss: () -> Unit,
+    onGenerate: (assistantId: Uuid, modelId: Uuid?) -> Unit,
+) {
+    val enabledAssistants = settings.assistants.filter { it.enabled }
+    val initialAssistant = enabledAssistants.firstOrNull { it.id == settings.assistantId } ?: enabledAssistants.firstOrNull()
+    var assistantId by remember { mutableStateOf(initialAssistant?.id) }
+    var modelId by remember { mutableStateOf<Uuid?>(null) }
+    var pickAssistant by remember { mutableStateOf(false) }
+    val selectedAssistant = enabledAssistants.firstOrNull { it.id == (assistantId ?: initialAssistant?.id) }
+    val selectedModel = modelId?.let(settings::assistiveChatModel)
+    val models = rememberModelListState(modelId, settings.providers, ModelType.CHAT)
+    val defaultAssistant = stringResource(R.string.assistant_page_default_assistant)
+    val defaultModel = stringResource(R.string.assistive_instruction_default_model)
+    val rebind = stringResource(R.string.assistive_instruction_rebind)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.assistive_instruction_send_to_title)) },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(AppSpacing.xxs),
+            ) {
+                Text(stringResource(R.string.assistive_instruction_send_to_desc))
+                if (enabledAssistants.isEmpty()) {
+                    Text(stringResource(R.string.assistive_instruction_no_enabled_assistant))
+                } else {
+                    Text(stringResource(R.string.setting_page_assistant), style = MaterialTheme.typography.labelLarge)
+                    Box {
+                        TextButton(onClick = { pickAssistant = true }) {
+                            if (selectedAssistant == null) Text(rebind, color = MaterialTheme.colorScheme.error)
+                            else Text(selectedAssistant.name.ifBlank { defaultAssistant })
+                        }
+                        DropdownMenu(expanded = pickAssistant, onDismissRequest = { pickAssistant = false }) {
+                            enabledAssistants.forEach { assistant ->
+                                DropdownMenuItem(
+                                    text = { Text(assistant.name.ifBlank { defaultAssistant }) },
+                                    onClick = {
+                                        assistantId = assistant.id
+                                        pickAssistant = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Text(stringResource(R.string.assistive_instruction_model), style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+                        TextButton(onClick = { models.open() }) {
+                            when {
+                                modelId == null -> Text(defaultModel)
+                                selectedModel == null -> Text(rebind, color = MaterialTheme.colorScheme.error)
+                                else -> Text(selectedModel.displayName.ifBlank { selectedModel.modelId })
+                            }
+                        }
+                        if (modelId != null) {
+                            TextButton(onClick = { modelId = null }) { Text(defaultModel) }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = selectedAssistant != null && (modelId == null || selectedModel != null),
+                onClick = { selectedAssistant?.let { onGenerate(it.id, modelId) } },
+            ) { Text(stringResource(R.string.assistive_instruction_generate)) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+    ModelListSheet(models) { modelId = it.id }
 }
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)

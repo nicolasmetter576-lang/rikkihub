@@ -299,9 +299,9 @@ test("ChatInput hides HTTP/tavern/tool controls in CLI sessions while keeping ex
   assert.match(httpHtml, /Claude Opus 5\.5/);
 });
 
-test("ExtensionPicker hides lorebook and skills tabs in CLI sessions", () => {
+test("ExtensionPicker exposes lorebook tab while hiding skills tab in CLI sessions", () => {
   assert.deepEqual([...visibleExtensionTabs(false)], [...EXTENSION_TABS]);
-  assert.deepEqual([...visibleExtensionTabs(true)], ["quickmessages", "mode"]);
+  assert.deepEqual([...visibleExtensionTabs(true)], ["quickmessages", "mode", "lorebook"]);
 });
 
 function extractExecutable(relativePath: string, name: string, bindings: Record<string, unknown>) {
@@ -461,7 +461,7 @@ test("conversations.tsx gates tavern-off-notice, compress dialog, and compress a
 
 // --------------------------------------------------------------------------- 5. MessageParts & ChatMessage
 
-test("MessageParts skips applyDisplay when isCliSession is true", () => {
+test("MessageParts applies display regex projection for both HTTP and CLI sessions", () => {
   const parts = [{ type: "text" as const, text: "raw model text" }];
   const display = { "0": "regex replaced text" };
 
@@ -474,11 +474,11 @@ test("MessageParts skips applyDisplay when isCliSession is true", () => {
   const cliHtml = renderToStaticMarkup(
     createElement(MessageParts, { parts, display, isCliSession: true }),
   );
-  assert.ok(cliHtml.includes("raw model text"));
-  assert.ok(!cliHtml.includes("regex replaced text"));
+  assert.ok(cliHtml.includes("regex replaced text"));
+  assert.ok(!cliHtml.includes("raw model text"));
 });
 
-test("ChatMessage hides edit, qubagu, and worldinfo activations buttons in CLI sessions", () => {
+test("ChatMessage keeps worldinfo activations and display projection while hiding edit and qubagu in CLI sessions", () => {
   installTestSettings();
   const message: MessageDto = {
     id: "m1",
@@ -533,9 +533,8 @@ test("ChatMessage hides edit, qubagu, and worldinfo activations buttons in CLI s
   const cliHtml = renderMessage(true);
   assert.doesNotMatch(cliHtml, /aria-label="Edit message"/);
   assert.doesNotMatch(cliHtml, /data-qubagu-button/);
-  assert.doesNotMatch(cliHtml, /data-activations-button/);
-  assert.ok(cliHtml.includes("original text"));
-  assert.ok(!cliHtml.includes("projected text"));
+  assert.match(cliHtml, /data-activations-button/);
+  assert.ok(cliHtml.includes("projected text"));
 });
 
 // --------------------------------------------------------------------------- 6. ACP Tools & Diffs
@@ -667,14 +666,13 @@ test("ToolPart renders acp_* cards, collapsed titles, !shell local badge, diffs,
 
 // --------------------------------------------------------------------------- 7. CharacterPicker Notice
 
-test("CharacterPickerCliNotice displays only when assistant has defaultCliAgentId", () => {
+test("CharacterPickerCliNotice stays empty now that character chats support CLI", () => {
   assert.equal(renderToStaticMarkup(createElement(CharacterPickerCliNotice, { defaultCliAgentId: null })), "");
   assert.equal(renderToStaticMarkup(createElement(CharacterPickerCliNotice, { defaultCliAgentId: undefined })), "");
-  const html = renderToStaticMarkup(
-    createElement(CharacterPickerCliNotice, { defaultCliAgentId: "builtin:agy" }),
+  assert.equal(
+    renderToStaticMarkup(createElement(CharacterPickerCliNotice, { defaultCliAgentId: "builtin:agy" })),
+    "",
   );
-  assert.match(html, /data-testid="character-picker-cli-notice"/);
-  assert.ok(html.includes(enCommon.character_picker.cli_http_notice));
 });
 
 // --------------------------------------------------------------------------- 8. Bilingual Locale Key Alignment

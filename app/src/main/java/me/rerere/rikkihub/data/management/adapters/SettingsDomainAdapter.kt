@@ -238,9 +238,11 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                     }
                 }
                 if (commandDomain == ManagementDomain.MODEL_AND_PROMPT_DEFAULTS) {
+                    collectionBaseline("settings.defaults.modelSlots")
                     val id = Uuid.parse(action.id)
                     val slots = mapOf("CHAT" to settings.chatModelId, "FAST" to settings.fastModelId,
-                        "TRANSLATE" to settings.translateModeId, "IMAGE_GENERATION" to settings.imageGenerationModelId,
+                        "TRANSLATE" to settings.translateModeId, "TRANSLATE_VISION" to settings.translateVisionModelId,
+                        "IMAGE_GENERATION" to settings.imageGenerationModelId,
                         "OCR" to settings.ocrModelId).filterValues { it == id }.keys
                     val assistants = settings.assistants.filter { it.chatModelId == id }.map { it.name }
                     if (slots.isNotEmpty() || assistants.isNotEmpty() || id in settings.favoriteModels) reject(

@@ -137,6 +137,7 @@ fun ChatList(
     conversation: Conversation,
     state: LazyListState,
     loading: Boolean,
+    replyMessageId: Uuid? = null,
     processingStatus: String? = null,
     previewMode: Boolean,
     settings: Settings,
@@ -177,13 +178,16 @@ fun ChatList(
         }
     }
     val latestFindHits by rememberUpdatedState(findHits)
-    val handleFindStep = remember {
+    val handleFindStep = remember(conversation.id) {
         { delta: Int ->
             val currentHits = latestFindHits
-            if (currentHits.isNotEmpty()) findIndex = Math.floorMod(findIndex + delta, currentHits.size)
+            if (currentHits.isNotEmpty()) {
+                val clamped = findIndex.coerceIn(0, currentHits.lastIndex)
+                findIndex = Math.floorMod(clamped + delta, currentHits.size)
+            }
         }
     }
-    val handleFindClose = remember { { findQuery = null } }
+    val handleFindClose = remember(conversation.id) { { findQuery = null } }
     CompositionLocalProvider(LocalWorkspaceImages provides workspaceImages) {
         AnimatedContent(
             targetState = previewMode,
@@ -216,6 +220,7 @@ fun ChatList(
                     conversation = conversation,
                     state = state,
                     loading = loading,
+                    replyMessageId = replyMessageId,
                     processingStatus = processingStatus,
                     settings = settings,
                     hazeState = hazeState,
@@ -249,6 +254,10 @@ fun ChatList(
     }
 }
 
+/** 判定某条消息节点当前是否正在生成：严格匹配屏幕上当前分支的 replyMessageId，不误标旧末条。 */
+internal fun isMessageNodeLoading(loading: Boolean, replyMessageId: Uuid?, node: MessageNode): Boolean =
+    loading && replyMessageId != null && node.currentMessage.id == replyMessageId
+
 /** 一处命中：所在消息的下标，和命中在这条消息文字里的相对位置（0..1，滚动时据此定位；标题里的算 0）。 */
 internal data class FindHit(val nodeIndex: Int, val fraction: Float)
 
@@ -268,6 +277,7 @@ private fun ChatListNormal(
     conversation: Conversation,
     state: LazyListState,
     loading: Boolean,
+    replyMessageId: Uuid? = null,
     processingStatus: String? = null,
     settings: Settings,
     hazeState: HazeState,
@@ -298,10 +308,13 @@ private fun ChatListNormal(
 ) {
     val scope = rememberCoroutineScope()
     val loadingState by rememberUpdatedState(loading)
+    val replyMessageIdState by rememberUpdatedState(replyMessageId)
+    val findQueryState by rememberUpdatedState(findQuery)
     val findNodes = remember(findHits) { findHits.mapTo(HashSet()) { it.nodeIndex } }
+    val activeFindHit = findHits.getOrNull(findIndex)
     // 跳到当前命中：先滚到那条消息，再按命中在消息里的相对位置往下挪，让它落在视口上部
-    LaunchedEffect(findQuery, findIndex, findHits.size) {
-        val hit = findHits.getOrNull(findIndex) ?: return@LaunchedEffect
+    LaunchedEffect(conversation.id, state, findQuery, activeFindHit) {
+        val hit = activeFindHit ?: return@LaunchedEffect
         state.scrollToItem(hit.nodeIndex)
         withFrameNanos { }
         val info = state.layoutInfo.visibleItemsInfo.firstOrNull { it.index == hit.nodeIndex } ?: return@LaunchedEffect
@@ -338,6 +351,7 @@ private fun ChatListNormal(
 
     fun List<LazyListItemInfo>.isAtBottom(): Boolean {
         val lastItem = lastOrNull() ?: return false
+        if (lastItem.index < conversationUpdated.messageNodes.lastIndex) return false
         val inputBarHeight = with(density) { innerPadding.calculateBottomPadding().toPx() }
         val lastPos = lastItem.offset + lastItem.size
         val inputPos = (state.layoutInfo.viewportEndOffset - inputBarHeight.roundToInt())
@@ -430,7 +444,10 @@ private fun ChatListNormal(
                     }
                     .collect { (visibleItemsInfo, _) ->
                         // println("is bottom = ${visibleItemsInfo.isAtBottom()}, scroll = ${state.isScrollInProgress}, can_scroll = ${state.canScrollForward}, loading = $loading")
-                        if (!state.isScrollInProgress && loadingState) {
+                        val activeReply = replyMessageIdState
+                        val tailTarget = activeReply == null ||
+                            conversationUpdated.messageNodes.lastOrNull()?.currentMessage?.id == activeReply
+                        if (!state.isScrollInProgress && loadingState && findQueryState == null && tailTarget) {
                             if (visibleItemsInfo.isAtBottom()) {
                                 state.requestScrollToItem(conversationUpdated.messageNodes.lastIndex + 10)
                                 // Log.i(TAG, "ChatList: scroll to ${conversationUpdated.messageNodes.lastIndex}")
@@ -524,7 +541,7 @@ private fun ChatListNormal(
                                 node = node,
                                 model = resolvedModel,
                                 assistant = assistant,
-                                loading = loading && index == lastMessageIndex,
+                                loading = isMessageNodeLoading(loading, replyMessageId, node),
                                 onRegenerate = handleItemRegenerate,
                                 onEdit = handleItemEdit,
                                 onFork = handleItemFork,
@@ -839,8 +856,8 @@ private fun ChatListPreview(
     animatedVisibilityScope: AnimatedVisibilityScope,
     onJumpToMessage: (index: Int, query: String) -> Unit
 ) {
-    var searchQuery by remember { mutableStateOf("") }
-    val debouncedQuery by produceState(initialValue = "", key1 = searchQuery) {
+    var searchQuery by remember(conversation.id) { mutableStateOf("") }
+    val debouncedQuery by produceState(initialValue = "", key1 = conversation.id, key2 = searchQuery) {
         snapshotFlow { searchQuery }
             .debounce(200)
             .collect { value = it }

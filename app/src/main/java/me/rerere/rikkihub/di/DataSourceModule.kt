@@ -29,6 +29,7 @@ import me.rerere.rikkihub.data.ai.MemoryConsolidator
 import me.rerere.rikkihub.data.ai.generationLoopDreamRunner
 import me.rerere.rikkihub.service.memoryDreamKeepAlive
 import me.rerere.rikkihub.data.ai.TranslationHandler
+import me.rerere.rikkihub.data.ai.TranslationRunner
 import me.rerere.rikkihub.data.ai.polish.PromptPolishHandler
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoHandler
 import me.rerere.rikkihub.data.ai.zaizao.ZaizaoHandler
@@ -146,6 +147,10 @@ val dataSourceModule = module {
     }
 
     single {
+        get<AppDatabase>().workspaceRemoteConfigDao()
+    }
+
+    single {
         get<AppDatabase>().subagentPresetLibraryDao()
     }
 
@@ -252,6 +257,14 @@ val dataSourceModule = module {
 
     single {
         TranslationHandler(providerManager = get(), usageRecorder = get())
+    }
+
+    single {
+        TranslationRunner(
+            settingsStore = get(),
+            translationHandler = get(),
+            historyRepository = get(),
+        )
     }
 
     single {

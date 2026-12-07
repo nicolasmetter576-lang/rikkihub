@@ -45,6 +45,9 @@ import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
+import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
+import me.rerere.rikkihub.data.db.entity.CodemodeMode
+import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolDefaultApprovals
@@ -80,9 +83,29 @@ import me.rerere.rikkihub.web.dto.ErrorResponse
 import me.rerere.rikkihub.web.dto.WorkspaceFileContentDto
 import me.rerere.rikkihub.web.dto.WorkspaceFileListResponse
 import me.rerere.rikkihub.web.dto.WorkspaceTerminalSessionDto
+import me.rerere.rikkihub.web.dto.WorkspaceModeChangeConflictDto
+import me.rerere.rikkihub.web.dto.WorkspaceModeChangePreflightRequest
+import me.rerere.rikkihub.web.dto.WorkspaceModeChangePreflightResponse
+import me.rerere.rikkihub.web.dto.WorkspaceRemoteDirectoryDto
+import me.rerere.rikkihub.web.dto.WorkspaceRemoteHostKeyConflictDto
+import me.rerere.rikkihub.web.dto.WorkspaceRemoteProbeRequest
+import me.rerere.rikkihub.web.dto.WorkspaceRemoteProbeResponse
+import me.rerere.rikkihub.web.dto.WorkspaceRemoteStatusResponse
+import me.rerere.rikkihub.web.dto.WorkspaceRemoteUpsertRequest
 import me.rerere.rikkihub.web.dto.toDto
+import me.rerere.rikkihub.web.dto.toRemoteDto
+import me.rerere.rikkihub.data.workspace.WorkspaceRemoteDraft
+import me.rerere.rikkihub.data.workspace.WorkspaceRemoteService
+import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
+import me.rerere.workspace.ssh.SshAuthType
+import me.rerere.workspace.ssh.SshAuthenticationException
+import me.rerere.workspace.ssh.SshHostKeyChangedException
+import me.rerere.workspace.ssh.SshHostKeyUntrustedException
+import me.rerere.workspace.ssh.SshOperationException
+import me.rerere.workspace.ssh.SshSecret
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.workspace.WorkspaceStorageArea
+import java.io.IOException
 import java.io.InputStream
 import java.io.PushbackInputStream
 import java.net.URLEncoder
@@ -115,44 +138,91 @@ fun Route.workspaceRoutes(
     deviceStorage: me.rerere.rikkihub.data.workspace.WorkspaceDeviceStorage? = null,
     // Web 安装 Rootfs（App/Web 共用的服务级任务）；null 时不挂 rootfs 路由
     rootfsInstallService: me.rerere.rikkihub.data.workspace.WorkspaceRootfsInstallService? = null,
+    remoteService: WorkspaceRemoteService? = null,
+    bookHistory: BookHistory? = null,
 ) {
     // (workspaceId, area) 粒度互斥: 序列化单删/批删/归档
     val fileOpLocks = WorkspaceFileOperationLocks()
     // 归档是重 IO, 全局并发许可, 超额立即 429 不排队
     val archivePermits = WorkspaceArchivePermits()
+
+    suspend fun WorkspaceEntity.toFullDto() =
+        toDto(remoteStatus = remoteService?.getStatus(id))
+
     route("/workspaces") {
         get {
-            call.respond(workspaceRepository.list().map { it.toDto() })
+            call.respond(workspaceRepository.list().map { it.toFullDto() })
         }
 
         post {
             val request = call.receive<CreateWorkspaceRequest>()
+            val mode = resolveCreateWorkspaceMode(request)
+            val codemodeMode = request.codemodeMode?.let { parseCodemodeModeStrict(it) } ?: CodemodeMode.OFF
+            val codemodeApproval = request.codemodeApproval?.let { parseCodemodeApprovalStrict(it) }
+                ?: CodemodeApprovalPolicy.FOLLOW_TOOLS
+            val bookPromptLanguage = BookPromptLanguage.of(request.bookPromptLanguage.orEmpty())
             val workspace = try {
-                workspaceRepository.create(
-                    name = request.name.orEmpty(),
-                    mode = when {
-                        request.harnessMinimal && request.bookMode -> throw BadRequestException("Choose one workspace mode")
-                        request.harnessMinimal -> WorkspaceMode.HARNESS_MINIMAL
-                        request.bookMode -> WorkspaceMode.BOOK
-                        else -> WorkspaceMode.NORMAL
-                    },
-                    bookPromptLanguage = BookPromptLanguage.of(request.bookPromptLanguage.orEmpty()),
-                )
+                val remoteReq = request.remote
+                if (remoteReq != null) {
+                    val svc = remoteService ?: throw BadRequestException("Remote SSH workspaces are not enabled")
+                    val (draft, secret) = parseRemoteUpsert(remoteReq)
+                    val requiredSecret = secret ?: throw BadRequestException("SSH credentials are required")
+                    svc.createRemoteWorkspace(
+                        name = request.name.orEmpty(),
+                        mode = mode,
+                        draft = draft,
+                        secret = requiredSecret,
+                        bookPromptLanguage = bookPromptLanguage,
+                        codemodeMode = codemodeMode,
+                        codemodeApproval = codemodeApproval,
+                    )
+                } else {
+                    workspaceRepository.create(
+                        name = request.name.orEmpty(),
+                        mode = mode,
+                        bookPromptLanguage = bookPromptLanguage,
+                        codemodeMode = codemodeMode,
+                        codemodeApproval = codemodeApproval,
+                    )
+                }
             } catch (error: IllegalArgumentException) {
                 throw BadRequestException(error.message ?: "Invalid workspace name")
             }
-            call.respond(HttpStatusCode.Created, workspace.toDto())
+            call.respond(HttpStatusCode.Created, workspace.toFullDto())
         }
 
         get("/{id}") {
             val workspace = requireWorkspace(workspaceRepository, call.parameters["id"])
-            call.respond(workspace.toDto())
+            call.respond(workspace.toFullDto())
         }
 
         get("/{id}/installed") {
             val workspace = requireWorkspace(workspaceRepository, call.parameters["id"])
             val installed = workspaceRepository.rootfsReady(workspace.id)
             call.respond(mapOf("installed" to installed))
+        }
+
+        post("/{id}/mode-change-preflight") {
+            val workspace = requireWorkspace(workspaceRepository, call.parameters["id"])
+            val request = call.receive<WorkspaceModeChangePreflightRequest>()
+            val parsedMode = request.mode?.let { parseWorkspaceModeStrict(it) }
+            val nextMode = resolveTargetWorkspaceMode(
+                current = workspace,
+                mode = parsedMode,
+                bookMode = request.bookMode,
+                harnessMinimal = request.harnessMinimal,
+            )
+            val nextCodemode = request.codemodeMode?.let { parseCodemodeModeStrict(it) }
+                ?: workspace.resolvedCodemodeMode
+            val preflight = evaluateModeChangePreflight(
+                workspaceId = workspace.id,
+                current = workspace,
+                targetMode = nextMode,
+                targetCodemodeMode = nextCodemode,
+                runtimeGate = workspaceRepository.runtimeGate,
+                bookHistory = bookHistory,
+            )
+            call.respond(preflight)
         }
 
         put("/{id}") {
@@ -162,12 +232,36 @@ fun Route.workspaceRoutes(
             if (patch.hasSubagentModelId && patch.subagentModelId != null) {
                 requireToolCapableChatModelId(settingsStore.settingsFlow.value, patch.subagentModelId)
             }
-            // 单次原子写入: 普通字段 + expose + compatibility + toolApprovals/enablement
+            // 单次原子写入: 普通字段 + expose + compatibility + mode + codemode + toolApprovals/enablement
             // 增量 JSON 全部在一个 latest.copy transform 内, 由 applyConfigPatch 统一
             // 走 Room 事务 + gate 发布 (取消受影响在途工具/关闭相关 session)。
-            // 路由层不再逐字段独立写库、也不再自行 close bash/终端会话。
+            // 若客户端在空闲一键切换时携带 confirmModeChange=false，则在 gate prepare 阶段原子复核，
+            // 仅当并发瞬间新增了确需确认的活跃执行或定稿锁时返回 409。
+            var preflightChecked = false
             val updated = (try {
                 workspaceRepository.applyConfigPatch(id) { workspace ->
+                    val nextMode = resolveTargetWorkspaceMode(
+                        current = workspace,
+                        mode = patch.mode,
+                        bookMode = patch.bookMode,
+                        harnessMinimal = patch.harnessMinimal,
+                    )
+                    val nextCodemodeMode = patch.codemodeMode ?: workspace.resolvedCodemodeMode
+                    val nextCodemodeApproval = patch.codemodeApproval ?: workspace.resolvedCodemodeApproval
+                    if (patch.confirmModeChange == false && !preflightChecked) {
+                        preflightChecked = true
+                        val preflight = evaluateModeChangePreflight(
+                            workspaceId = id,
+                            current = workspace,
+                            targetMode = nextMode,
+                            targetCodemodeMode = nextCodemodeMode,
+                            runtimeGate = workspaceRepository.runtimeGate,
+                            bookHistory = bookHistory,
+                        )
+                        if (preflight.requiresConfirmation) {
+                            throw ModeChangeConfirmationRequiredException(preflight)
+                        }
+                    }
                     workspace.copy(
                         name = if (patch.hasName) {
                             patch.name?.trim()?.ifBlank { workspace.name } ?: workspace.name
@@ -209,8 +303,11 @@ fun Route.workspaceRoutes(
                             )
                             else -> workspace.toolEnablement
                         },
-                        bookMode = patch.bookMode ?: workspace.bookMode,
+                        bookMode = nextMode == WorkspaceMode.BOOK,
+                        harnessMinimal = nextMode == WorkspaceMode.HARNESS_MINIMAL,
                         bookPromptLanguage = patch.bookPromptLanguage?.id ?: workspace.bookPromptLanguage,
+                        codemodeMode = nextCodemodeMode.id,
+                        codemodeApproval = nextCodemodeApproval.id,
                     ).also { next ->
                         require(!(next.bookMode && next.harnessMinimal)) { "A harness workspace cannot be a book workspace" }
                         if (patch.hasName && next.name != workspace.name &&
@@ -220,11 +317,20 @@ fun Route.workspaceRoutes(
                         }
                     }
                 }
+            } catch (conflict: ModeChangeConfirmationRequiredException) {
+                call.respond(
+                    HttpStatusCode.Conflict,
+                    WorkspaceModeChangeConflictDto(
+                        error = "Mode change requires user confirmation",
+                        preflight = conflict.preflight,
+                    )
+                )
+                return@put
             } catch (error: IllegalArgumentException) {
                 // 含 tool_enablement 存储损坏时 mergedJson 的 fail-closed 拒绝
                 throw BadRequestException(error.message ?: "Invalid workspace update")
             }) ?: throw NotFoundException("Workspace not found")
-            call.respond(updated.toDto())
+            call.respond(updated.toFullDto())
         }
 
         delete("/{id}") {
@@ -236,6 +342,91 @@ fun Route.workspaceRoutes(
             call.respond(HttpStatusCode.NoContent)
         }
 
+        post("/remote/test") {
+            val svc = remoteService ?: throw BadRequestException("Remote SSH workspaces are not enabled")
+            val request = call.receive<WorkspaceRemoteProbeRequest>()
+            respondRemoteProbe(call, svc, workspaceId = null, request = request)
+        }
+
+        post("/remote/browse") {
+            val svc = remoteService ?: throw BadRequestException("Remote SSH workspaces are not enabled")
+            val request = call.receive<WorkspaceRemoteProbeRequest>()
+            val target = request.browsePath?.trim()?.takeIf { it.isNotEmpty() }
+                ?: request.remotePath.trim().ifEmpty { "~" }
+            respondRemoteProbe(call, svc, workspaceId = null, request = request.copy(browsePath = target))
+        }
+
+        get("/{id}/remote") {
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            val workspace = requireWorkspace(workspaceRepository, id)
+            call.respond(
+                WorkspaceRemoteStatusResponse(
+                    enabled = workspace.remoteEnabled,
+                    remote = remoteService?.getStatus(id)?.toRemoteDto(),
+                )
+            )
+        }
+
+        put("/{id}/remote") {
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            requireWorkspace(workspaceRepository, id)
+            val svc = remoteService ?: throw BadRequestException("Remote SSH workspaces are not enabled")
+            val request = call.receive<WorkspaceRemoteUpsertRequest>()
+            try {
+                val (draft, secret) = parseRemoteUpsert(request)
+                svc.saveAndEnable(id, draft, secret)
+            } catch (error: IllegalArgumentException) {
+                throw BadRequestException(error.message ?: "Invalid SSH settings")
+            } catch (error: NoSuchElementException) {
+                throw NotFoundException(error.message ?: "Workspace not found")
+            }
+            call.respond(
+                WorkspaceRemoteStatusResponse(
+                    enabled = true,
+                    remote = svc.getStatus(id)?.toRemoteDto(),
+                )
+            )
+        }
+
+        delete("/{id}/remote") {
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            requireWorkspace(workspaceRepository, id)
+            val svc = remoteService ?: throw BadRequestException("Remote SSH workspaces are not enabled")
+            val rawClear = call.request.queryParameters["clear"]
+            val clearCredentials = when (rawClear) {
+                null -> true
+                "true" -> true
+                "false" -> false
+                else -> throw BadRequestException("Invalid clear parameter: $rawClear")
+            }
+            val disabled = svc.disableRemote(id, clearCredentials = clearCredentials)
+            if (!disabled) throw NotFoundException("Workspace not found")
+            call.respond(
+                WorkspaceRemoteStatusResponse(
+                    enabled = false,
+                    remote = svc.getStatus(id)?.toRemoteDto(),
+                )
+            )
+        }
+
+        post("/{id}/remote/test") {
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            requireWorkspace(workspaceRepository, id)
+            val svc = remoteService ?: throw BadRequestException("Remote SSH workspaces are not enabled")
+            val request = call.receive<WorkspaceRemoteProbeRequest>()
+            respondRemoteProbe(call, svc, workspaceId = id, request = request)
+        }
+
+        post("/{id}/remote/browse") {
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            requireWorkspace(workspaceRepository, id)
+            val svc = remoteService ?: throw BadRequestException("Remote SSH workspaces are not enabled")
+            val request = call.receive<WorkspaceRemoteProbeRequest>()
+            val target = request.browsePath?.trim()?.takeIf { it.isNotEmpty() }
+                ?: request.remotePath.trim().ifEmpty { "~" }
+            respondRemoteProbe(call, svc, workspaceId = id, request = request.copy(browsePath = target))
+        }
+
         if (rootfsInstallService != null) {
             // Web 也能装/重装 rootfs。状态与 App 工作区页共用同一个服务级任务。
             get("/{id}/rootfs") {
@@ -245,13 +436,18 @@ fun Route.workspaceRoutes(
             }
             post("/{id}/rootfs") {
                 val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-                requireWorkspace(workspaceRepository, id)
+                val workspace = requireWorkspace(workspaceRepository, id)
+                if (workspace.remoteEnabled) {
+                    throw BadRequestException("Rootfs installation is not supported for remote SSH workspaces")
+                }
                 val url = parseRootfsInstallUrl(call.receiveText()) ?: defaultRootfsUrl()
                 rootfsInstallService.dismiss(id)
                 val state = try {
                     rootfsInstallService.start(id, url)
                 } catch (_: RootfsInstallAlreadyRunningException) {
                     throw CodedApiException(HttpStatusCode.Conflict, "ROOTFS_INSTALLING", "Rootfs install already running")
+                } catch (e: IllegalStateException) {
+                    throw BadRequestException(e.message ?: "Rootfs installation is not allowed")
                 }
                 call.respond(HttpStatusCode.Accepted, RootfsInstallStatusDto(state, defaultRootfsUrl()))
             }
@@ -269,10 +465,8 @@ fun Route.workspaceRoutes(
             val workspace = requireWorkspace(workspaceRepository, id)
             val area = parseArea(call.request.queryParameters["area"])
             val path = call.request.queryParameters["path"].orEmpty()
-            val entries = try {
+            val entries = workspaceFileApiOperation {
                 workspaceRepository.listFiles(id, area, path)
-            } catch (error: IllegalArgumentException) {
-                throw BadRequestException(error.message ?: "Invalid path")
             }
             val visibleEntries = if (workspace.bookMode && area == WorkspaceStorageArea.FILES && path.isBlank()) {
                 entries.filterNot { it.name == BookStore.BOOK_DIR }
@@ -354,10 +548,8 @@ fun Route.workspaceRoutes(
             val path = call.request.queryParameters["path"]?.trim().orEmpty()
             if (path.isBlank()) throw BadRequestException("Missing file path")
             // 先校验存在且为文件再写响应头, 否则错误只会在 body 输出流里才暴露
-            try {
+            workspaceFileApiOperation {
                 workspaceRepository.fileSize(id, area, path)
-            } catch (error: IllegalArgumentException) {
-                throw BadRequestException(error.message ?: "Unable to download file")
             }
             val fileName = path.substringAfterLast('/').ifBlank { "file" }
             val encodedName = URLEncoder.encode(fileName, StandardCharsets.UTF_8).replace("+", "%20")
@@ -429,13 +621,15 @@ fun Route.workspaceRoutes(
                         val first = rawInput.read()
                         if (first < 0) throw BadRequestException("Uploaded file is empty")
                         rawInput.unread(first)
-                        uploaded = workspaceRepository.importFile(
-                            id = id,
-                            area = area,
-                            destinationPath = destination,
-                            fileName = fileName,
-                            inputStream = SizeLimitedInputStream(rawInput, MAX_UPLOAD_FILE_SIZE_BYTES),
-                        )
+                        uploaded = workspaceFileApiOperation {
+                            workspaceRepository.importFile(
+                                id = id,
+                                area = area,
+                                destinationPath = destination,
+                                fileName = fileName,
+                                inputStream = SizeLimitedInputStream(rawInput, MAX_UPLOAD_FILE_SIZE_BYTES),
+                            )
+                        }
                     }
                 } finally {
                     part.release()
@@ -458,8 +652,17 @@ fun Route.workspaceRoutes(
             if (source.isBlank() || target.isBlank()) throw BadRequestException("Missing source or target path")
             try {
                 workspaceRepository.moveFile(id, source, target, request.overwrite)
-            } catch (error: IllegalArgumentException) {
-                throw BadRequestException(error.message ?: "Unable to move file")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                sshApiErrorOrNull(error)?.let { throw it }
+                if (error is UnsupportedOperationException) {
+                    throw BadRequestException("Operation is not supported for this workspace area")
+                }
+                if (error is IllegalArgumentException) {
+                    throw BadRequestException(error.message ?: "Unable to move file")
+                }
+                throw error
             }
             call.respond(MoveWorkspaceFileResponse(source = source, target = target))
         }
@@ -500,6 +703,10 @@ fun Route.workspaceRoutes(
                 throw BadRequestException(sanitize(error.message).ifBlank { "Unable to transfer files" })
             } catch (error: Throwable) {
                 if (error is ApiException) throw error
+                sshApiErrorOrNull(error)?.let { throw it }
+                if (error is UnsupportedOperationException) {
+                    throw BadRequestException("Operation is not supported for this workspace area")
+                }
                 throw RuntimeException("Workspace transfer failed")
             }
             call.respond(
@@ -551,11 +758,20 @@ fun Route.workspaceRoutes(
                 try {
                     // 网页端删了锁定的章节：连锁进回收站，并在 App 里留一条提醒
                     withContext(foreignDelete) { workspaceRepository.deleteFile(id, area, path, recursive) }
-                } catch (error: IllegalArgumentException) {
-                    throw BadRequestException(
-                        sanitizeWorkspaceHostPaths(error.message, workspace.root)
-                            .ifBlank { "Unable to delete file" }
-                    )
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Throwable) {
+                    sshApiErrorOrNull(error)?.let { throw it }
+                    if (error is UnsupportedOperationException) {
+                        throw BadRequestException("Operation is not supported for this workspace area")
+                    }
+                    if (error is IllegalArgumentException) {
+                        throw BadRequestException(
+                            sanitizeWorkspaceHostPaths(error.message, workspace.root)
+                                .ifBlank { "Unable to delete file" }
+                        )
+                    }
+                    throw error
                 }
             }
             if (!deleted) throw NotFoundException("File not found")
@@ -580,6 +796,7 @@ fun Route.workspaceRoutes(
                             .ifBlank { "Unable to delete selection" }
                     )
                 } catch (error: IllegalStateException) {
+                    sshApiErrorOrNull(error)?.let { throw it }
                     if (error.message?.contains("not found", ignoreCase = true) == true) {
                         throw NotFoundException("Workspace not found")
                     }
@@ -587,6 +804,10 @@ fun Route.workspaceRoutes(
                     throw RuntimeException("Workspace batch delete failed")
                 } catch (error: Throwable) {
                     if (error is ApiException) throw error
+                    sshApiErrorOrNull(error)?.let { throw it }
+                    if (error is UnsupportedOperationException) {
+                        throw BadRequestException("Operation is not supported for this workspace area")
+                    }
                     throw RuntimeException("Workspace batch delete failed")
                 }
             }
@@ -856,6 +1077,104 @@ internal fun isWorkspaceImageFile(name: String): Boolean {
     return ext in IMAGE_EXTENSIONS
 }
 
+private class ModeChangeConfirmationRequiredException(
+    val preflight: WorkspaceModeChangePreflightResponse,
+) : RuntimeException("Mode change requires confirmation")
+
+internal fun parseWorkspaceModeStrict(raw: String): WorkspaceMode =
+    WorkspaceMode.entries.firstOrNull { it.id == raw }
+        ?: throw BadRequestException("mode must be normal, book, or harness_minimal")
+
+internal fun parseCodemodeModeStrict(raw: String): CodemodeMode =
+    CodemodeMode.entries.firstOrNull { it.id == raw }
+        ?: throw BadRequestException("codemodeMode must be off, hybrid, or only")
+
+internal fun parseCodemodeApprovalStrict(raw: String): CodemodeApprovalPolicy =
+    CodemodeApprovalPolicy.entries.firstOrNull { it.id == raw }
+        ?: throw BadRequestException("codemodeApproval must be follow_tools, always, or never")
+
+private fun resolveCreateWorkspaceMode(request: CreateWorkspaceRequest): WorkspaceMode {
+    if (request.mode != null) {
+        val parsed = parseWorkspaceModeStrict(request.mode)
+        if ((request.bookMode && parsed != WorkspaceMode.BOOK) ||
+            (request.harnessMinimal && parsed != WorkspaceMode.HARNESS_MINIMAL)
+        ) {
+            throw BadRequestException("Conflicting workspace mode fields")
+        }
+        return parsed
+    }
+    return when {
+        request.harnessMinimal && request.bookMode -> throw BadRequestException("Choose one workspace mode")
+        request.harnessMinimal -> WorkspaceMode.HARNESS_MINIMAL
+        request.bookMode -> WorkspaceMode.BOOK
+        else -> WorkspaceMode.NORMAL
+    }
+}
+
+internal fun resolveTargetWorkspaceMode(
+    current: WorkspaceEntity,
+    mode: WorkspaceMode?,
+    bookMode: Boolean?,
+    harnessMinimal: Boolean?,
+): WorkspaceMode {
+    if (mode != null) {
+        if ((bookMode != null && bookMode != (mode == WorkspaceMode.BOOK)) ||
+            (harnessMinimal != null && harnessMinimal != (mode == WorkspaceMode.HARNESS_MINIMAL))
+        ) {
+            throw BadRequestException("Conflicting workspace mode fields")
+        }
+        return mode
+    }
+    if (bookMode == true && harnessMinimal == true) {
+        throw BadRequestException("A harness workspace cannot be a book workspace")
+    }
+    if (bookMode == null && harnessMinimal == null) {
+        return current.mode
+    }
+    val nextBook = bookMode ?: if (harnessMinimal == true) false else current.bookMode
+    val nextHarness = harnessMinimal ?: if (bookMode == true) false else current.harnessMinimal
+    if (nextBook && nextHarness) {
+        throw BadRequestException("A harness workspace cannot be a book workspace")
+    }
+    return when {
+        nextBook -> WorkspaceMode.BOOK
+        nextHarness -> WorkspaceMode.HARNESS_MINIMAL
+        else -> WorkspaceMode.NORMAL
+    }
+}
+
+internal suspend fun evaluateModeChangePreflight(
+    workspaceId: String,
+    current: WorkspaceEntity,
+    targetMode: WorkspaceMode,
+    targetCodemodeMode: CodemodeMode,
+    runtimeGate: WorkspaceRuntimeGate,
+    bookHistory: BookHistory?,
+): WorkspaceModeChangePreflightResponse {
+    val isStructuralModeChange = targetMode != current.mode
+    val isCodemodeDisabling = current.resolvedCodemodeMode != CodemodeMode.OFF && targetCodemodeMode == CodemodeMode.OFF
+    val isLeavingBook = current.bookMode && targetMode != WorkspaceMode.BOOK
+    val hasActiveModel = (isStructuralModeChange || isCodemodeDisabling) &&
+        runtimeGate.hasActiveModelExecution(workspaceId)
+    val hasActiveCli = isStructuralModeChange && runtimeGate.hasActiveCliGeneration(workspaceId)
+    val hasBookLocks = isLeavingBook &&
+        bookHistory != null &&
+        bookHistory.isBook(workspaceId) &&
+        (bookHistory.locks(workspaceId).isNotEmpty() || bookHistory.notices(workspaceId).isNotEmpty())
+    val reasons = buildList {
+        if (hasActiveModel) add("active_model_execution")
+        if (hasActiveCli) add("active_cli_generation")
+        if (hasBookLocks) add("book_locks")
+    }
+    return WorkspaceModeChangePreflightResponse(
+        hasActiveModelExecution = hasActiveModel,
+        hasActiveCliGeneration = hasActiveCli,
+        hasBookLocks = hasBookLocks,
+        requiresConfirmation = reasons.isNotEmpty(),
+        reasons = reasons,
+    )
+}
+
 internal data class WorkspaceUpdatePatch(
     val hasName: Boolean,
     val name: String?,
@@ -876,10 +1195,20 @@ internal data class WorkspaceUpdatePatch(
     // 工具启用覆盖 (稳定内建 ID -> enabled): 增量 merge, 缺键保留; 损坏配置修复走 reset 标记
     val hasToolEnablement: Boolean,
     val toolEnablement: Map<String, Boolean>,
-    // null = 不变；DSH 极简工作区不能转
+    // 统一三态模式 (null = 不变)
+    val mode: WorkspaceMode? = null,
+    // null = 不变（兼容旧调用方）
     val bookMode: Boolean? = null,
+    // null = 不变（已解锁创建后切换）
+    val harnessMinimal: Boolean? = null,
     // null = 不变
     val bookPromptLanguage: BookPromptLanguage? = null,
+    // null = 不变
+    val codemodeMode: CodemodeMode? = null,
+    // null = 不变
+    val codemodeApproval: CodemodeApprovalPolicy? = null,
+    // false = 客户端未弹确认框的一键切换，要求 gate prepare 原子复核；true/null = 已确认或兼容旧调用
+    val confirmModeChange: Boolean? = null,
     // true = 显式重置 tool_enablement 为 "{}" (全部启用); 与 toolEnablement 互斥
     val resetToolEnablement: Boolean,
 )
@@ -906,7 +1235,9 @@ internal fun parseWorkspaceUpdate(body: JsonObject): WorkspaceUpdatePatch {
     }
     if ("name" !in body && "subagentModelId" !in body && "subagentAllowContext" !in body &&
         "shellCompatibilityMode" !in body && "firstMessageFileSnapshot" !in body && "firstMessageFileSnapshotDepth" !in body && "toolApprovals" !in body &&
-        "toolEnablement" !in body && "resetToolEnablement" !in body && "bookMode" !in body && "bookPromptLanguage" !in body &&
+        "toolEnablement" !in body && "resetToolEnablement" !in body &&
+        "mode" !in body && "bookMode" !in body && "harnessMinimal" !in body && "bookPromptLanguage" !in body &&
+        "codemodeMode" !in body && "codemodeApproval" !in body &&
         EXPOSED_MOUNT_FIELD_TARGETS.keys.none { it in body }
     ) {
         throw BadRequestException("No workspace fields to update")
@@ -1007,6 +1338,40 @@ internal fun parseWorkspaceUpdate(body: JsonObject): WorkspaceUpdatePatch {
     } else {
         null
     }
+    val mode = if ("mode" in body) {
+        val raw = (body["mode"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            ?: throw BadRequestException("mode must be normal, book, or harness_minimal")
+        parseWorkspaceModeStrict(raw)
+    } else {
+        null
+    }
+    val bookMode = parseRequiredBoolean(body, "bookMode")
+    val harnessMinimal = parseRequiredBoolean(body, "harnessMinimal")
+    if (bookMode == true && harnessMinimal == true) {
+        throw BadRequestException("A harness workspace cannot be a book workspace")
+    }
+    if (mode != null && (
+            (bookMode != null && bookMode != (mode == WorkspaceMode.BOOK)) ||
+                (harnessMinimal != null && harnessMinimal != (mode == WorkspaceMode.HARNESS_MINIMAL))
+            )
+    ) {
+        throw BadRequestException("Conflicting workspace mode fields")
+    }
+    val codemodeMode = if ("codemodeMode" in body) {
+        val raw = (body["codemodeMode"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            ?: throw BadRequestException("codemodeMode must be off, hybrid, or only")
+        parseCodemodeModeStrict(raw)
+    } else {
+        null
+    }
+    val codemodeApproval = if ("codemodeApproval" in body) {
+        val raw = (body["codemodeApproval"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            ?: throw BadRequestException("codemodeApproval must be follow_tools, always, or never")
+        parseCodemodeApprovalStrict(raw)
+    } else {
+        null
+    }
+    val confirmModeChange = parseRequiredBoolean(body, "confirmModeChange")
     return WorkspaceUpdatePatch(
         hasName = hasName,
         name = name,
@@ -1023,8 +1388,13 @@ internal fun parseWorkspaceUpdate(body: JsonObject): WorkspaceUpdatePatch {
         hasToolEnablement = hasToolEnablement,
         toolEnablement = toolEnablement,
         resetToolEnablement = resetToolEnablement,
-        bookMode = parseRequiredBoolean(body, "bookMode"),
+        mode = mode,
+        bookMode = bookMode,
+        harnessMinimal = harnessMinimal,
         bookPromptLanguage = bookPromptLanguage,
+        codemodeMode = codemodeMode,
+        codemodeApproval = codemodeApproval,
+        confirmModeChange = confirmModeChange,
     )
 }
 
@@ -1085,3 +1455,115 @@ internal fun validateTransferPaths(paths: List<String>): List<String> {
 
 /** 网页端的删除：锁定的章节连锁进回收站，并留一条“网页端删除了锁定的章节”提醒。 */
 private val foreignDelete get() = BookHistory.lockElement(me.rerere.rikkihub.data.book.history.BookLockContext(foreign = true))
+
+private fun parseRemoteUpsert(request: WorkspaceRemoteUpsertRequest): Pair<WorkspaceRemoteDraft, SshSecret?> {
+    val authType = SshAuthType.parse(request.authType)
+    val secret = when (authType) {
+        SshAuthType.PASSWORD -> request.password?.takeIf { it.isNotEmpty() }?.let { SshSecret.Password(it) }
+        SshAuthType.PRIVATE_KEY -> request.privateKey?.takeIf { it.isNotBlank() }?.let {
+            SshSecret.PrivateKey(it, request.passphrase?.takeIf { pass -> pass.isNotEmpty() })
+        }
+    }
+    return WorkspaceRemoteDraft(
+        host = request.host.trim(),
+        port = request.port,
+        username = request.username.trim(),
+        authType = authType,
+        remotePath = request.remotePath.trim(),
+        trustedFingerprint = request.trustedFingerprint?.trim()?.takeIf { it.isNotEmpty() },
+        trustedKeyType = request.trustedKeyType?.trim()?.takeIf { it.isNotEmpty() },
+    ) to secret
+}
+
+private suspend fun respondRemoteProbe(
+    call: io.ktor.server.application.ApplicationCall,
+    remoteService: WorkspaceRemoteService,
+    workspaceId: String?,
+    request: WorkspaceRemoteProbeRequest,
+) {
+    try {
+        val authType = SshAuthType.parse(request.authType)
+        val secret = when (authType) {
+            SshAuthType.PASSWORD -> request.password?.takeIf { it.isNotEmpty() }?.let { SshSecret.Password(it) }
+            SshAuthType.PRIVATE_KEY -> request.privateKey?.takeIf { it.isNotBlank() }?.let {
+                SshSecret.PrivateKey(it, request.passphrase?.takeIf { pass -> pass.isNotEmpty() })
+            }
+        }
+        val draft = WorkspaceRemoteDraft(
+            host = request.host.trim(),
+            port = request.port,
+            username = request.username.trim(),
+            authType = authType,
+            remotePath = request.remotePath.trim().ifEmpty { "~" },
+            trustedFingerprint = request.trustedFingerprint?.trim()?.takeIf { it.isNotEmpty() },
+            trustedKeyType = request.trustedKeyType?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        val result = remoteService.testAndBrowse(
+            workspaceId = workspaceId,
+            draft = draft,
+            secretInput = secret,
+            browsePath = request.browsePath?.trim()?.takeIf { it.isNotEmpty() },
+            acceptNewHostKey = request.acceptNewHostKey,
+            acceptChangedFingerprint = request.acceptChangedFingerprint?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        call.respond(
+            WorkspaceRemoteProbeResponse(
+                fingerprint = result.fingerprint,
+                keyType = result.keyType,
+                resolvedPath = result.resolvedPath,
+                parentPath = computeRemoteParentPath(result.resolvedPath),
+                directories = result.directories.map { WorkspaceRemoteDirectoryDto(it.name, it.path) },
+            )
+        )
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: SshHostKeyUntrustedException) {
+        call.respond(
+            HttpStatusCode.Conflict,
+            WorkspaceRemoteHostKeyConflictDto(
+                error = error.message ?: "Host key not yet trusted",
+                errorCode = "SSH_HOST_KEY_UNTRUSTED",
+                fingerprint = error.fingerprint,
+                keyType = error.keyType,
+            )
+        )
+    } catch (error: SshHostKeyChangedException) {
+        call.respond(
+            HttpStatusCode.Conflict,
+            WorkspaceRemoteHostKeyConflictDto(
+                error = error.message ?: "Host key changed",
+                errorCode = "SSH_HOST_KEY_CHANGED",
+                fingerprint = error.actualFingerprint,
+                keyType = error.keyType,
+                expectedFingerprint = error.expectedFingerprint,
+            )
+        )
+    } catch (error: SshAuthenticationException) {
+        throw CodedApiException(HttpStatusCode.BadRequest, "SSH_AUTH_FAILED", error.message ?: "SSH authentication failed")
+    } catch (error: SshOperationException) {
+        throw when (error.reason) {
+            SshOperationException.Reason.INVALID_PRIVATE_KEY ->
+                CodedApiException(HttpStatusCode.BadRequest, "SSH_INVALID_KEY", error.message ?: "Invalid SSH private key or passphrase")
+            SshOperationException.Reason.PATH_NOT_FOUND ->
+                CodedApiException(HttpStatusCode.NotFound, "SSH_PATH_NOT_FOUND", error.message ?: "Remote path not found")
+            SshOperationException.Reason.NOT_A_DIRECTORY ->
+                CodedApiException(HttpStatusCode.BadRequest, "SSH_NOT_A_DIRECTORY", error.message ?: "Remote path is not a directory")
+            SshOperationException.Reason.PERMISSION_DENIED ->
+                CodedApiException(HttpStatusCode.Forbidden, "SSH_PERMISSION_DENIED", error.message ?: "Permission denied for remote path")
+            SshOperationException.Reason.SFTP_ERROR ->
+                CodedApiException(HttpStatusCode.BadRequest, "SSH_SFTP_ERROR", error.message ?: "Remote SFTP operation failed")
+            SshOperationException.Reason.CONNECTION_FAILED,
+            SshOperationException.Reason.CONFIGURATION_CHANGED,
+            -> CodedApiException(HttpStatusCode.BadGateway, "SSH_CONNECTION_FAILED", error.message ?: "SSH connection failed")
+        }
+    } catch (error: IOException) {
+        throw CodedApiException(HttpStatusCode.BadGateway, "SSH_CONNECTION_FAILED", "SSH connection failed")
+    } catch (error: IllegalArgumentException) {
+        throw BadRequestException(error.message ?: "Invalid SSH settings")
+    } catch (error: IllegalStateException) {
+        throw CodedApiException(HttpStatusCode.BadGateway, "SSH_CONNECTION_FAILED", error.message ?: "SSH connection failed")
+    }
+}
+
+private fun computeRemoteParentPath(current: String): String? =
+    me.rerere.workspace.ssh.SshRemotePaths.parentRemotePath(current)

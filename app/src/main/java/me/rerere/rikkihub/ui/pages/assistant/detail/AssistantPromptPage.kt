@@ -512,8 +512,11 @@ private fun AssistantPromptContent(
             ) {
                 val haptic = LocalHapticFeedback.current
                 val scripts = assistant.promptPreset.regexScripts
+                // ReorderableColumn keeps its first onSettle until the scripts change, so build on the latest assistant
+                // rather than the one from then (that put back fields changed since).
+                val latestAssistant by rememberUpdatedState(assistant)
                 fun updateScripts(next: List<RegexScript>) =
-                    onUpdate(assistant.copy(promptPreset = assistant.promptPreset.withRegexScripts(next)))
+                    onUpdate(latestAssistant.copy(promptPreset = latestAssistant.promptPreset.withRegexScripts(next)))
                 ReorderableColumn(
                     list = scripts,
                     onSettle = { fromIndex, toIndex ->

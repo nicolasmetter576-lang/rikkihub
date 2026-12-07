@@ -161,36 +161,47 @@ internal class McpSessionRegistry(
     }
 
     private suspend fun suspendIdleSessions() {
-        if (inForeground || activeToolCalls.get() > 0 || hasActiveWork()) return
-        backgroundSuspended = true
+        // 复查与置位放在同一把锁里：回到前台（onAppForegroundChanged）或工具调用开始（callTool）
+        // 不会插在两者之间，把前台留在挂起态，或让刚开始的调用拿到即将被关的客户端。
+        synchronized(suspendScheduleLock) {
+            if (inForeground || activeToolCalls.get() > 0 || hasActiveWork()) return
+            backgroundSuspended = true
+        }
         val snapshot = sessions.values.toList()
         withContext(ioDispatcher) {
             coroutineScope {
-                snapshot.forEach { session ->
-                    launch {
-                        session.lifecycleMutex.withLock {
-                            if (inForeground ||
-                                !backgroundSuspended ||
-                                activeToolCalls.get() > 0 ||
-                                hasActiveWork()
-                            ) {
-                                return@withLock
-                            }
-                            if (sessions[session.config.id] !== session) return@withLock
-                            session.reconnectJob?.cancel()
-                            session.reconnectJob = null
-                            session.reconnectAttempt = 0
-                            val sdkClient = session.client
-                            session.client = null
-                            session.connectedConfig = null
-                            sdkClient?.let { closeClient(it, session.config.commonOptions.name) }
-                            if (statusStore.status.value[session.config.id] != McpStatus.NeedsAuthorization) {
-                                statusStore.update(session.config.id, McpStatus.Idle)
-                            }
-                        }
-                    }
+                snapshot.forEach { session -> launch { suspendSession(session) } }
+            }
+        }
+    }
+
+    /**
+     * Closes [session]'s connection if the registry is still background-suspended and idle; false when
+     * it left the session alone (back in the foreground, a tool call or other work started, or the
+     * session was replaced).
+     */
+    private suspend fun suspendSession(session: McpSession): Boolean = withContext(ioDispatcher) {
+        session.lifecycleMutex.withLock {
+            if (sessions[session.config.id] !== session) return@withLock false
+            // 摘下客户端之后再回到前台的，resumeSuspendedSessions 能看到 client == null 并重连
+            val sdkClient = synchronized(suspendScheduleLock) {
+                if (inForeground || !backgroundSuspended || activeToolCalls.get() > 0 || hasActiveWork()) {
+                    return@withLock false
+                }
+                session.reconnectJob?.cancel()
+                session.reconnectJob = null
+                session.reconnectAttempt = 0
+                session.client.also {
+                    session.client = null
+                    session.connectedConfig = null
                 }
             }
+            // 已经摘下就要关完：回到前台会取消挂起任务，关到一半会漏掉连接
+            sdkClient?.let { withContext(NonCancellable) { closeClient(it, session.config.commonOptions.name) } }
+            if (statusStore.status.value[session.config.id] != McpStatus.NeedsAuthorization) {
+                statusStore.update(session.config.id, McpStatus.Idle)
+            }
+            true
         }
     }
 
@@ -233,13 +244,12 @@ internal class McpSessionRegistry(
             val mustReconnect = !hasSameConnectionParameters(existing.config, newConfig)
             existing.config = newConfig
             if (mustReconnect) {
-                if (backgroundSuspended) {
+                // 挂起期间有工具调用在跑（按需唤醒、刷新了令牌）时照前台处理，不能关掉它刚建的连接
+                if (backgroundSuspended && activeToolCalls.get() == 0) {
                     appScope.launch {
-                        closeSession(existing)
-                        if (sessions[newConfig.id] === existing &&
-                            statusStore.status.value[newConfig.id] != McpStatus.NeedsAuthorization
-                        ) {
-                            statusStore.update(newConfig.id, McpStatus.Idle)
+                        // 排队期间回到前台或开始了工具调用：照前台按新配置核对连接（恢复扫描会跳过非空的旧客户端）
+                        if (!suspendSession(existing) && sessions[newConfig.id] === existing) {
+                            addClient(newConfig, isExplicitSync = false)
                         }
                     }
                 } else {
@@ -250,7 +260,7 @@ internal class McpSessionRegistry(
     }
 
     suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): CallToolResult {
-        activeToolCalls.incrementAndGet()
+        synchronized(suspendScheduleLock) { activeToolCalls.incrementAndGet() }
         try {
             val session = sessions[serverId]
                 ?: throw McpClientUnavailableException("No MCP session for server $serverId")

@@ -7,9 +7,11 @@ import me.rerere.rikkihub.data.assistive.AssistiveActionRef
 import me.rerere.rikkihub.data.assistive.AssistiveBallConfig
 import me.rerere.rikkihub.data.assistive.AssistiveBallExportBundle
 import me.rerere.rikkihub.data.assistive.AssistiveBuiltInAction
+import me.rerere.rikkihub.data.assistive.AssistiveGestureBindings
 import me.rerere.rikkihub.data.assistive.AssistiveMenuEntry
 import me.rerere.rikkihub.data.assistive.AssistiveNotePasteMode
 import me.rerere.rikkihub.data.assistive.AssistiveProfile
+import me.rerere.rikkihub.data.assistive.AssistiveQuickInstruction
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.utils.JsonInstant
@@ -70,6 +72,64 @@ class AssistiveBallConfigMigrationTest {
         }.isFailure)
     }
 
+    @Test fun panelModesDefaultOffForOldConfigsAndSurviveExport() {
+        val old = JsonInstant.decodeFromString<AssistiveBallConfig>("""{"enabled":true,"opacity":0.6}""")
+        assertFalse(old.panelLocked)
+        assertFalse(old.panelOutsideScrim)
+        val set = imported.copy(panelLocked = true, panelOutsideScrim = true)
+        assertEquals(set, AssistiveBallExportBundle.decode(AssistiveBallExportBundle.encode(set)).config)
+    }
+
+    @Test fun legacyGestureBindingsKeepTheLongPressDefaultAndLeaveDoubleTapUnbound() {
+        val config = JsonInstant.decodeFromString<AssistiveBallConfig>("""
+            {"inAppProfile":{"gestures":{}},"externalProfile":{"gestures":{"longPress":null}}}
+        """.trimIndent())
+        assertEquals(AssistiveActionRef.BuiltIn(AssistiveBuiltInAction.CHAT_PANEL), config.inAppProfile.gestures.longPress)
+        assertNull(config.inAppProfile.gestures.doubleTap)
+        assertNull(config.externalProfile.gestures.longPress)
+        assertNull(config.externalProfile.gestures.doubleTap)
+    }
+
+    @Test fun externalDoubleTapResolvesOnlyActionsAvailableOutsideTheApp() {
+        val capture = AssistiveActionRef.BuiltIn(AssistiveBuiltInAction.CAPTURE_APP_SCREEN)
+        val chat = AssistiveActionRef.BuiltIn(AssistiveBuiltInAction.NEW_CHAT)
+        val instruction = AssistiveQuickInstruction("send", "Send", "{选中文字}")
+        val instructionRef = AssistiveActionRef.Instruction(instruction.id)
+        val profile = AssistiveProfile(gestures = AssistiveGestureBindings(doubleTap = capture))
+        val config = AssistiveBallConfig(
+            inAppProfile = profile,
+            externalProfile = profile,
+            quickInstructions = listOf(instruction),
+        )
+
+        assertEquals(capture, config.profileFor(true).gestures.doubleTap)
+        assertNull(config.profileFor(false).gestures.doubleTap)
+        for (ref in listOf(chat, instructionRef)) {
+            val external = profile.copy(gestures = profile.gestures.copy(doubleTap = ref))
+            assertEquals(ref, config.copy(externalProfile = external).profileFor(false).gestures.doubleTap)
+        }
+    }
+
+    @Test fun exportRoundTripPreservesDoubleTapBindingsAndDropsDanglingInstructions() {
+        val defaults = AssistiveBallConfig()
+        val instruction = AssistiveQuickInstruction("send", "Send", "{选中文字}")
+        val history = AssistiveActionRef.BuiltIn(AssistiveBuiltInAction.HISTORY)
+        val instructionRef = AssistiveActionRef.Instruction(instruction.id)
+        val config = defaults.copy(
+            inAppProfile = defaults.inAppProfile.copy(gestures = AssistiveGestureBindings(longPress = null, doubleTap = history)),
+            externalProfile = defaults.externalProfile.copy(gestures = AssistiveGestureBindings(doubleTap = instructionRef)),
+            quickInstructions = listOf(instruction),
+        )
+        val restored = AssistiveBallExportBundle.decode(AssistiveBallExportBundle.encode(config))
+        assertEquals(0, restored.skipped)
+        assertEquals(config, restored.config)
+
+        val withoutInstruction = config.copy(quickInstructions = emptyList())
+        val repaired = AssistiveBallExportBundle.decode(AssistiveBallExportBundle.encode(withoutInstruction)).config
+        assertEquals(history, repaired.inAppProfile.gestures.doubleTap)
+        assertNull(repaired.externalProfile.gestures.doubleTap)
+    }
+
     @Test fun bundleClipsSlotsAndFoldersAndIgnoresUnrecognizedAndOutOfScopeActions() {
         fun ref(name: String) = """{"type":"builtin","action":"$name"}"""
         fun action(name: String) = """{"type":"action","action":${ref(name)}}"""
@@ -89,12 +149,13 @@ class AssistiveBallConfigMigrationTest {
         assertEquals(8, result.config.inAppProfile.slots.size)
         assertEquals(8, (result.config.inAppProfile.slots.first() as AssistiveMenuEntry.Folder).items.size)
         assertEquals(5, result.clipped)
-        assertEquals(5, result.skipped)
+        assertEquals(6, result.skipped)
         assertEquals(0, result.restoredMenus)
         assertEquals(
             AssistiveActionRef.BuiltIn(AssistiveBuiltInAction.CHAT_PANEL),
             result.config.inAppProfile.gestures.longPress,
         )
+        assertEquals(AssistiveActionRef.BuiltIn(AssistiveBuiltInAction.HISTORY), result.config.inAppProfile.gestures.doubleTap)
         assertEquals(
             listOf(
                 AssistiveMenuEntry.Action(AssistiveActionRef.BuiltIn(AssistiveBuiltInAction.NOTE_LIST)),
@@ -102,6 +163,7 @@ class AssistiveBallConfigMigrationTest {
             result.config.externalProfile.slots,
         )
         assertNull(result.config.externalProfile.gestures.longPress)
+        assertNull(result.config.externalProfile.gestures.doubleTap)
     }
 
     @Test fun onlyUncustomizedProfilesReceiveNoteSlotsAndImportIsIdempotent() {
@@ -149,14 +211,20 @@ class AssistiveBallConfigMigrationTest {
                     {"type":"builtin","action":"translator"}
                   ]}
                 ],
-                "gestures": {"longPress": {"type":"builtin","action":"note_new"}},
+                "gestures": {
+                  "longPress": {"type":"builtin","action":"note_new"},
+                  "doubleTap": {"type":"builtin","action":"note_new"}
+                },
                 "customizedByUser": true
               }
             }
         """.trimIndent()
         val decoded = JsonInstant.decodeFromString<AssistiveBallConfig>(rawJson)
         assertTrue(decoded.enabled)
-        val normalized = decoded.withDefaultNoteSlots().normalized()
+        val migrated = decoded.withDefaultNoteSlots()
+        assertEquals(ref(AssistiveBuiltInAction.NOTE_LIST), migrated.inAppProfile.gestures.doubleTap)
+        assertEquals(ref(AssistiveBuiltInAction.NOTE_LIST), decoded.inAppProfile.availableIn(true).gestures.doubleTap)
+        val normalized = migrated.normalized()
         assertEquals(
             listOf(
                 slot(AssistiveBuiltInAction.NOTE_LIST),
@@ -193,5 +261,32 @@ class AssistiveBallConfigMigrationTest {
         val settings = Settings(assistiveBall = imported)
         assertTrue("assistiveBall" in JsonInstant.encodeToJsonElement(Settings.serializer(), settings).jsonObject)
         assertFalse("assistiveBall" in projectSettingsForWeb(settings))
+    }
+
+    @Test fun autoScreenTranslateActionRoundTripsInBothProfilesAndKeepsDefaultSlots() {
+        val defaults = AssistiveBallConfig()
+        assertEquals(7, defaults.inAppProfile.slots.size)
+        assertEquals(7, defaults.externalProfile.slots.size)
+
+        val autoRef = AssistiveActionRef.BuiltIn(AssistiveBuiltInAction.AUTO_SCREEN_TRANSLATE)
+        val configured = defaults.copy(
+            inAppProfile = defaults.inAppProfile.copy(
+                slots = listOf(AssistiveMenuEntry.Action(autoRef)),
+                gestures = AssistiveGestureBindings(doubleTap = autoRef),
+                customizedByUser = true,
+            ),
+            externalProfile = defaults.externalProfile.copy(
+                slots = listOf(AssistiveMenuEntry.Action(autoRef)),
+                gestures = AssistiveGestureBindings(longPress = autoRef, doubleTap = autoRef),
+                customizedByUser = true,
+            ),
+        )
+        val bytes = AssistiveBallExportBundle.encode(configured)
+        assertTrue(bytes.decodeToString().contains("auto_screen_translate"))
+        val decoded = AssistiveBallExportBundle.decode(bytes)
+        assertEquals(0, decoded.skipped)
+        assertEquals(configured, decoded.config)
+        assertEquals(autoRef, decoded.config.profileFor(true).gestures.doubleTap)
+        assertEquals(autoRef, decoded.config.profileFor(false).gestures.doubleTap)
     }
 }

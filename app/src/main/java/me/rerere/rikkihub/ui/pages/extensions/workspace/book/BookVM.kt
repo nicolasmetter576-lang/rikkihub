@@ -276,6 +276,17 @@ class BookVM(
         onDone = { onCreated(path) },
     ) { store.createChapter(workspaceId, path, "", afterId) }
 
+    fun initializeBook() = launch { store.initialize(workspaceId) }
+
+    fun initializeMissingFiles(onDone: (List<String>) -> Unit = {}) {
+        var created: List<String> = emptyList()
+        launch(onDone = { onDone(created) }) {
+            val res = store.initializeMissingFiles(workspaceId)
+            created = res.createdPaths
+            res.book
+        }
+    }
+
     private fun launch(onDone: () -> Unit = {}, block: suspend () -> Book) {
         viewModelScope.launch {
             try {

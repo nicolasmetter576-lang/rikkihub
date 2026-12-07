@@ -233,9 +233,11 @@ class BookStoreTest {
             "/workspace/.book/book.json", "/workspace/./.book/book.json", "/workspace//.book/chapters/c1.json",
             "/workspace/link/book.json",
         ).associateWith { path -> runCatching { writeFile.execute(write(path)) }.exceptionOrNull()?.message }
-        refused.forEach { (path, message) -> assertTrue("$path: $message", message.orEmpty().contains("book_update")) }
+        refused.forEach { (path, message) ->
+            assertTrue("$path: $message", message.orEmpty().contains("maintained by the app"))
+        }
         val edit = buildJsonObject { put("path", "/workspace/.book/book.json"); put("old_text", "rikkihub-book"); put("new_text", "x") }
-        assertTrue(runCatching { editFile.execute(edit) }.exceptionOrNull()?.message.orEmpty().contains("book_update"))
+        assertTrue(runCatching { editFile.execute(edit) }.exceptionOrNull()?.message.orEmpty().contains("maintained by the app"))
         assertEquals(manifest, manifestFile.readText())
         assertFalse(File(root, ".book/chapters/c1.json").exists())
 

@@ -40,6 +40,12 @@ import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.rotationStrategyOrDefault
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.provider.providers.PartGroup
+import me.rerere.ai.provider.providers.deepseek.DEEPSEEK_RESPONSES_PATHS
+import me.rerere.ai.provider.providers.deepseek.applyDeepSeekNativeTitleIfEligible
+import me.rerere.ai.provider.providers.deepseek.executeWithDeepSeekTitleFallback
+import me.rerere.ai.provider.providers.deepseek.extractJsonTitleString
+import me.rerere.ai.provider.providers.deepseek.streamWithDeepSeekTitleFallback
+import me.rerere.ai.provider.providers.deepseek.stripAutoInjectedDeepSeekTitle
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
 import me.rerere.ai.provider.providers.splitSystemPrompt
 import me.rerere.ai.registry.ModelRegistry
@@ -65,6 +71,7 @@ import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
+import me.rerere.ai.util.tagSensitiveIf
 import okhttp3.RequestBody
 import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.stringSafe
@@ -95,16 +102,29 @@ class ResponseAPI(
         messages: List<UIMessage>,
         params: TextGenerationParams
     ): TextGenerationResult = withContext(Dispatchers.IO) {
-        val requestBody = json.streamingJsonObjectBody(
-            buildRequestBody(
-                providerSetting = providerSetting,
-                messages = messages,
-                params = params,
-                stream = false,
-            )
+        val (body, autoTitleInjected) = buildRequestBodyWithMetadata(
+            providerSetting = providerSetting,
+            messages = messages,
+            params = params,
+            stream = false,
         )
+        executeWithDeepSeekTitleFallback(
+            autoTitleInjected = autoTitleInjected,
+            primary = { generateTextWithBody(providerSetting, params, body) },
+            fallbackWithoutTitle = {
+                generateTextWithBody(providerSetting, params, stripAutoInjectedDeepSeekTitle(body))
+            },
+        )
+    }
 
-        credentialPool.executeWithFailover(
+    private suspend fun generateTextWithBody(
+        providerSetting: ProviderSetting.OpenAI,
+        params: TextGenerationParams,
+        bodyJsonObject: JsonObject,
+    ): TextGenerationResult {
+        val requestBody = json.streamingJsonObjectBody(bodyJsonObject)
+
+        return credentialPool.executeWithFailover(
             providerId = providerSetting.id.toString(),
             modelId = params.model.modelId,
             candidates = providerSetting.apiKeyCandidates(),
@@ -117,6 +137,7 @@ class ResponseAPI(
                         tag(CredentialLogTag::class.java, CredentialLogTag(cred.displayLabel))
                     }
                 }
+                .tagSensitiveIf(params.sensitiveContent)
                 .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
                 .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
                 .post(requestBody)
@@ -147,23 +168,28 @@ class ResponseAPI(
         messages: List<UIMessage>,
         params: TextGenerationParams
     ): Flow<StreamChunk> {
-        val requestBody = json.streamingJsonObjectBody(
-            buildRequestBody(
-                providerSetting = providerSetting,
-                messages = messages,
-                params = params,
-                stream = true,
-            )
+        val (body, autoTitleInjected) = buildRequestBodyWithMetadata(
+            providerSetting = providerSetting,
+            messages = messages,
+            params = params,
+            stream = true,
         )
-
-        return credentialPool.streamWithFailover(
-            providerId = providerSetting.id.toString(),
-            modelId = params.model.modelId,
-            candidates = providerSetting.apiKeyCandidates(),
-            strategy = providerSetting.rotationStrategyOrDefault(),
-        ) { cred ->
-            streamSingleRequest(providerSetting, params, requestBody, cred.value, cred.displayLabel)
-        }.releaseOnFirstChunk(requestBody)
+        fun streamForBody(bodyJsonObject: JsonObject): Flow<StreamChunk> {
+            val requestBody = json.streamingJsonObjectBody(bodyJsonObject)
+            return credentialPool.streamWithFailover(
+                providerId = providerSetting.id.toString(),
+                modelId = params.model.modelId,
+                candidates = providerSetting.apiKeyCandidates(),
+                strategy = providerSetting.rotationStrategyOrDefault(),
+            ) { cred ->
+                streamSingleRequest(providerSetting, params, requestBody, cred.value, cred.displayLabel)
+            }.releaseOnFirstChunk(requestBody)
+        }
+        return streamWithDeepSeekTitleFallback(
+            autoTitleInjected = autoTitleInjected,
+            primary = { streamForBody(body) },
+            fallbackWithoutTitle = { streamForBody(stripAutoInjectedDeepSeekTitle(body)) },
+        )
     }
 
     private fun streamSingleRequest(
@@ -180,6 +206,7 @@ class ResponseAPI(
                     tag(CredentialLogTag::class.java, CredentialLogTag(credentialLabel))
                 }
             }
+            .tagSensitiveIf(params.sensitiveContent)
             .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .post(requestBody)
@@ -194,7 +221,11 @@ class ResponseAPI(
             // trySendBlocking 阻塞等待通道可收, 不会在缓冲满时丢弃 delta (#1295)
             chunks.forEach { chunk ->
                 trySendBlocking(chunk).onFailure { e ->
-                    Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                    if (params.sensitiveContent) {
+                        Log.w(TAG, "onEvent: chunk dropped (${e?.javaClass?.simpleName})")
+                    } else {
+                        Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                    }
                 }
             }
         }
@@ -206,7 +237,9 @@ class ResponseAPI(
                 type: String?,
                 data: String
             ) {
-                Log.d(TAG, "onEvent: $id/$type $data")
+                if (!params.sensitiveContent) {
+                    Log.d(TAG, "onEvent: $id/$type $data")
+                }
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
                     sendChunks(result.chunks)
@@ -221,18 +254,30 @@ class ResponseAPI(
                 if (isClosedForSend) return
                 var exception = t
 
-                Log.e(TAG, "[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response", t)
+                if (params.sensitiveContent) {
+                    Log.e(TAG, "[onFailure] 发生错误: ${t?.javaClass?.name} / HTTP ${response?.code}")
+                } else {
+                    Log.e(TAG, "[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response", t)
+                }
 
                 val bodyRaw = response?.body?.stringSafe()
                 try {
                     if (!bodyRaw.isNullOrBlank()) {
                         val bodyElement = Json.parseToJsonElement(bodyRaw)
-                        Log.i(TAG, "onFailure: $bodyElement")
+                        if (!params.sensitiveContent) {
+                            Log.i(TAG, "onFailure: $bodyElement")
+                        }
                         exception = bodyElement.parseErrorDetail()
-                        Log.i(TAG, "onFailure: $exception")
+                        if (!params.sensitiveContent) {
+                            Log.i(TAG, "onFailure: $exception")
+                        }
                     }
                 } catch (e: Throwable) {
-                    Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e)
+                    if (params.sensitiveContent) {
+                        Log.w(TAG, "onFailure: failed to parse error response (${e.javaClass.simpleName})")
+                    } else {
+                        Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e)
+                    }
                 } finally {
                     close(httpFailure(exception, response, bodyRaw))
                 }
@@ -263,10 +308,17 @@ class ResponseAPI(
         messages: List<UIMessage>,
         params: TextGenerationParams,
         stream: Boolean
-    ): JsonObject {
+    ): JsonObject = buildRequestBodyWithMetadata(providerSetting, messages, params, stream).first
+
+    private fun buildRequestBodyWithMetadata(
+        providerSetting: ProviderSetting.OpenAI,
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+        stream: Boolean,
+    ): Pair<JsonObject, Boolean> {
         val host = providerSetting.baseUrl.toHttpUrl().host
         val capabilities = resolveResponseProviderCapabilities(host)
-        return buildJsonObject {
+        val merged = buildJsonObject {
             put("model", params.model.modelId)
             put("stream", stream)
             put("store", false)
@@ -290,7 +342,7 @@ class ResponseAPI(
             }
 
             // messages
-            put("input", buildMessages(messages))
+            put("input", buildMessages(messages, sensitiveContent = params.sensitiveContent))
 
             // reasoning
             if (params.model.abilities.contains(ModelAbility.REASONING)) {
@@ -356,14 +408,23 @@ class ResponseAPI(
                     }
                 }
             }
-        }.mergeCustomBody(params.customBody).also { body ->
-            // 工作区禁用工具的最终 wire 保护（Codex 经同一路径）：检查扁平
-            // tools 数组与 tool_choice 的名字，命中禁用名即拒绝发送。
-            params.workspaceToolPolicy?.enforceResponsesApiBody(body)
-        }
+        }.mergeCustomBody(params.customBody)
+        val (body, autoTitleInjected) = applyDeepSeekNativeTitleIfEligible(
+            requestUrl = "${providerSetting.baseUrl}${providerSetting.responsesPath}",
+            allowedPaths = DEEPSEEK_RESPONSES_PATHS,
+            body = merged,
+            requestConversationTitle = params.requestConversationTitle,
+        )
+        // 工作区禁用工具的最终 wire 保护（Codex 经同一路径）：检查扁平
+        // tools 数组与 tool_choice 的名字，命中禁用名即拒绝发送。
+        params.workspaceToolPolicy?.enforceResponsesApiBody(body)
+        return body to autoTitleInjected
     }
 
-    internal fun buildMessages(messages: List<UIMessage>) = buildJsonArray {
+    internal fun buildMessages(
+        messages: List<UIMessage>,
+        sensitiveContent: Boolean = false,
+    ) = buildJsonArray {
         messages.splitSystemPrompt().conversation
             .filter { message ->
                 message.isValidToUpload() || message.parts.any { part ->
@@ -373,14 +434,14 @@ class ResponseAPI(
             }
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
-                    addAssistantItems(message)
+                    addAssistantItems(message, sensitiveContent)
                 } else {
-                    addUserItems(message)
+                    addUserItems(message, sensitiveContent)
                 }
             }
     }
 
-    private fun JsonArrayBuilder.addAssistantItems(message: UIMessage) {
+    private fun JsonArrayBuilder.addAssistantItems(message: UIMessage, sensitiveContent: Boolean) {
         val groups = groupPartsByToolBoundary(message.parts)
         val contentBuffer = mutableListOf<UIMessagePart>()
 
@@ -398,7 +459,7 @@ class ResponseAPI(
                                 }
                                 // 先输出累积的文本/图片内容
                                 if (contentBuffer.isNotEmpty()) {
-                                    addContentItem(MessageRole.ASSISTANT, contentBuffer)
+                                    addContentItem(MessageRole.ASSISTANT, contentBuffer, sensitiveContent)
                                     contentBuffer.clear()
                                 }
                                 // 输出 reasoning item
@@ -445,10 +506,10 @@ class ResponseAPI(
 
                             is UIMessagePart.Image -> {
                                 if (contentBuffer.isNotEmpty()) {
-                                    addContentItem(MessageRole.ASSISTANT, contentBuffer)
+                                    addContentItem(MessageRole.ASSISTANT, contentBuffer, sensitiveContent)
                                     contentBuffer.clear()
                                 }
-                                addContentItem(MessageRole.USER, listOf(part))
+                                addContentItem(MessageRole.USER, listOf(part), sensitiveContent)
                             }
 
                             is UIMessagePart.Text -> {
@@ -457,7 +518,7 @@ class ResponseAPI(
 
                             is UIMessagePart.ServerTool -> {
                                 if (contentBuffer.isNotEmpty()) {
-                                    addContentItem(MessageRole.ASSISTANT, contentBuffer)
+                                    addContentItem(MessageRole.ASSISTANT, contentBuffer, sensitiveContent)
                                     contentBuffer.clear()
                                 }
                                 addServerToolItem(part)
@@ -471,7 +532,7 @@ class ResponseAPI(
                 is PartGroup.Tools -> {
                     // 先输出累积的内容
                     if (contentBuffer.isNotEmpty()) {
-                        addContentItem(MessageRole.ASSISTANT, contentBuffer)
+                        addContentItem(MessageRole.ASSISTANT, contentBuffer, sensitiveContent)
                         contentBuffer.clear()
                     }
 
@@ -499,7 +560,11 @@ class ResponseAPI(
                                                     put("type", "input_image")
                                                     put("image_url", encoded.base64)
                                                 }.onFailure {
-                                                    Log.w(TAG, "encode tool result image failed: ${tool.toolCallId}", it)
+                                                    if (sensitiveContent || part.url.startsWith("data:")) {
+                                                        Log.w(TAG, "encode tool result image failed (${it.javaClass.simpleName})")
+                                                    } else {
+                                                        Log.w(TAG, "encode tool result image failed: ${tool.toolCallId}", it)
+                                                    }
                                                     put("type", "input_text")
                                                     put("text", "Error: Failed to encode image to base64")
                                                 }
@@ -527,7 +592,7 @@ class ResponseAPI(
 
         // 输出剩余内容
         if (contentBuffer.isNotEmpty()) {
-            addContentItem(MessageRole.ASSISTANT, contentBuffer)
+            addContentItem(MessageRole.ASSISTANT, contentBuffer, sensitiveContent)
         }
     }
 
@@ -555,14 +620,18 @@ class ResponseAPI(
         })
     }
 
-    private fun JsonArrayBuilder.addUserItems(message: UIMessage) {
+    private fun JsonArrayBuilder.addUserItems(message: UIMessage, sensitiveContent: Boolean) {
         val contentParts = message.parts.filter { it is UIMessagePart.Text || it is UIMessagePart.Image }
         if (contentParts.isNotEmpty()) {
-            addContentItem(message.role, contentParts)
+            addContentItem(message.role, contentParts, sensitiveContent)
         }
     }
 
-    private fun JsonArrayBuilder.addContentItem(role: MessageRole, parts: List<UIMessagePart>) {
+    private fun JsonArrayBuilder.addContentItem(
+        role: MessageRole,
+        parts: List<UIMessagePart>,
+        sensitiveContent: Boolean,
+    ) {
         if (parts.isEmpty()) return
 
         add(buildJsonObject {
@@ -587,7 +656,11 @@ class ResponseAPI(
                                         put("type", "input_image")
                                         put("image_url", encodedImage.base64)
                                     }.onFailure {
-                                        Log.w(TAG, "encode image failed: ${part.url}", it)
+                                        if (sensitiveContent || part.url.startsWith("data:")) {
+                                            Log.w(TAG, "encode image failed (${it.javaClass.simpleName})")
+                                        } else {
+                                            Log.w(TAG, "encode image failed: ${part.url}", it)
+                                        }
                                         put("type", "input_text")
                                         put("text", "Error: Failed to encode image to base64")
                                     }
@@ -739,6 +812,7 @@ class ResponseAPI(
             finishReason = finishReason,
             usage = usage.snapshot,
             hasCompleteUsage = usage.hasCompleteUsage,
+            conversationTitle = extractJsonTitleString(jsonObject["title"]),
         )
     }
 }

@@ -43,12 +43,14 @@ internal object SettingsFieldMerge {
         val sameAssistants = base.assistants === next.assistants || base.assistants == next.assistants
         val samePromptLibrary = base.promptLibrary === next.promptLibrary || base.promptLibrary == next.promptLibrary
         val sameTavern = base.tavern === next.tavern || base.tavern == next.tavern
+        val samePromptTemplates = base.promptTemplates === next.promptTemplates || base.promptTemplates == next.promptTemplates
 
         fun stripUnchangedHeavyFields(s: Settings): Settings {
-            if (!sameLorebooks && !sameProviders && !sameAssistants && !samePromptLibrary && !sameTavern) {
+            if (!sameLorebooks && !sameProviders && !sameAssistants && !samePromptLibrary && !sameTavern && !samePromptTemplates) {
                 return s
             }
             return s.copy(
+                promptTemplates = if (samePromptTemplates) emptyList() else s.promptTemplates,
                 lorebooks = if (sameLorebooks) emptyList() else s.lorebooks,
                 providers = if (sameProviders) emptyList() else s.providers,
                 assistants = if (sameAssistants) emptyList() else s.assistants,
@@ -80,6 +82,7 @@ internal object SettingsFieldMerge {
             assistants = if (sameAssistants) latest.assistants else merged.assistants,
             promptLibrary = if (samePromptLibrary) latest.promptLibrary else merged.promptLibrary,
             tavern = if (sameTavern) latest.tavern else merged.tavern,
+            promptTemplates = if (samePromptTemplates) latest.promptTemplates else merged.promptTemplates,
             readRevision = latest.readRevision,
             readEpoch = latest.readEpoch,
         )

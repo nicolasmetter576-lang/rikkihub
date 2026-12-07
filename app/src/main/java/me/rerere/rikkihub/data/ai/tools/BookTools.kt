@@ -20,6 +20,7 @@ import me.rerere.rikkihub.data.book.Book
 import me.rerere.rikkihub.data.book.BookChapter
 import me.rerere.rikkihub.data.book.BookChapterEntry
 import me.rerere.rikkihub.data.book.BookManifest
+import me.rerere.rikkihub.data.book.BookManifestException
 import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.book.BookVolume
 import me.rerere.rikkihub.data.book.ChapterStatus
@@ -29,8 +30,12 @@ import me.rerere.rikkihub.data.book.history.FileLocks
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.workspace.WorkspaceManager
 
+import kotlinx.coroutines.currentCoroutineContext
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeExecutionElement
+
 private const val CONTENTS_LIMIT = 200
 private const val READ_MAX_CHARS = 20_000
+private const val CODEMODE_READ_MAX_CHARS = 128 * 1024
 private const val READ_PART_CHARS = 2_000
 private const val READ_MAX_CHAPTERS = 20
 private const val SEARCH_DEFAULT = 30
@@ -54,7 +59,22 @@ internal fun createBookTools(
         parameters = { InputSchema.Obj(properties = parameters, required = required) },
         needsApproval = { needsApproval(id) },
         workspaceIdentity = workspaceToolIdentity(workspace, id),
-        execute = { args -> listOf(UIMessagePart.Text(run(args.jsonObject))) },
+        execute = { args ->
+            try {
+                listOf(UIMessagePart.Text(run(args.jsonObject)))
+            } catch (e: BookManifestException) {
+                if (e.reason == BookManifestException.Reason.UNINITIALIZED) {
+                    listOf(
+                        UIMessagePart.Text(
+                            "This remote computer workspace has not initialized Book Mode yet (.book/book.json is missing on the PC). " +
+                                "Please ask the user to open the Book panel and tap 'Initialize Book Mode' (初始化作品模式) first.",
+                        ),
+                    )
+                } else {
+                    throw e
+                }
+            }
+        },
     )
     return listOf(
         tool(
@@ -227,7 +247,8 @@ private suspend fun readChapters(store: BookStore, workspaceId: String, args: Js
         }
     }
     val part = args.text("part") ?: "all"
-    val limit = (args.int("max_chars") ?: if (part == "all") READ_MAX_CHARS else READ_PART_CHARS).coerceIn(1, READ_MAX_CHARS)
+    val maxCap = if (currentCoroutineContext()[CodemodeExecutionElement.Key] != null) CODEMODE_READ_MAX_CHARS else READ_MAX_CHARS
+    val limit = (args.int("max_chars") ?: if (part == "all") maxCap else READ_PART_CHARS).coerceIn(1, maxCap)
     // 锁定的内容列在正文以外，不往正文里插标记
     val footer = entries.joinToString("") { BookLockPrompts.readFooter(language, locks[it.path]) }
     return sliceProse(text, part, limit, (args.int("offset") ?: 0).coerceAtLeast(0)) + footer

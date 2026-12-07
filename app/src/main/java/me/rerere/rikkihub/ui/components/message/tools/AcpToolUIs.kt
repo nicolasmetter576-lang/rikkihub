@@ -21,9 +21,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.res.stringResource
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
@@ -34,6 +37,8 @@ import me.rerere.hugeicons.stroke.Globe02
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Task01
 import me.rerere.hugeicons.stroke.Tools
+import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.ui.components.richtext.DiffView
 import me.rerere.rikkihub.ui.modifier.shimmer
@@ -62,7 +67,50 @@ object AcpToolUI : ToolUIRenderer {
     }
 
     @Composable
-    override fun title(context: ToolUIContext): String = AcpParts.titleOf(context.tool)
+    override fun title(context: ToolUIContext): String {
+        val friendly = friendlyBridgeTitle(context.tool)
+        return friendly ?: AcpParts.titleOf(context.tool)
+    }
+
+    @Composable
+    private fun friendlyBridgeTitle(tool: UIMessagePart.Tool): String? {
+        if (tool.toolName != "acp_call_mcp_tool" && tool.toolName != "call_mcp_tool") return null
+        val argsObj = remember(tool.input) {
+            runCatching { Json.parseToJsonElement(tool.input) }.getOrNull() as? JsonObject
+        } ?: return null
+        val server = (argsObj["ServerName"] ?: argsObj["serverName"] ?: argsObj["server_name"])
+            ?.let { (it as? JsonPrimitive)?.contentOrNull } ?: return null
+        if (server != AcpLocalBridge.SERVER_NAME) return null
+        val exposed = (argsObj["ToolName"] ?: argsObj["toolName"] ?: argsObj["tool_name"])
+            ?.let { (it as? JsonPrimitive)?.contentOrNull } ?: return null
+        val innerArgs = (argsObj["Arguments"] ?: argsObj["arguments"]) as? JsonObject
+        if (exposed.startsWith(AcpLocalBridge.NATIVE_PREFIX)) {
+            val raw = exposed.removePrefix(AcpLocalBridge.NATIVE_PREFIX)
+            val path = innerArgs?.text("path").orEmpty()
+            return when {
+                raw == "memory_read" -> stringResource(R.string.cli_tool_rk_memory_read, path.ifBlank { "/" })
+                raw in setOf("memory_write", "memory_str_replace", "memory_append") ->
+                    stringResource(R.string.cli_tool_rk_memory_write, path.ifBlank { "/" })
+                raw == "memory_delete" -> stringResource(R.string.cli_tool_rk_memory_delete, path.ifBlank { "/" })
+                raw == "memory_list" -> stringResource(R.string.cli_tool_rk_memory_list)
+                raw.startsWith("conversation_") -> stringResource(R.string.cli_tool_rk_conversation)
+                raw.startsWith("qubagu_") -> stringResource(R.string.cli_tool_rk_qubagu)
+                raw == "history_read" -> {
+                    val from = (innerArgs?.get("fromIndex") as? JsonPrimitive)?.intOrNull
+                    val to = (innerArgs?.get("toIndex") as? JsonPrimitive)?.intOrNull
+                    val range = if (from != null && to != null) "#$from–#$to" else "..."
+                    stringResource(R.string.cli_tool_rk_history_read, range)
+                }
+                raw == "use_skill" -> stringResource(R.string.cli_tool_rk_skill, innerArgs?.text("name").orEmpty())
+                else -> stringResource(R.string.cli_tool_rk_generic, raw)
+            }
+        }
+        if (exposed.startsWith(AcpLocalBridge.EXTERNAL_PREFIX)) {
+            val clean = exposed.removePrefix(AcpLocalBridge.EXTERNAL_PREFIX).replace("__", " · ")
+            return "MCP · $clean"
+        }
+        return null
+    }
 
     /** A denied card's output is the denial itself, which the card already shows with its reason. */
     private fun outputText(context: ToolUIContext): String =

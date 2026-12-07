@@ -66,6 +66,7 @@ class WorkspaceDetailVM(
     private val envSetupService: WorkspaceEnvSetupService,
     private val context: Context,
     private val bookHistory: me.rerere.rikkihub.data.book.history.BookHistory,
+    private val remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService,
 ) : ViewModel() {
     /** 这些路径（含文件夹里的）有几个文件带定稿锁（作品工作区的 FILES 区；删除、移出前提示用）。 */
     suspend fun lockedCount(paths: List<String>, area: WorkspaceStorageArea = WorkspaceStorageArea.FILES): Int {
@@ -76,6 +77,36 @@ class WorkspaceDetailVM(
 
     private val _state = MutableStateFlow(WorkspaceDetailState())
     val state = _state.asStateFlow()
+
+    val remoteStatus = remoteService.observeStatus(id)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    suspend fun testAndBrowseRemote(
+        draft: me.rerere.rikkihub.data.workspace.WorkspaceRemoteDraft,
+        secret: me.rerere.workspace.ssh.SshSecret?,
+        browsePath: String?,
+        acceptNew: Boolean,
+        acceptChangedFingerprint: String?,
+    ) = remoteService.testAndBrowse(
+        workspaceId = id,
+        draft = draft,
+        secretInput = secret,
+        browsePath = browsePath,
+        acceptNewHostKey = acceptNew,
+        acceptChangedFingerprint = acceptChangedFingerprint,
+    )
+
+    suspend fun saveRemote(
+        draft: me.rerere.rikkihub.data.workspace.WorkspaceRemoteDraft,
+        secret: me.rerere.workspace.ssh.SshSecret?,
+    ) {
+        remoteService.saveAndEnable(id, draft, secret)
+    }
+
+    suspend fun unbindRemote() {
+        val disabled = remoteService.disableRemote(id, clearCredentials = false)
+        check(disabled) { "Workspace not found: $id" }
+    }
 
     private val _terminalState = MutableStateFlow(WorkspaceTerminalState())
     val terminalState = _terminalState.asStateFlow()
@@ -205,15 +236,31 @@ class WorkspaceDetailVM(
         _settingsError.value = null
     }
 
+    @Volatile
+    private var currentTopology: WorkspaceBrowserTopology? = null
+    private var refreshJob: Job? = null
+    private val refreshSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private var envCheckJob: Job? = null
+    private val envCheckSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
     init {
-        // Rootfs 就绪或一次配置跑完后重新检测已装的环境项
+        // Rootfs 就绪或一次配置跑完后重新检测已装的环境项（仅本地工作区，绑定远程时立即取消并清空）
         viewModelScope.launch {
             combine(
-                repository.getByIdFlow(id).map { it?.shellStatus == WorkspaceShellStatus.READY.name },
+                repository.getByIdFlow(id),
                 envSetupService.states.map { it[id]?.active == true },
-            ) { ready, running -> ready && !running }
+            ) { workspace, running -> shouldCheckWorkspaceEnv(workspace, running) }
                 .distinctUntilChanged()
-                .collect { checkable -> if (checkable) refreshEnvStatus() else _envStatus.value = null }
+                .collect { checkable ->
+                    if (checkable) {
+                        refreshEnvStatus()
+                    } else {
+                        envCheckSeq.incrementAndGet()
+                        envCheckJob?.cancel()
+                        envCheckJob = null
+                        _envStatus.value = null
+                    }
+                }
         }
         // 装完（不论哪一端发起）刷新文件列表：rootfs 区此前是空的
         viewModelScope.launch {
@@ -223,12 +270,49 @@ class WorkspaceDetailVM(
                 .drop(1)
                 .collect { installing -> if (!installing) refresh() }
         }
-        // 单工作区 Flow 自动刷新: 配置写 (App/Web 双端) 落库后 state.workspace 自动更新,
-        // 各 setter 不再需要写后手动 loadWorkspace()
+        // 统一观察工作区实体与远程连接配置，避免首帧占位 null 误重置目录，并在切远程/换机/切模式时单飞刷新
         viewModelScope.launch {
-            repository.getByIdFlow(id).collect { workspace ->
-                val previous = _state.getAndUpdate { it.copy(workspace = workspace) }
-                if ((previous.workspace?.bookMode == true) != (workspace?.bookMode == true)) refresh()
+            combine(
+                repository.getByIdFlow(id),
+                remoteService.observeStatus(id),
+            ) { workspace, status -> workspace to status }.collect { (workspace, status) ->
+                val prevTopology = currentTopology
+                val nextTopology = workspace?.let { ws ->
+                    WorkspaceBrowserTopology(
+                        remoteEnabled = ws.remoteEnabled,
+                        bookMode = ws.bookMode,
+                        host = status?.config?.host,
+                        port = status?.config?.port,
+                        username = status?.config?.username,
+                        remotePath = status?.config?.remotePath,
+                        configUpdatedAt = status?.config?.updatedAt,
+                    )
+                }
+                currentTopology = nextTopology
+                var action = WorkspaceBrowserRefreshAction.NONE
+                _state.update { current ->
+                    action = resolveWorkspaceBrowserUpdate(
+                        previousTopology = prevTopology,
+                        nextTopology = nextTopology,
+                        currentArea = current.area,
+                        currentPath = current.path,
+                    )
+                    when (action) {
+                        WorkspaceBrowserRefreshAction.RESET_TO_FILES_ROOT -> current.copy(
+                            workspace = workspace,
+                            area = if (workspace?.remoteEnabled == true) WorkspaceStorageArea.FILES else current.area,
+                            path = "",
+                            entries = emptyList(),
+                            error = null,
+                        )
+                        WorkspaceBrowserRefreshAction.REFRESH_IN_PLACE,
+                        WorkspaceBrowserRefreshAction.NONE,
+                        -> current.copy(workspace = workspace)
+                    }
+                }
+                if (action != WorkspaceBrowserRefreshAction.NONE) {
+                    refresh()
+                }
                 _subagentPresetEditor.update { editor ->
                     val draft = editor.draft
                     if (draft == null || draft.workspaceId != null) editor else editor.copy(
@@ -254,10 +338,10 @@ class WorkspaceDetailVM(
             }
         }
         reloadSubagentLibrary()
-        refresh()
     }
 
     fun selectArea(area: WorkspaceStorageArea) {
+        if (state.value.workspace?.remoteEnabled == true && area == WorkspaceStorageArea.LINUX) return
         _state.update {
             it.copy(
                 area = area,
@@ -281,9 +365,12 @@ class WorkspaceDetailVM(
     fun openDirectoryOnce(area: WorkspaceStorageArea, path: String) {
         if (initialDirectoryApplied) return
         initialDirectoryApplied = true
-        if (state.value.area == area && state.value.path == path) return
-        _state.update { it.copy(area = area, path = path, entries = emptyList(), error = null) }
-        refresh()
+        val remote = state.value.workspace?.remoteEnabled == true
+        val effectiveArea = if (remote && area == WorkspaceStorageArea.LINUX) WorkspaceStorageArea.FILES else area
+        val effectivePath = if (remote && area == WorkspaceStorageArea.LINUX) "" else path
+        if (state.value.area == effectiveArea && state.value.path == effectivePath) return
+        _state.update { it.copy(area = effectiveArea, path = effectivePath, entries = emptyList(), error = null) }
+        if (currentTopology != null) refresh()
     }
 
     fun goUp() {
@@ -300,25 +387,33 @@ class WorkspaceDetailVM(
     }
 
     fun refresh() {
-        viewModelScope.launch { loadEntries() }
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch { loadEntries() }
     }
 
-    /** 列当前目录；会清掉 error，所以要在它之后再写结果提示 */
+    /** 列当前目录；会清掉 error，所以要在它之后再写结果提示；按请求序号+拓扑校验防止旧结果覆盖新端点 */
     private suspend fun loadEntries() {
+        val seq = refreshSeq.incrementAndGet()
+        val expectedTopology = currentTopology
         _state.update { it.copy(loading = true, error = null) }
         val (area, path) = state.value.let { it.area to it.path }
         runCatching {
             repository.listFiles(id = id, area = area, path = path)
         }.onSuccess { entries ->
+            if (refreshSeq.get() != seq || currentTopology != expectedTopology) return
             _state.update { state ->
+                if (state.area != area || state.path != path) return@update state
                 val visibleEntries = if (area == WorkspaceStorageArea.FILES && path.isBlank() &&
                     (bookHistory.isBook(id) || state.workspace?.bookMode == true)
                 ) entries.filterNot { it.name == BookStore.BOOK_DIR } else entries
                 state.copy(entries = visibleEntries, loading = false)
             }
         }.onFailure { error ->
-            _state.update {
-                it.copy(
+            if (error is CancellationException) throw error
+            if (refreshSeq.get() != seq || currentTopology != expectedTopology) return
+            _state.update { state ->
+                if (state.area != area || state.path != path) return@update state
+                state.copy(
                     entries = emptyList(),
                     loading = false,
                     error = error.message ?: context.getString(R.string.workspace_files_load_failed),
@@ -1110,8 +1205,30 @@ class WorkspaceDetailVM(
     suspend fun bookLockedOrNoticed(): Boolean =
         bookHistory.isBook(id) && (bookHistory.locks(id).isNotEmpty() || bookHistory.notices(id).isNotEmpty())
 
+    /** 当前工作区是否有活跃 AI 执行或活跃 CLI 生成回合（绝不误报交互终端）。 */
+    fun hasActiveModeSwitchImpact(isStructuralModeChange: Boolean): Boolean =
+        repository.runtimeGate.hasActiveModelExecution(id) ||
+            (isStructuralModeChange && repository.runtimeGate.hasActiveCliGeneration(id))
+
+    fun setMode(mode: me.rerere.rikkihub.data.db.entity.WorkspaceMode) {
+        patchWorkspace {
+            it.copy(
+                bookMode = mode == me.rerere.rikkihub.data.db.entity.WorkspaceMode.BOOK,
+                harnessMinimal = mode == me.rerere.rikkihub.data.db.entity.WorkspaceMode.HARNESS_MINIMAL,
+            )
+        }
+    }
+
+    fun setCodemodeMode(mode: me.rerere.rikkihub.data.db.entity.CodemodeMode) {
+        patchWorkspace { it.copy(codemodeMode = mode.id) }
+    }
+
+    fun setCodemodeApproval(policy: me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy) {
+        patchWorkspace { it.copy(codemodeApproval = policy.id) }
+    }
+
     fun setBookMode(enabled: Boolean) {
-        patchWorkspace { it.copy(bookMode = enabled) }
+        patchWorkspace { it.copy(bookMode = enabled, harnessMinimal = if (enabled) false else it.harnessMinimal) }
     }
 
     fun setBookPromptLanguage(language: BookPromptLanguage) {
@@ -1163,13 +1280,23 @@ class WorkspaceDetailVM(
     }
 
     fun refreshEnvStatus() {
-        viewModelScope.launch {
-            _envStatus.value = try {
+        val seq = envCheckSeq.incrementAndGet()
+        envCheckJob?.cancel()
+        if (state.value.workspace?.remoteEnabled == true) {
+            envCheckJob = null
+            _envStatus.value = null
+            return
+        }
+        envCheckJob = viewModelScope.launch {
+            val checked = try {
                 envSetupService.check(id)
             } catch (e: CancellationException) {
                 throw e
-            } catch (error: Throwable) {
+            } catch (_: Throwable) {
                 null
+            }
+            if (envCheckSeq.get() == seq && state.value.workspace?.remoteEnabled != true) {
+                _envStatus.value = checked
             }
         }
     }
@@ -1307,4 +1434,52 @@ sealed interface WorkspaceTerminalEntry {
     data class Command(val command: String) : WorkspaceTerminalEntry
     data class Result(val result: WorkspaceCommandResult) : WorkspaceTerminalEntry
     data class Error(val message: String) : WorkspaceTerminalEntry
+}
+
+internal data class WorkspaceBrowserTopology(
+    val remoteEnabled: Boolean,
+    val bookMode: Boolean,
+    val host: String? = null,
+    val port: Int? = null,
+    val username: String? = null,
+    val remotePath: String? = null,
+    val configUpdatedAt: Long? = null,
+) {
+    fun sameLocationTarget(other: WorkspaceBrowserTopology): Boolean =
+        remoteEnabled == other.remoteEnabled &&
+            (!remoteEnabled || (host == other.host && port == other.port && username == other.username && remotePath == other.remotePath))
+}
+
+internal enum class WorkspaceBrowserRefreshAction { NONE, REFRESH_IN_PLACE, RESET_TO_FILES_ROOT }
+
+internal fun shouldCheckWorkspaceEnv(workspace: WorkspaceEntity?, setupRunning: Boolean): Boolean =
+    workspace != null && !workspace.remoteEnabled && workspace.shellStatus == WorkspaceShellStatus.READY.name && !setupRunning
+
+internal fun resolveWorkspaceBrowserUpdate(
+    previousTopology: WorkspaceBrowserTopology?,
+    nextTopology: WorkspaceBrowserTopology?,
+    currentArea: WorkspaceStorageArea,
+    currentPath: String,
+): WorkspaceBrowserRefreshAction {
+    if (nextTopology == null) return WorkspaceBrowserRefreshAction.NONE
+    if (nextTopology.remoteEnabled && currentArea != WorkspaceStorageArea.FILES) {
+        return WorkspaceBrowserRefreshAction.RESET_TO_FILES_ROOT
+    }
+    if (previousTopology == null) {
+        return WorkspaceBrowserRefreshAction.REFRESH_IN_PLACE
+    }
+    if (!previousTopology.sameLocationTarget(nextTopology)) {
+        return WorkspaceBrowserRefreshAction.RESET_TO_FILES_ROOT
+    }
+    if (previousTopology.bookMode != nextTopology.bookMode) {
+        return if (currentPath == BookStore.BOOK_DIR || currentPath.startsWith("${BookStore.BOOK_DIR}/")) {
+            WorkspaceBrowserRefreshAction.RESET_TO_FILES_ROOT
+        } else {
+            WorkspaceBrowserRefreshAction.REFRESH_IN_PLACE
+        }
+    }
+    if (nextTopology.remoteEnabled && previousTopology.configUpdatedAt != nextTopology.configUpdatedAt) {
+        return WorkspaceBrowserRefreshAction.REFRESH_IN_PLACE
+    }
+    return WorkspaceBrowserRefreshAction.NONE
 }

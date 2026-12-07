@@ -37,6 +37,8 @@ enum class AssistiveBuiltInAction(val inAppOnly: Boolean = false, val available:
     @SerialName("voice_input") VOICE_INPUT,
     @SerialName("camera_send") CAMERA_SEND,
     @SerialName("translator") TRANSLATOR,
+    @SerialName("screenshot_translate") SCREENSHOT_TRANSLATE,
+    @SerialName("auto_screen_translate") AUTO_SCREEN_TRANSLATE,
     @SerialName("media_creation") MEDIA_CREATION,
     @SerialName("capture_app_screen") CAPTURE_APP_SCREEN(inAppOnly = true),
     @SerialName("toggle_theme") TOGGLE_THEME,
@@ -92,6 +94,7 @@ sealed interface AssistiveMenuEntry {
 @Serializable
 data class AssistiveGestureBindings(
     val longPress: AssistiveActionRef? = AssistiveActionRef.BuiltIn(AssistiveBuiltInAction.CHAT_PANEL),
+    val doubleTap: AssistiveActionRef? = null,
 )
 
 private fun slots(vararg actions: AssistiveBuiltInAction) =
@@ -142,8 +145,10 @@ data class AssistiveProfile(
 
     internal fun withDefaultNoteSlots(): AssistiveProfile {
         val migratedSlots = slots.migratedNoteEntries()
-        val migratedLongPress = gestures.longPress?.migratedNoteRef()
-        val migratedGestures = if (migratedLongPress == gestures.longPress) gestures else gestures.copy(longPress = migratedLongPress)
+        val migratedGestures = gestures.copy(
+            longPress = gestures.longPress?.migratedNoteRef(),
+            doubleTap = gestures.doubleTap?.migratedNoteRef(),
+        )
         val changed = migratedSlots != slots || migratedGestures != gestures
         if (customizedByUser) {
             return if (!changed) this else copy(slots = migratedSlots, gestures = migratedGestures)
@@ -181,6 +186,7 @@ data class AssistiveProfile(
             }.ifEmpty { minimumAssistiveSlots },
             gestures = AssistiveGestureBindings(
                 longPress = allowed(gestures.longPress),
+                doubleTap = allowed(gestures.doubleTap),
             ),
         )
     }
@@ -206,6 +212,10 @@ data class AssistiveBallConfig(
     ) + noteSlots),
     val notePasteMode: AssistiveNotePasteMode = AssistiveNotePasteMode.ASK_EVERY_TIME,
     val quickInstructions: List<AssistiveQuickInstruction> = emptyList(),
+    /** 聊天面板锁定：常驻，只能点 ✕ 关，面板外的点击都交给底下的 App。 */
+    val panelLocked: Boolean = false,
+    /** 解锁时面板外盖透明遮罩：底下的 App 点不到，双击遮罩关闭；不盖时外面照常能点，双击外面关闭。 */
+    val panelOutsideScrim: Boolean = false,
 ) {
     internal fun profileFor(inApp: Boolean): AssistiveProfile =
         (if (inApp) inAppProfile else externalProfile).availableIn(inApp, quickInstructions.mapTo(hashSetOf()) { it.id })
@@ -338,11 +348,11 @@ data class AssistiveBallExportBundle(val version: Int = 2, val config: Assistive
                         .let { (it as JsonObject).getValue("slots") }
                 } else JsonArray(entries)
                 (profile["gestures"] as? JsonObject)?.let { bindings ->
-                    profile["gestures"] = if ("longPress" in bindings) {
-                        JsonObject(mapOf("longPress" to (action(bindings["longPress"], inApp) ?: JsonNull)))
-                    } else {
-                        JsonObject(emptyMap())
+                    val rebuilt = buildMap<String, JsonElement> {
+                        if ("longPress" in bindings) put("longPress", action(bindings["longPress"], inApp) ?: JsonNull)
+                        if ("doubleTap" in bindings) put("doubleTap", action(bindings["doubleTap"], inApp) ?: JsonNull)
                     }
+                    profile["gestures"] = JsonObject(rebuilt)
                 }
                 config[key] = JsonObject(profile)
             }

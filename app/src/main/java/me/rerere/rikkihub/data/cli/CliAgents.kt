@@ -51,9 +51,24 @@ data class ConversationCliSession(
     /** The next session must start with the conversation history (fork, restart). */
     val needsHistorySeed: Boolean = false,
     val lastActiveAtMillis: Long = 0L,
+    /** Selected `agy` profile mode (null = inherit workspace default for new sessions, or preserve RAW_AGY for legacy sessions). */
+    val profileMode: AgyProfileMode? = null,
+    /** Selected workspace custom agent name under `/workspace/.agents/agents/` when [profileMode] is `WORKSPACE_AGENT`. */
+    val workspaceAgentName: String? = null,
+    /** Whether `WORKSPACE_AGENT` mode replaces the main agent's Markdown body with RikkiHub's assistant prompt in an isolated copy. */
+    val replaceWorkspaceAgentBody: Boolean = true,
+    /** Deterministic SHA-256 fingerprint of the generated `/.rikkihub-agy` profile; changes trigger `session/new` hot reload. */
+    val agentProfileHash: String? = null,
+    /** True when this CLI conversation borrows the global shared `agy` container in isolated pure-chat mode. */
+    val usesSharedWorkspace: Boolean = false,
 ) {
     /** Forget the agent-side session; the next turn opens a new one seeded with the history. */
-    fun reset(): ConversationCliSession = copy(acpSessionId = null, systemPromptHash = null, needsHistorySeed = true)
+    fun reset(): ConversationCliSession = copy(
+        acpSessionId = null,
+        systemPromptHash = null,
+        agentProfileHash = null,
+        needsHistorySeed = true,
+    )
 }
 
 /** A resolved agent, built-in or custom, ready to launch. */
@@ -68,6 +83,14 @@ data class CliAgent(
     /** Environment variable → ACP auth method to call when the variable is set. */
     val apiKeyAuth: Map<String, String> = emptyMap(),
     val builtIn: Boolean = false,
+    /** UTF-8 size of the text one prompt may carry; past it the agent cuts the message without a word. Null = unknown. */
+    val maxMessageBytes: Int? = null,
+    /** UTF-8 size of the system prompt and one prompt together; past it the agent fails the whole turn. Null = unknown. */
+    val maxTurnBytes: Int? = null,
+    /** Where the agent writes its own log inside the workspace, for errors that only show there. */
+    val logDir: String? = null,
+    /** How the agent's reply text starts when it failed inside (it reports the failure as a message, not an error). */
+    val internalErrorMarker: String? = null,
 ) {
     val usesPromptFile: Boolean get() = args.any { PROMPT_FILE_PLACEHOLDER in it }
 
@@ -76,9 +99,12 @@ data class CliAgent(
         const val AGY = "builtin:agy"
         const val DROID = "builtin:droid"
 
-        /** Ubuntu Base has no curl; both official installers are fetched with it. */
+        /** Ubuntu Base has no curl; both official installers and the RikkiHub guard hook rely on it. */
+        const val INSTALL_CURL_COMMAND =
+            "apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && apt-get clean && rm -rf /var/lib/apt/lists/*"
+
         private const val ENSURE_CURL =
-            "command -v curl >/dev/null 2>&1 || { apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && apt-get clean && rm -rf /var/lib/apt/lists/*; }; "
+            "command -v curl >/dev/null 2>&1 || { $INSTALL_CURL_COMMAND; }; "
 
         val BUILT_IN = listOf(
             CliAgent(
@@ -91,6 +117,13 @@ data class CliAgent(
                 installCommand = ENSURE_CURL + "curl -fsSL https://antigravity.google/cli/install.sh | bash",
                 apiKeyAuth = mapOf("GEMINI_API_KEY" to "gemini-api-key"),
                 builtIn = true,
+                // agy 1.5.24 counts UTF-8 bytes ÷ 3 as tokens. It keeps about 64,000 of one user message
+                // (≈ 192,000 bytes, its own wrapping included) and cuts the rest; with the system prompt
+                // appended, past about 242,700 (≈ 728,000 bytes) the turn fails ("maxMessageTokens must be positive").
+                maxMessageBytes = 190_000,
+                maxTurnBytes = 720_000,
+                logDir = "~/.gemini/antigravity-cli/log/",
+                internalErrorMarker = "⚠ agent executor error:",
             ),
             CliAgent(
                 id = DROID,

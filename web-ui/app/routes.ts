@@ -20,6 +20,7 @@ export default [
     route("settings/subagent-presets", "routes/settings.subagent-presets.tsx"),
     route("settings/cache-keep-alive", "routes/settings.cache-keep-alive.tsx"),
     route("settings/tool-execution", "routes/settings.tool-execution.tsx"),
+    route("settings/prompt-templates", "routes/settings.prompt-templates.tsx"),
     route("settings/tuiqiao", "routes/settings.tuiqiao.tsx"),
     route("settings/zaizao", "routes/settings.zaizao.tsx"),
     route("settings/qubagu", "routes/settings.qubagu.tsx"),

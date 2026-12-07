@@ -4,6 +4,7 @@ import me.rerere.rikkihub.data.model.AssistantPresets
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.provider.CustomBody
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.rikkihub.data.creator.definition.AssistantRegistry
@@ -103,6 +104,25 @@ class CreatorReadDomainTest {
         val list = domain.list(CreatorListObjectsInput(kind = "ASSISTANT"))
             as CreatorReadDomain.ReadResult.Ok
         assertTrue(list.output.items.none { it.id == CreatorAssistantDefinition.ID.toString() })
+    }
+
+    @Test
+    fun `truncation hint states the limit the content was actually cut at`() = runBlocking<Unit> {
+        val message = QuickMessage(
+            id = Uuid.random(),
+            title = "huge",
+            content = "x".repeat(CreatorReadDomain.MAX_READ_CHARS + 1000),
+        )
+        val domain = domainWith(Settings(quickMessages = listOf(message)))
+        val out = domain.read(CreatorObjectKind.QUICK_MESSAGE, message.id.toString())
+            as CreatorReadDomain.DetailResult.Ok
+
+        assertTrue(out.output.truncated)
+        assertEquals(CreatorReadDomain.MAX_READ_CHARS, out.output.contentJson.jsonPrimitive.content.length)
+        assertTrue(
+            "hint must name the real limit ${CreatorReadDomain.MAX_READ_CHARS}: ${out.output.hint}",
+            out.output.hint.orEmpty().contains(CreatorReadDomain.MAX_READ_CHARS.toString()),
+        )
     }
 
     @Test

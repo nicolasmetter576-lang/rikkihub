@@ -65,6 +65,9 @@ interface ConversationDAO {
     @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE id IN (:ids) AND deleted_at IS NULL")
     suspend fun getLightConversationsByIds(ids: List<String>): List<LightConversationEntity>
 
+    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE id IN (:ids) AND deleted_at IS NULL ORDER BY update_at DESC")
+    fun observeLightConversationsByIds(ids: List<String>): Flow<List<LightConversationEntity>>
+
     @Query(
         "SELECT id FROM conversationentity WHERE deleted_at IS NULL AND (:excluded IS NULL OR id != :excluded) " +
             "AND EXISTS (SELECT 1 FROM message_node WHERE conversation_id = conversationentity.id) " +
@@ -191,6 +194,17 @@ interface ConversationDAO {
 
     @Query("UPDATE conversationentity SET title = :title, revision=revision+1 WHERE id = :id AND deleted_at IS NULL")
     suspend fun updateTitle(id: String, title: String)
+
+    @Query(
+        "UPDATE conversationentity SET title = :title, revision=revision+1 " +
+            "WHERE id = :id AND generation = :expectedGeneration AND title = :expectedTitle AND deleted_at IS NULL"
+    )
+    suspend fun updateTitleIfUnchanged(
+        id: String,
+        expectedGeneration: Long,
+        expectedTitle: String,
+        title: String,
+    ): Int
 
     @Query("UPDATE conversationentity SET suggestions = :chatSuggestions, revision=revision+1 WHERE id = :id AND deleted_at IS NULL")
     suspend fun updateChatSuggestions(id: String, chatSuggestions: String)

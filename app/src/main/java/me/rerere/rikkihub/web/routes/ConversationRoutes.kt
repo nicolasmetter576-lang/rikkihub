@@ -29,11 +29,16 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkihub.data.cli.AcpRuntimeInfo
 import me.rerere.rikkihub.data.cli.AcpSessionManager
+import me.rerere.rikkihub.data.cli.AgyContextPreview
+import me.rerere.rikkihub.data.cli.AgyProfileMode
+import me.rerere.rikkihub.data.cli.AgyTranscriptTrace
 import me.rerere.rikkihub.data.cli.CliPermissionMode
+import me.rerere.rikkihub.data.cli.CliRemoteWorkspaceUnsupportedException
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
 import me.rerere.rikkihub.data.model.Conversation
@@ -41,15 +46,25 @@ import me.rerere.rikkihub.data.model.NodeFavoriteTarget
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.FavoriteRepository
 import me.rerere.rikkihub.data.repository.FolderRepository
+import me.rerere.ai.ui.CodemodeMetadata
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.metadataAs
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore
 import me.rerere.rikkihub.service.ChatError
 import me.rerere.rikkihub.service.ChatErrorSolution
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.MessageQueueState
 import me.rerere.rikkihub.web.BadRequestException
+import me.rerere.rikkihub.web.CodedApiException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.WebAuthConfig
+import me.rerere.rikkihub.web.WebFileForbiddenException
+import me.rerere.rikkihub.web.WebFileNotFoundException
+import me.rerere.rikkihub.web.WebFileSymlinkDeniedException
 import me.rerere.rikkihub.web.requireCliControlAllowed
+import me.rerere.rikkihub.web.resolveManagedWebFile
 import me.rerere.rikkihub.web.toAssistantUuid
+import java.io.File
 import me.rerere.rikkihub.web.dto.ConversationErrorDto
 import me.rerere.rikkihub.web.dto.ConversationErrorsEvent
 import me.rerere.rikkihub.web.dto.ConversationMetadataPatch
@@ -90,6 +105,7 @@ fun Route.conversationRoutes(
     displayProjector: me.rerere.rikkihub.web.dto.WebDisplayProjector? = null,
     acpSessionManager: AcpSessionManager? = null,
     authConfigProvider: (() -> WebAuthConfig)? = null,
+    filesDir: File? = null,
 ) {
     fun resolveAuthConfig(): WebAuthConfig = authConfigProvider?.invoke() ?: run {
         val current = settingsStore.settingsFlow.value
@@ -640,12 +656,85 @@ fun Route.conversationRoutes(
             call.respond(HttpStatusCode.OK, mapOf("status" to "stopped"))
         }
 
-        // POST /api/conversations/{id}/tool-approval - Handle tool approval
+        // POST /api/conversations/{id}/tool-approval - Handle tool approval (sync 200 / 409)
         post("/{id}/tool-approval") {
             val uuid = call.parameters["id"].toUuid("conversation id")
+            if (chatService.getConversationIfLoaded(uuid) == null &&
+                conversationRepo.getConversationById(uuid) == null
+            ) {
+                throw NotFoundException("Conversation not found")
+            }
+            chatService.initializeConversation(uuid)
             val request = call.receive<ToolApprovalRequest>()
-            chatService.handleToolApproval(uuid, request.toolCallId, request.approved, request.reason, request.answer)
-            call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+            val parsedMessageId = request.messageId?.takeIf { it.isNotBlank() }?.toUuid("message id")
+            when (
+                chatService.submitToolApproval(
+                    conversationId = uuid,
+                    toolCallId = request.toolCallId,
+                    approved = request.approved,
+                    reason = request.reason,
+                    answer = request.answer,
+                    messageId = parsedMessageId,
+                    partIndex = request.partIndex,
+                    expectedScriptSha256 = request.expectedScriptSha256?.takeIf { it.isNotBlank() },
+                )
+            ) {
+                ChatService.ToolApprovalSubmitStatus.ACCEPTED ->
+                    call.respond(HttpStatusCode.OK, mapOf("status" to "accepted"))
+                ChatService.ToolApprovalSubmitStatus.STALE_OR_NOT_FOUND ->
+                    throw CodedApiException(HttpStatusCode.Conflict, "APPROVAL_STALE", "This tool approval request is no longer pending")
+                ChatService.ToolApprovalSubmitStatus.SCRIPT_HASH_MISMATCH ->
+                    throw CodedApiException(HttpStatusCode.Conflict, "SCRIPT_HASH_MISMATCH", "Script content changed before approval")
+            }
+        }
+
+        // GET /api/conversations/{id}/codemode-runs/{runId} - Conversation-scoped Codemode run log / overflow reader
+        get("/{id}/codemode-runs/{runId}") {
+            val baseDir = filesDir ?: throw NotFoundException("Codemode run logs unavailable")
+            val uuid = call.parameters["id"].toUuid("conversation id")
+            val runId = call.parameters["runId"]?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw BadRequestException("Missing runId")
+            if (!CodemodeRunLogStore.isValidLogFileName("$runId.json")) {
+                throw NotFoundException("Codemode run not found")
+            }
+            val wantOverflow = call.request.queryParameters["overflow"] == "true"
+            val conversation = chatService.getConversationIfLoaded(uuid)
+                ?: conversationRepo.getConversationById(uuid)
+                ?: throw NotFoundException("Conversation not found")
+            val expectedLogPath = CodemodeRunLogStore.relativePathForRun(runId)
+            val expectedOverflowPath = CodemodeRunLogStore.relativePathForOverflow(runId)
+            val owned = conversation.messageNodes.asSequence()
+                .flatMap { it.messages.asSequence() }
+                .flatMap { it.parts.asSequence() }
+                .filterIsInstance<UIMessagePart.Tool>()
+                .any { part ->
+                    val meta = part.metadataAs<CodemodeMetadata>() ?: return@any false
+                    meta.runId == runId ||
+                        meta.logPath == expectedLogPath ||
+                        meta.overflowOutputPath == expectedOverflowPath
+                }
+            if (!owned) {
+                throw NotFoundException("Codemode run not found")
+            }
+            val relPath = if (wantOverflow) expectedOverflowPath else expectedLogPath
+            try {
+                resolveManagedWebFile(baseDir, relPath.removePrefix("/"))
+            } catch (_: WebFileForbiddenException) {
+                throw NotFoundException("Codemode run not found")
+            } catch (_: WebFileSymlinkDeniedException) {
+                throw NotFoundException("Codemode run not found")
+            } catch (_: WebFileNotFoundException) {
+                throw NotFoundException("Codemode run not found")
+            }
+            if (wantOverflow) {
+                val output = CodemodeRunLogStore.readOverflowOutput(baseDir, relPath)
+                    ?: throw NotFoundException("Codemode overflow output not found")
+                call.respond(HttpStatusCode.OK, mapOf("runId" to runId, "output" to output))
+            } else {
+                val doc = CodemodeRunLogStore.readRunLog(baseDir, relPath)
+                    ?: throw NotFoundException("Codemode run log not found")
+                call.respond(HttpStatusCode.OK, doc)
+            }
         }
 
         // POST /api/conversations/{id}/cli - Switch CLI agent/mode/model/permission or exit CLI
@@ -653,45 +742,107 @@ fun Route.conversationRoutes(
             requireCliControlAllowed(resolveAuthConfig())
             val uuid = call.parameters["id"].toUuid("conversation id")
             val body = call.receive<JsonObject>()
-            if ("agentId" in body) {
-                val agentId = body["agentId"]?.let { elem ->
+            val hasAgentId = "agentId" in body
+            val agentId = if (hasAgentId) {
+                body["agentId"]?.let { elem ->
                     if (elem is JsonNull) null else elem.jsonPrimitive.contentOrNull
                 }
-                chatService.setConversationCli(uuid, agentId)
-            }
-            if ("permissionMode" in body) {
+            } else null
+            val permissionMode = if ("permissionMode" in body) {
                 val raw = body["permissionMode"]?.jsonPrimitive?.contentOrNull?.lowercase()
-                val mode = when (raw) {
+                when (raw) {
                     "ask" -> CliPermissionMode.ASK
                     "auto" -> CliPermissionMode.AUTO
                     else -> throw BadRequestException("Invalid permissionMode")
                 }
-                chatService.setCliPermissionMode(uuid, mode)
-            }
-            if ("modelId" in body) {
-                val modelId = body["modelId"]?.let { elem ->
+            } else null
+            val modelId = if ("modelId" in body) {
+                body["modelId"]?.let { elem ->
                     if (elem is JsonNull) null else elem.jsonPrimitive.contentOrNull
                 }
-                if (!modelId.isNullOrBlank()) {
-                    chatService.setCliModel(uuid, modelId)
-                }
-            }
-            if ("modeId" in body) {
-                val modeId = body["modeId"]?.let { elem ->
+            } else null
+            val modeId = if ("modeId" in body) {
+                body["modeId"]?.let { elem ->
                     if (elem is JsonNull) null else elem.jsonPrimitive.contentOrNull
                 }
-                if (!modeId.isNullOrBlank()) {
-                    chatService.setCliMode(uuid, modeId)
+            } else null
+            val hasProfileMode = "profileMode" in body
+            val profileMode = if (hasProfileMode) {
+                val elem = body["profileMode"]
+                if (elem == null || elem is JsonNull) null else {
+                    when (elem.jsonPrimitive.contentOrNull?.lowercase()) {
+                        "native_aligned" -> AgyProfileMode.NATIVE_ALIGNED
+                        "workspace_agent" -> AgyProfileMode.WORKSPACE_AGENT
+                        "raw_agy" -> AgyProfileMode.RAW_AGY
+                        else -> throw BadRequestException("Invalid profileMode")
+                    }
                 }
+            } else null
+            val hasWorkspaceAgentName = "workspaceAgentName" in body
+            val workspaceAgentName = if (hasWorkspaceAgentName) {
+                body["workspaceAgentName"]?.let { elem ->
+                    if (elem is JsonNull) null else elem.jsonPrimitive.contentOrNull
+                }
+            } else null
+            val replaceWorkspaceAgentBody = if ("replaceWorkspaceAgentBody" in body) {
+                body["replaceWorkspaceAgentBody"]?.let { elem ->
+                    if (elem is JsonNull) null else elem.jsonPrimitive.booleanOrNull
+                        ?: throw BadRequestException("Invalid replaceWorkspaceAgentBody")
+                }
+            } else null
+            try {
+                chatService.updateConversationCliFromApi(
+                    conversationId = uuid,
+                    hasAgentId = hasAgentId,
+                    agentId = agentId,
+                    permissionMode = permissionMode,
+                    modelId = modelId,
+                    modeId = modeId,
+                    hasProfileMode = hasProfileMode,
+                    profileMode = profileMode,
+                    hasWorkspaceAgentName = hasWorkspaceAgentName,
+                    workspaceAgentName = workspaceAgentName,
+                    replaceWorkspaceAgentBody = replaceWorkspaceAgentBody,
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: CliRemoteWorkspaceUnsupportedException) {
+                throw BadRequestException(e.message ?: "CLI mode is not supported for remote SSH workspaces")
+            } catch (e: IllegalArgumentException) {
+                throw BadRequestException(e.message ?: "Invalid CLI request")
             }
             call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
+        }
+
+        // GET /api/conversations/{id}/cli/preview - Read-only pre-send composition and transcript trace
+        get("/{id}/cli/preview") {
+            val uuid = call.parameters["id"].toUuid("conversation id")
+            if (!conversationRepo.existsConversationById(uuid)) {
+                throw NotFoundException("Conversation not found")
+            }
+            val result = chatService.buildAgyContextPreview(uuid)
+                ?: throw NotFoundException("CLI preview is unavailable for this conversation")
+            call.respond(
+                HttpStatusCode.OK,
+                CliAgyPreviewDto(
+                    conversationId = uuid.toString(),
+                    preview = result.first,
+                    trace = result.second,
+                ),
+            )
         }
 
         // POST /api/conversations/{id}/cli/restart - Restart CLI session
         post("/{id}/cli/restart") {
             requireCliControlAllowed(resolveAuthConfig())
             val uuid = call.parameters["id"].toUuid("conversation id")
-            chatService.restartCliSession(uuid)
+            try {
+                chatService.restartCliSession(uuid)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: CliRemoteWorkspaceUnsupportedException) {
+                throw BadRequestException(e.message ?: "CLI mode is not supported for remote SSH workspaces")
+            }
             call.respond(HttpStatusCode.OK, mapOf("status" to "restarted"))
         }
 
@@ -704,7 +855,13 @@ fun Route.conversationRoutes(
             if (command.isBlank()) {
                 throw BadRequestException("command must not be blank")
             }
-            chatService.runCliShellCommand(uuid, command)
+            try {
+                chatService.runCliShellCommand(uuid, command)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: CliRemoteWorkspaceUnsupportedException) {
+                throw BadRequestException(e.message ?: "CLI mode is not supported for remote SSH workspaces")
+            }
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
 
@@ -1243,6 +1400,13 @@ private data class CliRuntimeSnapshotDto(
     val agentId: String? = null,
     val busy: Boolean = false,
     val runtime: CliRuntimeInfoDto? = null,
+)
+
+@Serializable
+private data class CliAgyPreviewDto(
+    val conversationId: String,
+    val preview: AgyContextPreview,
+    val trace: AgyTranscriptTrace,
 )
 
 private fun AcpRuntimeInfo.toDto(): CliRuntimeInfoDto = CliRuntimeInfoDto(

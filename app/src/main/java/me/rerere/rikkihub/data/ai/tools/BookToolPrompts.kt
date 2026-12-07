@@ -37,10 +37,49 @@ object BookToolPrompts {
         BuiltinToolCatalog.require(variantId(language, BuiltinToolIds.WORKSPACE_REMINDER))
 
     /** 参数说明换成 [language] 的文字；没有译文的参数保持原样。 */
-    fun describeParameters(language: BookPromptLanguage, toolId: String, schema: InputSchema?): InputSchema? {
-        val texts = (if (language == BookPromptLanguage.ZH) ZH_PARAMETERS else EN_PARAMETERS)[toolId] ?: return schema
+    fun describeParameters(
+        language: BookPromptLanguage,
+        toolId: String,
+        schema: InputSchema?,
+        remoteEnabled: Boolean = false,
+        allowRealAbsolutePath: Boolean = false,
+    ): InputSchema? {
+        val baseTexts = (if (language == BookPromptLanguage.ZH) ZH_PARAMETERS else EN_PARAMETERS)[toolId]
+        val remoteOverrides = if (remoteEnabled) remoteParameterOverrides(language, toolId, allowRealAbsolutePath) else null
+        val texts = when {
+            baseTexts == null && remoteOverrides == null -> return schema
+            baseTexts == null -> remoteOverrides!!
+            remoteOverrides == null -> baseTexts
+            else -> baseTexts + remoteOverrides
+        }
         val obj = schema as? InputSchema.Obj ?: return schema
         return obj.copy(properties = describe(obj.properties, texts))
+    }
+
+    private fun remoteParameterOverrides(
+        language: BookPromptLanguage,
+        toolId: String,
+        allowRealAbsolutePath: Boolean,
+    ): Map<String, String>? {
+        val zh = language == BookPromptLanguage.ZH
+        val pathDesc = if (zh) {
+            if (allowRealAbsolutePath) "虚拟路径（/workspace 下，如 /workspace/第1章.md）或电脑书稿目录内的真实绝对路径"
+            else "虚拟路径（/workspace 下，如 /workspace/第1章.md）"
+        } else {
+            if (allowRealAbsolutePath) "Virtual path under /workspace (e.g. /workspace/Chapter 1.md) or a real absolute path inside the connected remote manuscript directory"
+            else "Virtual path under /workspace (e.g. /workspace/Chapter 1.md)"
+        }
+        return when (toolId) {
+            BuiltinToolIds.WORKSPACE_READ_FILE,
+            BuiltinToolIds.WORKSPACE_WRITE_FILE,
+            BuiltinToolIds.WORKSPACE_EDIT_FILE,
+            -> mapOf("path" to pathDesc)
+            BuiltinToolIds.WORKSPACE_SHELL -> mapOf(
+                "cwd" to if (zh) "相对远端电脑书稿根目录的工作目录，默认书稿根目录或会话工作目录"
+                else "Working directory relative to the remote manuscript root. Defaults to root or the session working directory.",
+            )
+            else -> null
+        }
     }
 
     private fun describe(properties: JsonObject, texts: Map<String, String>): JsonObject =
@@ -60,17 +99,35 @@ object BookToolPrompts {
 
     /** 作品模式「可用工具」块：只列本次请求真实可用的工具，用真实名字。 */
     fun availableTools(language: BookPromptLanguage, capabilities: WorkspaceRequestCapabilities): String {
-        val lines = WorkspaceToolEnablement.bookIds.mapNotNull { id ->
-            capabilities.wireNameOf(id)?.let { wire -> toolLine(language, id, wire) }
+        val remoteContext = if (capabilities.remoteEnabled) {
+            me.rerere.rikkihub.data.workspace.buildRemotePromptContext(capabilities.remotePath, capabilities.filesScope)
+        } else {
+            null
         }
+        val lines = WorkspaceToolEnablement.bookIds.mapNotNull { id ->
+            capabilities.wireNameOf(id)?.let { wire -> toolLine(language, id, wire, remoteContext) }
+        }.toMutableList()
         val zh = language == BookPromptLanguage.ZH
+        val codemodeWire = capabilities.codemodeWireName
+        if (codemodeWire != null) {
+            lines += if (zh) {
+                "  - `$codemodeWire`：在 QuickJS 沙箱里用异步 JavaScript 一次编排多个作品、文件、记忆、联网与 MCP 工具。"
+            } else {
+                "  - `$codemodeWire`: run async JavaScript in QuickJS to orchestrate book, file, memory, search, and MCP tools in one step."
+            }
+        }
         if (lines.isEmpty()) {
             return if (zh) "- 这个工作区目前没有可用的工具。" else "- Workspace tools are currently unavailable for this workspace."
         }
         return (listOf(if (zh) "- 可用工具：" else "- Available tools:") + lines).joinToString("\n")
     }
 
-    private fun toolLine(language: BookPromptLanguage, id: String, wire: String): String {
+    private fun toolLine(
+        language: BookPromptLanguage,
+        id: String,
+        wire: String,
+        remoteContext: me.rerere.rikkihub.data.workspace.RemotePromptContext? = null,
+    ): String {
         val text = if (language == BookPromptLanguage.ZH) when (id) {
             BuiltinToolIds.BOOK_CONTENTS -> "看全书目录：章节顺序、标题、字数、状态、梗概、文件路径，以及还没编入的文件。"
             BuiltinToolIds.BOOK_READ -> "按章号读正文，可以只读开头或结尾。"
@@ -79,7 +136,11 @@ object BookToolPrompts {
             BuiltinToolIds.WORKSPACE_READ_FILE -> "读文件（设定、大纲、笔记、图片）。文本可用 `offset` 和 `max_chars` 分段读。"
             BuiltinToolIds.WORKSPACE_WRITE_FILE -> "写新文件，或整篇重写。"
             BuiltinToolIds.WORKSPACE_EDIT_FILE -> "改文件里的一处或几处文字。修稿优先用它。"
-            BuiltinToolIds.WORKSPACE_SHELL -> "在 Linux 里跑命令，适合批量处理、统计、格式转换。"
+            BuiltinToolIds.WORKSPACE_SHELL -> if (remoteContext != null) {
+                "直接在远端电脑运行命令（支持相对书稿根目录的 cwd），适合批量处理、统计、格式转换。"
+            } else {
+                "在 Linux 里跑命令，适合批量处理、统计、格式转换。"
+            }
             BuiltinToolIds.SUBAGENT -> "派一个子代理做边界清楚的活（通读找矛盾、整理设定等）。它看不到这段对话。"
             else -> return "  - `$wire`"
         } else when (id) {
@@ -90,7 +151,11 @@ object BookToolPrompts {
             BuiltinToolIds.WORKSPACE_READ_FILE -> "read files (setting notes, outlines, images). Page through text with `offset` and `max_chars`."
             BuiltinToolIds.WORKSPACE_WRITE_FILE -> "create a file, or rewrite one completely."
             BuiltinToolIds.WORKSPACE_EDIT_FILE -> "change one or several passages of a file. Preferred for revising."
-            BuiltinToolIds.WORKSPACE_SHELL -> "run Linux commands: batch processing, statistics, conversion."
+            BuiltinToolIds.WORKSPACE_SHELL -> if (remoteContext != null) {
+                "run commands directly on the remote computer (supports `cwd` relative to the manuscript root): batch processing, statistics, conversion."
+            } else {
+                "run Linux commands: batch processing, statistics, conversion."
+            }
             BuiltinToolIds.SUBAGENT -> "hand a bounded job (read through for contradictions, collect setting facts…) to a nested worker that cannot see this conversation."
             else -> return "  - `$wire`"
         }
@@ -98,15 +163,20 @@ object BookToolPrompts {
     }
 
     /** 中文提示里的环境说明（Rootfs、挂载、工作目录），英文沿用标准模式的原文。 */
-    fun zhMountLines(exposedTargets: Set<String>, canReadFiles: Boolean): String = buildString {
+    fun zhMountLines(
+        exposedTargets: Set<String>,
+        canReadFiles: Boolean,
+        remoteEnabled: Boolean = false,
+        useSkillWireName: String? = BuiltinToolIds.USE_SKILL,
+    ): String = buildString {
         val devices = exposedTargets.filter { it.startsWith("/device/") }.sorted()
         if (devices.isNotEmpty()) {
             appendLine("- 已连接的手机目录：" + devices.joinToString("、") { "`$it`" } + "。在里面写入、删除会立刻改动手机上的原文件，没有暂存和回滚，不要越出这些目录。")
         }
         if ("/skills" in exposedTargets && canReadFiles) {
             appendLine("- 技能目录挂载在 `/skills`，每个技能是一个子目录，用之前先读它的 `SKILL.md` 并照做。")
-        } else {
-            appendLine("- 已安装的技能用 `use_skill` 调用。")
+        } else if (useSkillWireName != null) {
+            appendLine("- 已安装的技能用 `$useSkillWireName` 调用。")
         }
         if ("/builtin_skills" in exposedTargets) {
             appendLine("- 内置技能在 `/builtin_skills/`，只读；要改就先复制到 `/skills`。")
@@ -115,15 +185,95 @@ object BookToolPrompts {
             appendLine("- 用户上传的文件在 `/upload`，只读；要改就先复制到 `/workspace`。")
         }
         if (WorkspaceRequestCapabilities.TOOL_OUTPUTS_GUEST_PATH in exposedTargets && canReadFiles) {
-            appendLine("- 过长的工具结果会被截断；如果结果里给出了 `/tool_outputs` 路径，可按结果中的说明去读取。")
+            if (remoteEnabled) {
+                appendLine("- 过长的工具结果会保存在手机本地的 `/tool_outputs`；远程电脑命令无法访问该目录，请按结果中的说明使用文件读取工具读取。")
+            } else {
+                appendLine("- 过长的工具结果会被截断；如果结果里给出了 `/tool_outputs` 路径，可按结果中的说明去读取。")
+            }
         }
     }
 
-    fun zhRootfsLines(environment: String): String =
-        if (environment.isBlank()) "" else "- 已装 Linux 环境，命令行可用。\n"
+    fun zhRootfsLines(environment: String): String = when {
+        environment.isBlank() -> ""
+        environment.contains("SSH/SFTP") -> "- 工作区已直连电脑目录（SSH/SFTP），命令行在远端电脑执行。\n"
+        else -> "- 已装 Linux 环境，命令行可用。\n"
+    }
 
-    fun zhScopeLine(path: String): String =
+    internal fun zhRootfsLines(
+        context: me.rerere.rikkihub.data.workspace.RemotePromptContext,
+        isBookMode: Boolean,
+    ): String = buildString {
+        if (context.safeDisplayPath != null) {
+            appendLine("- 已直连电脑目录：`${context.safeDisplayPath}`。")
+        }
+        when (context.pathStyle) {
+            me.rerere.rikkihub.data.workspace.RemotePathStyle.WINDOWS -> appendLine(
+                "- 远端目录为 Windows 路径格式；远端命令行可能是 cmd.exe、PowerShell 或 POSIX shell，避免默认使用 Linux/bash 专属语法。",
+            )
+            me.rerere.rikkihub.data.workspace.RemotePathStyle.POSIX -> appendLine(
+                "- 远端目录为 POSIX 路径格式，命令行直接在远端电脑执行。",
+            )
+            me.rerere.rikkihub.data.workspace.RemotePathStyle.UNKNOWN -> appendLine(
+                "- 命令行直接在远端电脑执行，不要默认假定特定操作系统或 bash 专属语法。",
+            )
+        }
+        if (isBookMode) {
+            appendLine("- 远程作品读取走手机本地镜像缓存，文件写入会写穿同步回电脑原文件。")
+        }
+    }
+
+    fun zhScopeLine(path: String, remoteEnabled: Boolean = false): String = if (remoteEnabled) {
+        "- 当前会话已启用目录限定（`$path`）：文件工具仅可访问 `$path` 内内容（若已暴露手机本地 `/tool_outputs` 则为独立只读例外）。远程命令以该子目录为起始目录，但直接按远端 SSH 账户权限运行，没有系统级沙盒强制隔离；请将全部操作保持在 `$path` 内。\n"
+    } else {
         "- 这次只能看到 `$path`，`/workspace` 下的其他内容对你不存在；所有改动都放在这里面。\n"
+    }
+
+    internal fun remoteReminderTemplate(language: BookPromptLanguage, bookContentsWireName: String?): String {
+        val zh = language == BookPromptLanguage.ZH
+        return if (zh) {
+            val branchClause = if (bookContentsWireName != null) {
+                "`$bookContentsWireName` 列出的 `/workspace/.book/branches/` 下的平行稿除外"
+            } else {
+                "已列出的 `/workspace/.book/branches/` 下的平行稿除外"
+            }
+            """
+                <workspace>
+                你在远程作品工作区「{{workspace_name}}」里工作：这里的文件对应电脑上通过 SSH/SFTP 直连的一本书（通常是小说）的书稿。
+                - 书稿经 SSH/SFTP 与电脑目录双向同步：读取时走手机本地镜像缓存（尽力同步电脑最新改动），文件工具写入时会写穿同步回电脑原文件。传给文件工具的路径使用虚拟前缀 `/workspace`（如 `/workspace/第1章.md`）；RikkaHub 不会在远端电脑创建 `/workspace` 挂载，命令行以远端电脑书稿目录为起始目录，应使用相对路径。
+                - 章节的顺序、标题、状态、梗概记在作品结构里，不由文件名决定；要了解全书先看目录，不要猜。`/workspace/.book/` 由应用维护，不要直接改（$branchClause）。
+                {{available_tools}}
+                写作时：
+                - 动笔前先读上一章结尾和相关设定，人物称谓、事实、人称、时态、文风与前文一致；不确定就查，查不到再问。
+                - 要你写的正文直接写进文件，聊天里只简短说明写了什么，不要再贴一遍全文，除非用户要看。
+                - 修稿只改该改的地方，别的句子、标点、分段、缩进原样留着；不要顺手润色没让你动的段落。
+                - 正文里只放正文：不要小标题、批注、“未完待续”、字数统计和创作说明，除非原稿就这样写。
+                - 新章节先写文件，再编入目录。文件名沿用已有章节的写法；改名、删除文件前先问用户。
+                - 设定、大纲、笔记和正文分开放；正文里新定下的设定，提醒用户要不要记下来。
+                {{rootfs_environment}}{{extra_mounts}}{{cwd_line}}</workspace>
+            """.trimIndent()
+        } else {
+            val branchClause = if (bookContentsWireName != null) {
+                "except parallel branch files under `/workspace/.book/branches/` listed by `$bookContentsWireName`"
+            } else {
+                "except listed parallel branch files under `/workspace/.book/branches/`"
+            }
+            """
+                <workspace>
+                You are working in the remote book workspace "{{workspace_name}}": its files correspond to a book manuscript (usually a novel) connected directly on a remote computer over SSH/SFTP.
+                - The manuscript syncs with the remote computer over SSH/SFTP: reads are served from a phone-local mirror cache (with best-effort pull sync), and file-tool writes sync through to the original files on the remote computer. Pass virtual paths under `/workspace` to file tools (for example `/workspace/Chapter 1.md`); RikkaHub does not create a `/workspace` mount on the remote computer, so shell commands start in the remote manuscript directory and should use relative paths.
+                - Chapter order, titles, status and synopses are kept in the book structure, not in file names. Look at the contents first instead of guessing. `/workspace/.book/` is maintained by the app; never edit it directly ($branchClause).
+                {{available_tools}}
+                When writing:
+                - Before drafting, read the end of the previous chapter and the relevant setting notes. Keep names, facts, person, tense and style consistent. If unsure, look it up; ask only when it cannot be found.
+                - Put prose you are asked to write straight into the file and only say briefly in chat what you wrote. Do not paste the whole text again unless the user wants to see it.
+                - When revising, change only what needs changing. Leave other sentences, punctuation, paragraph breaks and indentation exactly as they are; do not polish passages you were not asked to touch.
+                - The manuscript holds prose only: no subheadings, annotations, "to be continued", word counts or notes about the writing, unless the manuscript already does that.
+                - For a new chapter write the file first, then add it to the contents. Follow the naming of the existing chapters; ask before renaming or deleting files.
+                - Keep setting notes, outlines and drafts apart from prose. When the prose establishes a new fact, ask whether to record it.
+                {{rootfs_environment}}{{extra_mounts}}{{cwd_line}}</workspace>
+            """.trimIndent()
+        }
+    }
 
     fun zhCwdLine(cwd: String?): String =
         if (cwd.isNullOrBlank()) "" else "- 当前工作目录：`$cwd`，文件操作和命令默认以它为准。\n"

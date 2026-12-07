@@ -164,6 +164,9 @@ class TurnPreparation(private val runtime: TavernRuntime) {
         macros.outlets = worldInfo.prompt.outletEntries
         val bookNames = (lorebooks + characterBooks).associate { it.id.toString() to it.name }
         val activations = worldInfo.activated.map { WorldInfoActivation(it.book, bookNames[it.book].orEmpty(), it) }
+        val constantWorldInfoKeys = (lorebooks + characterBooks).flatMapTo(HashSet()) { book ->
+            book.entries.filter { it.constant && !it.disable }.map { "${book.id}:${it.uid}" }
+        }
 
         // ---- 布局：助手预设 + 本回合选用的库条目 ----
         val library = selectedLibrary(assistant, settings, request.conversationLibraryEntryIds)
@@ -201,6 +204,7 @@ class TurnPreparation(private val runtime: TavernRuntime) {
             regexEngine = runtime.regexEngine,
             macros = macros,
             activations = activations,
+            constantWorldInfoKeys = constantWorldInfoKeys,
             budgetOverflowed = worldInfo.budgetOverflowed,
             libraryIdentifiers = library.mapTo(HashSet()) { it.identifier },
             local = local,
@@ -260,13 +264,15 @@ class TurnPreparation(private val runtime: TavernRuntime) {
  * 冻结后的回合。[build] 可以反复调用（每个工具步骤、每次重试一次），输出只取决于传入的历史和 rikkihub 自有段。
  */
 class PreparedTurn internal constructor(
-    private val base: AssemblyInput,
+    internal val base: AssemblyInput,
     private val host: FrozenPromptHost,
     internal val regexScripts: List<RegexScript>,
     private val regexEngine: me.rerere.tavern.regex.RegexEngine,
     internal val macros: MacroSession,
     /** 本回合世界书激活的条目（消息详情的「激活记录」）。 */
     val activations: List<WorldInfoActivation>,
+    /** 本回合配置中标为恒定（constant=true）的世界书条目键（`bookId:uid`），供 CLI 两层保缓存切分。 */
+    internal val constantWorldInfoKeys: Set<String> = emptySet(),
     val budgetOverflowed: Boolean,
     internal val libraryIdentifiers: Set<String> = emptySet(),
     private val local: VariableScope,
@@ -274,6 +280,9 @@ class PreparedTurn internal constructor(
     private val timedEffects: me.rerere.tavern.worldinfo.TimedEffectsState,
     private val state: TavernConversationState,
 ) {
+    /** 使用冻结缓存做宏替换，避免对带副作用的宏（如变量修改/随机骰）二次求值。 */
+    internal fun substituteFrozen(text: String): String = host.substitute(text)
+
     /** 世界书与变量在本回合之后的会话状态；预演（dryRun）的结果不要保存。 */
     fun newConversationState(): TavernConversationState = state.copy(variables = local.toJson(), timedEffects = timedEffects)
 

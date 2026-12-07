@@ -32,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -286,6 +287,10 @@ private fun ToolbarOrderCard(
     // Which row each shown button lands on in multi-row mode (all shown buttons, as in a Markdown file), so the rows show while ordering.
     val shown = workspaceEditorToolbarShown(displaySetting.workspaceEditorToolbarOrder, hidden)
     val perRow = displaySetting.workspaceEditorToolbarPerRow.coerceIn(WORKSPACE_TOOLBAR_PER_ROW)
+    // ReorderableColumn keeps its first onSettle until the order changes, so a drag must read the latest settings,
+    // not the ones from before a switch was flipped (that put every hidden button back).
+    val latestSetting by rememberUpdatedState(displaySetting)
+    val latestOnChange by rememberUpdatedState(onChange)
 
     Card(
         modifier = Modifier
@@ -320,8 +325,9 @@ private fun ToolbarOrderCard(
             ReorderableColumn(
                 list = items,
                 onSettle = { fromIndex, toIndex ->
-                    val reordered = items.toMutableList().apply { add(toIndex, removeAt(fromIndex)) }
-                    onChange(displaySetting.copy(workspaceEditorToolbarOrder = reordered.map { it.id }))
+                    val reordered = workspaceEditorToolbarOrder(latestSetting.workspaceEditorToolbarOrder).toMutableList()
+                        .apply { add(toIndex, removeAt(fromIndex)) }
+                    latestOnChange(latestSetting.copy(workspaceEditorToolbarOrder = reordered.map { it.id }))
                 },
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) { _, item, isDragging ->

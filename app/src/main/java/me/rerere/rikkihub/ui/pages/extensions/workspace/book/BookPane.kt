@@ -142,14 +142,21 @@ private fun BookUnavailable(state: BookUiState, vm: BookVM, modifier: Modifier) 
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         val corrupt = state.manifestError == BookManifestException.Reason.CORRUPT
+        val uninitialized = state.manifestError == BookManifestException.Reason.UNINITIALIZED
         Text(
             when (state.manifestError) {
                 BookManifestException.Reason.CORRUPT -> stringResource(R.string.book_manifest_corrupt)
                 BookManifestException.Reason.NEWER_VERSION -> stringResource(R.string.book_manifest_newer)
+                BookManifestException.Reason.UNINITIALIZED -> stringResource(R.string.book_manifest_uninitialized)
                 null -> state.error.orEmpty()
             },
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (uninitialized) {
+                androidx.compose.material3.Button(onClick = vm::initializeBook, shape = MaterialTheme.shapes.medium) {
+                    Text(stringResource(R.string.book_initialize_action))
+                }
+            }
             OutlinedButton(onClick = vm::refresh, shape = MaterialTheme.shapes.medium) { Text(stringResource(R.string.workspace_editor_retry)) }
             if (corrupt) {
                 OutlinedButton(onClick = vm::rebuild, shape = MaterialTheme.shapes.medium) { Text(stringResource(R.string.book_manifest_rebuild)) }
@@ -257,6 +264,42 @@ private fun BookContents(
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(horizontal = AppSpacing.md, vertical = 4.dp),
             )
+        }
+        val missingCount = remember(book) { book.entries.count { it.missing } }
+        if (missingCount > 0) {
+            androidx.compose.material3.Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = AppSpacing.sm, vertical = 4.dp),
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.book_missing_files_banner, missingCount),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = {
+                            vm.initializeMissingFiles { created ->
+                                toaster.show(
+                                    context.getString(R.string.book_missing_files_done, created.size),
+                                    type = ToastType.Success,
+                                )
+                            }
+                        },
+                    ) {
+                        Text(stringResource(R.string.book_missing_files_action))
+                    }
+                }
+            }
         }
         if (arranging) {
             BookArrangeList(

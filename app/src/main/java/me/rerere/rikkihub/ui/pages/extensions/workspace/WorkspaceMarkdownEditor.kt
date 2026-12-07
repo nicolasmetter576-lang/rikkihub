@@ -307,6 +307,12 @@ internal class LiveTableSlot(
     var endExclusive by mutableIntStateOf(endExclusive)
     var lineIndent by mutableStateOf(lineIndent)
     var table by mutableStateOf(table)
+    /**
+     * Bumped when [table] is replaced by something other than this slot's own cell edits (the source
+     * changed under it, or a row/column was inserted or removed). A focused cell re-reads its text
+     * only then: its own edits come back as `raw` a frame later, behind newer typing.
+     */
+    var externalRevision by mutableIntStateOf(0)
     var measuredHeightPx by mutableIntStateOf(0)
     var rawMode by mutableStateOf(false)
     var focusedCell by mutableStateOf<Pair<Int, Int>?>(null)
@@ -412,6 +418,12 @@ internal class WorkspaceLiveTableCoordinator(
         }
     }
 
+    /** Inserts or removes rows/columns: cells move, so a focused cell must re-read its text. */
+    fun applyStructuralEdit(slot: LiveTableSlot, updated: WorkspaceMarkdownTable) {
+        slot.externalRevision++
+        applyTableEdit(slot, updated)
+    }
+
     fun applyTableEdit(slot: LiveTableSlot, updated: WorkspaceMarkdownTable) {
         slot.debounceJob?.cancel()
         slot.debounceJob = null
@@ -478,19 +490,24 @@ internal class WorkspaceLiveTableCoordinator(
     }
 
     fun onObservedTextChange(textStr: String, markdown: Boolean) {
+        // 只认紧跟在自身写入之后的那一次：之后撤销/重做回到同一文本是外部改动，坐标要重新对齐
+        val selfEdited = lastSelfEditedSource
+        lastSelfEditedSource = null
         if (!markdown) {
             baseText = textStr
             clearAll()
             return
         }
-        if (textStr == lastSelfEditedSource) {
+        if (textStr == selfEdited) {
             baseText = textStr
             return
         }
         val prev = baseText
+        // Commands and undo/redo sync the text right away; the collector may report it again.
+        if (prev == textStr) return
         baseText = textStr
         cancelPendingEdits()
-        if (slots.isEmpty() || prev == textStr) return
+        if (slots.isEmpty()) return
         val shortest = minOf(prev.length, textStr.length)
         var prefix = 0
         while (prefix < shortest && prev[prefix] == textStr[prefix]) prefix++
@@ -537,8 +554,9 @@ internal class WorkspaceLiveTableCoordinator(
                 reuse.start = s
                 reuse.endExclusive = e
                 reuse.lineIndent = indent
-                if (!reuse.dirty) {
+                if (!reuse.dirty && reuse.table != parsed) {
                     reuse.table = parsed
+                    reuse.externalRevision++
                 }
                 nextSlots += reuse
             } else {
@@ -668,20 +686,26 @@ internal fun WorkspaceMarkdownEditor(
         }
     }
 
+    fun syncObservedText(textStr: String = state.text.toString()) {
+        if (textStr != lastNotifiedSource) {
+            lastNotifiedSource = textStr
+            sourceChanged(textStr)
+        }
+        tableCoord.onObservedTextChange(textStr, markdown)
+    }
     // contentEquals dedups selection-only changes: every TextFieldState edit, even a pure cursor
     // move, replaces the text object (buffer.toString()), so identity checks would fire needlessly.
     LaunchedEffect(state, markdown) {
         if (!markdown) tableCoord.clearAll()
         snapshotFlow { state.text }
             .distinctUntilChanged { a, b -> a === b || (a.length == b.length && a.contentEquals(b)) }
-            .collect { currentSeq ->
-                val textStr = currentSeq.toString()
-                if (textStr != lastNotifiedSource) {
-                    lastNotifiedSource = textStr
-                    sourceChanged(textStr)
-                }
-                tableCoord.onObservedTextChange(textStr, markdown)
-            }
+            .collect { syncObservedText(it.toString()) }
+    }
+    // After a toolbar command or undo/redo. Undo right after flushing a pending cell edit (one tap) ends
+    // on the text the collector saw last, so it never fires and the tables would keep the undone edit.
+    fun syncAfterCommand() {
+        pairs.clear()
+        syncObservedText()
     }
     // The last analysis stays on screen while typing (re-anchored by the transformation below);
     // a fresh one replaces it once input pauses. The first analysis of a document is not delayed.
@@ -1108,7 +1132,7 @@ internal fun WorkspaceMarkdownEditor(
                     onBeforeAction = ::flushPendingTableEdits,
                     hasPendingEdits = effectiveFlushController.hasPendingEdits,
                 ),
-                onEdited = pairs::clear,
+                onEdited = ::syncAfterCommand,
             ) else if (chapterLocked) WorkspaceEditorToolbar(
                 state,
                 WorkspaceEditorToolbarActions(
@@ -1282,7 +1306,7 @@ internal fun WorkspaceMarkdownEditor(
                                 } else {
                                     if (state.undoState.canUndo) state.undoState.undo()
                                 }
-                                pairs.clear()
+                                syncAfterCommand()
                                 true
                             }
                             Key.F -> {
@@ -1364,6 +1388,7 @@ internal fun WorkspaceMarkdownEditor(
                             ) {
                                 WorkspaceEditableTable(
                                     table = slot.table,
+                                    externalRevision = slot.externalRevision,
                                     palette = palette,
                                     textStyle = textStyle,
                                     readOnly = slotLocked,
@@ -1389,7 +1414,7 @@ internal fun WorkspaceMarkdownEditor(
                                         flushPendingTableEdits()
                                         val updated = WorkspaceMarkdownTables.insertRow(slot.table, afterRow)
                                         val targetCol = slot.focusedCell?.second ?: 0
-                                        tableCoord.applyTableEdit(slot, updated)
+                                        tableCoord.applyStructuralEdit(slot, updated)
                                         slot.requestingCellFocus = true
                                         slot.focusedCell = (afterRow + 1).coerceIn(0, updated.rows.lastIndex) to targetCol
                                     },
@@ -1397,7 +1422,7 @@ internal fun WorkspaceMarkdownEditor(
                                         flushPendingTableEdits()
                                         val updated = WorkspaceMarkdownTables.deleteRow(slot.table, row)
                                         val targetCol = slot.focusedCell?.second ?: 0
-                                        tableCoord.applyTableEdit(slot, updated)
+                                        tableCoord.applyStructuralEdit(slot, updated)
                                         slot.requestingCellFocus = true
                                         slot.focusedCell = row.coerceAtMost(updated.rows.lastIndex) to targetCol
                                     },
@@ -1405,7 +1430,7 @@ internal fun WorkspaceMarkdownEditor(
                                         flushPendingTableEdits()
                                         val updated = WorkspaceMarkdownTables.insertColumn(slot.table, afterCol)
                                         val targetRow = slot.focusedCell?.first ?: -1
-                                        tableCoord.applyTableEdit(slot, updated)
+                                        tableCoord.applyStructuralEdit(slot, updated)
                                         slot.requestingCellFocus = true
                                         slot.focusedCell = targetRow to (afterCol + 1).coerceIn(0, updated.columnCount - 1)
                                     },
@@ -1413,7 +1438,7 @@ internal fun WorkspaceMarkdownEditor(
                                         flushPendingTableEdits()
                                         val updated = WorkspaceMarkdownTables.deleteColumn(slot.table, col)
                                         val targetRow = slot.focusedCell?.first ?: -1
-                                        tableCoord.applyTableEdit(slot, updated)
+                                        tableCoord.applyStructuralEdit(slot, updated)
                                         slot.requestingCellFocus = true
                                         slot.focusedCell = targetRow to col.coerceAtMost(updated.columnCount - 1)
                                     },

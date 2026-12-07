@@ -4,6 +4,7 @@ import kotlinx.serialization.Serializable
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelPricing
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.providers.deepseek.DEEPSEEK_TITLE_BUILTIN_PROVIDER_ID
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.db.dao.UsageGroupRow
 import me.rerere.rikkihub.data.db.dao.UsageRecordDAO
@@ -521,6 +522,9 @@ private class ProviderCatalog(
 
     fun providerInfo(key: String): ProviderInfo {
         if (key == UNKNOWN) return ProviderInfo(null, "", UsageProviderKind.UNKNOWN)
+        if (key == DEEPSEEK_TITLE_BUILTIN_PROVIDER_ID) {
+            return ProviderInfo(key, DEEPSEEK_TITLE_PROVIDER_DISPLAY_NAME, UsageProviderKind.OTHER)
+        }
         if (key.startsWith(CLI_PREFIX)) {
             val agentId = key.removePrefix(CLI_PREFIX)
             val name = cliAgentNames[agentId]?.takeIf { it.isNotBlank() } ?: agentId
@@ -550,5 +554,6 @@ private class ProviderCatalog(
     companion object {
         const val UNKNOWN = "__unknown__"
         const val CLI_PREFIX = "cli:"
+        private const val DEEPSEEK_TITLE_PROVIDER_DISPLAY_NAME = "DeepSeek Title"
     }
 }

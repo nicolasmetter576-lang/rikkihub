@@ -32,6 +32,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.json
 import me.rerere.ai.util.parseRetryAfterMillis
+import me.rerere.ai.util.tagSensitiveIf
 import me.rerere.common.http.await
 import okhttp3.FormBody
 import okhttp3.Headers
@@ -64,6 +65,7 @@ data class AntigravityStreamRequest(
     /** 用户在设置里填的版本；空/null = 自动。 */
     val userAgentVersion: String? = null,
     val toolSchemas: Map<String, JsonElement> = emptyMap(),
+    val sensitiveContent: Boolean = false,
 )
 
 /**
@@ -291,6 +293,7 @@ class AntigravityChatApi(
             .header("User-Agent", userAgent(request.userAgentVersion))
             .header("Accept", "text/event-stream")
             .post(request.body.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .tagSensitiveIf(request.sensitiveContent)
             .build()
 
         val claude = AntigravityModelFamily.isClaude(request.modelId)
@@ -298,7 +301,13 @@ class AntigravityChatApi(
 
         fun send(chunks: Iterable<StreamChunk>) {
             chunks.forEach { chunk ->
-                trySendBlocking(chunk).onFailure { Log.w(TAG, "chunk dropped (${it?.message})") }
+                trySendBlocking(chunk).onFailure {
+                    if (request.sensitiveContent) {
+                        Log.w(TAG, "chunk dropped (${it?.javaClass?.simpleName})")
+                    } else {
+                        Log.w(TAG, "chunk dropped (${it?.message})")
+                    }
+                }
             }
         }
 
@@ -311,7 +320,11 @@ class AntigravityChatApi(
                     send(result.chunks)
                     if (result.completed) close()
                 } catch (e: Throwable) {
-                    Log.e(TAG, "Failed to handle stream event", e)
+                    if (request.sensitiveContent) {
+                        Log.e(TAG, "Failed to handle stream event (${e.javaClass.simpleName})")
+                    } else {
+                        Log.e(TAG, "Failed to handle stream event", e)
+                    }
                     close(e)
                     eventSource.cancel()
                 }

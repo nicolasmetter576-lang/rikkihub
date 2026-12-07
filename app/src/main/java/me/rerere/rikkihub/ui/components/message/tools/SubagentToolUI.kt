@@ -70,6 +70,7 @@ private const val SUBAGENT_UNKNOWN_MARK = "—"
  */
 object SubagentToolUI : ToolUIRenderer {
     override val toolName: String = BuiltinToolIds.SUBAGENT
+    override val rendersOwnDuration: Boolean = true
 
     override fun icon(context: ToolUIContext): ImageVector = HugeIcons.Bot
 

@@ -3,10 +3,15 @@ package me.rerere.rikkihub.ui.pages.chat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.ui.CodemodeMetadata
 import me.rerere.ai.ui.displayTextOf
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.util.encodeBase64
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.utils.JsonInstantPretty
@@ -43,13 +48,35 @@ internal fun buildConversationMarkdown(
                 }
                 is UIMessagePart.Tool -> {
                     val isAcp = AcpParts.isAcpTool(part) || part.toolName.startsWith(AcpParts.TOOL_PREFIX)
+                    val cmMeta = part.metadataAs<CodemodeMetadata>()
                     val toolTitle = if (isAcp) AcpParts.titleOf(part) else part.toolName
                     appendLine("**Tool**: `$toolTitle`")
                     if (part.toolCallId.isNotBlank()) appendLine("- Call ID: `${part.toolCallId}`")
-                    appendLine("Input:")
-                    appendLine("```json")
-                    appendLine(JsonInstantPretty.encodeToString(part.inputAsJson()))
-                    appendLine("```")
+                    if (cmMeta != null) {
+                        val stepCount = cmMeta.totalCallCount ?: cmMeta.calls?.size ?: 0
+                        val status = cmMeta.codemodeStatus ?: "completed"
+                        val wall = cmMeta.wallTimeMs?.let { " · ${it}ms" }.orEmpty()
+                        appendLine("- Codemode: `$status` · $stepCount step(s)$wall")
+                        val scriptCode = runCatching {
+                            part.inputAsJson().jsonObject["code"]?.jsonPrimitive?.contentOrNull
+                        }.getOrNull()
+                        if (!scriptCode.isNullOrBlank()) {
+                            appendLine("Script:")
+                            appendLine("```javascript")
+                            appendLine(scriptCode)
+                            appendLine("```")
+                        } else {
+                            appendLine("Input:")
+                            appendLine("```json")
+                            appendLine(JsonInstantPretty.encodeToString(part.inputAsJson()))
+                            appendLine("```")
+                        }
+                    } else {
+                        appendLine("Input:")
+                        appendLine("```json")
+                        appendLine(JsonInstantPretty.encodeToString(part.inputAsJson()))
+                        appendLine("```")
+                    }
                     if (isAcp) {
                         AcpParts.unifiedDiffOf(part)?.let { diff ->
                             appendLine("Diff:")

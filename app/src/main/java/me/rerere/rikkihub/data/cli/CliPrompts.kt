@@ -4,6 +4,8 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.ai.prompts.buildMemoryPrompt
+import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.ai.tools.QUBAGU_RULES_SKILL
 import me.rerere.rikkihub.data.ai.tools.formatEffectiveSkillsXml
 import me.rerere.rikkihub.data.datastore.Settings
@@ -11,20 +13,28 @@ import me.rerere.rikkihub.data.files.SkillMetadata
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.LibraryEntryMeta
+import me.rerere.rikkihub.data.model.MemoryFile
 import me.rerere.rikkihub.data.model.libraryAnchor
 import me.rerere.rikkihub.data.model.libraryEnabled
 import me.rerere.rikkihub.data.model.promptPreviewText
 import me.rerere.rikkihub.data.workspace.deviceDirectoryPromptLines
 import me.rerere.rikkihub.data.workspace.resolveCliGuestPath
 import me.rerere.rikkihub.data.workspace.rootfsEnvironmentPromptLines
+import me.rerere.rikkihub.utils.toLocalDateTime
 import me.rerere.tavern.macro.LegacyPlaceholderMigration
 import me.rerere.tavern.prompt.InjectionPosition
 import me.rerere.workspace.RootfsEnvironment
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toInstant
 import java.security.MessageDigest
+import java.time.ZoneId
+import java.time.format.TextStyle
+import java.util.Locale
+import kotlin.time.toJavaInstant
 
 /** What a CLI session gets from rikkihub: the assistant's prompt text and, when needed, the earlier chat. */
 object CliPrompts {
-    const val HISTORY_SEED_CHARS = 24_000
     private const val TOOL_TITLE_CHARS = 200
     private const val UPLOAD_READ_ONLY_LINE =
         "- Files the user uploaded are mounted at `/upload`. Treat `/upload` as READ-ONLY: " +
@@ -50,6 +60,10 @@ object CliPrompts {
         rootfsEnvironment: RootfsEnvironment? = null,
         userName: String? = null,
         allSkills: List<SkillMetadata> = emptyList(),
+        usesSharedWorkspace: Boolean = false,
+        memoryFiles: List<MemoryFile> = emptyList(),
+        bookPromptLanguage: BookPromptLanguage? = null,
+        bridgedToolCheatSheet: String? = null,
     ): String {
         val basePrompt = conversation.customSystemPrompt
             ?.takeIf { assistant.allowConversationSystemPrompt && it.isNotBlank() }
@@ -70,16 +84,76 @@ object CliPrompts {
             .filter { (it.libraryAnchor ?: LibraryEntryMeta.AFTER_SYSTEM) == anchor }
             .mapNotNull { it.content }
 
-        val envSection = buildList {
-            rootfsEnvironmentPromptLines(rootfsEnvironment).trimEnd().takeIf { it.isNotBlank() }?.let(::add)
-            if (filesScope == null) {
-                deviceDirectoryPromptLines(exposedTargets).trimEnd().takeIf { it.isNotBlank() }?.let(::add)
-                if ("/upload" in exposedTargets) add(UPLOAD_READ_ONLY_LINE)
-                if (exposedTargets.isNotEmpty() || rootfsEnvironment != null) add(WORKSPACE_AGENTS_HINT)
+        val appendix = rikkihubAppendix(
+            assistant = assistant,
+            settings = settings,
+            exposedTargets = exposedTargets,
+            filesScope = filesScope,
+            rootfsEnvironment = rootfsEnvironment,
+            allSkills = allSkills,
+            usesSharedWorkspace = usesSharedWorkspace,
+            memoryFiles = memoryFiles,
+            bookPromptLanguage = bookPromptLanguage,
+            bridgedToolCheatSheet = bridgedToolCheatSheet,
+        )
+
+        val assembled = (anchored(LibraryEntryMeta.BEFORE_SYSTEM) +
+            listOfNotNull(basePrompt.takeIf { it.isNotBlank() }) +
+            anchored(LibraryEntryMeta.AFTER_SYSTEM) +
+            anchored(LibraryEntryMeta.BEFORE_HISTORY) +
+            listOfNotNull(appendix.takeIf { it.isNotBlank() }))
+            .filter { it.isNotBlank() }
+            .joinToString("\n\n")
+
+        return applyStaticMacros(assembled, userName = userName, charName = assistant.name)
+    }
+
+    /** RikkiHub's own CLI sections (workspace env, Book Mode guide, memory prompt, skills, bridged tool cheat sheet, `<rk-title>`). */
+    fun rikkihubAppendix(
+        assistant: Assistant,
+        settings: Settings,
+        exposedTargets: Set<String> = emptySet(),
+        filesScope: String? = null,
+        rootfsEnvironment: RootfsEnvironment? = null,
+        allSkills: List<SkillMetadata> = emptyList(),
+        usesSharedWorkspace: Boolean = false,
+        memoryFiles: List<MemoryFile> = emptyList(),
+        bookPromptLanguage: BookPromptLanguage? = null,
+        bridgedToolCheatSheet: String? = null,
+    ): String {
+        val envSection = if (usesSharedWorkspace) {
+            null
+        } else {
+            buildList {
+                rootfsEnvironmentPromptLines(rootfsEnvironment).trimEnd().takeIf { it.isNotBlank() }?.let(::add)
+                if (filesScope == null) {
+                    deviceDirectoryPromptLines(exposedTargets).trimEnd().takeIf { it.isNotBlank() }?.let(::add)
+                    if ("/upload" in exposedTargets) add(UPLOAD_READ_ONLY_LINE)
+                    if (exposedTargets.isNotEmpty() || rootfsEnvironment != null) add(WORKSPACE_AGENTS_HINT)
+                }
+            }.joinToString("\n").takeIf { it.isNotBlank() }
+        }
+
+        val bookSection = if (!usesSharedWorkspace && bookPromptLanguage != null) {
+            buildCliBookPrompt(bookPromptLanguage)
+        } else {
+            null
+        }
+
+        val memorySection = if (assistant.enableMemory) {
+            buildString {
+                append(buildMemoryPrompt(memoryFiles, settings.toolOverrides).trimEnd())
+                append("\n\n")
+                append(
+                    "Note: Invoke memory tools through `call_mcp_tool(ServerName=\"${AcpLocalBridge.SERVER_NAME}\", ToolName=\"${AcpLocalBridge.NATIVE_PREFIX}<memory_tool>\", Arguments={...})`.",
+                )
             }
-        }.joinToString("\n").takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
 
         val skillsSection = if (
+            !usesSharedWorkspace &&
             filesScope == null &&
             "/skills" in exposedTargets &&
             assistant.enabledSkills.isNotEmpty()
@@ -101,19 +175,91 @@ object CliPrompts {
             } else {
                 null
             }
+        } else if (usesSharedWorkspace && assistant.enabledSkills.any { it != QUBAGU_RULES_SKILL }) {
+            val available = allSkills
+                .sortedBy { it.isBuiltin }
+                .distinctBy { it.name }
+                .filter { it.name in assistant.enabledSkills && it.name != QUBAGU_RULES_SKILL }
+            if (available.isNotEmpty()) {
+                buildString {
+                    appendLine("**Skills**")
+                    appendLine(
+                        "You have access to the following skills. Load a skill with `call_mcp_tool(ServerName=\"${AcpLocalBridge.SERVER_NAME}\", ToolName=\"${AcpLocalBridge.NATIVE_PREFIX}use_skill\", Arguments={\"name\":\"...\"})` when relevant."
+                    )
+                    appendLine("<available_skills>")
+                    appendLine(formatEffectiveSkillsXml(available, emptySet()).trimEnd())
+                    append("</available_skills>")
+                }
+            } else {
+                null
+            }
         } else {
             null
         }
 
-        val assembled = (anchored(LibraryEntryMeta.BEFORE_SYSTEM) +
-            listOfNotNull(basePrompt.takeIf { it.isNotBlank() }) +
-            anchored(LibraryEntryMeta.AFTER_SYSTEM) +
-            anchored(LibraryEntryMeta.BEFORE_HISTORY) +
-            listOfNotNull(envSection, skillsSection))
+        val titleSection = if (assistant.enableMessageTitle) {
+            settings.messageTitlePrompt.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+
+        val cheatSheetSection = bridgedToolCheatSheet?.trim()?.takeIf { it.isNotEmpty() }
+
+        return listOfNotNull(envSection, bookSection, memorySection, skillsSection, cheatSheetSection, titleSection)
             .filter { it.isNotBlank() }
             .joinToString("\n\n")
+    }
 
-        return applyStaticMacros(assembled, userName = userName, charName = assistant.name)
+    /** Concise Book Mode writing workspace guidance adapted to `agy` built-in file tools. */
+    internal fun buildCliBookPrompt(language: BookPromptLanguage): String = when (language) {
+        BookPromptLanguage.ZH -> """
+            <book_workspace>
+            当前工作区处于作品写作模式，书稿与设定文件存放在 `/workspace` 下。
+            - 读写章节和设定稿时请直接使用 `read_file`、`write_file`、`edit_file`，先读相关章节或大纲再动笔修改。
+            - `.book/` 为作品元数据目录，除 `.book/branches/` 下的平行稿外请勿改动。
+            - 用户已定稿锁定的章节或段落不可修改，也不能换方式绕过；如确实需要调整，请先向用户说明。
+            </book_workspace>
+        """.trimIndent()
+
+        BookPromptLanguage.EN -> """
+            <book_workspace>
+            This workspace is in Book writing mode; chapters and notes live under `/workspace`.
+            - Use `read_file`, `write_file`, and `edit_file` for manuscript files, and read the relevant chapter or outline before editing.
+            - Keep `.book/` metadata untouched (except parallel drafts under `.book/branches/`).
+            - Do not modify chapters or passages locked by the user, and do not work around locks via other commands; ask the user first if changes are needed.
+            </book_workspace>
+        """.trimIndent()
+    }
+
+    /**
+     * Builds a per-turn `<time_reminder>...</time_reminder>` block matching [TimeReminderTransformer] semantics:
+     * emitted on the first non-synthetic user message or whenever the gap from the previous user message exceeds [intervalMinutes].
+     */
+    fun buildTimeReminderBlock(
+        history: List<UIMessage>,
+        currentUserMessage: UIMessage,
+        intervalMinutes: Int = 60,
+    ): String? {
+        val tz = TimeZone.currentSystemDefault()
+        val thresholdSeconds = intervalMinutes.coerceAtLeast(1).toLong() * 60
+        val currInstant = currentUserMessage.createdAt.toInstant(tz)
+        val prevUser = history.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic }
+        val gapSeconds = prevUser?.let { (currInstant - it.createdAt.toInstant(tz)).inWholeSeconds }
+        if (gapSeconds != null && gapSeconds <= thresholdSeconds) return null
+        val javaInstant = currInstant.toJavaInstant()
+        val dayOfWeek = javaInstant.atZone(ZoneId.systemDefault()).dayOfWeek
+            .getDisplayName(TextStyle.FULL, Locale.getDefault())
+        val timeStr = javaInstant.toLocalDateTime()
+        return if (gapSeconds != null) {
+            val gapText = when {
+                gapSeconds < 3600 -> "${gapSeconds / 60} min"
+                gapSeconds < 86400 -> "${gapSeconds / 3600} h"
+                else -> "${gapSeconds / 86400} d"
+            }
+            "<time_reminder>Current time: $dayOfWeek, $timeStr ($gapText since last message)</time_reminder>"
+        } else {
+            "<time_reminder>Current time: $dayOfWeek, $timeStr</time_reminder>"
+        }
     }
 
     private fun applyStaticMacros(text: String, userName: String?, charName: String): String {
@@ -140,23 +286,25 @@ object CliPrompts {
     /** Identity of a chat history: edits, deletions, branch switches and regenerations all change it. */
     fun fingerprint(messages: List<UIMessage>): String = hash(messages.joinToString(",") { it.id.toString() })
 
+    /** One message of [transcript]: [number] counts from 1 over the transcribed messages; [role] is `User` or `Assistant`. */
+    data class TranscriptEntry(val number: Int, val role: String, val createdAt: LocalDateTime, val body: String)
+
     /**
-     * The chat so far as text for a fresh agent session: newest messages first kept, oldest dropped
-     * beyond [budget] characters; tool calls as one line each. Null when there is nothing to carry.
+     * The chat so far as text for a fresh agent session ([CliHistory] writes it as files): tool calls as
+     * one line each, attachments as guest paths. Messages with nothing to show are left out.
      */
-    fun historySeed(
+    fun transcript(
         messages: List<UIMessage>,
-        budget: Int = HISTORY_SEED_CHARS,
         filesScope: String? = null,
         exposeUpload: Boolean = false,
-    ): String? {
+    ): List<TranscriptEntry> {
         // `!command` exchanges (the user's `!cmd` and its local card) never reached the agent; they stay out here too.
         fun isLocalCommand(message: UIMessage?) =
             message != null && message.parts.isNotEmpty() && message.parts.all(AcpParts::isLocalCommand)
-        val lines = messages.filterIndexed { index, message ->
+        return messages.filterIndexed { index, message ->
             !isLocalCommand(message) && !isLocalCommand(messages.getOrNull(index + 1))
         }.mapNotNull { message ->
-            val label = when (message.role) {
+            val role = when (message.role) {
                 MessageRole.USER -> "User"
                 MessageRole.ASSISTANT -> "Assistant"
                 else -> return@mapNotNull null
@@ -186,24 +334,7 @@ object CliPrompts {
                     else -> null
                 }
             }.joinToString("\n")
-            if (body.isBlank()) null else "$label: $body"
-        }
-        if (lines.isEmpty()) return null
-        val kept = ArrayDeque<String>()
-        var used = 0
-        for (line in lines.asReversed()) {
-            if (used + line.length > budget && kept.isNotEmpty()) break
-            kept.addFirst(if (line.length > budget) line.takeLast(budget) else line)
-            used += line.length
-        }
-        val omitted = lines.size - kept.size
-        return buildString {
-            append("This conversation started before your current session, so you do not have its earlier messages. ")
-            append("Here they are for context")
-            if (omitted > 0) append(" (the oldest $omitted were left out)")
-            append(":\n<earlier_conversation>\n")
-            append(kept.joinToString("\n\n"))
-            append("\n</earlier_conversation>")
-        }
+            if (body.isBlank()) null else Triple(role, message.createdAt, body)
+        }.mapIndexed { index, (role, createdAt, body) -> TranscriptEntry(index + 1, role, createdAt, body) }
     }
 }

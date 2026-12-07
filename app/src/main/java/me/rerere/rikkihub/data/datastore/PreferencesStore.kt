@@ -47,6 +47,10 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.ai.mcp.McpServerConfig
+import me.rerere.common.prompt.PromptRegistry
+import me.rerere.common.prompt.PromptTemplate
+import me.rerere.common.prompt.PromptTemplateCodec
+import me.rerere.common.prompt.PromptTemplateListSerializer
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.cli.CliEnvOverride
 import me.rerere.rikkihub.data.cli.CustomCliAgentConfig
@@ -233,10 +237,14 @@ class SettingsStore private constructor(
         val ENABLE_SUGGESTION = booleanPreferencesKey("enable_suggestion")
         val IMAGE_GENERATION_MODEL = stringPreferencesKey("image_generation_model")
         val ENABLE_AUTO_TITLE = booleanPreferencesKey("enable_auto_title")
+        val ENABLE_DEEPSEEK_TITLE = booleanPreferencesKey("enable_deepseek_title")
+        val DEEPSEEK_TITLE_API_KEY = stringPreferencesKey("deepseek_title_api_key")
         val TITLE_PROMPT = stringPreferencesKey("title_prompt")
         val TRANSLATION_PROMPT = stringPreferencesKey("translation_prompt")
         val TRANSLATE_THINKING_BUDGET = intPreferencesKey("translate_thinking_budget")
         val TRANSLATE_TARGET_LANGUAGE = stringPreferencesKey("translate_target_language")
+        val SCREENSHOT_OCR_MODE = stringPreferencesKey("screenshot_ocr_mode")
+        val TRANSLATE_VISION_MODEL = stringPreferencesKey("translate_vision_model")
         val SUGGESTION_PROMPT = stringPreferencesKey("suggestion_prompt")
         val OCR_MODEL = stringPreferencesKey("ocr_model")
         val OCR_PROMPT = stringPreferencesKey("ocr_prompt")
@@ -245,6 +253,8 @@ class SettingsStore private constructor(
         val COMPRESS_MODEL = stringPreferencesKey("compress_model")
         val COMPRESS_PROMPT = stringPreferencesKey("compress_prompt")
         val TOOL_OVERRIDES = stringPreferencesKey("tool_overrides")
+        val PROMPT_TEMPLATES = stringPreferencesKey("prompt_templates")
+        val PROMPT_TEMPLATE_ID = stringPreferencesKey("prompt_template_id")
 
         // 提供商
         val PROVIDERS = stringPreferencesKey("providers")
@@ -334,6 +344,7 @@ class SettingsStore private constructor(
         val PROVIDER_SPEND_LIMITS = stringPreferencesKey("provider_spend_limits")
         val CUSTOM_CLI_AGENTS = stringPreferencesKey("custom_cli_agents")
         val BUILT_IN_CLI_ENV_OVERRIDES = stringPreferencesKey("built_in_cli_env_overrides")
+        val SHARED_CLI_WORKSPACE_ID = stringPreferencesKey("shared_cli_workspace_id")
 
         // 统计
         val LAUNCH_COUNT = intPreferencesKey("launch_count")
@@ -393,6 +404,10 @@ class SettingsStore private constructor(
                     preferences[IMAGE_GENERATION_MODEL] = settings.imageGenerationModelId.toString()
                 if (old == null || old.enableAutoTitle != settings.enableAutoTitle)
                     preferences[ENABLE_AUTO_TITLE] = settings.enableAutoTitle
+                if (old == null || old.enableDeepSeekTitle != settings.enableDeepSeekTitle)
+                    preferences[ENABLE_DEEPSEEK_TITLE] = settings.enableDeepSeekTitle
+                if (old == null || old.deepSeekTitleApiKey != settings.deepSeekTitleApiKey)
+                    preferences[DEEPSEEK_TITLE_API_KEY] = settings.deepSeekTitleApiKey
                 if (old == null || old.titlePrompt != settings.titlePrompt)
                     preferences[TITLE_PROMPT] = settings.titlePrompt
                 if (old == null || old.translatePrompt != settings.translatePrompt)
@@ -401,6 +416,13 @@ class SettingsStore private constructor(
                     preferences[TRANSLATE_THINKING_BUDGET] = settings.translateThinkingBudget
                 if (old == null || old.translateTargetLanguage != settings.translateTargetLanguage)
                     preferences[TRANSLATE_TARGET_LANGUAGE] = settings.translateTargetLanguage
+                if (old == null || old.screenshotOcrMode != settings.screenshotOcrMode)
+                    preferences[SCREENSHOT_OCR_MODE] = settings.screenshotOcrMode.storageValue
+                if (old == null || old.translateVisionModelId != settings.translateVisionModelId) {
+                    val visionId = settings.translateVisionModelId
+                    if (visionId == null) preferences.remove(TRANSLATE_VISION_MODEL)
+                    else preferences[TRANSLATE_VISION_MODEL] = visionId.toString()
+                }
                 if (old == null || old.suggestionPrompt != settings.suggestionPrompt)
                     preferences[SUGGESTION_PROMPT] = settings.suggestionPrompt
                 if (old == null || old.ocrModelId != settings.ocrModelId)
@@ -415,6 +437,10 @@ class SettingsStore private constructor(
                 preferences.remove(LAUNCH_COUNT)
                 if (old == null || old.toolOverrides != settings.toolOverrides)
                     preferences[TOOL_OVERRIDES] = JsonInstant.encodeToString(settings.toolOverrides)
+                if (old == null || old.promptTemplates != settings.promptTemplates)
+                    preferences[PROMPT_TEMPLATES] = JsonInstant.encodeToString(PromptTemplateListSerializer, settings.promptTemplates)
+                if (old == null || old.promptTemplateId != settings.promptTemplateId)
+                    preferences[PROMPT_TEMPLATE_ID] = settings.promptTemplateId
 
                 if (old == null || old.providers != settings.providers)
                     preferences[PROVIDERS] = JsonInstant.encodeToString(settings.providers)
@@ -517,6 +543,11 @@ class SettingsStore private constructor(
                     preferences[CUSTOM_CLI_AGENTS] = JsonInstant.encodeToString(settings.customCliAgents)
                 if (old == null || old.builtInCliEnvOverrides != settings.builtInCliEnvOverrides)
                     preferences[BUILT_IN_CLI_ENV_OVERRIDES] = JsonInstant.encodeToString(settings.builtInCliEnvOverrides)
+                if (old == null || old.sharedCliWorkspaceId != settings.sharedCliWorkspaceId) {
+                    val sharedId = settings.sharedCliWorkspaceId?.trim()?.takeIf { it.isNotEmpty() }
+                    if (sharedId == null) preferences.remove(SHARED_CLI_WORKSPACE_ID)
+                    else preferences[SHARED_CLI_WORKSPACE_ID] = sharedId
+                }
                 if (old == null || old.sponsorAlertDismissedAt != settings.sponsorAlertDismissedAt)
                     preferences[SPONSOR_ALERT_DISMISSED_AT] = settings.sponsorAlertDismissedAt
         }
@@ -528,7 +559,7 @@ class SettingsStore private constructor(
     @Volatile private var lastCommitted: Pair<Preferences, Settings>? = null
 
     // 大集合与设置账本在原始 JSON 未变时直接复用上次解码出的不可变实例（见 RawJsonMemo）。
-    // 全部 6 个 Memo 必须声明在 init 之前：init 启动的后台协程会立即调用 decodeSettings / readLedger。
+    // 全部 7 个 Memo 必须声明在 init 之前：init 启动的后台协程会立即调用 decodeSettings / readLedger。
     private val lorebooksMemo = RawJsonMemo<List<Lorebook>> { JsonInstant.decodeFromString(it) }
     private val providersMemo = RawJsonMemo<List<ProviderSetting>> { raw ->
         JsonInstant.decodeFromString<List<ProviderSetting>>(raw).map(::backfillBuiltInProviderMeta)
@@ -538,6 +569,10 @@ class SettingsStore private constructor(
         JsonInstant.decodeFromString(ListSerializer(PromptEntrySerializer), it)
     }
     private val tavernSettingsMemo = RawJsonMemo<TavernSettings> { JsonInstant.decodeFromString(it) }
+    // 整串都解析不了时当作没有自定义模板，不让一个坏值挡住全部设置的读取
+    private val promptTemplatesMemo = RawJsonMemo<List<PromptTemplate>> {
+        runCatching { JsonInstant.decodeFromString(PromptTemplateListSerializer, it) }.getOrDefault(emptyList())
+    }
     private val ledgerMemo = RawJsonMemo<SettingsLedger> { JsonInstant.decodeFromString(it) }
 
     // No consumer observes an unnormalized/unversioned legacy snapshot.
@@ -713,6 +748,22 @@ class SettingsStore private constructor(
         expected: ExpectedVersions = ExpectedVersions.EMPTY,
         requestFingerprint: String = "",
         block: (Settings) -> Settings,
+    ): MutationOutcome = mutateInternal(
+        operationId = operationId,
+        actor = actor,
+        expected = expected,
+        requestFingerprint = requestFingerprint,
+        replaceAll = false,
+        block = block,
+    )
+
+    private suspend fun mutateInternal(
+        operationId: String,
+        actor: MutationActor,
+        expected: ExpectedVersions,
+        requestFingerprint: String,
+        replaceAll: Boolean,
+        block: (Settings) -> Settings,
     ): MutationOutcome {
         require(operationId.isNotBlank() && operationId.length <= 512)
         ensureInitialized()
@@ -739,11 +790,18 @@ class SettingsStore private constructor(
                 require(proposed.toolOverrides.values.none { it.name?.startsWith("creator_") == true }) {
                     "Reserved tool namespace is unavailable"
                 }
-                val beforeIds = base.assistants.map { it.id }.toSet()
+                PromptTemplateCodec.check(proposed.promptTemplates, PromptRegistry.data)?.let {
+                    throw IllegalArgumentException(it)
+                }
                 val afterIds = proposed.assistants.map { it.id }.toSet()
-                val deleted = (base.deletedAssistantIds + (beforeIds - afterIds) + proposed.deletedAssistantIds) - afterIds
+                val deleted = if (replaceAll) {
+                    proposed.deletedAssistantIds - afterIds
+                } else {
+                    val beforeIds = base.assistants.map { it.id }.toSet()
+                    (base.deletedAssistantIds + (beforeIds - afterIds) + proposed.deletedAssistantIds) - afterIds
+                }
                 val next = proposed.copy(deletedAssistantIds = deleted - CreatorAssistantDefinition.ID)
-                    .withCreatorAssistant().normalizedForPersistence().copy(readRevision = -1, readEpoch = -1)
+                    .withDefaultBackfill().normalizedForPersistence().copy(readRevision = -1, readEpoch = -1)
                 val cleanBase = base.copy(readRevision = -1, readEpoch = -1)
                 cleanBaseRef = cleanBase
                 // 两张表在 cleanBase 与 next 上各只算一次，传给 ledger.changed 复用避免二次构建对象图
@@ -793,6 +851,11 @@ class SettingsStore private constructor(
                     if (prev.tavern != rawPub.tavern) {
                         aligned = aligned.copy(
                             tavern = savedPrefs[TAVERN_SETTINGS]?.let(tavernSettingsMemo::get) ?: TavernSettings()
+                        )
+                    }
+                    if (prev.promptTemplates != rawPub.promptTemplates) {
+                        aligned = aligned.copy(
+                            promptTemplates = savedPrefs[PROMPT_TEMPLATES]?.let(promptTemplatesMemo::get) ?: emptyList()
                         )
                     }
                     savedPrefs[SETTINGS_MUTATION_LEDGER]?.let(ledgerMemo::get)
@@ -871,7 +934,13 @@ class SettingsStore private constructor(
         require(!settings.init)
         mutationRuntime.ensureReady()
         mutationRuntime.epochs.bumpEpoch(MutationDomain.SETTINGS)
-        mutate(actor = MutationActor.MAINTENANCE) { settings }
+        mutateInternal(
+            operationId = Uuid.random().toString(),
+            actor = MutationActor.MAINTENANCE,
+            expected = ExpectedVersions.EMPTY,
+            requestFingerprint = "",
+            replaceAll = true,
+        ) { settings }
     }
 
     /**
@@ -910,10 +979,16 @@ class SettingsStore private constructor(
                 enableSuggestion = preferences[ENABLE_SUGGESTION] != false,
                 imageGenerationModelId = preferences[IMAGE_GENERATION_MODEL]?.let { Uuid.parse(it) } ?: Uuid.random(),
                 enableAutoTitle = preferences[ENABLE_AUTO_TITLE] != false,
+                enableDeepSeekTitle = preferences[ENABLE_DEEPSEEK_TITLE] == true,
+                deepSeekTitleApiKey = preferences[DEEPSEEK_TITLE_API_KEY] ?: "",
                 titlePrompt = preferences[TITLE_PROMPT] ?: DEFAULT_TITLE_PROMPT,
                 translatePrompt = preferences[TRANSLATION_PROMPT] ?: DEFAULT_TRANSLATION_PROMPT,
                 translateThinkingBudget = preferences[TRANSLATE_THINKING_BUDGET] ?: 0,
                 translateTargetLanguage = preferences[TRANSLATE_TARGET_LANGUAGE] ?: DEFAULT_TRANSLATE_TARGET_LANGUAGE,
+                screenshotOcrMode = ScreenshotOcrMode.fromStorage(preferences[SCREENSHOT_OCR_MODE]),
+                translateVisionModelId = preferences[TRANSLATE_VISION_MODEL]?.let {
+                    runCatching { Uuid.parse(it) }.getOrNull()
+                },
                 suggestionPrompt = preferences[SUGGESTION_PROMPT] ?: DEFAULT_SUGGESTION_PROMPT,
                 ocrModelId = preferences[OCR_MODEL]?.let { Uuid.parse(it) } ?: Uuid.random(),
                 ocrPrompt = preferences[OCR_PROMPT] ?: DEFAULT_OCR_PROMPT,
@@ -921,6 +996,8 @@ class SettingsStore private constructor(
                 toolOverrides = preferences[TOOL_OVERRIDES]?.let {
                     JsonInstant.decodeFromString(it)
                 } ?: emptyMap(),
+                promptTemplates = preferences[PROMPT_TEMPLATES]?.let { promptTemplatesMemo.get(it) } ?: emptyList(),
+                promptTemplateId = preferences[PROMPT_TEMPLATE_ID] ?: PromptRegistry.ORIGINAL_EN,
                 assistantId = preferences[SELECT_ASSISTANT]?.let { Uuid.parse(it) }
                     ?: DEFAULT_ASSISTANT_ID,
                 deletedAssistantIds = preferences[DELETED_ASSISTANT_IDS]?.let {
@@ -1031,6 +1108,7 @@ class SettingsStore private constructor(
                 builtInCliEnvOverrides = preferences[BUILT_IN_CLI_ENV_OVERRIDES]?.let {
                     runCatching { JsonInstant.decodeFromString<List<CliEnvOverride>>(it) }.getOrNull()
                 } ?: emptyList(),
+                sharedCliWorkspaceId = preferences[SHARED_CLI_WORKSPACE_ID]?.trim()?.takeIf { it.isNotEmpty() },
                 sponsorAlertDismissedAt = preferences[SPONSOR_ALERT_DISMISSED_AT] ?: 0,
             )
     }
@@ -1203,8 +1281,15 @@ class SettingsStore private constructor(
         val quickMessages = settings.quickMessages.distinctByPreservingIdentity { it.id }
         val normalizedBall = settings.assistiveBall.normalized()
         val assistiveBall = if (normalizedBall == settings.assistiveBall) settings.assistiveBall else normalizedBall
+        val searchServiceSelected = settings.searchServiceSelected
+            .coerceIn(0, (settings.searchServices.size - 1).coerceAtLeast(0))
+        val defaultTTSPlaybackSpeed = settings.defaultTTSPlaybackSpeed.coerceIn(0.5f, 2.0f)
+        // 逐项宽松解码后在这里净化并写回磁盘（启动归一化会比较 raw 与 normalized），冷恢复进来的坏模板也由此清掉
+        val promptTemplates = PromptTemplateCodec.sanitize(settings.promptTemplates, PromptRegistry.data)
+            .let { kept -> if (kept == settings.promptTemplates) settings.promptTemplates else kept }
 
         if (providers === settings.providers &&
+            promptTemplates === settings.promptTemplates &&
             assistants === settings.assistants &&
             ttsProviders === settings.ttsProviders &&
             asrProviders === settings.asrProviders &&
@@ -1213,7 +1298,9 @@ class SettingsStore private constructor(
             promptLibrary === settings.promptLibrary &&
             lorebooks === settings.lorebooks &&
             quickMessages === settings.quickMessages &&
-            assistiveBall === settings.assistiveBall
+            assistiveBall === settings.assistiveBall &&
+            searchServiceSelected == settings.searchServiceSelected &&
+            defaultTTSPlaybackSpeed == settings.defaultTTSPlaybackSpeed
         ) {
             return settings
         }
@@ -1229,6 +1316,9 @@ class SettingsStore private constructor(
             lorebooks = lorebooks,
             quickMessages = quickMessages,
             assistiveBall = assistiveBall,
+            searchServiceSelected = searchServiceSelected,
+            defaultTTSPlaybackSpeed = defaultTTSPlaybackSpeed,
+            promptTemplates = promptTemplates,
         )
     }
 
@@ -1253,17 +1343,7 @@ class SettingsStore private constructor(
     }
 
     suspend fun updateAssistantModel(assistantId: Uuid, modelId: Uuid) {
-        update { settings ->
-            settings.copy(
-                assistants = settings.assistants.map { assistant ->
-                    if (assistant.id == assistantId) {
-                        assistant.copy(chatModelId = modelId)
-                    } else {
-                        assistant
-                    }
-                }
-            )
-        }
+        update { it.withAssistantModel(assistantId, modelId) }
     }
 
     suspend fun updateAssistantReasoningLevel(assistantId: Uuid, reasoningLevel: ReasoningLevel) {
@@ -1351,12 +1431,16 @@ data class Settings(
     val fastModelReasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
     val imageGenerationModelId: Uuid = Uuid.random(),
     val enableAutoTitle: Boolean = true,
+    val enableDeepSeekTitle: Boolean = false,
+    val deepSeekTitleApiKey: String = "",
     val titlePrompt: String = DEFAULT_TITLE_PROMPT,
     val translateModeId: Uuid = Uuid.random(),
     val translatePrompt: String = DEFAULT_TRANSLATION_PROMPT,
     val translateThinkingBudget: Int = 0,
     // App 翻译页的目标语言（BCP 47 语言标签）
     val translateTargetLanguage: String = DEFAULT_TRANSLATE_TARGET_LANGUAGE,
+    val screenshotOcrMode: ScreenshotOcrMode = ScreenshotOcrMode.VISION_MODEL,
+    val translateVisionModelId: Uuid? = null,
     val enableSuggestion: Boolean = true,
     val suggestionPrompt: String = DEFAULT_SUGGESTION_PROMPT,
     val ocrModelId: Uuid = Uuid.random(),
@@ -1364,6 +1448,11 @@ data class Settings(
     // 每轮标题约定（开了「每轮标题」的助手追加在系统提示词末尾）
     val messageTitlePrompt: String = DEFAULT_MESSAGE_TITLE_PROMPT,
     val toolOverrides: Map<String, ToolOverride> = emptyMap(),
+    /** 用户自定义的提示词模板（内置四套不存这里）。逐项宽松解码，坏项丢弃。 */
+    @Serializable(with = PromptTemplateListSerializer::class)
+    val promptTemplates: List<PromptTemplate> = emptyList(),
+    /** 全局生效的模板 id，可以是内置 id 或自定义模板 id；找不到时按 [PromptRegistry.ORIGINAL_EN] 处理。 */
+    val promptTemplateId: String = PromptRegistry.ORIGINAL_EN,
     val assistantId: Uuid = DEFAULT_ASSISTANT_ID,
     val providers: List<ProviderSetting> = DEFAULT_PROVIDERS,
     val assistants: List<Assistant> = DEFAULT_ASSISTANTS,
@@ -1424,9 +1513,13 @@ data class Settings(
     val customCliAgents: List<CustomCliAgentConfig> = emptyList(),
     /** 内置 CLI（agy、droid）的环境变量，例如 API Key；按 CLI 的 id 一项。 */
     val builtInCliEnvOverrides: List<CliEnvOverride> = emptyList(),
+    /** 共享 CLI 运行环境：null = 关闭，"auto" = 自动选已装 agy 的本地工作区，或指定本地工作区 ID。 */
+    val sharedCliWorkspaceId: String? = null,
     val sponsorAlertDismissedAt: Int = 0,
 ) {
     companion object {
+        const val SHARED_CLI_WORKSPACE_AUTO = "auto"
+
         // 构造一个用于初始化的settings, 但它不能用于保存，防止使用初始值存储
         fun dummy() = Settings(init = true)
     }
@@ -1569,6 +1662,20 @@ data class WebDavConfig(
 }
 
 @Serializable
+enum class ScreenshotOcrMode(val storageValue: String) {
+    @SerialName("vision_model")
+    VISION_MODEL("vision_model"),
+
+    @SerialName("offline_paddle")
+    OFFLINE_PADDLE("offline_paddle");
+
+    companion object {
+        fun fromStorage(raw: String?): ScreenshotOcrMode =
+            entries.firstOrNull { it.storageValue == raw || it.name == raw } ?: VISION_MODEL
+    }
+}
+
+@Serializable
 data class BackupReminderConfig(
     val enabled: Boolean = false,
     val intervalDays: Int = 7,
@@ -1576,6 +1683,11 @@ data class BackupReminderConfig(
 )
 
 fun Settings.isNotConfigured() = providers.all { it.models.isEmpty() }
+
+/** 把助手的聊天模型换成 [modelId]（App 内聊天页、悬浮面板和 Web 端换模型都是这个语义）。 */
+fun Settings.withAssistantModel(assistantId: Uuid, modelId: Uuid): Settings = copy(
+    assistants = assistants.map { if (it.id == assistantId) it.copy(chatModelId = modelId) else it },
+)
 
 fun Settings.findModelById(uuid: Uuid?, fallback: Uuid? = null): Model? {
     if (uuid == null && fallback == null) return null

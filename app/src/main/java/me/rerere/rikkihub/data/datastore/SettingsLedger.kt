@@ -130,6 +130,7 @@ internal fun settingsObjects(settings: Settings): Map<String, Any?> = buildMap {
     put("setting:chatModelId", settings.chatModelId)
     put("setting:fastModelId", settings.fastModelId)
     put("setting:translateModeId", settings.translateModeId)
+    put("setting:translateVisionModelId", settings.translateVisionModelId?.toString() ?: "FOLLOW_TRANSLATE")
     put("setting:imageGenerationModelId", settings.imageGenerationModelId)
     put("setting:ocrModelId", settings.ocrModelId)
     put("setting:titlePrompt", settings.titlePrompt)
@@ -138,14 +139,19 @@ internal fun settingsObjects(settings: Settings): Map<String, Any?> = buildMap {
     put("setting:ocrPrompt", settings.ocrPrompt)
     put("setting:messageTitlePrompt", settings.messageTitlePrompt)
     put("setting:toolOverrides", settings.toolOverrides)
+    settings.promptTemplates.forEach { put("promptTemplate:${it.id}", it) }
+    put("setting:promptTemplateId", settings.promptTemplateId)
     put("setting:assistantId", settings.assistantId)
     put("setting:favoriteModels", settings.favoriteModels)
     put("setting:deletedAssistantIds", settings.deletedAssistantIds)
+    put("setting:sharedCliWorkspaceId", settings.sharedCliWorkspaceId ?: "")
 }
 
 /** Predicate revisions also change when a binding changes without adding/removing an object. */
 internal fun settingsCollections(settings: Settings): Map<String, List<Any?>> = buildMap {
     put("assistants", settings.assistants)
+    put("promptTemplates", settings.promptTemplates)
+    put("assistants[].promptTemplateId", settings.assistants.map { it.id to it.promptTemplateId })
     put("providers", settings.providers)
     put("lorebooks", settings.lorebooks)
     put("modeInjections", settings.promptLibrary)
@@ -163,7 +169,7 @@ internal fun settingsCollections(settings: Settings): Map<String, List<Any?>> = 
     put("assistants[].chatModelId", settings.assistants.map { it.id to it.chatModelId })
     put("assistants[].workspaceId", settings.assistants.map { it.id to it.workspaceId })
     put("defaults.modelSlots", listOf(settings.chatModelId, settings.fastModelId, settings.translateModeId,
-        settings.imageGenerationModelId, settings.ocrModelId))
+        settings.translateVisionModelId, settings.imageGenerationModelId, settings.ocrModelId))
     put("defaults.prompts", listOf(settings.titlePrompt, settings.translatePrompt, settings.suggestionPrompt,
         settings.ocrPrompt, settings.messageTitlePrompt))
     settings.providers.forEach { put("providers.${it.id}.models", it.models) }

@@ -40,6 +40,7 @@ import me.rerere.rikkihub.web.routes.folderRoutes
 import me.rerere.rikkihub.web.routes.WebWorkspaceTerminalManager
 import me.rerere.rikkihub.web.routes.installWebSettingsRoutes
 import me.rerere.rikkihub.web.routes.settingsRoutes
+import me.rerere.rikkihub.web.routes.workspaceAgyGuardRoutes
 import java.io.File
 
 /**
@@ -82,6 +83,7 @@ fun Application.configureWebApi(
     usageStats: me.rerere.rikkihub.web.routes.WebUsageStats? = null,
     fileManager: me.rerere.rikkihub.data.files.FileManagerService? = null,
     book: me.rerere.rikkihub.web.routes.WebBookServices? = null,
+    remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
     // Optional injection point for DI (AppModule); null → per-server instance
     // under filesDir/web-auth (fail-closed default, no external wiring needed).
     webAuthSecurity: WebAuthSecurity? = null,
@@ -184,6 +186,7 @@ fun Application.configureWebApi(
                     usageStats = usageStats,
                     fileManager = fileManager,
                     book = book,
+                    remoteService = remoteService,
                     acpSessionManager = acpSessionManager,
                     authConfigProvider = currentAuthConfig,
                 )
@@ -233,6 +236,7 @@ private fun Route.installApiRoutes(
     usageStats: me.rerere.rikkihub.web.routes.WebUsageStats? = null,
     fileManager: me.rerere.rikkihub.data.files.FileManagerService? = null,
     book: me.rerere.rikkihub.web.routes.WebBookServices? = null,
+    remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
     acpSessionManager: me.rerere.rikkihub.data.cli.AcpSessionManager? = null,
     authConfigProvider: (() -> WebAuthConfig)? = null,
 ) {
@@ -241,12 +245,20 @@ private fun Route.installApiRoutes(
         displayProjector = tavernRuntime?.let { me.rerere.rikkihub.web.dto.WebDisplayProjector(settingsStore, it, characterRepository) },
         acpSessionManager = acpSessionManager,
         authConfigProvider = authConfigProvider,
+        filesDir = filesManager.filesDir(),
+    )
+    workspaceAgyGuardRoutes(
+        workspaceRepository = workspaceRepository,
+        chatService = chatService,
+        settingsStore = settingsStore,
+        acpSessionManager = acpSessionManager,
+        authConfigProvider = authConfigProvider,
     )
     folderRoutes(chatService, folderRepo, settingsStore)
     eventsRoutes(chatService, conversationRepo, folderRepo, settingsStore, workspaceRepository, subagentPresetRepository = subagentPresetRepository,
         creatorProposalChanges = managementRuntime?.proposalChanges,
         acpSessionManager = acpSessionManager)
-    settingsRoutes(settingsStore)
+    settingsRoutes(settingsStore, workspaceRepository = workspaceRepository, authConfigProvider = authConfigProvider)
     installWebSettingsRoutes(
         settingsStore,
         conversationRepo,
@@ -274,6 +286,7 @@ private fun Route.installApiRoutes(
         usageStats = usageStats,
         fileManager = fileManager,
         book = book,
+        remoteService = remoteService,
     )
     filesRoutes(filesManager, context)
     assetsRoutes(context)

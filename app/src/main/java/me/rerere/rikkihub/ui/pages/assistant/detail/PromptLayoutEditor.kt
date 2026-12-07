@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -94,6 +95,9 @@ fun PromptLayoutEditor(
     val entries = assistant.visiblePromptEntries()
     val haptic = LocalHapticFeedback.current
     fun change(next: PromptPreset) = onUpdate(assistant.copy(promptPreset = next))
+    // ReorderableColumn keeps its first onSettle until the entries change; a drag built on that older assistant
+    // would put back every other field changed since (assembly options, switches elsewhere on the page).
+    val latestAssistant by rememberUpdatedState(assistant)
 
     var pendingDelete by rememberSaveable { mutableStateOf<String?>(null) }
     val deleting = entries.firstOrNull { it.identifier == pendingDelete }
@@ -107,7 +111,9 @@ fun PromptLayoutEditor(
         Hint(R.string.prompt_layout_gesture_hint)
         ReorderableColumn(
             list = entries,
-            onSettle = { from, to -> change(preset.withEntryMovedTo(entries[from].identifier, entries[to].identifier)) },
+            onSettle = { from, to ->
+                onUpdate(latestAssistant.copy(promptPreset = latestAssistant.promptPreset.withEntryMovedTo(entries[from].identifier, entries[to].identifier)))
+            },
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) { index, entry, isDragging ->
             key(entry.identifier) {

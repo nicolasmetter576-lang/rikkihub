@@ -4,8 +4,10 @@ import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.rikkihub.data.ai.tools.toolEnabled
+import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.workspace.WorkspaceChangeSpec
+import me.rerere.rikkihub.data.workspace.WorkspaceHandleClass
 
 /** Content/file writes are deliberately absent: only configuration changes invalidate requests. */
 internal fun workspaceConfigChangeSpec(
@@ -17,6 +19,7 @@ internal fun workspaceConfigChangeSpec(
     val newPresets = if (presetsChanged) WorkspaceSubagentPresets.parse(next.subagentPresets) else null
 
     if (current.root != next.root || current.mode != next.mode ||
+        current.remoteEnabled != next.remoteEnabled ||
         current.shellStatus != next.shellStatus ||
         current.exposedMountTargets() != next.exposedMountTargets() ||
         current.shellCompatibilityMode != next.shellCompatibilityMode
@@ -36,11 +39,43 @@ internal fun workspaceConfigChangeSpec(
         // Corrupt catalogs are fail-closed; conservatively revoke their old bindings as well.
         WorkspaceSubagentPresets.tryParse(current.subagentPresets)?.isNotEmpty() != false
     ) affected += BuiltinToolIds.SUBAGENT
+
+    // Codemode 关闭时吊销在途 codemode 调用；纯顶层折叠（OFF→HYBRID/ONLY、HYBRID↔ONLY）
+    // 绝不把折叠工具写入 affectedStableIds，避免递增全局 toolEpochs 误杀在途脚本/子代理/持久 Bash。
+    val codemodeChanged = current.codemodeMode != next.codemodeMode
+    if (codemodeChanged &&
+        current.resolvedCodemodeMode != CodemodeMode.OFF &&
+        next.resolvedCodemodeMode == CodemodeMode.OFF
+    ) {
+        affected += BuiltinToolIds.CODEMODE
+    }
+
     // Collect all tool and preset revocations before returning (one combined patch may change both).
-    if (affected.isNotEmpty()) return WorkspaceChangeSpec.toolPolicy(affected)
+    if (affected.isNotEmpty()) {
+        return if (codemodeChanged) {
+            WorkspaceChangeSpec(
+                affectedStableIds = affected,
+                handleClasses = setOf(WorkspaceHandleClass.MODEL_EXECUTION, WorkspaceHandleClass.CHILD),
+                bumpPolicyEpoch = true,
+                bumpViewEpoch = false,
+            )
+        } else {
+            WorkspaceChangeSpec.toolPolicy(affected)
+        }
+    }
+
+    if (codemodeChanged) {
+        return WorkspaceChangeSpec(
+            affectedStableIds = emptySet(),
+            handleClasses = setOf(WorkspaceHandleClass.MODEL_EXECUTION, WorkspaceHandleClass.CHILD),
+            bumpPolicyEpoch = true,
+            bumpViewEpoch = false,
+        )
+    }
 
     // These alter request prompts/approval/configuration but must not cancel unrelated executing tools.
     if (current.name != next.name || current.toolApprovals != next.toolApprovals ||
+        current.codemodeApproval != next.codemodeApproval ||
         current.subagentModelId != next.subagentModelId ||
         current.subagentAllowContext != next.subagentAllowContext ||
         current.firstMessageFileSnapshot != next.firstMessageFileSnapshot ||

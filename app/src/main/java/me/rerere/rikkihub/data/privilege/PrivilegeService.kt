@@ -13,6 +13,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Job
+import kotlin.coroutines.coroutineContext
 
 internal enum class PrivilegeBackend { ROOT, SHIZUKU }
 
@@ -38,6 +44,7 @@ internal class PrivilegeService(
     private val ignoresBatteryOptimizations: () -> Boolean,
     private val isStandbyActive: () -> Boolean?,
     private val openRoot: () -> RootShell?,
+    private val openScreencapProcess: () -> java.lang.Process? = ::buildScreencapProcess,
 ) {
     internal class RootShell(
         val run: (String) -> List<String>?,
@@ -119,6 +126,103 @@ internal class PrivilegeService(
         }
     }
 
+    /**
+     * Strictly typed in-memory Root screenshot fallback (`su -c screencap -p`).
+     * Never writes to flash storage, never logs payload bytes, enforces size/pixel/time budgets,
+     * and validates PNG signature, IHDR dimensions, and IEND termination.
+     */
+    suspend fun captureScreenPngBytes(
+        maxBytes: Int = MAX_ROOT_SCREENCAP_BYTES,
+        maxPixels: Long = MAX_ROOT_SCREENCAP_PIXELS,
+        timeoutMs: Long = ROOT_SCREENCAP_TIMEOUT_MS,
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (!local.state.value.rootEnabled) return@withLock null
+            if (getRoot() == null) return@withLock null
+            val process = runCatching { openScreencapProcess() }.getOrNull() ?: return@withLock null
+            val aborted = AtomicBoolean(false)
+            val overflow = AtomicBoolean(false)
+            val out = ByteArrayOutputStream(256 * 1024)
+
+            fun killProcess() {
+                if (aborted.compareAndSet(false, true)) {
+                    runCatching { process.outputStream.close() }
+                    runCatching { process.inputStream.close() }
+                    runCatching { process.errorStream.close() }
+                    runCatching { process.destroyForcibly() }
+                }
+            }
+
+            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) killProcess()
+            }
+
+            val stdoutThread = Thread({
+                try {
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    val stream = process.inputStream
+                    while (!aborted.get()) {
+                        val read = stream.read(buf)
+                        if (read < 0) break
+                        if (total + read > maxBytes) {
+                            overflow.set(true)
+                            killProcess()
+                            break
+                        }
+                        out.write(buf, 0, read)
+                        total += read
+                    }
+                } catch (_: Throwable) {
+                }
+            }, "RikkiHub-RootScreencap-Out").apply { isDaemon = true }
+
+            val stderrThread = Thread({
+                try {
+                    val buf = ByteArray(1024)
+                    var drained = 0
+                    val stream = process.errorStream
+                    while (!aborted.get() && drained < 4096) {
+                        val read = stream.read(buf)
+                        if (read < 0) break
+                        drained += read
+                    }
+                } catch (_: Throwable) {
+                }
+            }, "RikkiHub-RootScreencap-Err").apply { isDaemon = true }
+
+            try {
+                stdoutThread.start()
+                stderrThread.start()
+                val exitCode = withTimeoutOrNull(timeoutMs) {
+                    val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+                    if (!finished) null else process.exitValue()
+                }
+                if (exitCode == null || aborted.get() || overflow.get()) {
+                    killProcess()
+                    return@withLock null
+                }
+                stdoutThread.join(500)
+                stderrThread.join(500)
+                if (stdoutThread.isAlive || exitCode != 0 || overflow.get() || aborted.get()) {
+                    killProcess()
+                    return@withLock null
+                }
+                lastUsedAtMs = monotonicMs()
+                val bytes = out.toByteArray()
+                if (!validateCompletePng(bytes, maxPixels)) null else bytes
+            } finally {
+                cancelHandle?.dispose()
+                if (process.isAlive) {
+                    killProcess()
+                    runCatching { process.waitFor(500, TimeUnit.MILLISECONDS) }
+                }
+                runCatching { stdoutThread.join(200) }
+                runCatching { stderrThread.join(200) }
+            }
+        }
+    }
+
     private fun getRoot(recheck: Boolean = false): RootShell? {
         if (!local.state.value.rootEnabled) return null
         if (recheck) closeRoot()
@@ -160,7 +264,7 @@ internal class PrivilegeService(
         )
     }
 
-    private companion object {
+    internal companion object {
         fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
 
         fun buildRootShell(): RootShell? {
@@ -177,5 +281,50 @@ internal class PrivilegeService(
                 close = { runCatching { shell.close() }; Unit },
             )
         }
+
+        fun buildScreencapProcess(): java.lang.Process? =
+            runCatching { ProcessBuilder("su", "-c", "screencap -p").start() }.getOrNull()
+
+        const val MAX_ROOT_SCREENCAP_BYTES = 24 * 1024 * 1024
+        const val MAX_ROOT_SCREENCAP_PIXELS = 64_000_000L
+        const val ROOT_SCREENCAP_TIMEOUT_MS = 5_000L
+
+        internal fun validateCompletePng(bytes: ByteArray, maxPixels: Long = MAX_ROOT_SCREENCAP_PIXELS): Boolean {
+            if (bytes.size < 33) return false
+            val sig = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+            for (i in sig.indices) {
+                if (bytes[i] != sig[i]) return false
+            }
+            var offset = 8
+            var sawIhdr = false
+            while (offset + 12 <= bytes.size) {
+                val len = readInt32Be(bytes, offset)
+                if (len < 0) return false
+                val dataEnd = offset.toLong() + 8L + len.toLong()
+                val chunkEnd = dataEnd + 4L
+                if (chunkEnd > bytes.size.toLong()) return false
+                val t0 = bytes[offset + 4].toInt() and 0xFF
+                val t1 = bytes[offset + 5].toInt() and 0xFF
+                val t2 = bytes[offset + 6].toInt() and 0xFF
+                val t3 = bytes[offset + 7].toInt() and 0xFF
+                if (!sawIhdr) {
+                    if (t0 != 'I'.code || t1 != 'H'.code || t2 != 'D'.code || t3 != 'R'.code || len != 13) return false
+                    val w = readInt32Be(bytes, offset + 8)
+                    val h = readInt32Be(bytes, offset + 12)
+                    if (w <= 0 || h <= 0 || w.toLong() * h.toLong() > maxPixels) return false
+                    sawIhdr = true
+                } else if (t0 == 'I'.code && t1 == 'E'.code && t2 == 'N'.code && t3 == 'D'.code) {
+                    return len == 0 && chunkEnd == bytes.size.toLong()
+                }
+                offset = chunkEnd.toInt()
+            }
+            return false
+        }
+
+        private fun readInt32Be(bytes: ByteArray, offset: Int): Int =
+            ((bytes[offset].toInt() and 0xFF) shl 24) or
+                ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
+                ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
+                (bytes[offset + 3].toInt() and 0xFF)
     }
 }

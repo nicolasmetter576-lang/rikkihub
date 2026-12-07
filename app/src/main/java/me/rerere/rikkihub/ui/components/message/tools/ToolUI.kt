@@ -22,7 +22,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEach
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.contentOrNull
+import me.rerere.ai.ui.CodemodeMetadata
+import me.rerere.ai.ui.SubagentMetadata
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.metadataAs
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Tools
@@ -49,6 +52,10 @@ data class ToolUIContext(
     val loading: Boolean,
     /** 消息所属助手的记忆库 id，记忆库工具用来跳到文件详情 */
     val memoryId: String? = null,
+    /** 可选审批回调（供 Codemode 等自带完整审查 UI 的渲染器直接触发同意/拒绝） */
+    val onToolApproval: ((approved: Boolean, reason: String) -> Unit)? = null,
+    /** 可选打开详情抽屉回调（供摘要卡“完整脚本”按钮直达 85% BottomSheet） */
+    val onOpenPreview: (() -> Unit)? = null,
 )
 
 /**
@@ -60,6 +67,12 @@ data class ToolUIContext(
 interface ToolUIRenderer {
     /** 渲染器对应的工具名 */
     val toolName: String
+
+    /** 渲染器已在标题/摘要里展示自身耗时时返回 true，外层步骤条不再重复渲染耗时。 */
+    val rendersOwnDuration: Boolean get() = false
+
+    /** 渲染器自带完整待审批操作区时返回 true，外层步骤条隐藏右上角 28dp 快捷勾叉以防误点盲批。 */
+    val rendersOwnPendingActions: Boolean get() = false
 
     /** 折叠步骤的图标 */
     fun icon(context: ToolUIContext): ImageVector = HugeIcons.Tools
@@ -113,6 +126,7 @@ object ToolUIRegistry {
         PersistentBashToolUI,
         StrReplaceEditorToolUI,
         SubagentToolUI,
+        CodemodeToolUI,
     ).plus(MemoryFileToolUI.all).plus(BookToolUI.all).associateBy { it.toolName }
 
     /** 查找工具对应的渲染器, 未注册时返回默认渲染器 */
@@ -124,6 +138,18 @@ object ToolUIRegistry {
         return renderers[id] ?: renderers[toolName]
             ?: AcpToolUI.takeIf { toolName.startsWith(me.rerere.rikkihub.data.cli.AcpParts.TOOL_PREFIX) }
             ?: DefaultToolUIRenderer
+    }
+
+    /** 按工具部件查找渲染器：除名称与 Override 外，还按 metadata 形态兜底（自定义改名后依然正确渲染）。 */
+    fun resolve(
+        tool: UIMessagePart.Tool,
+        overrides: Map<String, ToolOverride> = emptyMap(),
+    ): ToolUIRenderer {
+        val byName = resolve(tool.toolName, overrides)
+        if (byName !== DefaultToolUIRenderer) return byName
+        if (tool.metadataAs<CodemodeMetadata>() != null) return CodemodeToolUI
+        if (tool.metadataAs<SubagentMetadata>() != null) return SubagentToolUI
+        return DefaultToolUIRenderer
     }
 }
 

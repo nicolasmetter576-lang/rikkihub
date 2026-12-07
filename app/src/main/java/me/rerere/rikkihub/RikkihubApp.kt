@@ -6,6 +6,7 @@ import android.os.Build
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.registry.ModelsDevCatalog
 import me.rerere.workspace.WorkspaceManager
+import me.rerere.workspace.ssh.SyncedBookSshBackend
 import android.util.Log
 import androidx.compose.foundation.ComposeFoundationFlags
 import androidx.compose.runtime.Composer
@@ -93,6 +94,7 @@ const val CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID = "chat_live_update"
 const val WEB_SERVER_NOTIFICATION_CHANNEL_ID = "web_server"
 const val MEDIA_CREATION_NOTIFICATION_CHANNEL_ID = "media_creation"
 const val ASSISTIVE_KEEP_ALIVE_NOTIFICATION_CHANNEL_ID = "assistive_keep_alive"
+const val AUTO_TRANSLATE_NOTIFICATION_CHANNEL_ID = "auto_screen_translate"
 const val MEMORY_DREAM_NOTIFICATION_CHANNEL_ID = "memory_dream"
 
 class RikkihubApp : Application(), SingletonImageLoader.Factory {
@@ -373,6 +375,20 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             // Deleted conversations past their undo window are dropped for good.
             runCatching { get<ConversationRepository>().purgeExpiredDeletedConversations() }
                 .onFailure { Log.e(TAG, "purging deleted conversations failed", it) }
+            // CLI history & agy profile folders of conversations gone for good (deleted-but-restorable ones keep theirs).
+            runCatching {
+                val history = get<me.rerere.rikkihub.data.cli.CliHistory>()
+                history.load()
+                val dao = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
+                history.sweep { dao.existsByIdIncludingDeleted(it) }
+                get<me.rerere.rikkihub.data.cli.AgyProfileStore>().sweep { dao.existsByIdIncludingDeleted(it) }
+            }.onFailure { Log.e(TAG, "CLI history sweep failed", it) }
+            runCatching {
+                me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore.cleanupStaleTempImages(cacheDir)
+            }.onFailure { Log.w(TAG, "cleanupStaleTempImages failed", it) }
+            runCatching {
+                get<ConversationRepository>().sweepOrphanCodemodeLogs()
+            }.onFailure { Log.w(TAG, "sweepOrphanCodemodeLogs failed", it) }
             // Released attachments whose retention window ended (references re-checked).
             runCatching {
                 get<SettingsStore>().settingsSnapshot() // settings references must be loaded first
@@ -407,7 +423,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             leaseExpiry = { files.attachmentLeases.leaseExpiry(it) },
             canonicalUrl = { "file://" + File(files.filesDir(), it).absolutePath },
             createdAt = { files.getByRelativePath(it)?.createdAt },
-            deleteFile = { files.deleteRetainedUpload(it) },
+            deleteFile = files::deleteRetainedUpload,
         )
     }
 
@@ -429,6 +445,9 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                 true
             }
         }
+        history.withFilesRoot = { workspaceId, block ->
+            bookStore.withRoot(workspaceId, block)
+        }
         // 逐处审阅：正在生成的回复不收尾；回复还在不在（会话在内存里看会话，否则查数据库）
         history.isGenerating = { conversationId, messageId ->
             runCatching { get<me.rerere.rikkihub.service.ChatService>().isGenerating(kotlin.uuid.Uuid.parse(conversationId), kotlin.uuid.Uuid.parse(messageId)) }.getOrDefault(false)
@@ -443,7 +462,11 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         get<WorkspaceRepository>().listFlow()
             .map { list ->
                 val manager = get<WorkspaceManager>()
-                list.filter { it.bookMode }.associate { it.id to manager.filesDir(it.root) }
+                val remoteBooks = get<SyncedBookSshBackend>()
+                // 远程作品的历史跟着电脑目录的镜像走，手机本地稿的历史留在它自己的目录
+                list.filter { it.bookMode }.associate {
+                    it.id to if (it.remoteEnabled) remoteBooks.filesDir(it.root) else manager.filesDir(it.root)
+                }
             }
             .distinctUntilChanged()
             .onEach { books ->
@@ -486,8 +509,6 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                         idleWalCheckpointJob?.cancel()
                         idleWalCheckpointJob = null
                         get<MemoryConsolidationScheduler>().onAppShown()
-                        get<me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager>()
-                            .onAppBackgroundChanged(false)
                         get<me.rerere.rikkihub.data.cli.AcpSessionManager>()
                             .onAppBackgroundChanged(false)
                         get<me.rerere.rikkihub.data.ai.mcp.McpManager>()
@@ -495,8 +516,6 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                     }
                     Lifecycle.Event.ON_STOP -> {
                         get<MemoryConsolidationScheduler>().onAppHidden()
-                        get<me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager>()
-                            .onAppBackgroundChanged(true)
                         get<me.rerere.rikkihub.data.cli.AcpSessionManager>()
                             .onAppBackgroundChanged(true)
                         get<me.rerere.rikkihub.data.ai.mcp.McpManager>()
@@ -594,6 +613,14 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             .setShowBadge(false)
             .build()
         notificationManager.createNotificationChannel(assistiveKeepAliveChannel)
+
+        val autoTranslateChannel = NotificationChannelCompat
+            .Builder(AUTO_TRANSLATE_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_LOW)
+            .setName(getString(R.string.auto_translate_channel_name))
+            .setVibrationEnabled(false)
+            .setShowBadge(false)
+            .build()
+        notificationManager.createNotificationChannel(autoTranslateChannel)
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader {
@@ -649,7 +676,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             me.rerere.rikkihub.ui.floating.clearFloatingMarkdownCache()
         }
         val scope = koin.getOrNull<AppScope>() ?: return
-        koin.getOrNull<me.rerere.rikkihub.data.cli.AcpSessionManager>()?.onSystemTrimMemory(level)
+        // AcpSessionManager registers its own ComponentCallbacks2; do not forward a duplicate trim callback here.
 
         @Suppress("DEPRECATION")
         val isBackground = level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
@@ -662,6 +689,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             me.rerere.rikkihub.ui.components.richtext.CodeHighlightCache.clear()
             me.rerere.rikkihub.ui.components.richtext.MermaidSnapshotCache.clear()
             koin.getOrNull<me.rerere.rikkihub.web.dto.WebDisplayProjector>()?.clearCache()
+            koin.getOrNull<me.rerere.rikkihub.data.ocr.PaddleOcrRuntime>()?.onTrimMemory()
             scope.launch(Dispatchers.Default) {
                 val minIdleMs = if (isBackground) 5_000L else 30_000L
                 runCatching {

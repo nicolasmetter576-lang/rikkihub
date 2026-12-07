@@ -5,6 +5,7 @@ import me.rerere.ai.util.httpFailure
 import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
+import me.rerere.ai.util.tagSensitiveIf
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -342,6 +343,7 @@ class GoogleProvider(
             ) { url ->
                 headers(providerSetting.mergeCustomHeaders(params.customHeaders))
                 configureSessionHeaders(url.toString(), params.resolvedSessionId(providerSetting))
+                tagSensitiveIf(params.sensitiveContent)
                 post(requestBody)
                 configureReferHeaders(providerSetting.baseUrl)
             }
@@ -370,7 +372,8 @@ class GoogleProvider(
                 TextGenerationResult(
                     id = Uuid.random().toString(),
                     model = params.model.modelId,
-                    message = candidate?.let(::parseMessage) ?: UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()),
+                    message = candidate?.let { parseMessage(it, sensitiveContent = params.sensitiveContent) }
+                        ?: UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()),
                     finishReason = finishReason,
                     usage = usage.snapshot,
                     hasCompleteUsage = usage.hasCompleteUsage,
@@ -421,6 +424,7 @@ class GoogleProvider(
             ) { url ->
                 headers(providerSetting.mergeCustomHeaders(params.customHeaders))
                 configureSessionHeaders(url.toString(), params.resolvedSessionId(providerSetting))
+                tagSensitiveIf(params.sensitiveContent)
                 post(requestBody)
                 configureReferHeaders(providerSetting.baseUrl)
             }
@@ -451,7 +455,11 @@ class GoogleProvider(
             // trySendBlocking 阻塞等待通道可收, 不会在缓冲满时丢弃 delta (#1295)
             chunks.forEach { chunk ->
                 trySendBlocking(chunk).onFailure { e ->
-                    Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                    if (params.sensitiveContent) {
+                        Log.w(TAG, "onEvent: chunk dropped (${e?.javaClass?.simpleName})")
+                    } else {
+                        Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                    }
                 }
             }
         }
@@ -754,7 +762,7 @@ class GoogleProvider(
         }
     }
 
-    private fun parseMessage(message: JsonObject): UIMessage {
+    private fun parseMessage(message: JsonObject, sensitiveContent: Boolean = false): UIMessage {
         val role = googleRoleToCommonRole(
             message["role"]?.jsonPrimitive?.contentOrNull ?: "model"
         )
@@ -762,8 +770,10 @@ class GoogleProvider(
         val parts = parseMessageParts(content["parts"]?.jsonArray)
 
         val groundingMetadata = message["groundingMetadata"]?.jsonObject
-        Log.i(TAG, "parseMessage: $groundingMetadata")
-        val annotations = parseSearchGroundingMetadata(groundingMetadata)
+        if (!sensitiveContent) {
+            Log.i(TAG, "parseMessage: $groundingMetadata")
+        }
+        val annotations = parseSearchGroundingMetadata(groundingMetadata, sensitiveContent)
 
         return UIMessage(
             role = role,
@@ -772,7 +782,10 @@ class GoogleProvider(
         )
     }
 
-    private fun parseSearchGroundingMetadata(jsonObject: JsonObject?): List<UIMessageAnnotation> {
+    private fun parseSearchGroundingMetadata(
+        jsonObject: JsonObject?,
+        sensitiveContent: Boolean = false,
+    ): List<UIMessageAnnotation> {
         if (jsonObject == null) return emptyList()
         val groundingChunks = jsonObject["groundingChunks"]?.jsonArray ?: emptyList()
         val chunks = groundingChunks.mapNotNull { chunk ->
@@ -784,7 +797,9 @@ class GoogleProvider(
                 url = uri
             )
         }
-        Log.i(TAG, "parseSearchGroundingMetadata: $chunks")
+        if (!sensitiveContent) {
+            Log.i(TAG, "parseSearchGroundingMetadata: $chunks")
+        }
         return chunks
     }
 

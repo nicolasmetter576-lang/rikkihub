@@ -529,7 +529,7 @@ object CreatorSchemaCatalog {
             commands = emptyList(),
         ),
         CreatorObjectKind.WORKSPACE to Doc(
-            summary = "A workspace (工作区): a sandboxed Linux environment an assistant can be bound to. Read-only here; " +
+            summary = "A workspace (工作区): either a local sandboxed Linux environment on the phone or a remote computer folder connected over SSH/SFTP that an assistant can be bound to. Read-only here; " +
                 "its id is used for an assistant's workspaceId and for sub-agent preset scopes.",
             commands = emptyList(),
         ),

@@ -210,9 +210,13 @@
       "history": "保留消息正文（{{count}} 条）",
       "attachments": "附件与文档（{{count}} 个）",
       "draft": "当前草稿输入",
+      "codemode_managed": "已由脚本编排（Codemode）统一托管 {{count}} 个工具（省去重复展开描述）",
+      "codemode_deferred_mcp": "另有 {{count}} 个延迟加载的 MCP 工具可按需在脚本中检索调用",
       "open_compress": "压缩上下文",
       "pill": "上下文构成"
     },
+    "approval_already_handled": "该审批请求已在其他端处理或已失效，页面状态将自动同步。",
+    "approval_script_changed": "脚本内容在审批前已发生变化，请刷新后再确认。",
     "stale": {
       "edit_title": "修改了已被压缩的消息",
       "edit_message": "该消息已被后续 {{count}} 条压缩/清空记录遮蔽。若不撤销这些记录，模型在下次请求时仍只会看到旧的摘要或清空状态。",
@@ -241,7 +245,15 @@
       "restarted": "CLI 会话已重启",
       "exit": "退出 CLI",
       "exited": "已退出 CLI，切回普通对话",
-      "control_failed": "CLI 控制请求失败"
+      "control_failed": "CLI 控制请求失败",
+      "profile_mode": "运行模式",
+      "profile_native": "原生对齐",
+      "profile_workspace": "工作区代理",
+      "profile_raw": "原始",
+      "preview_toggle": "上下文与轨迹",
+      "preview_loading": "加载中…",
+      "preview_empty": "暂无数据",
+      "pure_chat_hint": "纯聊隔离模式（仅对话与原生工具，不访问任何工作区文件）。"
     },
     "size_warning": {
       "title": "这个对话已经很大",

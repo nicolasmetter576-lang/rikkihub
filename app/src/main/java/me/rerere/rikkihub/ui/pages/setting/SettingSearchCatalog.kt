@@ -74,9 +74,12 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.assistive_opacity, Screen.SettingAssistiveBall),
     SettingSearchItem(R.string.assistive_auto_hide, Screen.SettingAssistiveBall, SettingToggle({ it.assistiveBall.autoHide }) { s, v -> s.copy(assistiveBall = s.assistiveBall.copy(autoHide = v)) }),
     SettingSearchItem(R.string.assistive_strip, Screen.SettingAssistiveBall, SettingToggle({ it.assistiveBall.stripWhileGenerating }) { s, v -> s.copy(assistiveBall = s.assistiveBall.copy(stripWhileGenerating = v)) }),
+    SettingSearchItem(R.string.assistive_panel_locked, Screen.SettingAssistiveBall, SettingToggle({ it.assistiveBall.panelLocked }) { s, v -> s.copy(assistiveBall = s.assistiveBall.copy(panelLocked = v)) }),
+    SettingSearchItem(R.string.assistive_panel_scrim, Screen.SettingAssistiveBall, SettingToggle({ it.assistiveBall.panelOutsideScrim }) { s, v -> s.copy(assistiveBall = s.assistiveBall.copy(panelOutsideScrim = v)) }),
     SettingSearchItem(R.string.assistive_hide_pages, Screen.SettingAssistiveBall),
     SettingSearchItem(R.string.assistive_grid, Screen.SettingAssistiveBall),
     SettingSearchItem(R.string.assistive_long_press, Screen.SettingAssistiveBall),
+    SettingSearchItem(R.string.assistive_double_tap, Screen.SettingAssistiveBall),
     SettingSearchItem(R.string.note_paste_mode, Screen.SettingAssistiveBall),
     SettingSearchItem(R.string.assistive_overlay_permission, Screen.SettingAssistiveBall),
     SettingSearchItem(R.string.assistive_instructions, Screen.SettingAssistiveBall),
@@ -116,8 +119,18 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.setting_provider_page_test_connection, Screen.SettingPreferencesNetwork),
     // SettingModelPage
     SettingSearchItem(R.string.setting_model_page_enable_auto_title, Screen.SettingModels, SettingToggle({ it.enableAutoTitle }) { s, v -> s.copy(enableAutoTitle = v) }),
+    SettingSearchItem(R.string.setting_model_page_enable_deepseek_title, Screen.SettingModels, SettingToggle({ it.enableDeepSeekTitle }) { s, v -> s.copy(enableDeepSeekTitle = v) }),
     SettingSearchItem(R.string.setting_model_page_enable_suggestion, Screen.SettingModels, SettingToggle({ it.enableSuggestion }) { s, v -> s.copy(enableSuggestion = v) }),
     SettingSearchItem(R.string.assistant_page_thinking_budget, Screen.SettingModels),
+    // SettingTranslatePage
+    SettingSearchItem(R.string.screenshot_translate_ocr_mode, Screen.SettingTranslate),
+    SettingSearchItem(R.string.screenshot_translate_vision_model, Screen.SettingTranslate),
+    SettingSearchItem(R.string.screenshot_translate_offline_title, Screen.SettingTranslate),
+    SettingSearchItem(R.string.screenshot_translate_capture_status_title, Screen.SettingTranslate),
+    SettingSearchItem(R.string.assistive_auto_screen_translate, Screen.SettingTranslate),
+    // SettingAboutPage
+    SettingSearchItem(R.string.about_app_version, Screen.SettingAbout),
+    SettingSearchItem(R.string.about_open_source_licenses, Screen.SettingAbout),
     // SettingPromptPolishPage
     SettingSearchItem(R.string.prompt_polish_context, Screen.SettingPromptPolish, SettingToggle({ it.promptPolish.includeContext }) { s, v -> s.copy(promptPolish = s.promptPolish.copy(includeContext = v)) }),
     SettingSearchItem(R.string.prompt_polish_context_count, Screen.SettingPromptPolish),

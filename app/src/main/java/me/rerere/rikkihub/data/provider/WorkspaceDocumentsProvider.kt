@@ -58,7 +58,9 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
 
     private fun dao(): WorkspaceDAO = GlobalContext.get().get()
 
-    private fun allWorkspaces(): List<WorkspaceEntity> = runBlocking { dao().getAll() }
+    /** Workspaces bound to a PC folder are not offered: other apps' writes would bypass the sync with the PC. */
+    private fun allWorkspaces(): List<WorkspaceEntity> =
+        runBlocking { dao().getAll() }.filter { !it.remoteEnabled }
 
     /** 一次查询生成 root → 显示名映射，避免逐行查询数据库 */
     private fun workspaceNameByRoot(): Map<String, String> =

@@ -2,12 +2,41 @@ export type { WorkspaceSubagentPreset, SubagentPresetDraft, SubagentPresetsRespo
 
 export type WorkspaceShellStatus = "DISABLED" | "INSTALLING" | "READY" | "BROKEN";
 
-/** 三种工作区模式 */
+/** 三种工作区模式（前端本地值） */
 export type WorkspaceMode = "normal" | "book" | "minimal";
+
+/** 服务端统一工作区模式枚举 */
+export type WorkspaceApiMode = "normal" | "book" | "harness_minimal";
+
+export type CodemodeMode = "off" | "hybrid" | "only";
+
+export type CodemodeApprovalPolicy = "follow_tools" | "always" | "never";
 
 export type BookPromptLanguage = "zh" | "en";
 
 export type WorkspaceStorageArea = "FILES" | "LINUX";
+
+export interface WorkspaceModeChangePreflightRequest {
+  mode?: WorkspaceApiMode;
+  bookMode?: boolean;
+  harnessMinimal?: boolean;
+  codemodeMode?: CodemodeMode;
+}
+
+export interface WorkspaceModeChangePreflightResponse {
+  hasActiveModelExecution: boolean;
+  hasActiveCliGeneration: boolean;
+  hasBookLocks: boolean;
+  requiresConfirmation: boolean;
+  reasons: string[];
+}
+
+export interface WorkspaceModeChangeConflict {
+  error: string;
+  code: number;
+  errorCode: "MODE_CHANGE_CONFIRMATION_REQUIRED";
+  preflight: WorkspaceModeChangePreflightResponse;
+}
 
 export interface Workspace {
   id: string;
@@ -18,10 +47,13 @@ export interface Workspace {
   updatedAt: number;
   lastAccessAt?: number | null;
   toolApprovals?: Record<string, boolean>;
+  mode?: WorkspaceApiMode;
   harnessMinimal?: boolean;
   /** 作品模式：标准工具面 + 作品工具，写作向提示词；不装 Rootfs 也能用 */
   bookMode?: boolean;
   bookPromptLanguage?: BookPromptLanguage;
+  codemodeMode?: CodemodeMode;
+  codemodeApproval?: CodemodeApprovalPolicy;
   exposeUpload?: boolean;
   exposeSkills?: boolean;
   exposeToolOutputs?: boolean;
@@ -36,6 +68,79 @@ export interface Workspace {
   toolEnablement?: Record<string, boolean> | null;
   /** 存储 JSON 损坏标志：true 时 fail-closed（全部视为禁用），UI 显示受限 + 重置入口 */
   toolEnablementCorrupt?: boolean;
+  /** 是否通过 SSH / SFTP 直连电脑目录 */
+  remoteEnabled?: boolean;
+  /** 远程连接摘要（永不含密码或私钥明文） */
+  remote?: WorkspaceRemoteDto | null;
+}
+
+export type WorkspaceRemoteAuthType = "PASSWORD" | "PRIVATE_KEY";
+
+export interface WorkspaceRemoteDto {
+  host: string;
+  port: number;
+  username: string;
+  authType: WorkspaceRemoteAuthType | string;
+  remotePath: string;
+  trustedFingerprint?: string | null;
+  trustedKeyType?: string | null;
+  hasSecret: boolean;
+}
+
+export interface WorkspaceRemoteStatusResponse {
+  enabled: boolean;
+  remote?: WorkspaceRemoteDto | null;
+}
+
+export interface WorkspaceRemoteUpsertPayload {
+  host: string;
+  port: number;
+  username: string;
+  authType: WorkspaceRemoteAuthType;
+  remotePath: string;
+  password?: string | null;
+  privateKey?: string | null;
+  passphrase?: string | null;
+  trustedFingerprint?: string | null;
+  trustedKeyType?: string | null;
+}
+
+export interface WorkspaceRemoteProbePayload {
+  host: string;
+  port: number;
+  username: string;
+  authType: WorkspaceRemoteAuthType;
+  remotePath?: string;
+  password?: string | null;
+  privateKey?: string | null;
+  passphrase?: string | null;
+  trustedFingerprint?: string | null;
+  trustedKeyType?: string | null;
+  browsePath?: string | null;
+  acceptNewHostKey?: boolean;
+  acceptChangedFingerprint?: string | null;
+}
+
+export interface WorkspaceRemoteDirectory {
+  name: string;
+  path: string;
+}
+
+export interface WorkspaceRemoteProbeResponse {
+  fingerprint: string;
+  keyType: string;
+  resolvedPath: string;
+  parentPath?: string | null;
+  directories: WorkspaceRemoteDirectory[];
+}
+
+export interface WorkspaceRemoteHostKeyConflict {
+  error: string;
+  code: number;
+  errorCode: "SSH_HOST_KEY_UNTRUSTED" | "SSH_HOST_KEY_CHANGED";
+  fingerprint: string;
+  keyType: string;
+  expectedFingerprint?: string | null;
 }
 
 export interface WorkspaceFileEntry {

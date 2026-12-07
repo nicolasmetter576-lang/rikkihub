@@ -408,7 +408,7 @@ class CreatorReadDomain(
             truncated = truncated,
             readOnly = readOnly,
             refs = refs?.takeIf { it.isNotEmpty() },
-            hint = if (truncated) "Content exceeds 64 KiB and was cut; do not send it back as a whole field." else hint,
+            hint = if (truncated) "Content exceeds $MAX_READ_CHARS characters and was cut; do not send it back as a whole field." else hint,
         ))
     }
 

@@ -2,16 +2,125 @@ package me.rerere.rikkihub.web.dto
 
 import kotlinx.serialization.Serializable
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
+import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
+import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.workspace.WorkspaceFileEntry
+
+@Serializable
+data class WorkspaceRemoteUpsertRequest(
+    val host: String,
+    val port: Int = 22,
+    val username: String,
+    val authType: String = "PASSWORD",
+    val remotePath: String,
+    val password: String? = null,
+    val privateKey: String? = null,
+    val passphrase: String? = null,
+    val trustedFingerprint: String? = null,
+    val trustedKeyType: String? = null,
+)
+
+@Serializable
+data class WorkspaceRemoteWebDto(
+    val host: String,
+    val port: Int,
+    val username: String,
+    val authType: String,
+    val remotePath: String,
+    val trustedFingerprint: String? = null,
+    val trustedKeyType: String? = null,
+    val hasSecret: Boolean = false,
+)
+
+@Serializable
+data class WorkspaceRemoteStatusResponse(
+    val enabled: Boolean,
+    val remote: WorkspaceRemoteWebDto? = null,
+)
+
+@Serializable
+data class WorkspaceRemoteProbeRequest(
+    val host: String,
+    val port: Int = 22,
+    val username: String,
+    val authType: String = "PASSWORD",
+    val remotePath: String = "~",
+    val password: String? = null,
+    val privateKey: String? = null,
+    val passphrase: String? = null,
+    val trustedFingerprint: String? = null,
+    val trustedKeyType: String? = null,
+    val browsePath: String? = null,
+    val acceptNewHostKey: Boolean = false,
+    val acceptChangedFingerprint: String? = null,
+)
+
+@Serializable
+data class WorkspaceRemoteDirectoryDto(
+    val name: String,
+    val path: String,
+)
+
+@Serializable
+data class WorkspaceRemoteProbeResponse(
+    val fingerprint: String,
+    val keyType: String,
+    val resolvedPath: String,
+    val parentPath: String? = null,
+    val directories: List<WorkspaceRemoteDirectoryDto>,
+)
+
+@Serializable
+data class WorkspaceRemoteHostKeyConflictDto(
+    val error: String,
+    val code: Int = 409,
+    val errorCode: String,
+    val fingerprint: String,
+    val keyType: String,
+    val expectedFingerprint: String? = null,
+)
 
 @Serializable
 data class CreateWorkspaceRequest(
     val name: String? = null,
+    /** 统一三态工作区模式: "normal" | "book" | "harness_minimal"（优先于旧 harnessMinimal/bookMode 布尔）。 */
+    val mode: String? = null,
     val harnessMinimal: Boolean = false,
     val bookMode: Boolean = false,
     /** "zh" / "en"; null = Chinese. */
     val bookPromptLanguage: String? = null,
+    val remote: WorkspaceRemoteUpsertRequest? = null,
+    /** "off" | "hybrid" | "only"; null = off. */
+    val codemodeMode: String? = null,
+    /** "follow_tools" | "always" | "never"; null = follow_tools. */
+    val codemodeApproval: String? = null,
+)
+
+@Serializable
+data class WorkspaceModeChangePreflightRequest(
+    val mode: String? = null,
+    val bookMode: Boolean? = null,
+    val harnessMinimal: Boolean? = null,
+    val codemodeMode: String? = null,
+)
+
+@Serializable
+data class WorkspaceModeChangePreflightResponse(
+    val hasActiveModelExecution: Boolean,
+    val hasActiveCliGeneration: Boolean,
+    val hasBookLocks: Boolean,
+    val requiresConfirmation: Boolean,
+    val reasons: List<String> = emptyList(),
+)
+
+@Serializable
+data class WorkspaceModeChangeConflictDto(
+    val error: String,
+    val code: Int = 409,
+    val errorCode: String = "MODE_CHANGE_CONFIRMATION_REQUIRED",
+    val preflight: WorkspaceModeChangePreflightResponse,
 )
 
 @Serializable
@@ -24,6 +133,7 @@ data class WorkspaceDto(
     val updatedAt: Long,
     val lastAccessAt: Long? = null,
     val toolApprovals: Map<String, Boolean> = emptyMap(),
+    val mode: String = WorkspaceMode.NORMAL.id,
     val harnessMinimal: Boolean = false,
     val exposeUpload: Boolean = true,
     val exposeSkills: Boolean = true,
@@ -39,6 +149,10 @@ data class WorkspaceDto(
     val toolEnablementCorrupt: Boolean = false,
     val bookMode: Boolean = false,
     val bookPromptLanguage: String = "zh",
+    val remoteEnabled: Boolean = false,
+    val remote: WorkspaceRemoteWebDto? = null,
+    val codemodeMode: String = CodemodeMode.OFF.id,
+    val codemodeApproval: String = CodemodeApprovalPolicy.FOLLOW_TOOLS.id,
 )
 
 @Serializable
@@ -146,7 +260,21 @@ data class WorkspaceTerminalSessionDto(
     val rows: Int,
 )
 
-fun WorkspaceEntity.toDto(): WorkspaceDto = WorkspaceDto(
+fun me.rerere.rikkihub.data.workspace.WorkspaceRemoteStatus.toRemoteDto(): WorkspaceRemoteWebDto =
+    WorkspaceRemoteWebDto(
+        host = config.host,
+        port = config.port,
+        username = config.username,
+        authType = config.authType,
+        remotePath = config.remotePath,
+        trustedFingerprint = config.trustedFingerprint,
+        trustedKeyType = config.trustedKeyType,
+        hasSecret = hasSecret,
+    )
+
+fun WorkspaceEntity.toDto(
+    remoteStatus: me.rerere.rikkihub.data.workspace.WorkspaceRemoteStatus? = null,
+): WorkspaceDto = WorkspaceDto(
     id = id,
     name = name,
     root = root,
@@ -155,6 +283,7 @@ fun WorkspaceEntity.toDto(): WorkspaceDto = WorkspaceDto(
     updatedAt = updatedAt,
     lastAccessAt = lastAccessAt,
     toolApprovals = toolApprovalOverrides(),
+    mode = mode.id,
     harnessMinimal = harnessMinimal,
     exposeUpload = exposeUpload,
     exposeSkills = exposeSkills,
@@ -168,6 +297,10 @@ fun WorkspaceEntity.toDto(): WorkspaceDto = WorkspaceDto(
     toolEnablementCorrupt = WorkspaceToolEnablement.tryParse(toolEnablement) == null,
     bookMode = bookMode,
     bookPromptLanguage = bookPromptLanguage,
+    remoteEnabled = remoteEnabled,
+    remote = remoteStatus?.toRemoteDto(),
+    codemodeMode = resolvedCodemodeMode.id,
+    codemodeApproval = resolvedCodemodeApproval.id,
 )
 
 fun WorkspaceFileEntry.toDto(): WorkspaceFileEntryDto = WorkspaceFileEntryDto(

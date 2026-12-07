@@ -38,6 +38,7 @@ class MemoryConsolidationSchedulerTest {
         val copiedMarksToGlobal = mutableListOf<Uuid>()
         var failure: Exception? = null
         var gate: CompletableDeferred<Unit>? = null
+        var onCall: (suspend (Int) -> Unit)? = null
 
         // 查完数据库、结果还没返回时停在这里
         var scanGate: CompletableDeferred<Unit>? = null
@@ -89,6 +90,7 @@ class MemoryConsolidationSchedulerTest {
             fullReview: Boolean,
         ): MemoryConsolidationRun? {
             calls += Call(conversationIds, fullReview)
+            onCall?.invoke(calls.size)
             gate?.await()
             failure?.let { throw it }
             val batch = conversationIds.take(perRun)
@@ -701,5 +703,145 @@ class MemoryConsolidationSchedulerTest {
 
         assertEquals(listOf(aId), worker.copiedMarksToGlobal)
         assertEquals(0, scheduler.statusOf("__global__").first().pendingTurns)
+    }
+
+    @Test
+    fun `补-10 cancelling active run must not allow queued automatic run to restart uncancelably`() = runTest {
+        val scheduler = scheduler()
+        val firstGate = CompletableDeferred<Unit>()
+        val secondGate = CompletableDeferred<Unit>()
+        worker.onCall = { callNumber ->
+            if (callNumber == 1) firstGate.await() else secondGate.await()
+        }
+
+        // Start job1 (auto run triggered by reaching turn threshold).
+        scheduler.finishTurn(chat, pendingTurns = 3)
+        runCurrent()
+        assertEquals(1, worker.calls.size)
+        assertTrue(scheduler.statusOf(memoryId).first().running)
+
+        // While job1 is active, trigger a second automatic run (e.g. another conversation hits threshold).
+        scheduler.finishTurn(otherChat, pendingTurns = 3)
+        runCurrent()
+        assertEquals(1, worker.calls.size)
+
+        // User taps Stop -> cancel(memoryId).
+        scheduler.cancel(memoryId)
+        runCurrent()
+
+        // No second LLM consolidation must launch after cancel, and scheduler must stay idle.
+        assertEquals("Queued auto-run launched a new consolidation after cancel()", 1, worker.calls.size)
+        assertFalse("Scheduler must be idle after cancel()", scheduler.statusOf(memoryId).first().running)
+        assertEquals("Keep-alive hold leaked after cancel()", 0, activeHolds)
+    }
+
+    @Test
+    fun `补-17 cancelling backfill between batches must preserve unconsolidated memory pending and update pendingTurns`() = runTest {
+        val scheduler = scheduler()
+        val third = Conversation(assistantId = Uuid.random(), messageNodes = emptyList())
+        scheduler.finishTurn(chat, pendingTurns = 1)
+        scheduler.finishTurn(otherChat, pendingTurns = 1)
+        scheduler.finishTurn(third, pendingTurns = 1)
+        runCurrent()
+        assertEquals(3, scheduler.statusOf(memoryId).first().pendingTurns)
+
+        worker.perRun = 1
+        val secondBatchGate = CompletableDeferred<Unit>()
+        worker.onCall = { callNumber ->
+            if (callNumber == 2) secondBatchGate.await()
+        }
+
+        scheduler.backfill(memoryId, sinceMs = 0L, maxConversations = 3)
+        runCurrent()
+        // Batch 1 finished (1 conversation advanced), batch 2 is now suspended on gate.
+        assertEquals(2, worker.calls.size)
+
+        // Cancel backfill while batch 2 is running.
+        scheduler.cancel(memoryId)
+        runCurrent()
+
+        // pendingTurns must reflect remaining 2 conversations, not stale 3.
+        assertEquals(2, scheduler.statusOf(memoryId).first().pendingTurns)
+
+        // Remaining conversations must still be present in memory pending so leaving triggers auto-consolidation.
+        worker.onCall = null
+        worker.perRun = Int.MAX_VALUE
+        scheduler.onConversationLeft(otherChat.id)
+        runCurrent()
+        assertEquals(
+            "Unconsolidated conversations were wiped from memory pending during cancelled backfill",
+            3,
+            worker.calls.size,
+        )
+        assertEquals(setOf(otherChat.id, third.id), worker.calls.last().conversationIds)
+    }
+
+    @Test
+    fun `补-10 cancel invalidates earlier in-flight onTurnFinished trigger while allowing new turns after cancel`() = runTest {
+        val scheduler = scheduler()
+        val pendingGate = CompletableDeferred<Unit>()
+        val gatedWorker = object : MemoryConsolidationWorker by worker {
+            override suspend fun pendingOf(conversation: Conversation): PendingMemoryConversation? {
+                if (conversation.id == chat.id) pendingGate.await()
+                return worker.pendingOf(conversation)
+            }
+        }
+        val gatedScheduler = MemoryConsolidationScheduler(
+            scope = backgroundScope,
+            worker = gatedWorker,
+            isAppVisible = { appVisible },
+            config = { dreamConfig },
+        )
+
+        worker.pending[chat.id] = 3
+        gatedScheduler.onTurnFinished(chat)
+        runCurrent()
+        // User taps cancel while onTurnFinished's pendingOf() lookup is still in flight.
+        gatedScheduler.cancel(memoryId)
+        pendingGate.complete(Unit)
+        runCurrent()
+
+        // Pending count is still recorded, but the pre-cancel trigger must NOT launch consolidation.
+        assertEquals(0, worker.calls.size)
+        assertEquals(3, gatedScheduler.statusOf(memoryId).first().pendingTurns)
+
+        // A genuinely new turn AFTER cancel must trigger consolidation normally.
+        worker.pending[otherChat.id] = 3
+        gatedScheduler.onTurnFinished(otherChat)
+        runCurrent()
+        assertEquals(1, worker.calls.size)
+        assertEquals(0, gatedScheduler.statusOf(memoryId).first().pendingTurns)
+    }
+
+    @Test
+    fun `补-17 cancelling backfill mid-conversation preserves remaining turns of a partially advanced conversation`() = runTest {
+        dreamConfig = dreamConfig.copy(autoDream = false)
+        val scheduler = scheduler()
+        scheduler.finishTurn(chat, pendingTurns = 20)
+        runCurrent()
+        assertEquals(20, scheduler.statusOf(memoryId).first().pendingTurns)
+
+        worker.turnsPerRun = 12
+        val secondBatchGate = CompletableDeferred<Unit>()
+        worker.onCall = { callNumber ->
+            if (callNumber == 2) secondBatchGate.await()
+        }
+
+        scheduler.backfill(memoryId, sinceMs = 0L, maxConversations = 5)
+        runCurrent()
+        assertEquals(2, worker.calls.size)
+
+        scheduler.cancel(memoryId)
+        runCurrent()
+
+        // 20 - 12 = 8 turns must still be tracked in pendingTurns and memory pending.
+        assertEquals(8, scheduler.statusOf(memoryId).first().pendingTurns)
+        dreamConfig = dreamConfig.copy(autoDream = true)
+        worker.onCall = null
+        worker.turnsPerRun = Int.MAX_VALUE
+        scheduler.onConversationLeft(chat.id)
+        runCurrent()
+        assertEquals(3, worker.calls.size)
+        assertEquals(0, scheduler.statusOf(memoryId).first().pendingTurns)
     }
 }

@@ -265,6 +265,7 @@ export function CreateNameDialog({
   title,
   placeholder,
   extra,
+  afterName,
   initialName,
   submitLabel,
   submittingLabel,
@@ -278,6 +279,7 @@ export function CreateNameDialog({
   title: string;
   placeholder?: string;
   extra?: React.ReactNode;
+  afterName?: React.ReactNode;
   initialName?: string;
   submitLabel?: string;
   submittingLabel?: string;
@@ -306,27 +308,30 @@ export function CreateNameDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent className="flex max-h-[85vh] flex-col">
         <DialogHeader className={submitInHeader ? "flex-row items-center justify-between space-y-0 pr-8" : undefined}>
           <DialogTitle>{title}</DialogTitle>
           {submitInHeader ? submitButton : null}
         </DialogHeader>
         <form
           id={formId}
-          className="space-y-4"
+          className="flex min-h-0 flex-1 flex-col gap-4"
           onSubmit={(event) => {
             event.preventDefault();
             void onSubmit(name);
           }}
         >
-          {extra}
-          <Input
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            placeholder={placeholder}
-            autoFocus
-          />
-          <DialogFooter>
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
+            {extra}
+            <Input
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder={placeholder}
+              autoFocus
+            />
+            {afterName}
+          </div>
+          <DialogFooter className="shrink-0">
             {footerStart ? <div className="mr-auto">{footerStart}</div> : null}
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               {t("common.cancel")}

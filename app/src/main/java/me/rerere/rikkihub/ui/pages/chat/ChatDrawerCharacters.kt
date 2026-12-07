@@ -139,7 +139,6 @@ internal fun CharacterPickerSheet(
 ) {
     val characters by vm.characters.collectAsStateWithLifecycle()
     val query by vm.characterQuery.collectAsStateWithLifecycle()
-    val defaultCliActive = LocalSettings.current.getCurrentAssistant().defaultCliAgentId != null
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
@@ -166,13 +165,6 @@ internal fun CharacterPickerSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (defaultCliActive) {
-                Text(
-                    text = stringResource(R.string.cli_character_chat_plain_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
             OutlinedTextField(
                 value = query,
                 onValueChange = { vm.characterQuery.value = it },

@@ -308,6 +308,7 @@ class WebServerManager(
     private val usageStats: me.rerere.rikkihub.web.routes.WebUsageStats? = null,
     private val fileManager: me.rerere.rikkihub.data.files.FileManagerService? = null,
     private val book: me.rerere.rikkihub.web.routes.WebBookServices? = null,
+    private val remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
     private val acpSessionManager: me.rerere.rikkihub.data.cli.AcpSessionManager? = null,
 ) {
     companion object {
@@ -378,6 +379,7 @@ class WebServerManager(
                                 usageStats = usageStats,
                                 fileManager = fileManager,
                                 book = book,
+                                remoteService = remoteService,
                                 acpSessionManager = acpSessionManager,
                                 localhostOnly = localhostOnly,
                             )

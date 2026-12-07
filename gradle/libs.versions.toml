@@ -64,6 +64,11 @@ termux = "0.118.0"
 diffutils = "4.17"
 snakeyaml = "2.7"
 jtokkit = "1.1.0"
+jsch = "2.28.8"
+bouncycastle = "1.80.2"
+sshd = "2.20.1"
+jimfs = "1.1"
+onnxruntime = "1.21.1"
 
 [libraries]
 libsu-core = { module = "com.github.topjohnwu.libsu:core", version.ref = "libsu" }
@@ -184,6 +189,7 @@ ktor-server-auth = { module = "io.ktor:ktor-server-auth", version.ref = "ktor" }
 jmdns = { module = "org.jmdns:jmdns", version.ref = "jmdns" }
 xz = { module = "org.tukaani:xz", version = "1.12" }
 zip4j = { module = "net.lingala.zip4j:zip4j", version = "2.11.6" }
+onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxruntime" }
 commons-compress = { module = "org.apache.commons:commons-compress", version = "1.28.0" }
 junrar = { module = "com.github.junrar:junrar", version = "8.1.2" }
 slf4j-api = { module = "org.slf4j:slf4j-api", version.ref = "slf4j" }
@@ -191,6 +197,13 @@ slf4j-android = { module = "uk.uuid.slf4j:slf4j-android", version = "2.0.17-0" }
 sqlite-android = { module = "com.github.rikkahub:sqlite-android", version.ref = "sqlite-android" }
 termux-terminal-view = { module = "com.termux.termux-app:terminal-view", version.ref = "termux" }
 guava-listenablefuture = { module = "com.google.guava:listenablefuture", version = "9999.0-empty-to-avoid-conflict-with-guava" }
+jsch = { module = "com.github.mwiede:jsch", version.ref = "jsch" }
+bcprov-jdk18on = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncycastle" }
+bcpkix-jdk18on = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bouncycastle" }
+sshd-core = { module = "org.apache.sshd:sshd-core", version.ref = "sshd" }
+sshd-sftp = { module = "org.apache.sshd:sshd-sftp", version.ref = "sshd" }
+jimfs = { module = "com.google.jimfs:jimfs", version.ref = "jimfs" }
+guava-jre = { module = "com.google.guava:guava", version = "33.6.0-jre" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

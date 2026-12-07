@@ -116,7 +116,7 @@ val appModule = module {
     }
 
     single {
-        AcpSessionManager(get(), get())
+        AcpSessionManager(get(), get(), get(), get(), get())
     }
 
     single {
@@ -176,6 +176,34 @@ val appModule = module {
     single { WebServerController(get(), get(), get(), lazy { get<WebServerManager>() }) }
     single { PrivilegeLocalStore(get<Context>()) }
     single { PrivilegeService(get(), get()) }
+    single {
+        me.rerere.rikkihub.data.ocr.PaddleOcrRuntime(
+            context = get<Context>(),
+            okHttpClient = get(),
+            runtimeScope = get<AppScope>(),
+        )
+    }
+    single { me.rerere.rikkihub.service.capture.AccessibilityScreenshotScheduler.createDefault() }
+    single {
+        me.rerere.rikkihub.service.capture.ScreenCaptureManager(
+            context = get(),
+            accessibilityScheduler = get(),
+            privilegeLocalStore = get(),
+            privilegeService = get(),
+        )
+    }
+    single {
+        me.rerere.rikkihub.service.autotranslate.AutoScreenTranslateController(
+            app = get(),
+            scope = get(),
+            settingsStore = get(),
+            privilegeLocal = get(),
+            accessibilityScheduler = get(),
+            screenCaptureManager = get(),
+            ocrRuntime = get(),
+            lazyTranslationHandler = lazy { get() },
+        )
+    }
     single { AssistiveKeepAliveCoordinator(get(), get(), get(), get(), get(), get()) }
     single { AssistiveActivityBridge(get(), get()) }
     single { AssistiveChatTargetTracker() }
@@ -201,6 +229,10 @@ val appModule = module {
             tracker = get(),
             actions = get(),
             lazyNotes = lazy { get() },
+            lazyTranslationRunner = lazy { get() },
+            lazyOcrRuntime = lazy { get() },
+            lazyScreenCapture = lazy { get() },
+            lazyAutoTranslate = lazy { get() },
         )
     }
 
@@ -219,6 +251,7 @@ val appModule = module {
             qubagu = Qubagu(get<TavernRuntime>().regexFactory),
             creatorToolSurface = get(),
             bookStore = get(),
+            filesManager = get(),
         )
     }
 
@@ -361,6 +394,8 @@ val appModule = module {
             skillManager = get(),
             bookHistory = get(),
             noteRepository = get(),
+            agyGuardConfigStore = get(),
+            agyProfileStore = get(),
         )
     }
 
@@ -419,6 +454,7 @@ val appModule = module {
                 history = get(), historyActions = get(), turnActions = get(), branchActions = get(),
                 conversationTitle = { id -> get<me.rerere.rikkihub.data.db.dao.ConversationDAO>().getConversationById(id)?.title?.takeIf { it.isNotBlank() } },
             ),
+            remoteService = get(),
             acpSessionManager = get(),
         )
     }

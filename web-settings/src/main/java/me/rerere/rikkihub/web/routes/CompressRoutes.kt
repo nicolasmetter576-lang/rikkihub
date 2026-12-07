@@ -239,6 +239,8 @@ data class ContextUsageBreakdownDto(
     val attachmentCount: Int,
     val activeLorebookCount: Int,
     val memoryFileCount: Int,
+    val codemodeManagedToolCount: Int = 0,
+    val codemodeDeferredMcpCount: Int = 0,
 )
 
 /** 「仅提醒」档位的提示（SSE `compress_suggestion`；null = 清掉）。 */
@@ -608,6 +610,8 @@ internal fun ContextUsageBreakdown.toDto() = ContextUsageBreakdownDto(
     attachmentCount = attachmentCount,
     activeLorebookCount = activeLorebookCount,
     memoryFileCount = memoryFileCount,
+    codemodeManagedToolCount = codemodeManagedToolCount,
+    codemodeDeferredMcpCount = codemodeDeferredMcpCount,
 )
 
 internal fun CompressEstimateRequest.toCompressRequest(): CompressRequest = buildCompressRequest(

@@ -174,6 +174,13 @@ internal fun mergePromptPreset(existing: PromptPreset, incoming: PromptPreset): 
         options = incoming.options,
     ).withRegexScripts(incoming.regexScripts)
 
+/**
+ * 全量保存时模板选择按请求里有没有这个键决定：带了键就用请求的值（显式 null = 跟随全局），
+ * 没带就保留 [latest]（事务里的当前值），不盖掉期间单字段接口写入的选择。
+ */
+internal fun withPromptTemplateChoice(merged: Assistant, incoming: Assistant, latest: Assistant, presentKeys: Set<String>): Assistant =
+    merged.copy(promptTemplateId = if ("promptTemplateId" in presentKeys) incoming.promptTemplateId else latest.promptTemplateId)
+
 internal fun mergeAssistant(
     existing: Assistant,
     incoming: Assistant,

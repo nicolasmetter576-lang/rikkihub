@@ -48,6 +48,14 @@ import me.rerere.hugeicons.stroke.Edit01
 import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.rikkihub.Screen
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import androidx.compose.ui.res.stringResource
@@ -68,7 +76,9 @@ import me.rerere.rikkihub.ui.components.ui.cardGroupItemShape
 fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
     val navController = LocalNavController.current
     val workspaces by vm.workspaces.collectAsStateWithLifecycle()
+    val remoteConfigs by vm.remoteConfigs.collectAsStateWithLifecycle()
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingRemoteCreate by remember { mutableStateOf<Triple<String, WorkspaceMode, CodemodeMode>?>(null) }
     var editTarget by remember { mutableStateOf<WorkspaceEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<WorkspaceEntity?>(null) }
 
@@ -99,8 +109,10 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
             }
 
             itemsIndexed(workspaces, key = { _, workspace -> workspace.id }) { index, workspace ->
+                val remoteHost = remoteConfigs[workspace.id]?.host
                 WorkspaceCard(
                     workspace = workspace,
+                    remoteHost = remoteHost,
                     shape = cardGroupItemShape(index, workspaces.size),
                     divider = index > 0,
                     onRename = { editTarget = workspace },
@@ -119,10 +131,29 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
             showModeOption = true,
             initialEnvMirror = vm.lastEnvMirror,
             onDismiss = { showAddDialog = false },
-            onConfirm = { name, mode, envMirror ->
-                vm.create(name, mode, envMirror)
+            onConfigureRemote = { name, mode, codemodeMode ->
+                showAddDialog = false
+                pendingRemoteCreate = Triple(name, mode, codemodeMode)
+            },
+            onConfirm = { name, mode, envMirror, codemodeMode ->
+                vm.create(name, mode, envMirror, codemodeMode = codemodeMode)
                 showAddDialog = false
             },
+        )
+    }
+
+    pendingRemoteCreate?.let { (name, mode, codemodeMode) ->
+        WorkspaceRemoteConfigDialog(
+            title = stringResource(R.string.workspace_remote_title),
+            workspaceId = null,
+            initialStatus = null,
+            allowUnbind = false,
+            onTestAndBrowse = vm::testAndBrowseRemote,
+            onSave = { draft, secret ->
+                val nonNullSecret = requireNotNull(secret) { "SSH credentials are required" }
+                vm.createRemote(name, mode, draft, nonNullSecret, codemodeMode = codemodeMode)
+            },
+            onDismiss = { pendingRemoteCreate = null },
         )
     }
 
@@ -132,7 +163,7 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
             initialName = workspace.name,
             existingNames = workspaces.filter { it.id != workspace.id }.map { it.name.trim() }.toSet(),
             onDismiss = { editTarget = null },
-            onConfirm = { name, _, _ ->
+            onConfirm = { name, _, _, _ ->
                 vm.rename(workspace, name)
                 editTarget = null
             },
@@ -157,7 +188,11 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
             value = target?.let { runCatching { history.locks(it.id).count { (_, l) -> !l.isEmpty } }.getOrDefault(0) } ?: 0
         }
         Column {
-            Text(stringResource(R.string.workspace_page_delete_confirm))
+            if (target?.remoteEnabled == true) {
+                Text(stringResource(R.string.workspace_remote_delete_confirm, target.name))
+            } else {
+                Text(stringResource(R.string.workspace_page_delete_confirm))
+            }
             if (locked > 0) Text(stringResource(R.string.book_lock_workspace_delete_note, locked), style = MaterialTheme.typography.bodySmall)
         }
     }
@@ -194,6 +229,7 @@ private fun EmptyWorkspaceState() {
 @Composable
 private fun WorkspaceCard(
     workspace: WorkspaceEntity,
+    remoteHost: String? = null,
     shape: Shape,
     divider: Boolean,
     onRename: () -> Unit,
@@ -238,18 +274,42 @@ private fun WorkspaceCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = buildString {
-                            append(workspace.shellStatus.toShellStatusLabel())
-                            workspace.mode.badge()?.let {
-                                append(" · ")
-                                append(stringResource(it))
-                            }
+                        text = if (workspace.remoteEnabled) {
+                            stringResource(R.string.workspace_remote_badge, remoteHost ?: "PC")
+                        } else {
+                            workspace.shellStatus.toShellStatusLabel()
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val modeBadgeRes = workspace.mode.badge()
+                    val cmBadgeRes = when (workspace.resolvedCodemodeMode) {
+                        CodemodeMode.HYBRID -> R.string.workspace_codemode_badge_hybrid
+                        CodemodeMode.ONLY -> R.string.workspace_codemode_badge_only
+                        CodemodeMode.OFF -> null
+                    }
+                    if (modeBadgeRes != null || cmBadgeRes != null) {
+                        @OptIn(ExperimentalLayoutApi::class)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            modeBadgeRes?.let { res ->
+                                WorkspaceCompactBadge(
+                                    text = stringResource(res),
+                                    highlight = false,
+                                )
+                            }
+                            cmBadgeRes?.let { res ->
+                                WorkspaceCompactBadge(
+                                    text = stringResource(res),
+                                    highlight = true,
+                                )
+                            }
+                        }
+                    }
                 }
                 Box {
                     IconButton(onClick = { menuExpanded = true }) {
@@ -289,6 +349,23 @@ private fun WorkspaceCard(
 }
 
 @Composable
+private fun WorkspaceCompactBadge(text: String, highlight: Boolean) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (highlight) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (highlight) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+}
+
+@Composable
 private fun EditWorkspaceDialog(
     title: String,
     initialName: String,
@@ -297,21 +374,28 @@ private fun EditWorkspaceDialog(
     /** Non-null on the create dialog: offers "install the system and set up the environment". */
     initialEnvMirror: WorkspaceEnvMirror? = null,
     onDismiss: () -> Unit,
-    /** name, mode, mirror of the environment setup to run (null = none). */
-    onConfirm: (String, WorkspaceMode, WorkspaceEnvMirror?) -> Unit,
+    onConfigureRemote: ((String, WorkspaceMode, CodemodeMode) -> Unit)? = null,
+    /** name, mode, mirror of the environment setup to run (null = none), codemodeMode. */
+    onConfirm: (String, WorkspaceMode, WorkspaceEnvMirror?, CodemodeMode) -> Unit,
 ) {
     var name by rememberSaveable(initialName) { mutableStateOf(initialName) }
     var mode by rememberSaveable { mutableStateOf(WorkspaceMode.NORMAL) }
+    var useRemote by rememberSaveable { mutableStateOf(false) }
+    var enableCodemode by rememberSaveable { mutableStateOf(false) }
     var setupEnvironment by rememberSaveable { mutableStateOf(false) }
     var envMirror by rememberSaveable { mutableStateOf(initialEnvMirror ?: WorkspaceEnvMirror.OFFICIAL) }
     val trimmedName = name.trim()
     val isDuplicate = trimmedName.isNotEmpty() && trimmedName in existingNames
+    val selectedCodemode = if (enableCodemode) CodemodeMode.HYBRID else CodemodeMode.OFF
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -323,6 +407,21 @@ private fun EditWorkspaceDialog(
                         { Text(stringResource(R.string.workspace_page_name_duplicate)) }
                     } else null,
                 )
+                if (onConfigureRemote != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.workspace_storage_source),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        WorkspaceModeOption(!useRemote, R.string.workspace_storage_local, R.string.workspace_storage_local_desc) {
+                            useRemote = false
+                        }
+                        WorkspaceModeOption(useRemote, R.string.workspace_storage_remote, R.string.workspace_storage_remote_desc) {
+                            useRemote = true
+                        }
+                    }
+                }
                 if (showModeOption) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         WorkspaceModeOption(mode == WorkspaceMode.NORMAL, R.string.workspace_mode_normal, R.string.workspace_mode_normal_desc) {
@@ -337,8 +436,32 @@ private fun EditWorkspaceDialog(
                             R.string.workspace_page_harness_minimal_desc,
                         ) { mode = WorkspaceMode.HARNESS_MINIMAL }
                     }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { enableCodemode = !enableCodemode }
+                            .padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = stringResource(R.string.workspace_codemode_enable_on_create),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Text(
+                                text = stringResource(R.string.workspace_codemode_enable_on_create_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = enableCodemode,
+                            onCheckedChange = { enableCodemode = it },
+                        )
+                    }
                 }
-                if (initialEnvMirror != null) {
+                if (initialEnvMirror != null && !useRemote) {
                     WorkspaceEnvSetupOption(
                         title = stringResource(R.string.workspace_env_setup_on_create),
                         description = stringResource(R.string.workspace_env_setup_on_create_desc),
@@ -352,10 +475,21 @@ private fun EditWorkspaceDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onConfirm(trimmedName, mode, envMirror.takeIf { setupEnvironment }) },
+                onClick = {
+                    if (useRemote && onConfigureRemote != null) {
+                        onConfigureRemote(trimmedName, mode, selectedCodemode)
+                    } else {
+                        onConfirm(trimmedName, mode, envMirror.takeIf { setupEnvironment }, selectedCodemode)
+                    }
+                },
                 enabled = name.isNotBlank() && !isDuplicate,
             ) {
-                Text(stringResource(R.string.common_save))
+                Text(
+                    stringResource(
+                        if (useRemote && onConfigureRemote != null) R.string.workspace_remote_configure_before_create
+                        else R.string.common_save,
+                    ),
+                )
             }
         },
         dismissButton = {

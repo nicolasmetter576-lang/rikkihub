@@ -256,6 +256,7 @@ class WorkspaceTerminalSessionManager internal constructor(
             context = appContext,
             onTitleUpdated = { title -> updateTitle(root, tabId, title) },
             onFinished = { markFinished(root = root, tabId = tabId) },
+            resizeScope = appScope,
         )
 
         // Mounts (incl. device directories) are resolved and validated by the repository at
@@ -342,6 +343,7 @@ class WorkspaceTerminalSessionManager internal constructor(
      * waiter and the exit barrier.
      */
     private fun requestStop(tab: WorkspaceTerminalTab) {
+        tab.client.stopResizing()
         tab.session.finishIfRunning()
         appScope.launch(Dispatchers.IO + NonCancellable) {
             runCatching { tab.pty?.close() }

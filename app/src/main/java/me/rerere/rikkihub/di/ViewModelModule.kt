@@ -169,6 +169,7 @@ val viewModelModule = module {
             envSetupService = get(),
             context = get(),
             bookHistory = get(),
+            remoteService = get(),
         )
     }
     viewModelOf(::FavoriteVM)

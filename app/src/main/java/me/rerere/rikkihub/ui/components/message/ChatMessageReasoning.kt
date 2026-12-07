@@ -198,11 +198,7 @@ private fun ReasoningContent(
     ) {
         val reasoningContent = @Composable {
             MarkdownBlock(
-                content = if (isCliSession) {
-                    reasoning.reasoning
-                } else {
-                    rememberRegexedText(reasoning.reasoning, MessageRole.ASSISTANT, LocalSettings.current, assistant, isReasoning = true)
-                },
+                content = rememberRegexedText(reasoning.reasoning, MessageRole.ASSISTANT, LocalSettings.current, assistant, isReasoning = true),
                 style = reasoningTextStyle,
                 modifier = Modifier.fillMaxSize(),
                 isStreaming = loading,

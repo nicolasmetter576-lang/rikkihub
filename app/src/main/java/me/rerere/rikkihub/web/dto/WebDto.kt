@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.web.dto
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.ui.ContextCheckpointMetadata
@@ -35,6 +36,9 @@ data class ToolApprovalRequest(
     val approved: Boolean,
     val reason: String = "",
     val answer: String? = null,
+    val messageId: String? = null,
+    val partIndex: Int? = null,
+    val expectedScriptSha256: String? = null,
 )
 
 @Serializable
@@ -493,10 +497,23 @@ fun me.rerere.rikkihub.service.MessageQueueState.toDto() = MessageQueueDto(
     paused = paused,
 )
 
+private fun sanitizeToolPartsForWeb(parts: List<UIMessagePart>): List<UIMessagePart> {
+    var changed = false
+    val mapped = parts.map { part ->
+        if (part !is UIMessagePart.Tool) return@map part
+        val meta = part.metadata ?: return@map part
+        if ("codemode_store_writes" !in meta && "codemode_approval_grant" !in meta) return@map part
+        changed = true
+        val filtered = meta.filterKeys { it != "codemode_store_writes" && it != "codemode_approval_grant" }
+        part.copy(metadata = if (filtered.isEmpty()) null else JsonObject(filtered))
+    }
+    return if (changed) mapped else parts
+}
+
 fun UIMessage.toDto() = MessageDto(
     id = id.toString(),
     role = role.name,
-    parts = parts,
+    parts = sanitizeToolPartsForWeb(parts),
     annotations = annotations,
     createdAt = createdAt.toString(),
     finishedAt = finishedAt?.toString(),

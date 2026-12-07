@@ -489,6 +489,8 @@ private class EditableGridMetrics {
 @Composable
 internal fun WorkspaceEditableTable(
     table: WorkspaceMarkdownTable,
+    /** [LiveTableSlot.externalRevision]: a focused cell takes its text from [table] again when it changes. */
+    externalRevision: Int,
     palette: WorkspaceMarkdownPalette,
     textStyle: TextStyle,
     readOnly: Boolean,
@@ -563,6 +565,7 @@ internal fun WorkspaceEditableTable(
                             key(-1, col) {
                                 TableCellSlot(
                                     raw = WorkspaceMarkdownTables.cellRaw(table, -1, col),
+                                    externalRevision = externalRevision,
                                     style = textStyle.copy(fontWeight = FontWeight.Bold, textAlign = textAlign(col)),
                                     alignment = boxAlign(col),
                                     palette = palette,
@@ -585,6 +588,7 @@ internal fun WorkspaceEditableTable(
                                 key(row, col) {
                                     TableCellSlot(
                                         raw = WorkspaceMarkdownTables.cellRaw(table, row, col),
+                                        externalRevision = externalRevision,
                                         style = textStyle.copy(textAlign = textAlign(col)),
                                         alignment = boxAlign(col),
                                         palette = palette,
@@ -771,6 +775,7 @@ private fun TableMiniAction(
 @Composable
 private fun TableCellSlot(
     raw: String,
+    externalRevision: Int,
     style: TextStyle,
     alignment: Alignment,
     palette: WorkspaceMarkdownPalette,
@@ -799,9 +804,12 @@ private fun TableCellSlot(
             delay(350)
             onFocusAcquired()
         }
-        LaunchedEffect(raw) {
-            if (WorkspaceMarkdownTables.escapeCell(cellState.text.toString()).trim() != raw.trim()) {
-                cellState.setTextAndPlaceCursorAtEnd(WorkspaceMarkdownTables.unescapeCell(raw))
+        // Not keyed on raw: raw also changes when this cell's own edit comes back, by which time the
+        // field may hold newer input (fast typing, an IME composing) that the echo would overwrite.
+        val latestRaw by rememberUpdatedState(raw)
+        LaunchedEffect(externalRevision) {
+            if (WorkspaceMarkdownTables.escapeCell(cellState.text.toString()).trim() != latestRaw.trim()) {
+                cellState.setTextAndPlaceCursorAtEnd(WorkspaceMarkdownTables.unescapeCell(latestRaw))
             }
         }
         LaunchedEffect(cellState) {

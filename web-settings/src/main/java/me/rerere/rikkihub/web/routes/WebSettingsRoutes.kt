@@ -39,6 +39,7 @@ fun Route.installWebSettingsRoutes(
     usageStats: WebUsageStats? = null,
     fileManager: me.rerere.rikkihub.data.files.FileManagerService? = null,
     book: me.rerere.rikkihub.web.routes.WebBookServices? = null,
+    remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
 ) {
     assistantRoutes(
         settingsStore, conversationRepo, memoryRepo, filesManager,
@@ -61,6 +62,7 @@ fun Route.installWebSettingsRoutes(
     if (managementRuntime != null) creatorProposalRoutes(managementRuntime)
     cacheKeepAliveRoutes(settingsStore)
     toolExecutionRoutes(settingsStore)
+    promptTemplateRoutes(settingsStore)
     // 网页端发起的推敲 / 再造 / 润色同样记用量
     val recorder = usageStats?.recorder
     tuiqiaoRoutes(settingsStore, me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoHandler(providerManager, recorder))
@@ -96,6 +98,8 @@ fun Route.installWebSettingsRoutes(
             deviceService = deviceService,
             deviceStorage = deviceStorage,
             rootfsInstallService = rootfsInstallService,
+            remoteService = remoteService,
+            bookHistory = book?.history,
         )
     }
 }

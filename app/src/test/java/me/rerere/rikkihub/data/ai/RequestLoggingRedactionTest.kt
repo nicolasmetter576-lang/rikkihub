@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.data.ai
 
+import me.rerere.ai.util.CredentialLogTag
+import me.rerere.ai.util.tagSensitiveIf
 import okhttp3.Headers.Companion.headersOf
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -7,6 +9,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 /**
  * auth material must never reach the request log surface.
@@ -134,5 +137,129 @@ class RequestLoggingRedactionTest {
         }
         assertEquals("[streaming body not captured]", loggedRequestBody(oneShot, 4096))
         assertEquals(0, reads)
+    }
+
+    @Test
+    fun `sensitive tagged request skips body capture on success path`() {
+        val enabled = me.rerere.common.android.Logging.isRequestLoggingEnabled()
+        me.rerere.common.android.Logging.setRequestLoggingEnabled(true)
+        var writes = 0
+        val secretPayload = "{\"image\":\"data:image/jpeg;base64,SENSITIVE_SCREENSHOT_PAYLOAD\"}"
+        val body = object : okhttp3.RequestBody() {
+            override fun contentType() = null
+            override fun writeTo(sink: okio.BufferedSink) {
+                writes++
+                sink.writeUtf8(secretPayload)
+            }
+        }
+        val client = okhttp3.OkHttpClient.Builder()
+            .addInterceptor(RequestLoggingInterceptor())
+            .addInterceptor { chain ->
+                assertEquals(0, writes)
+                val sent = okio.Buffer().also { chain.request().body!!.writeTo(it) }.readUtf8()
+                assertEquals(secretPayload, sent)
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("{}".toResponseBody())
+                    .build()
+            }
+            .build()
+        try {
+            val request = okhttp3.Request.Builder()
+                .url("https://api.example.invalid/v1/chat/completions")
+                .tag(CredentialLogTag::class.java, CredentialLogTag("primary-key"))
+                .tagSensitiveIf(true)
+                .post(body)
+                .build()
+            client.newCall(request).execute().close()
+
+            assertEquals(1, writes)
+            val log = me.rerere.common.android.Logging.getRequestLogs().first()
+            assertEquals("[sensitive content not captured]", log.requestBody)
+            assertEquals(200, log.responseCode)
+            assertEquals("primary-key", log.credentialLabel)
+            assertFalse(log.toString().contains("SENSITIVE_SCREENSHOT_PAYLOAD"))
+        } finally {
+            me.rerere.common.android.Logging.setRequestLoggingEnabled(enabled)
+            client.dispatcher.executorService.shutdownNow()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun `sensitive tagged request suppresses body and exception message on IOException`() {
+        val enabled = me.rerere.common.android.Logging.isRequestLoggingEnabled()
+        me.rerere.common.android.Logging.setRequestLoggingEnabled(true)
+        var writes = 0
+        val secretPayload = "PRIVATE_OCR_TEXT_998877"
+        val body = object : okhttp3.RequestBody() {
+            override fun contentType() = null
+            override fun writeTo(sink: okio.BufferedSink) {
+                writes++
+                sink.writeUtf8(secretPayload)
+            }
+        }
+        val client = okhttp3.OkHttpClient.Builder()
+            .addInterceptor(RequestLoggingInterceptor())
+            .addInterceptor {
+                throw IOException("upstream reset while sending $secretPayload")
+            }
+            .build()
+        try {
+            val request = okhttp3.Request.Builder()
+                .url("https://api.example.invalid/v1/responses")
+                .tagSensitiveIf(true)
+                .post(body)
+                .build()
+            val thrown = runCatching { client.newCall(request).execute() }.exceptionOrNull()
+            assertTrue(thrown is IOException)
+            assertEquals(0, writes)
+
+            val log = me.rerere.common.android.Logging.getRequestLogs().first()
+            assertEquals("[sensitive content not captured]", log.requestBody)
+            assertEquals("IOException", log.error)
+            assertFalse(log.toString().contains(secretPayload))
+        } finally {
+            me.rerere.common.android.Logging.setRequestLoggingEnabled(enabled)
+            client.dispatcher.executorService.shutdownNow()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun `normal non-sensitive request still captures request body`() {
+        val enabled = me.rerere.common.android.Logging.isRequestLoggingEnabled()
+        me.rerere.common.android.Logging.setRequestLoggingEnabled(true)
+        val payload = "{\"message\":\"normal-request-body\"}"
+        val client = okhttp3.OkHttpClient.Builder()
+            .addInterceptor(RequestLoggingInterceptor())
+            .addInterceptor { chain ->
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("{}".toResponseBody())
+                    .build()
+            }
+            .build()
+        try {
+            val request = okhttp3.Request.Builder()
+                .url("https://api.example.invalid/v1/chat/completions")
+                .tagSensitiveIf(false)
+                .post(payload.toRequestBody())
+                .build()
+            client.newCall(request).execute().close()
+
+            val log = me.rerere.common.android.Logging.getRequestLogs().first()
+            assertEquals(payload, log.requestBody)
+        } finally {
+            me.rerere.common.android.Logging.setRequestLoggingEnabled(enabled)
+            client.dispatcher.executorService.shutdownNow()
+            client.connectionPool.evictAll()
+        }
     }
 }

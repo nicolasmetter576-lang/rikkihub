@@ -8,6 +8,8 @@ import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
+import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
+import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.utils.JsonInstant
 
@@ -86,6 +88,18 @@ interface WorkspaceDAO {
     @Query("UPDATE workspaces SET book_prompt_language = :language, updated_at = :updatedAt WHERE id = :id")
     suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long): Int
 
+    @Query("UPDATE workspaces SET remote_enabled = :enabled, updated_at = :updatedAt WHERE id = :id")
+    suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int
+
+    @Query("UPDATE workspaces SET harness_minimal = :enabled, updated_at = :updatedAt WHERE id = :id")
+    suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long): Int
+
+    @Query("UPDATE workspaces SET codemode_mode = :mode, updated_at = :updatedAt WHERE id = :id")
+    suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long): Int
+
+    @Query("UPDATE workspaces SET codemode_approval = :approval, updated_at = :updatedAt WHERE id = :id")
+    suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long): Int
+
     /**
      * 事务内读最新行 → [transform] → 按差分列逐条定向 UPDATE.
      * App/Web 配置更新统一入口: 一次调用只写真实变化的列, 全部 UPDATE
@@ -106,9 +120,15 @@ interface WorkspaceDAO {
         val current = getById(id) ?: return null
         val next = transform(current)
         require(next.id == current.id && next.root == current.root &&
-            next.createdAt == current.createdAt && next.harnessMinimal == current.harnessMinimal
-        ) { "updateInTransaction must not change id/root/createdAt/harnessMinimal" }
+            next.createdAt == current.createdAt
+        ) { "updateInTransaction must not change id/root/createdAt" }
         require(!(next.harnessMinimal && next.bookMode)) { "A harness workspace cannot be a book workspace" }
+        if (next.codemodeMode != current.codemodeMode) {
+            CodemodeMode.parseStrict(next.codemodeMode)
+        }
+        if (next.codemodeApproval != current.codemodeApproval) {
+            CodemodeApprovalPolicy.parseStrict(next.codemodeApproval)
+        }
         // enablement 写入前严格校验新值, 防止把坏配置写进存储
         if (next.toolEnablement != current.toolEnablement) {
             WorkspaceToolEnablement.parse(next.toolEnablement)
@@ -117,7 +137,7 @@ interface WorkspaceDAO {
         if (next.subagentPresets != current.subagentPresets) {
             WorkspaceSubagentPresets.parse(next.subagentPresets)
         }
-        val now = System.currentTimeMillis()
+        val now = maxOf(System.currentTimeMillis(), current.updatedAt + 1L)
         val patch = WorkspaceConfigPatch.diff(current, next)
         if (!patch.hasChanges) {
             touchUpdatedAt(id, now)
@@ -138,6 +158,10 @@ interface WorkspaceDAO {
             patch.toolEnablement?.let { updateToolEnablementJson(id, it, now) }
             patch.bookMode?.let { setBookMode(id, it, now) }
             patch.bookPromptLanguage?.let { setBookPromptLanguage(id, it, now) }
+            patch.remoteEnabled?.let { setRemoteEnabled(id, it, now) }
+            patch.harnessMinimal?.let { setHarnessMinimal(id, it, now) }
+            patch.codemodeMode?.let { setCodemodeMode(id, it, now) }
+            patch.codemodeApproval?.let { setCodemodeApproval(id, it, now) }
         }
         return next.copy(updatedAt = now)
     }

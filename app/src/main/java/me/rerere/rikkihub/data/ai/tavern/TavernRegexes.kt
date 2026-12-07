@@ -6,6 +6,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.transformers.OutputMessageTransformer
 import me.rerere.rikkihub.data.ai.transformers.TransformerContext
+import me.rerere.rikkihub.data.ai.transformers.VisualPass
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.splitRegexLiteral
@@ -195,7 +196,14 @@ class TavernRegexOutputTransformer(private val runtime: TavernRuntime) : OutputM
         val reasoningScripts = candidateScripts.filter { RegexPlacement.REASONING in it.placement }
         if (aiOutputScripts.isEmpty() && reasoningScripts.isEmpty()) return messages
 
-        if (!ctx.isStreamingPreview) {
+        // 节流只在一步的连续预览之间复用：步末、中断结算与定稿帧都从当前全文重新求值。
+        // 下一步的 part 从下标 0 重新切片，不清掉就会拿上一步同下标的输出顶替。
+        if (ctx.visualPass != VisualPass.PREVIEW) {
+            val ids = messages.mapTo(HashSet()) { it.id }
+            synchronized(stateLock) { throttleMap.keys.removeAll { it.messageId in ids } }
+        }
+
+        if (ctx.visualPass == VisualPass.FINAL) {
             val host = ctx.turn?.macros?.regexHost ?: regexes.hostFor(ctx.settings, ctx.assistant)
             var anyMessageChanged = false
             val transformedMessages = messages.map { message ->

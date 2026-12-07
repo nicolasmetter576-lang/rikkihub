@@ -239,7 +239,8 @@ class TurnReviewActions(private val store: BookStore, private val history: BookH
         if (file.trashed != null || file.deleted) {
             // 拒绝删除：从回收站放回
             val name = file.trashed ?: return outcome(TurnFileOutcome.Outcome.MISSING)
-            val path = history.restoreTrashed(workspaceId, key, name) ?: return outcome(TurnFileOutcome.Outcome.MISSING)
+            val path = history.restoreTrashed(workspaceId, key, name)
+                ?: return outcome(TurnFileOutcome.Outcome.MISSING)
             val book = store.open(workspaceId)
             book.entries.firstOrNull { it.missing && it.path == file.path }?.takeIf { book.entryByPath(path) == null }?.let { store.relink(workspaceId, it.id, path) }
             val sha = store.read(workspaceId, path).revision
@@ -324,7 +325,8 @@ class TurnReviewActions(private val store: BookStore, private val history: BookH
         }
         TurnUndo.Action.DELETED_CREATED -> {
             val name = undo.trashName ?: return TurnFileOutcome.Outcome.MISSING
-            val path = history.restoreTrashed(workspaceId, key, name) ?: return TurnFileOutcome.Outcome.MISSING
+            val path = history.restoreTrashed(workspaceId, key, name)
+                ?: return TurnFileOutcome.Outcome.MISSING
             val chapter = undo.chapter
             if (chapter != null) {
                 store.edit(workspaceId) { book ->

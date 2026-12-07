@@ -148,6 +148,121 @@ class CharxTest {
         }
     }
 
+    @Test
+    fun writeToAndReadIgnoreReservedCardJsonAssetAndKeepStreamOpen() {
+        val tricky = card.withData("assets", kotlinx.serialization.json.JsonArray(listOf(
+            asset("misc", "embeded://card.json", "self", "json"),
+            asset("misc", "embeded://CARD.JSON", "upper", "json"),
+            asset("background", "embeded://assets/bg/orchard.png", "orchard", "png"),
+            asset("misc", "embeded://assets/icon/images/main.png", "not-an-icon", "png"),
+        )))
+        val upperBytes = "upper-case-asset".toByteArray()
+        val nonIconMainBytes = "non-icon-main".toByteArray()
+        var closed = false
+        val buffer = object : ByteArrayOutputStream() {
+            override fun close() {
+                closed = true
+                super.close()
+            }
+        }
+        Charx.writeTo(
+            output = buffer,
+            card = tricky,
+            avatarStream = { icon.inputStream() },
+            avatarExt = "png",
+            assetPaths = setOf("card.json", "./card.json", "CARD.JSON", "assets/bg/orchard.png", "assets/icon/images/main.png"),
+            openAsset = { path ->
+                when (path) {
+                    "assets/bg/orchard.png" -> background.inputStream()
+                    "CARD.JSON" -> upperBytes.inputStream()
+                    "assets/icon/images/main.png" -> nonIconMainBytes.inputStream()
+                    else -> "rogue".toByteArray().inputStream()
+                }
+            },
+        )
+        org.junit.Assert.assertFalse("writeTo must not close caller output stream", closed)
+
+        val bytes = buffer.toByteArray()
+        val memRead = Charx.read(bytes)
+        org.junit.Assert.assertFalse("read must not expose card.json as asset", "card.json" in memRead.assets)
+        assertArrayEquals(upperBytes, memRead.assets["CARD.JSON"])
+        assertArrayEquals(nonIconMainBytes, memRead.assets["assets/icon/images/main.png"])
+        assertArrayEquals(icon, memRead.avatar)
+        assertArrayEquals(icon, memRead.assets["assets/icon/images/main-1.png"])
+        assertArrayEquals(background, memRead.assets["assets/bg/orchard.png"])
+
+        val tempFile = java.io.File.createTempFile("charx-reserved", ".charx")
+        try {
+            tempFile.writeBytes(bytes)
+            val extracted = LinkedHashMap<String, ByteArray>()
+            val streamed = Charx.readFile(tempFile) { path, input ->
+                extracted[path] = input.readBytes()
+            }
+            org.junit.Assert.assertFalse("readFile must not extract card.json as asset", "card.json" in extracted)
+            assertEquals(4, streamed.assetCount)
+            assertArrayEquals(upperBytes, extracted["CARD.JSON"])
+            assertArrayEquals(nonIconMainBytes, extracted["assets/icon/images/main.png"])
+            assertArrayEquals(icon, extracted["assets/icon/images/main-1.png"])
+            assertArrayEquals(background, extracted["assets/bg/orchard.png"])
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun exactCardJsonWinsOverAliasRootIconExtResolvesAndFailedWriteKeepsCallerStreamOpen() {
+        val rootIconCard = card.withData("assets", kotlinx.serialization.json.JsonArray(listOf(
+            kotlinx.serialization.json.JsonObject(mapOf(
+                "type" to kotlinx.serialization.json.JsonPrimitive("icon"),
+                "uri" to kotlinx.serialization.json.JsonPrimitive("embeded://icon.png"),
+                "name" to kotlinx.serialization.json.JsonPrimitive("main"),
+            )),
+        )))
+        val exactCardJson = CardCodec.encodeV3(rootIconCard).toString().toByteArray()
+        val bogusCardJson = CardCodec.encodeV3(CharacterCard.blank("Wrong Alias")).toString().toByteArray()
+        val archiveBytes = zip(linkedMapOf(
+            "card.json" to exactCardJson,
+            "./card.json" to bogusCardJson,
+            "icon.png" to icon,
+        ))
+        val mem = Charx.read(archiveBytes)
+        assertEquals(card.name, mem.card.name)
+        assertArrayEquals(icon, mem.avatar)
+        assertEquals("png", mem.avatarExt)
+
+        val tempFile = java.io.File.createTempFile("charx-alias", ".charx")
+        try {
+            tempFile.writeBytes(archiveBytes)
+            val streamed = Charx.readFile(tempFile)
+            assertEquals(card.name, streamed.card.name)
+            assertArrayEquals(icon, streamed.avatar)
+            assertEquals("png", streamed.avatarExt)
+        } finally {
+            tempFile.delete()
+        }
+
+        var closed = false
+        val failingOut = object : java.io.OutputStream() {
+            override fun write(b: Int) { throw java.io.IOException("disk full") }
+            override fun write(b: ByteArray, off: Int, len: Int) { throw java.io.IOException("disk full") }
+            override fun close() { closed = true }
+        }
+        try {
+            Charx.writeTo(
+                output = failingOut,
+                card = card,
+                avatarStream = null,
+                avatarExt = null,
+                assetPaths = emptySet(),
+                openAsset = { null },
+            )
+            fail("Expected IOException")
+        } catch (_: java.io.IOException) {
+            // expected
+        }
+        org.junit.Assert.assertFalse("writeTo failure must not close caller output stream", closed)
+    }
+
     private fun asset(type: String, uri: String, name: String, ext: String) = kotlinx.serialization.json.JsonObject(mapOf(
         "type" to kotlinx.serialization.json.JsonPrimitive(type), "uri" to kotlinx.serialization.json.JsonPrimitive(uri),
         "name" to kotlinx.serialization.json.JsonPrimitive(name), "ext" to kotlinx.serialization.json.JsonPrimitive(ext),

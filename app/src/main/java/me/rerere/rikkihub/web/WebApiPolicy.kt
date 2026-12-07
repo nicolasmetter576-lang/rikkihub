@@ -337,7 +337,8 @@ fun io.ktor.server.auth.AuthenticationConfig.installWebJwtAuth(
             val admitted = jwt != null &&
                 webAuthState(config.jwtEnabled, config.accessPassword) == WebAuthState.ACTIVE &&
                 when (jwt.claim(WEB_JWT_TYPE_CLAIM)) {
-                    WEB_JWT_TYPE_SESSION -> security.validateSessionJwt(jwt, config)
+                    // A session token never travels in the URL; `?ticket=` only carries tickets.
+                    WEB_JWT_TYPE_SESSION -> ticket == null && security.validateSessionJwt(jwt, config)
                     WEB_JWT_TYPE_TICKET -> {
                         val rawTicket = call.request.queryParameters[WEB_TICKET_QUERY_KEY]
                         rawTicket != null && security.isWsTicketAdmission(call, rawTicket, config)

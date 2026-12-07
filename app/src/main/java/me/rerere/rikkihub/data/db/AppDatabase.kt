@@ -24,6 +24,7 @@ import me.rerere.rikkihub.data.db.dao.TranslationHistoryDAO
 import me.rerere.rikkihub.data.db.dao.UsageRecordDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceDeviceMountDAO
+import me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO
 import me.rerere.rikkihub.data.db.entity.CharacterEntity
 import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.db.entity.FavoriteEntity
@@ -45,12 +46,13 @@ import me.rerere.rikkihub.data.db.entity.TranslationHistoryEntity
 import me.rerere.rikkihub.data.db.entity.QuotaSnapshotEntity
 import me.rerere.rikkihub.data.db.entity.UsageRecordEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.db.entity.WorkspaceRemoteConfigEntity
 import me.rerere.rikkihub.data.db.migrations.Migration_16_17
 import me.rerere.rikkihub.data.db.migrations.Migration_22_23
 import me.rerere.rikkihub.data.db.migrations.Migration_8_9
 import me.rerere.rikkihub.utils.JsonInstant
 
-internal const val APP_DATABASE_VERSION = 49
+internal const val APP_DATABASE_VERSION = 51
 
 @Database(
     entities = [
@@ -62,6 +64,7 @@ internal const val APP_DATABASE_VERSION = 49
         FavoriteEntity::class,
         WorkspaceEntity::class,
         WorkspaceDeviceMountEntity::class,
+        WorkspaceRemoteConfigEntity::class,
         SubagentPresetLibraryEntity::class,
         FolderEntity::class,
         OperationReceiptEntity::class,
@@ -119,6 +122,8 @@ internal const val APP_DATABASE_VERSION = 49
         // 46→47 是手写的 Migration_46_47（memory_consolidation 复合主键，AppDatabaseFactory 注册）
         AutoMigration(from = 47, to = 48),
         AutoMigration(from = 48, to = 49),
+        AutoMigration(from = 49, to = 50),
+        AutoMigration(from = 50, to = 51),
     ]
 )
 @TypeConverters(TokenUsageConverter::class)
@@ -142,6 +147,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun workspaceDao(): WorkspaceDAO
 
     abstract fun workspaceDeviceMountDao(): WorkspaceDeviceMountDAO
+
+    abstract fun workspaceRemoteConfigDao(): WorkspaceRemoteConfigDAO
 
     abstract fun subagentPresetLibraryDao(): SubagentPresetLibraryDAO
 

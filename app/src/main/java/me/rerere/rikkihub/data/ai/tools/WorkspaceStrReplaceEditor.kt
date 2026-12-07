@@ -48,9 +48,23 @@ internal data class StrReplaceEditorArgs(
     val viewRange: List<Int>? = null,
 )
 
-internal fun requireAbsoluteRootfsPath(path: String?): String {
+internal fun requireAbsoluteRootfsPath(path: String?, remoteEnabled: Boolean = false): String {
     val trimmed = path?.replace('\\', '/')?.trim().orEmpty()
     require(trimmed.isNotEmpty()) { "path must be a non-empty string" }
+    if (remoteEnabled) {
+        require(!trimmed.contains('\u0000')) { "path contains invalid character" }
+        require(!trimmed.split('/').any { it == ".." }) { "path must not contain '..' segments" }
+        if (me.rerere.workspace.ssh.SshRemotePaths.isWindowsDriveRelativePath(trimmed)) {
+            throw IllegalArgumentException("The path $trimmed is a drive-relative Windows path and is not allowed.")
+        }
+        if (me.rerere.workspace.ssh.SshRemotePaths.isStrictWindowsAbsolutePath(trimmed)) {
+            return trimmed
+        }
+        require(trimmed.startsWith("/")) {
+            "The path $trimmed is not an absolute path; pass a virtual `/workspace/...` path or a full absolute path inside the connected remote directory."
+        }
+        return trimmed
+    }
     require(trimmed.startsWith("/")) {
         "The path $trimmed is not an absolute path, it should start with `/`. Maybe you meant /$trimmed?"
     }
@@ -166,8 +180,9 @@ internal suspend fun executeStrReplaceEditor(
     maxOutputChars: Int = STR_REPLACE_EDITOR_MAX_OUTPUT_CHARS,
     /** Working-directory confinement of this request; null = whole workspace. */
     filesScope: String? = null,
+    remoteEnabled: Boolean = false,
 ): String {
-    val path = requireAbsoluteRootfsPath(args.path)
+    val path = requireAbsoluteRootfsPath(args.path, remoteEnabled = remoteEnabled)
     return when (args.command) {
         StrReplaceEditorCommand.VIEW -> viewPath(workspaceId, path, args.viewRange, workspaceRepository, filesScope, maxOutputChars)
         StrReplaceEditorCommand.CREATE -> createFile(workspaceId, path, args.fileText, workspaceRepository, filesScope)

@@ -76,17 +76,9 @@ export interface CharacterPickerProps {
 }
 
 export function CharacterPickerCliNotice({ defaultCliAgentId }: { defaultCliAgentId?: string | null }) {
-  const { t } = useTranslation("common");
-  if (!defaultCliAgentId) return null;
-  return (
-    <p
-      role="status"
-      data-testid="character-picker-cli-notice"
-      className="mx-4 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-foreground"
-    >
-      {t("common:character_picker.cli_http_notice")}
-    </p>
-  );
+  void defaultCliAgentId;
+  // Character conversations now support CLI sessions with full Tavern/WorldInfo parity.
+  return null;
 }
 
 /** The sidebar button that opens the character picker. */

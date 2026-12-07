@@ -116,6 +116,8 @@ import me.rerere.rikkihub.ui.context.Navigator
 import me.rerere.rikkihub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
 import me.rerere.hugeicons.stroke.ImageToVideo
+import me.rerere.hugeicons.stroke.InformationCircle
+import me.rerere.hugeicons.stroke.Translate
 
 @Composable
 fun SettingPage(vm: SettingVM = koinViewModel()) {
@@ -239,6 +241,7 @@ internal val settingBlocks = listOf(
     SettingBlock(
         R.string.setting_page_model_and_services, listOf(
             SettingEntry(R.string.setting_page_default_model, HugeIcons.AiMagic, Screen.SettingModels),
+            SettingEntry(R.string.setting_page_translate, HugeIcons.Translate, Screen.SettingTranslate),
             SettingEntry(R.string.setting_page_providers, HugeIcons.CloudServer, Screen.SettingProvider),
             SettingEntry(R.string.setting_page_search_service, HugeIcons.GlobalSearch, Screen.SettingSearch),
             SettingEntry(R.string.setting_page_tts_service, HugeIcons.Megaphone01, Screen.SettingSpeech),
@@ -267,6 +270,7 @@ internal val settingBlocks = listOf(
             SettingEntry(R.string.file_manager_title, HugeIcons.FolderLibrary, Screen.FileManager()),
             SettingEntry(R.string.extensions_page_agent_skills, HugeIcons.Puzzle, Screen.Skills),
             SettingEntry(R.string.setting_page_tools, HugeIcons.Tools, Screen.SettingTools),
+            SettingEntry(R.string.prompt_tpl_title, HugeIcons.MagicWand01, Screen.SettingPromptTemplates),
         )
     ),
     SettingBlock(
@@ -290,6 +294,7 @@ internal val settingBlocks = listOf(
             SettingEntry(R.string.setting_page_chat_storage, HugeIcons.ImageUpload, Screen.SettingFiles),
             SettingEntry(R.string.setting_page_request_logs, HugeIcons.Bookshelf01, Screen.Log, longPressScreen = Screen.Debug),
             SettingEntry(R.string.setting_page_web_server, HugeIcons.ServerStack01, Screen.SettingWeb),
+            SettingEntry(R.string.setting_page_about, HugeIcons.InformationCircle, Screen.SettingAbout),
         )
     ),
 )

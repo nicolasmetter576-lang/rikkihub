@@ -78,4 +78,5 @@ export interface Settings extends OverlaySettings {
   assistants: AssistantProfile[];
   customCliAgents?: CustomCliAgentConfig[];
   builtInCliEnvOverrides?: CliEnvOverride[];
+  sharedCliWorkspaceId?: string | null;
 }

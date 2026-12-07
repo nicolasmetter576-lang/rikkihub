@@ -270,6 +270,77 @@ class SettingsMutationTest {
         }
     }
 
+    @Test fun importAndMutateApplyDefaultBackfillBeforeUpdatingLastCommittedCache() = runBlocking<Unit> {
+        val root = Files.createTempDirectory("settings-import-backfill-").toFile()
+        val pbFile = File(root, "settings.preferences_pb")
+        val runtime = MutationRuntime(File(root, "runtime"), File(root, "restore.marker"))
+        val scope1 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val scope2 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = SettingsStore.forTesting(
+                PreferenceDataStoreFactory.create(scope = scope1, produceFile = { pbFile }),
+                runtime,
+                scope1,
+            )
+            val old = store.settingsSnapshot()
+            val expectedProviderIds = Settings().providers.map { it.id }.toSet()
+            val expectedTtsIds = Settings().ttsProviders.map { it.id }.toSet()
+            val defaultAssistantIds = DEFAULT_ASSISTANTS_IDS.toSet()
+
+            // 先在当前设备上删除所有普通默认助手，验证 replaceForImport 不会把本机旧删除记录写进导入备份
+            store.update { it.copy(assistants = emptyList()) }
+            assertTrue(store.settingsSnapshot().deletedAssistantIds.containsAll(defaultAssistantIds))
+
+            store.replaceForImport(
+                old.copy(
+                    providers = emptyList(),
+                    ttsProviders = emptyList(),
+                    assistants = emptyList(),
+                    deletedAssistantIds = emptySet(),
+                    defaultTTSPlaybackSpeed = 9.0f,
+                    readRevision = -1,
+                    readEpoch = -1,
+                )
+            )
+            val flowAfterImport = store.settingsFlow.value
+            val afterImport = store.settingsSnapshot()
+            assertTrue("settingsFlow after import missing default providers: ${flowAfterImport.providers.size}", flowAfterImport.providers.map { it.id }.containsAll(expectedProviderIds))
+            assertTrue("settingsFlow after import missing default tts: ${flowAfterImport.ttsProviders.size}", flowAfterImport.ttsProviders.map { it.id }.containsAll(expectedTtsIds))
+            assertTrue("settingsFlow after import missing default assistants", flowAfterImport.assistants.map { it.id }.containsAll(defaultAssistantIds))
+            assertEquals(2.0f, flowAfterImport.defaultTTSPlaybackSpeed, 0.0001f)
+            assertTrue("snapshot after import missing default providers: ${afterImport.providers.size}", afterImport.providers.map { it.id }.containsAll(expectedProviderIds))
+            assertTrue("snapshot after import missing default tts: ${afterImport.ttsProviders.size}", afterImport.ttsProviders.map { it.id }.containsAll(expectedTtsIds))
+            assertTrue("snapshot after import missing default assistants", afterImport.assistants.map { it.id }.containsAll(defaultAssistantIds))
+            assertEquals(2.0f, afterImport.defaultTTSPlaybackSpeed, 0.0001f)
+
+            val removedProviderId = expectedProviderIds.first()
+            store.update { current ->
+                current.copy(providers = current.providers.filterNot { it.id == removedProviderId })
+            }
+            val flowAfterMutate = store.settingsFlow.value
+            val afterMutate = store.settingsSnapshot()
+            assertTrue("settingsFlow after mutate missing default provider", flowAfterMutate.providers.any { it.id == removedProviderId })
+            assertTrue("snapshot after mutate missing default provider", afterMutate.providers.any { it.id == removedProviderId })
+
+            // 独立冷启动读取同一 preferences_pb，确认与 lastCommitted 缓存完全一致
+            scope1.cancel()
+            val coldStore = SettingsStore.forTesting(
+                PreferenceDataStoreFactory.create(scope = scope2, produceFile = { pbFile }),
+                runtime,
+                scope2,
+            )
+            val cold = coldStore.settingsSnapshot()
+            assertEquals(afterMutate.providers.map { it.id }, cold.providers.map { it.id })
+            assertEquals(afterMutate.ttsProviders.map { it.id }, cold.ttsProviders.map { it.id })
+            assertEquals(afterMutate.assistants.map { it.id }, cold.assistants.map { it.id })
+            assertEquals(afterMutate.defaultTTSPlaybackSpeed, cold.defaultTTSPlaybackSpeed, 0.0001f)
+        } finally {
+            scope1.cancel()
+            scope2.cancel()
+            root.deleteRecursively()
+        }
+    }
+
     @Test fun untrustedSnapshotsAndReservedToolNamesCannotBeInstalled() = runBlocking<Unit> {
         fixture { store ->
             assertThrows(MutationConflictException::class.java) { runBlocking { store.update(Settings()) } }

@@ -3,6 +3,7 @@ import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Lock, MoreVertical, Plus, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 
 import { Button } from "~/components/ui/button";
 import {
@@ -131,8 +132,62 @@ export function WorkspaceBook({
   const edit = (...operations: BookEdit[]) =>
     mutation.mutate(() => bookApi.edit(workspaceId, operations));
 
+  const initializeBook = useMutation({
+    mutationFn: () => bookApi.initialize(workspaceId),
+    onSuccess: (book) => {
+      queryClient.setQueryData(key, book);
+      toast.success(t("book.initialized_toast"));
+      void queryClient.invalidateQueries({ queryKey: bookBranchesQueryKey(workspaceId) });
+      void queryClient.invalidateQueries({ queryKey: bookLocksQueryKey(workspaceId) });
+      refreshTurns();
+    },
+    onError: (error) => {
+      reportSettingsError(error, t("book.initialize_failed"));
+    },
+  });
+
+  const initializeMissing = useMutation({
+    mutationFn: () => bookApi.initializeMissing(workspaceId),
+    onSuccess: (result) => {
+      queryClient.setQueryData(key, result.book);
+      if (result.createdPaths.length > 0) {
+        toast.success(t("book.initialize_missing_done", { count: result.createdPaths.length }));
+      } else {
+        toast.info(t("book.initialize_missing_none"));
+      }
+      void queryClient.invalidateQueries({ queryKey: bookBranchesQueryKey(workspaceId) });
+      void queryClient.invalidateQueries({ queryKey: bookLocksQueryKey(workspaceId) });
+    },
+    onError: (error) => {
+      reportSettingsError(error, t("book.initialize_missing_failed"));
+    },
+  });
+
   if (query.isError) {
     const code = query.error instanceof ApiError ? query.error.errorCode : undefined;
+    if (code === "BOOK_UNINITIALIZED") {
+      return (
+        <div className="space-y-3 rounded-xl border p-4 text-sm" data-testid="book-uninitialized">
+          <div className="space-y-1">
+            <h3 className="font-medium">{t("book.uninitialized_title")}</h3>
+            <p className="text-xs text-muted-foreground">{t("book.uninitialized_desc")}</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              disabled={initializeBook.isPending}
+              onClick={() => initializeBook.mutate()}
+              data-testid="book-initialize-btn"
+            >
+              {initializeBook.isPending ? t("book.initializing") : t("book.initialize_btn")}
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => void query.refetch()}>
+              {t("book.retry")}
+            </Button>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="space-y-3 rounded-xl border p-4 text-sm" data-testid="book-error">
         <p className="text-muted-foreground">
@@ -167,6 +222,7 @@ export function WorkspaceBook({
   if (!book) return <p className="text-sm text-muted-foreground">{t("list.loading")}</p>;
 
   const chapters = book.items.filter((item) => item.type === "chapter");
+  const missingChapters = chapters.filter((item) => item.missing === true);
   const volumes = book.items.filter((item) => item.type === "volume");
   const number = (value: number | null | undefined) => (value ?? 0).toLocaleString();
   const branchCounts = new Map<string, number>();
@@ -224,6 +280,27 @@ export function WorkspaceBook({
         </div>
       </div>
 
+      {missingChapters.length > 0 ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs"
+          data-testid="book-missing-files-banner"
+        >
+          <span className="font-medium">
+            {t("book.missing_files_banner", { count: missingChapters.length })}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={initializeMissing.isPending}
+            onClick={() => initializeMissing.mutate()}
+            data-testid="book-initialize-missing-btn"
+          >
+            {initializeMissing.isPending
+              ? t("book.initializing_missing")
+              : t("book.initialize_missing_btn")}
+          </Button>
+        </div>
+      ) : null}
       {branches.data?.broken ? <BranchTableRetry workspaceId={workspaceId} /> : null}
       {locksQuery.data?.broken ? (
         <p className="rounded-lg border border-destructive/40 px-3 py-2 text-xs text-destructive">{t("book.lock.broken")}</p>

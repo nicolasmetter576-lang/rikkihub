@@ -116,6 +116,7 @@ class NativeObjectsTest {
             "deletedAt", "createdAt",
             "defaultCliAgentId", "defaultCliPermissionMode", // CLI command approval stays the user's choice (CLI panel)
             "cardNote", "cardWide", // assistant card note and width preference stay the user's choice
+            "promptTemplateId", // which model-facing wording is used stays the user's choice (settings page)
         )
         val missing = keys - covered - deliberately
         assertTrue("Assistant fields neither exposed nor excluded on purpose: $missing", missing.isEmpty())

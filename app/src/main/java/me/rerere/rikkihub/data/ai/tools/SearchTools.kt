@@ -69,8 +69,6 @@ fun createSearchTools(settings: Settings): Set<Tool> {
                     service.scrapingParameters(options) ?: LocalHttpFetch.parameters
                 },
                 execute = {
-                    val url = it.jsonObject["url"]?.jsonPrimitive?.content
-                        ?: error("url is required")
                     val options = settings.searchServices.getOrElse(
                         index = settings.searchServiceSelected,
                         defaultValue = { SearchServiceOptions.DEFAULT })
@@ -82,6 +80,8 @@ fun createSearchTools(settings: Settings): Set<Tool> {
                             serviceOptions = options,
                         )
                     } else {
+                        val url = it.jsonObject["url"]?.jsonPrimitive?.content
+                            ?: error("url is required")
                         LocalHttpFetch.fetch(url)
                     }
                     val payload = JsonInstantPretty.encodeToJsonElement(

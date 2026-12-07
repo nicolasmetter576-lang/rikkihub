@@ -87,3 +87,80 @@ internal class BallGestureRecognizer(private val touchSlop: Float) {
         touch = null
     }
 }
+
+internal class BallDoubleTapTracker(
+    private val firstUp: BallPoint,
+    private val firstUpTimeMs: Long,
+    private val timeoutMs: Long,
+    private val doubleTapSlopPx: Float,
+    private val touchSlopPx: Float,
+    private val longPressTimeoutMs: Long,
+) {
+    private class Press(
+        val pointerId: Long,
+        val start: BallPoint,
+        val downTimeMs: Long,
+        var aborted: Boolean = false,
+    )
+
+    private var waitingForDown = true
+    private var press: Press? = null
+    val isTracking get() = press != null
+    val pointerId get() = press?.pointerId
+
+    fun onDown(pointerId: Long, point: BallPoint, timeMs: Long): Boolean {
+        if (!waitingForDown) return false
+        waitingForDown = false
+        if (timeMs - firstUpTimeMs in 0..timeoutMs && (point - firstUp).distance <= doubleTapSlopPx) {
+            press = Press(pointerId, point, timeMs)
+            return true
+        }
+        return false
+    }
+
+    fun onMultiTouch() {
+        press?.aborted = true
+    }
+
+    fun onMove(pointerId: Long, point: BallPoint, timeMs: Long) {
+        val current = press?.takeIf { it.pointerId == pointerId && !it.aborted } ?: return
+        if ((point - current.start).distance > touchSlopPx || timeMs - current.downTimeMs >= longPressTimeoutMs) {
+            current.aborted = true
+        }
+    }
+
+    fun onUp(pointerId: Long, point: BallPoint, timeMs: Long, allReleased: Boolean): Boolean {
+        val current = press ?: return false
+        if (!allReleased) {
+            current.aborted = true
+            return false
+        }
+        onMove(pointerId, point, timeMs)
+        press = null
+        return current.pointerId == pointerId && !current.aborted
+    }
+
+    fun onCancel() {
+        waitingForDown = false
+        press = null
+    }
+}
+
+/** 面板外双击关闭：两次外部按下间隔不超过 [timeoutMs] 毫秒算一次双击，算完重新计数。面板内按下、换浮层时 [reset]。 */
+internal class OutsideDoubleTap(private val timeoutMs: Long) {
+    private var last: Long? = null
+
+    fun down(time: Long): Boolean {
+        val previous = last
+        if (previous != null && time - previous in 0..timeoutMs) {
+            last = null
+            return true
+        }
+        last = time
+        return false
+    }
+
+    fun reset() {
+        last = null
+    }
+}

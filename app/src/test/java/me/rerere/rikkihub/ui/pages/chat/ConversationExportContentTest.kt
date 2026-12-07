@@ -113,7 +113,7 @@ class ConversationExportContentTest {
         val projected = exportedMessageParts(parts, hidden)
         assertEquals(listOf(tool, serverTool, text), projected)
         val groups = projected.groupMessageParts()
-        assertEquals(listOf(ThinkingStep.ToolStep(tool), ThinkingStep.ServerToolStep(serverTool)),
+        assertEquals(listOf(ThinkingStep.ToolStep(tool, partIndex = 0), ThinkingStep.ServerToolStep(serverTool)),
             (groups.first() as MessagePartBlock.ThinkingBlock).steps)
         assertSame(tool, projected[0])
         assertSame(serverTool, projected[1])

@@ -10,7 +10,15 @@ import me.rerere.rikkihub.data.book.history.BookHistoryActions
 import me.rerere.rikkihub.data.book.transfer.BookImporter
 import me.rerere.rikkihub.data.character.imageBytesToPng
 import me.rerere.rikkihub.data.files.FileFolders
+import me.rerere.rikkihub.data.files.FileManagerFolder
+import me.rerere.rikkihub.data.files.FileManagerRoot
 import me.rerere.rikkihub.data.files.FileManagerService
+import me.rerere.rikkihub.data.files.FileManagerVirtualGroup
+import me.rerere.rikkihub.data.cli.CliHistory
+import me.rerere.rikkihub.data.db.dao.ConversationDAO
+import me.rerere.rikkihub.R
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import me.rerere.rikkihub.ui.pages.files.FileManagerPicks
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.SkillManager
@@ -28,6 +36,9 @@ import kotlinx.coroutines.flow.stateIn
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.files.FileManagerWorkspace
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.data.workspace.WorkspaceRemoteSecretStore
+import me.rerere.rikkihub.data.workspace.WorkspaceRemoteService
+import me.rerere.rikkihub.data.workspace.WorkspaceRemoteTargetResolver
 import me.rerere.rikkihub.data.workspace.WorkspaceUrlOpener
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.workspace.LocalWorkspaceBackend
@@ -38,6 +49,17 @@ import me.rerere.workspace.WorkspaceBindMount
 import me.rerere.workspace.WorkspaceDeviceDirectoryGuard
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.WorkspaceUrlHandoff
+import me.rerere.workspace.ssh.RoutingWorkspaceBackend
+import me.rerere.workspace.ssh.SshConnectionPool
+import me.rerere.workspace.ssh.SshWorkspaceBackend
+import me.rerere.workspace.ssh.SyncedBookSshBackend
+import me.rerere.workspace.ssh.WorkspaceBackendKind
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.util.concurrent.ConcurrentHashMap
 import org.koin.dsl.module
 import java.io.File
 import me.rerere.rikkihub.data.repository.MediaCreationRepository
@@ -138,7 +160,24 @@ val repositoryModule = module {
         )
     }
 
-    single<WorkspaceBackend> {
+    single { WorkspaceRemoteSecretStore(get<Context>()) }
+
+    single {
+        WorkspaceRemoteTargetResolver(
+            workspaceDao = get(),
+            remoteDao = get(),
+            secretStore = get(),
+        )
+    }
+
+    single {
+        val resolver: WorkspaceRemoteTargetResolver = get()
+        SshConnectionPool(
+            targetProvider = { root -> runBlocking { resolver.resolveByRoot(root) } },
+        )
+    }
+
+    single {
         val context: Context = get()
         val manager: WorkspaceManager = get()
         LocalWorkspaceBackend(
@@ -152,10 +191,77 @@ val repositoryModule = module {
         )
     }
 
+    single {
+        SshWorkspaceBackend(
+            pool = get(),
+            localBackend = get(),
+            localTempRoot = File(get<Context>().cacheDir, "ssh_tmp").apply { mkdirs() },
+        )
+    }
+
+    single {
+        val synced = SyncedBookSshBackend(
+            localBackend = get(),
+            sshBackend = get(),
+            pool = get(),
+        )
+        val workspaceDao = get<me.rerere.rikkihub.data.db.dao.WorkspaceDAO>()
+        val scope = get<AppScope>()
+        val history = get<BookHistory>()
+        synced.onRemotePulled = { root ->
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val wsId = workspaceDao.getAll().firstOrNull { it.root == root }?.id
+                    if (wsId != null) history.scanBooks(setOf(wsId))
+                }
+            }
+        }
+        // 拉取要删掉或覆盖的手写稿：动手前按现在的内容留一版（只写进进程、还没存成对象的也补上）
+        synced.beforePullReplaces = history::beforeExternalWrite
+        synced
+    }
+
+    single { ConcurrentHashMap<String, Pair<Long, WorkspaceBackendKind>>() }
+
+    single<WorkspaceBackend> {
+        val modeCache: ConcurrentHashMap<String, Pair<Long, WorkspaceBackendKind>> = get()
+        val workspaceDao = get<me.rerere.rikkihub.data.db.dao.WorkspaceDAO>()
+        fun kindOf(ws: me.rerere.rikkihub.data.db.entity.WorkspaceEntity): WorkspaceBackendKind = when {
+            !ws.remoteEnabled -> WorkspaceBackendKind.LOCAL
+            ws.bookMode -> WorkspaceBackendKind.SSH_SYNCED_BOOK
+            else -> WorkspaceBackendKind.SSH_DIRECT
+        }
+        workspaceDao.listFlow()
+            .onEach { list ->
+                val seenRoots = HashSet<String>(list.size)
+                for (ws in list) {
+                    seenRoots += ws.root
+                    val nextKind = kindOf(ws)
+                    modeCache.compute(ws.root) { _, prev ->
+                        if (prev != null && ws.updatedAt < prev.first) prev else ws.updatedAt to nextKind
+                    }
+                }
+                modeCache.keys.retainAll(seenRoots)
+            }
+            .launchIn(get<AppScope>())
+
+        RoutingWorkspaceBackend(
+            local = get(),
+            ssh = get(),
+            syncedBook = get(),
+            selector = { root ->
+                modeCache[root]?.second ?: runCatching {
+                    runBlocking { workspaceDao.getAll().firstOrNull { it.root == root }?.let(::kindOf) }
+                }.getOrNull() ?: WorkspaceBackendKind.LOCAL
+            },
+        )
+    }
+
     single { NoteRepository(get(), get<AppScope>()) }
 
     single {
         val context: Context = get()
+        val modeCache: ConcurrentHashMap<String, Pair<Long, WorkspaceBackendKind>> = get()
         WorkspaceRepository(
             dao = get(), manager = get(), settingsStore = get(),
             runtimeGate = get(), sessionInvalidation = get(),
@@ -168,7 +274,32 @@ val repositoryModule = module {
                 get<BookStore>().forget(id)
                 get<BookReplacer>().forget(id)
                 get<BookHistory>().forget(id)
+                get<WorkspaceRemoteSecretStore>().deleteSecret(id)
             },
+            syncedBookBackend = get(),
+            remoteConfigDao = get(),
+            onBackendTopologyChanged = { ws ->
+                val nextKind = when {
+                    !ws.remoteEnabled -> WorkspaceBackendKind.LOCAL
+                    ws.bookMode -> WorkspaceBackendKind.SSH_SYNCED_BOOK
+                    else -> WorkspaceBackendKind.SSH_DIRECT
+                }
+                modeCache.compute(ws.root) { _, prev ->
+                    if (prev != null && ws.updatedAt < prev.first) prev else ws.updatedAt to nextKind
+                }
+                // 绑定或解除电脑目录后书稿换了目录（镜像 / 手机本地稿），文件索引缓存按新目录重量
+                runCatching { get<BookStore>().forget(ws.id) }
+            },
+        )
+    }
+
+    single {
+        WorkspaceRemoteService(
+            workspaceDao = get(),
+            remoteDao = get(),
+            secretStore = get(),
+            pool = get(),
+            repository = get(),
         )
     }
 
@@ -184,12 +315,46 @@ val repositoryModule = module {
     single {
         val manager = get<WorkspaceManager>()
         // The library lists the workspaces (folder per workspace = its files area); kept warm so the
-        // service can read it on any thread without touching the database.
+        // service can read it on any thread without touching the database. Workspaces bound to a PC folder
+        // are left out: their files live on the PC and change only through the sync.
         val workspaces = get<WorkspaceRepository>().listFlow()
-            .map { list -> list.map { FileManagerWorkspace(it.name, manager.filesDir(it.root), it.updatedAt) } }
+            .map { list ->
+                list.filter { !it.remoteEnabled }
+                    .map { FileManagerWorkspace(it.name, manager.filesDir(it.root), it.updatedAt) }
+            }
             .stateIn(get<AppScope>(), SharingStarted.Eagerly, emptyList())
-        FileManagerService.create(context = get(), filesManager = get(), workspaces = { workspaces.value })
+        // CLI chat histories (one folder per conversation; deleted-but-restorable conversations are hidden).
+        val history = get<CliHistory>()
+        val untitled = get<Context>().getString(R.string.favorite_page_untitled_conversation)
+        val histories = history.ids
+            .flatMapLatest { ids ->
+                if (ids.isEmpty()) flowOf(emptyList()) else get<ConversationDAO>().observeLightConversationsByIds(ids.toList())
+            }
+            .map { rows ->
+                rows.map { row ->
+                    val title = row.title.replace('/', '／').trim().ifEmpty { untitled }
+                    FileManagerFolder(row.id, "$title (${row.id.take(8)})", history.filesDir(row.id), row.updateAt)
+                }
+            }
+            .stateIn(get<AppScope>(), SharingStarted.Eagerly, emptyList())
+        val context = get<Context>()
+        FileManagerService.create(
+            context = context,
+            filesManager = get(),
+            virtualGroups = listOf(
+                FileManagerVirtualGroup.workspaces({ context.getString(R.string.file_manager_workspaces_folder) }) { workspaces.value },
+                FileManagerVirtualGroup({ context.getString(R.string.file_manager_cli_history_folder) }) { histories.value },
+            ),
+        ).also { service ->
+            histories.onEach { service.changed(FileManagerRoot.Library) }.launchIn(get<AppScope>())
+        }
     }
+
+    single { CliHistory(File(get<Context>().filesDir, CliHistory.DIR)) }
+
+    single { me.rerere.rikkihub.data.cli.AgyGuardConfigStore() }
+
+    single { me.rerere.rikkihub.data.cli.AgyProfileStore(File(get<Context>().filesDir, me.rerere.rikkihub.data.cli.AgyProfileStore.DIR)) }
 
     single { FileManagerPicks() }
 
@@ -203,7 +368,12 @@ val repositoryModule = module {
     single { BookImporter(store = get()) }
 
     single {
-        BookReplacer(store = get(), undoDir = File(get<Context>().noBackupFilesDir, "book_undo"), history = get())
+        BookReplacer(
+            store = get(),
+            undoDir = File(get<Context>().noBackupFilesDir, "book_undo"),
+            history = get(),
+            runtimeGate = get(),
+        )
     }
 
     // Started in RikkihubApp (write observer, book list, foreground scans).
@@ -211,7 +381,14 @@ val repositoryModule = module {
 
     single { BookHistoryActions(store = get(), history = get()) }
     single { me.rerere.rikkihub.data.book.history.TurnReviewActions(store = get(), history = get()) }
-    single { me.rerere.rikkihub.data.book.history.BookBranchActions(store = get(), history = get(), replacer = get()) }
+    single {
+        me.rerere.rikkihub.data.book.history.BookBranchActions(
+            store = get(),
+            history = get(),
+            replacer = get(),
+            runtimeGate = get(),
+        )
+    }
 
     single {
         SkillManager(get(), get())

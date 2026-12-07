@@ -94,22 +94,27 @@ interface MessageNodeDAO {
     )
     suspend fun getSubagentReferencingMessages(conversationIds: List<String>): List<String>
 
+    @Query(
+        "SELECT messages FROM message_node " +
+            "WHERE conversation_id IN (:conversationIds) AND instr(messages, '/codemode_runs/') > 0"
+    )
+    suspend fun getCodemodeReferencingMessages(conversationIds: List<String>): List<String>
+
     // 消息节点数（重新生成的分支不另算）
     @Query("SELECT COUNT(*) FROM message_node")
     suspend fun countAll(): Int
 
     /**
-     * 单遍流式扫描活跃会话中可能包含 `upload/` 引用的消息节点（keyset 分页）。
-     * SQL 层同时覆盖普通斜杠 `upload/`、单层 JSON 转义斜杠 `upload\/` 与嵌套双转义 `upload\\/`，
-     * 纯文本节点在 SQLite C 层直接过滤，不进入 CursorWindow。
+     * 单遍流式扫描活跃会话中可能包含 `upload/` 引用的消息节点（keyset 分页，候选预筛）。
+     * SQL 层覆盖普通斜杠 `upload/` 以及任意层反斜杠转义前缀 `upload\`（含 `upload\/`、`upload\\/`、`upload\\\/` 及更深层），
+     * 过滤掉绝大多数无关行，具体路径由 Kotlin 提取器精确解析。
      */
     @Query(
         "SELECT mn.rowid AS rowId, mn.messages AS messages FROM message_node mn " +
             "JOIN conversationentity c ON c.id = mn.conversation_id " +
             "WHERE c.deleted_at IS NULL AND mn.rowid > :afterRowId " +
             "AND (instr(mn.messages, 'upload/') > 0 " +
-            "OR instr(mn.messages, 'upload\\/') > 0 " +
-            "OR instr(mn.messages, 'upload\\\\/') > 0) " +
+            "OR instr(mn.messages, 'upload\\') > 0) " +
             "ORDER BY mn.rowid ASC LIMIT :limit"
     )
     suspend fun getActiveUploadMessageRowsAfter(

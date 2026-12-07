@@ -310,6 +310,17 @@ private fun BreakdownContent(
                 HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
             }
         }
+        if (breakdown.codemodeManagedToolCount > 0) {
+            Text(
+                text = stringResource(
+                    R.string.chat_page_context_breakdown_codemode_summary,
+                    breakdown.codemodeManagedToolCount,
+                    breakdown.codemodeDeferredMcpCount,
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
     }
 
     FilledTonalButton(

@@ -7,6 +7,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.provider.providers.deepseek.extractJsonTitleString
 import me.rerere.ai.provider.stream.DecodeResult
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.provider.stream.StreamChunkDecoder
@@ -220,12 +221,14 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
             status
         }
 
+        val conversationTitle = extractJsonTitleString(response?.get("title"))
         return buildList {
             parseResponsesUsage(response?.get("usage") as? JsonObject)?.let { add(StreamChunk.Usage(it)) }
             addAll(state.finish(
                 finishReason = finishReason,
                 responseId = response?.get("id")?.jsonPrimitive?.contentOrNull,
                 model = response?.get("model")?.jsonPrimitive?.contentOrNull,
+                conversationTitle = conversationTitle,
             ))
         }
     }
@@ -590,6 +593,7 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
             finishReason: String? = null,
             responseId: String? = null,
             model: String? = null,
+            conversationTitle: String? = null,
         ): List<StreamChunk> {
             if (finished) return emptyList()
             finished = true
@@ -621,7 +625,7 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
                     }
                 }
                 openServerToolIds.clear()
-                add(StreamChunk.Finish(finishReason, responseId, model))
+                add(StreamChunk.Finish(finishReason, responseId, model, conversationTitle))
             }
         }
 

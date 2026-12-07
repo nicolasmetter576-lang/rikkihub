@@ -23,6 +23,7 @@ internal data class PrivilegeLocalConfig(
     // A new permit invalidates any worker still holding the previous one.
     val watchdogToken: String? = null,
     val watchdogArmedAt: Long = 0L,
+    val screenshotVisionPrivacyAccepted: Boolean = false,
 ) {
     val allowsWatchdog get() = rootEnabled && rootKeepAliveEnabled && !userStoppedAssistiveBall
 }

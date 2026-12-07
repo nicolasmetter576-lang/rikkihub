@@ -66,22 +66,33 @@ import {
   type SubagentRunLog,
   type SubagentTranscriptEntry,
 } from "~/lib/subagent-log";
+import {
+  extractCodemodeCode,
+  isCodemodeToolPart,
+  parseCodemodeMetadata,
+} from "~/lib/codemode-log";
 import type { TextPart as UITextPart, ToolPart as UIToolPart, UIMessagePart } from "~/types";
 
 import { ControlledChainOfThoughtStep } from "../chain-of-thought";
 import { AudioPart as AudioPartRenderer } from "./audio-part";
+import {
+  CodemodeCardBody,
+  CodemodeCardLabel,
+  CodemodeDrawerBody,
+  CodemodeInlineApprovalBar,
+  type CodemodeDrawerTab,
+  type ToolApprovalHandler,
+} from "./codemode-tool-part";
 import { ImagePart as ImagePartRenderer } from "./image-part";
 import { VideoPart as VideoPartRenderer } from "./video-part";
 
 interface ToolPartProps {
+  conversationId?: string;
+  messageId?: string;
+  partIndex?: number;
   tool: UIToolPart;
   loading?: boolean;
-  onToolApproval?: (
-    toolCallId: string,
-    approved: boolean,
-    reason: string,
-    answer?: string,
-  ) => void | Promise<void>;
+  onToolApproval?: ToolApprovalHandler;
   isFirst?: boolean;
   isLast?: boolean;
 }
@@ -1109,6 +1120,9 @@ export function AskUserToolPart({ tool, loading, onToolApproval, isFirst, isLast
 }
 
 export function ToolPart({
+  conversationId,
+  messageId,
+  partIndex,
   tool,
   loading = false,
   onToolApproval,
@@ -1119,9 +1133,22 @@ export function ToolPart({
   const isMobile = useIsMobile();
   const [expanded, setExpanded] = React.useState(true);
   const [drawerOpen, setDrawerOpen] = React.useState(false);
+  const [codemodeTab, setCodemodeTab] = React.useState<CodemodeDrawerTab>("steps");
+  const [submittingApproval, setSubmittingApproval] = React.useState(false);
+  const [inlineDenyOpen, setInlineDenyOpen] = React.useState(false);
+  const [inlineDenyReason, setInlineDenyReason] = React.useState("");
 
   const isExecuted = tool.output.length > 0;
-  const isWriteFile = tool.toolName === TOOL_NAMES.WRITE_FILE;
+  const isCodemode = React.useMemo(() => isCodemodeToolPart(tool), [tool]);
+  const codemodeMeta = React.useMemo(
+    () => (isCodemode ? parseCodemodeMetadata(tool.metadata) : null),
+    [isCodemode, tool.metadata],
+  );
+  const codemodeCode = React.useMemo(
+    () => (isCodemode ? extractCodemodeCode(tool.input, loading && !isExecuted) : ""),
+    [isCodemode, tool.input, loading, isExecuted],
+  );
+  const isWriteFile = !isCodemode && tool.toolName === TOOL_NAMES.WRITE_FILE;
   // Arguments still being generated: the write-file card shows what has arrived (display only)
   const streamingArgs = isWriteFile && loading && !isExecuted;
   const args = React.useMemo(
@@ -1213,27 +1240,53 @@ export function ToolPart({
     (tool.toolName === TOOL_NAMES.SCRAPE_WEB && Boolean(getStringField(args, "url"))) ||
     fileText !== undefined ||
     (isAcp && (acpDiffs.length > 0 || acpVisibleOutput.length > 0)) ||
+    isCodemode ||
     isSubagent ||
     isDenied ||
+    (isPending && inlineDenyOpen) ||
     hasMediaOutput;
 
-  // Running subagents expose a live progress log, so the drawer is clickable
-  // before the tool produces output. Other tools keep the old behavior.
-  const canOpenDrawer = isPending || isExecuted || isSubagent || (isAcp && acpDiffs.length > 0);
-  const Icon = isAcp ? getAcpToolIcon(tool.toolName, acpMeta) : getToolIcon(tool.toolName, memoryAction);
+  // Running subagents and Codemode cards expose live progress / script review.
+  const canOpenDrawer = isPending || isExecuted || isSubagent || isCodemode || (isAcp && acpDiffs.length > 0);
+  const Icon = isCodemode
+    ? Terminal
+    : isAcp
+      ? getAcpToolIcon(tool.toolName, acpMeta)
+      : getToolIcon(tool.toolName, memoryAction);
+
+  const approvalTargetOptions = React.useMemo(
+    () => ({
+      messageId,
+      partIndex,
+      expectedScriptSha256:
+        codemodeMeta?.pendingSnapshot?.scriptSha256 ?? codemodeMeta?.scriptSha256,
+    }),
+    [messageId, partIndex, codemodeMeta?.pendingSnapshot?.scriptSha256, codemodeMeta?.scriptSha256],
+  );
+
+  const submitApproval = React.useCallback(
+    async (approved: boolean, reason: string) => {
+      if (!onToolApproval || submittingApproval) return;
+      setSubmittingApproval(true);
+      try {
+        await onToolApproval(tool.toolCallId, approved, reason, undefined, approvalTargetOptions);
+        setInlineDenyOpen(false);
+        setInlineDenyReason("");
+      } finally {
+        setSubmittingApproval(false);
+      }
+    },
+    [onToolApproval, submittingApproval, tool.toolCallId, approvalTargetOptions],
+  );
 
   const handleApprove = async (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
-    if (!onToolApproval) return;
-    await onToolApproval(tool.toolCallId, true, "");
+    await submitApproval(true, "");
   };
 
-  const handleDeny = async (event: React.MouseEvent<HTMLButtonElement>) => {
+  const handleDenyClick = (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
-    if (!onToolApproval) return;
-    const reason = window.prompt(t("tool_part.deny_reason_prompt"), "");
-    if (reason === null) return;
-    await onToolApproval(tool.toolCallId, false, reason);
+    setInlineDenyOpen((prev) => !prev);
   };
 
   return (
@@ -1251,7 +1304,14 @@ export function ToolPart({
           )
         }
         label={
-          isSubagent ? (
+          isCodemode ? (
+            <CodemodeCardLabel
+              meta={codemodeMeta}
+              loading={loading}
+              isPending={isPending}
+              isDenied={isDenied}
+            />
+          ) : isSubagent ? (
             <SubagentLabel meta={subagentMeta} title={subagentTitle} running={subagentRunning} />
           ) : (
             <span className="text-foreground line-clamp-2 text-sm font-medium">
@@ -1269,20 +1329,27 @@ export function ToolPart({
           )
         }
         extra={
-          isPending && onToolApproval ? (
+          isPending && !isCodemode && onToolApproval ? (
             <div className="flex items-center gap-1">
-              <Button onClick={handleDeny} size="icon-xs" type="button" variant="secondary">
+              <Button onClick={handleDenyClick} size="icon-xs" type="button" variant="secondary" disabled={submittingApproval}>
                 <X className="h-3.5 w-3.5" />
               </Button>
-              <Button onClick={handleApprove} size="icon-xs" type="button" variant="secondary">
+              <Button onClick={handleApprove} size="icon-xs" type="button" variant="secondary" disabled={submittingApproval}>
                 <Check className="h-3.5 w-3.5" />
               </Button>
             </div>
-          ) : isSubagent ? undefined : (
+          ) : isSubagent || isCodemode ? undefined : (
             <ToolDuration tool={tool} loading={loading} />
           )
         }
-        onClick={canOpenDrawer ? () => setDrawerOpen(true) : undefined}
+        onClick={
+          canOpenDrawer
+            ? () => {
+                if (isCodemode) setCodemodeTab(isPending ? "script" : "steps");
+                setDrawerOpen(true);
+              }
+            : undefined
+        }
       >
         {hasExtraContent && (
           <div className="space-y-1">
@@ -1329,6 +1396,63 @@ export function ToolPart({
               >
                 {acpVisibleOutput.split("\n").slice(0, ACP_SUMMARY_MAX_LINES).join("\n")}
               </pre>
+            )}
+
+            {isCodemode && (
+              <CodemodeCardBody
+                meta={codemodeMeta}
+                code={codemodeCode}
+                loading={loading}
+                isPending={isPending}
+                isExecuted={isExecuted}
+                onApprove={onToolApproval ? () => submitApproval(true, "") : undefined}
+                onDeny={onToolApproval ? (reason) => submitApproval(false, reason) : undefined}
+                onOpenFullScript={() => {
+                  setCodemodeTab("script");
+                  setDrawerOpen(true);
+                }}
+                submitting={submittingApproval}
+              />
+            )}
+
+            {isPending && !isCodemode && inlineDenyOpen && onToolApproval && (
+              <div
+                className="flex flex-wrap items-center gap-2 pt-1"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <Input
+                  value={inlineDenyReason}
+                  onChange={(e) => setInlineDenyReason(e.target.value)}
+                  placeholder={t("tool_part.deny_reason_prompt")}
+                  className="h-8 min-w-[160px] flex-1 text-xs"
+                  autoFocus
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void submitApproval(false, inlineDenyReason.trim());
+                    } else if (e.key === "Escape") {
+                      setInlineDenyOpen(false);
+                    }
+                  }}
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  disabled={submittingApproval}
+                  onClick={() => void submitApproval(false, inlineDenyReason.trim())}
+                >
+                  {t("tool_part.codemode_confirm_deny")}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setInlineDenyOpen(false)}
+                >
+                  {t("tool_part.codemode_cancel")}
+                </Button>
+              </div>
             )}
 
             {isSubagent && (
@@ -1393,7 +1517,9 @@ export function ToolPart({
       >
         <DrawerContent>
           <DrawerHeader>
-            <DrawerTitle>{isSubagent ? subagentTitle : title}</DrawerTitle>
+            <DrawerTitle>
+              {isCodemode ? t("tool_part.codemode_title") : isSubagent ? subagentTitle : title}
+            </DrawerTitle>
             <DrawerDescription>
               {isAcpLocal ? `${t("tool_part.acp_local_tag")} · ` : ""}
               {t("tool_part.tool_name_label", { toolName: tool.toolName })}
@@ -1401,7 +1527,18 @@ export function ToolPart({
           </DrawerHeader>
 
           <div className="flex-1 min-h-0 space-y-4 overflow-y-auto px-4 pb-6">
-            {tool.toolName === TOOL_NAMES.SEARCH_WEB && isExecuted ? (
+            {isCodemode ? (
+              <CodemodeDrawerBody
+                conversationId={conversationId}
+                tool={tool}
+                meta={codemodeMeta}
+                code={codemodeCode}
+                outputText={outputText}
+                open={drawerOpen}
+                activeTab={codemodeTab}
+                onTabChange={setCodemodeTab}
+              />
+            ) : tool.toolName === TOOL_NAMES.SEARCH_WEB && isExecuted ? (
               <SearchWebPreview args={args} content={outputContent} />
             ) : tool.toolName === TOOL_NAMES.SCRAPE_WEB && isExecuted ? (
               <ScrapeWebPreview content={outputContent} />
@@ -1481,6 +1618,22 @@ export function ToolPart({
               </div>
             )}
           </div>
+          {isCodemode && isPending && onToolApproval ? (
+            <div className="shrink-0 border-t bg-background px-4 py-3">
+              <CodemodeInlineApprovalBar
+                onApprove={async () => {
+                  await submitApproval(true, "");
+                  setDrawerOpen(false);
+                }}
+                onDeny={async (reason) => {
+                  await submitApproval(false, reason);
+                  setDrawerOpen(false);
+                }}
+                submitting={submittingApproval}
+                compact
+              />
+            </div>
+          ) : null}
         </DrawerContent>
       </Drawer>
     </>

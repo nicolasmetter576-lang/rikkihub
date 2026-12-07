@@ -61,9 +61,12 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Opacity
   - Auto-hide at the edge [switch]
   - Generation ticker [switch]
+  - Lock floating panel [switch]
+  - Cover outside the panel [switch]
   - Hide on these pages
   - Grid
   - Long press
+  - Double tap
   - How to paste notes into chat
   - Allow display over other apps
   - Quick instructions
@@ -106,8 +109,15 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 
 - Default Model
   - Auto-generate Conversation Titles [switch]
+  - DeepSeek Native Title [switch]
   - Enable Chat Suggestions [switch]
   - Thinking Budget
+- Translation
+  - Screenshot Recognition
+  - Vision Model
+  - Offline Recognition
+  - Screen Capture Channel
+  - Auto Screen Translate
 - Providers
 - Search Service
 - Speech Services
@@ -156,6 +166,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - Agent Skills
 - Tools
   - Run tool calls in parallel
+- Prompt templates
 
 ## Writing
 
@@ -201,3 +212,6 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - HTTPS certificate trust
   - Export public CA certificate
   - Rotate local certificate
+- About & Licenses
+  - App Version
+  - Open-Source Licenses

@@ -66,6 +66,7 @@ private val WEB_FILE_FLAT_DIRS = setOf(
 private val WEB_FILE_LOG_DIRS = setOf(
     FileFolders.SUBAGENT_RUNS,
     FileFolders.TOOL_OUTPUTS,
+    FileFolders.CODEMODE_RUNS,
 )
 
 private val WEB_FILE_LOG_EXTENSIONS = setOf("json", "txt")

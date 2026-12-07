@@ -229,6 +229,7 @@ class MemoryConsolidatorCliFilterTest {
         override fun favoriteDao(): FavoriteDAO = favoriteDao
         override fun workspaceDao(): WorkspaceDAO = unusedProxy()
         override fun workspaceDeviceMountDao(): WorkspaceDeviceMountDAO = unusedProxy()
+        override fun workspaceRemoteConfigDao(): me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO = unusedProxy()
         override fun subagentPresetLibraryDao(): SubagentPresetLibraryDAO = unusedProxy()
         override fun folderDao(): FolderDAO = unusedProxy()
         override fun operationReceiptDao(): OperationReceiptDAO = unusedProxy()
@@ -387,7 +388,7 @@ class MemoryConsolidatorCliFilterTest {
     }
 
     @Test
-    fun `pendingOf and findPending exclude CLI conversations`() = runBlocking {
+    fun `pendingOf and findPending include CLI conversations alongside normal chats`() = runBlocking {
         val h = newHarness()
         val normal = finishedConversation(h.assistant, "Normal Chat", "I like green tea")
         val cli = finishedConversation(
@@ -400,45 +401,40 @@ class MemoryConsolidatorCliFilterTest {
         h.stored[cli.id] = cli
 
         assertNotNull(h.consolidator.pendingOf(normal))
-        assertNull(h.consolidator.pendingOf(cli))
+        assertNotNull(h.consolidator.pendingOf(cli))
 
-        // Even if a candidate ID slipped past the DAO query, findPending still drops CLI chats.
         h.consolidationDao.candidateIds = listOf(cli.id.toString(), normal.id.toString())
         val pending = h.consolidator.findPending(h.assistant.memoryId)
-        assertEquals(listOf(normal.id), pending.map { it.conversationId })
+        assertEquals(listOf(cli.id, normal.id), pending.map { it.conversationId })
     }
 
     @Test
-    fun `consolidate filters out CLI conversations and skips dream run when only CLI chats are passed`() = runBlocking {
+    fun `consolidate includes CLI conversations and advances marks for both CLI and normal chats`() = runBlocking {
         val h = newHarness()
         val normal = finishedConversation(h.assistant, "Normal Chat", "Normal memory fact")
         val cli = finishedConversation(
             h.assistant,
             "CLI Chat",
-            "CLI secret command output",
-            cliSession = ConversationCliSession(agentId = "builtin:droid"),
+            "CLI durable user preference",
+            cliSession = ConversationCliSession(agentId = "builtin:agy"),
         )
         h.stored[normal.id] = normal
         h.stored[cli.id] = cli
 
         val cliOnlyRun = h.consolidator.consolidate(h.assistant.memoryId, setOf(cli.id), fullReview = false)
-        assertNull(cliOnlyRun)
-        assertTrue(h.runnerCalls.isEmpty())
-        assertFalse(h.consolidationDao.marks.keys.any { it.first == cli.id.toString() })
-
-        val mixedRun = h.consolidator.consolidate(h.assistant.memoryId, setOf(cli.id, normal.id), fullReview = false)
-        assertNotNull(mixedRun)
-        assertEquals(setOf(normal.id), mixedRun!!.advancedConversations)
+        assertNotNull(cliOnlyRun)
+        assertEquals(setOf(cli.id), cliOnlyRun!!.advancedConversations)
         assertEquals(1, h.runnerCalls.size)
-        val input = h.runnerCalls.single()
-        assertTrue(input.contains(normal.id.toString()))
-        assertFalse(input.contains(cli.id.toString()))
-        assertFalse(input.contains("CLI secret command output"))
-        assertFalse(h.consolidationDao.marks.keys.any { it.first == cli.id.toString() })
+        assertTrue(h.runnerCalls.single().contains("CLI durable user preference"))
+        assertTrue(h.consolidationDao.marks.keys.any { it.first == cli.id.toString() })
+
+        val normalRun = h.consolidator.consolidate(h.assistant.memoryId, setOf(normal.id), fullReview = false)
+        assertNotNull(normalRun)
+        assertEquals(setOf(normal.id), normalRun!!.advancedConversations)
     }
 
     @Test
-    fun `memory conversation tools reject CLI conversations on read and filter them from search with lookup cache`() = runBlocking {
+    fun `memory conversation tools allow same-assistant CLI conversations while still blocking foreign chats`() = runBlocking {
         val h = newHarness()
         val normal = finishedConversation(h.assistant, "Normal", "likes espresso")
         val cli = finishedConversation(
@@ -455,11 +451,8 @@ class MemoryConsolidatorCliFilterTest {
         val lookupCounts = mutableMapOf<Uuid, Int>()
         val searchHits = listOf(
             MessageSearchResult("n1", "m1", cli.id.toString(), cli.title, Instant.now(), "cli hit 1"),
-            MessageSearchResult("n2", "m2", cli.id.toString(), cli.title, Instant.now(), "cli hit 2"),
-            MessageSearchResult("n3", "m3", cli.id.toString(), cli.title, Instant.now(), "cli hit 3"),
-            MessageSearchResult("n4", "m4", foreign.id.toString(), foreign.title, Instant.now(), "foreign hit"),
-            MessageSearchResult("n5", "m5", normal.id.toString(), normal.title, Instant.now(), "normal hit 1"),
-            MessageSearchResult("n6", "m6", normal.id.toString(), normal.title, Instant.now(), "normal hit 2"),
+            MessageSearchResult("n2", "m2", foreign.id.toString(), foreign.title, Instant.now(), "foreign hit"),
+            MessageSearchResult("n3", "m3", normal.id.toString(), normal.title, Instant.now(), "normal hit 1"),
         )
         val tools = createMemoryConversationTools(
             searchMessages = { _, _ -> searchHits },
@@ -470,30 +463,28 @@ class MemoryConsolidatorCliFilterTest {
             assistantIds = setOf(h.assistant.id),
         ).associateBy { it.name }
 
-        // conversation_search excludes CLI & foreign hits, honors limit after filtering, and caches per conversationId.
+        // conversation_search includes same-assistant CLI & normal hits, excludes foreign hits, and caches lookups.
         val searchOutput = tools.getValue(BuiltinToolIds.CONVERSATION_SEARCH).execute(
             buildJsonObject {
                 put("query", "espresso")
-                put("limit", 2)
+                put("limit", 5)
             }
         )
         val items = JsonInstant.parseToJsonElement((searchOutput.single() as UIMessagePart.Text).text).jsonArray
         assertEquals(2, items.size)
-        assertTrue(items.all { it.jsonObject["conversation_id"]?.jsonPrimitive?.content == normal.id.toString() })
+        val foundIds = items.map { it.jsonObject["conversation_id"]?.jsonPrimitive?.content }.toSet()
+        assertEquals(setOf(cli.id.toString(), normal.id.toString()), foundIds)
         assertEquals(1, lookupCounts[cli.id])
         assertEquals(1, lookupCounts[foreign.id])
         assertEquals(1, lookupCounts[normal.id])
 
-        // conversation_read allows normal conversation of the same assistant, rejects CLI & foreign ones.
+        // conversation_read allows both normal and CLI conversations of the same assistant, rejects foreign ones.
         val readTool = tools.getValue(CONVERSATION_READ_TOOL)
         val readNormal = readTool.execute(buildJsonObject { put("conversation_id", normal.id.toString()) })
         assertTrue((readNormal.single() as UIMessagePart.Text).text.contains("likes espresso"))
 
-        val readCliError = runCatching {
-            readTool.execute(buildJsonObject { put("conversation_id", cli.id.toString()) })
-        }.exceptionOrNull()
-        assertNotNull(readCliError)
-        assertTrue(readCliError!!.message!!.contains("conversation not found"))
+        val readCli = readTool.execute(buildJsonObject { put("conversation_id", cli.id.toString()) })
+        assertTrue((readCli.single() as UIMessagePart.Text).text.contains("debug espresso build"))
 
         val readForeignError = runCatching {
             readTool.execute(buildJsonObject { put("conversation_id", foreign.id.toString()) })

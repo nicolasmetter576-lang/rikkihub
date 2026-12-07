@@ -42,12 +42,17 @@ import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceFileReadLimitExceededException
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.workspaceTempFileName
+import kotlinx.coroutines.currentCoroutineContext
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeExecutionElement
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeImageVaultElement
+import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import org.koin.java.KoinJavaComponent.getKoin
 
 private const val SHELL_TIMEOUT_MAX_SECONDS = 600L
 private const val MAX_READ_FILE_BYTES = 8L * 1024 * 1024
 internal const val WORKSPACE_READ_FILE_DEFAULT_MAX_CHARS = 24_000
 internal const val WORKSPACE_READ_FILE_HARD_JSON_LIMIT = 30_000
+internal const val CODEMODE_WORKSPACE_READ_FILE_HARD_JSON_LIMIT = 256 * 1024
 
 val WorkspaceToolDefaultApprovals: Map<String, Boolean> = mapOf(
     "workspace_read_file" to false,
@@ -63,8 +68,18 @@ val WorkspaceToolDefaultApprovals: Map<String, Boolean> = mapOf(
     BuiltinToolIds.BOOK_UPDATE to false,
 )
 
-fun resolveWorkspaceToolApproval(name: String, overrides: Map<String, Boolean>): Boolean =
-    overrides[name] ?: WorkspaceToolDefaultApprovals[name] ?: false
+fun resolveWorkspaceToolApproval(
+    name: String,
+    overrides: Map<String, Boolean>,
+    remoteEnabled: Boolean = false,
+): Boolean = overrides[name] ?: when {
+    remoteEnabled && (
+        name == BuiltinToolIds.WORKSPACE_SHELL ||
+            name == BuiltinToolIds.BASH ||
+            name == BuiltinToolIds.SUBAGENT
+        ) -> true
+    else -> WorkspaceToolDefaultApprovals[name] ?: false
+}
 
 fun workspaceToolApprovalItemsFor(mode: WorkspaceMode): List<String> =
     WorkspaceToolEnablement.idsFor(mode)
@@ -83,6 +98,7 @@ suspend fun createWorkspaceTools(
 ): List<Tool> {
     if (workspaceId.isNullOrBlank()) return emptyList()
     val workspace = preloadedWorkspace ?: workspaceRepository.getById(workspaceId) ?: return emptyList()
+    val remotePath = if (workspace.remoteEnabled) workspaceRepository.remotePath(workspace.id) else null
     return buildWorkspaceTools(
         workspace = workspace,
         workspaceRepository = workspaceRepository,
@@ -94,6 +110,7 @@ suspend fun createWorkspaceTools(
         caller = caller,
         loadWorkspace = { id -> workspaceRepository.getById(id) },
         filesScope = filesScope,
+        remotePath = remotePath,
     )
 }
 
@@ -124,11 +141,31 @@ internal fun buildWorkspaceTools(
     filesScope: String? = null,
     /** Book tools of a book workspace; null = none. */
     bookStore: BookStore? = null,
+    /** Raw configured remote directory path (when workspace.remoteEnabled == true). */
+    remotePath: String? = null,
 ): List<Tool> {
     // schema 过滤口径与守卫一致：非 READY 一个工具都不声明（作品模式的文件类工具除外）
     if (!workspace.toolsReady) return emptyList()
     val approvalOverrides = workspace.toolApprovalOverrides()
-    fun needsApproval(name: String) = resolveWorkspaceToolApproval(name, approvalOverrides)
+    fun needsApproval(name: String) = resolveWorkspaceToolApproval(name, approvalOverrides, workspace.remoteEnabled)
+    val remoteContext = if (workspace.remoteEnabled) {
+        me.rerere.rikkihub.data.workspace.buildRemotePromptContext(remotePath, filesScope)
+    } else {
+        null
+    }
+    val directPlaceholders = builtinToolPlaceholders(cwd = cwd, workspaceName = workspace.name)
+    val promptLanguage = workspace.promptLanguage()
+    fun defaultDesc(stableId: String): String {
+        val raw = remoteContext?.let {
+            me.rerere.rikkihub.data.workspace.remoteWorkspaceToolDescription(
+                stableId = stableId,
+                promptLanguage = promptLanguage,
+                context = it,
+                isBookMode = workspace.bookMode,
+            )
+        } ?: BuiltinToolCatalog.require(stableId).defaultDescription
+        return interpolateToolText(raw, directPlaceholders)
+    }
 
     val enabledIds = declaredWorkspaceToolIds(workspace)
     // 候选身份统一取装配时刻的 per-tool epoch（runner.currentToolEpoch）；
@@ -142,6 +179,8 @@ internal fun buildWorkspaceTools(
             .withWorkspaceExecutionGuard(identity, loadWorkspace, toolRunner, caller)
     }
 
+    val allowRealAbsolutePath = remoteContext?.allowRealAbsolutePathInFileTools == true
+
     return buildList {
         // 作品结构只有一份，限定到子目录的会话看不到全书，不给作品工具
         if (filesScope == null && bookStore != null) {
@@ -153,24 +192,83 @@ internal fun buildWorkspaceTools(
             if (BuiltinToolIds.BASH in enabledIds) {
                 val bashManager = persistentBashSessionManager
                     ?: error("DeepSeek Harness workspace requires a persistent bash session manager")
-                add(createPersistentBashTool(workspace, ::needsApproval, bashManager, filesScope).let(guard(identityOf(BuiltinToolIds.BASH))))
+                add(
+                    createPersistentBashTool(
+                        workspace = workspace,
+                        needsApproval = ::needsApproval,
+                        sessionManager = bashManager,
+                        filesScope = filesScope,
+                        description = defaultDesc(BuiltinToolIds.BASH),
+                    ).let(guard(identityOf(BuiltinToolIds.BASH))),
+                )
             }
             if (BuiltinToolIds.STR_REPLACE_EDITOR in enabledIds) {
-                add(createStrReplaceEditorTool(workspace, ::needsApproval, workspaceRepository, filesScope).let(guard(identityOf(BuiltinToolIds.STR_REPLACE_EDITOR))))
+                add(
+                    createStrReplaceEditorTool(
+                        workspace = workspace,
+                        needsApproval = ::needsApproval,
+                        workspaceRepository = workspaceRepository,
+                        filesScope = filesScope,
+                        description = defaultDesc(BuiltinToolIds.STR_REPLACE_EDITOR),
+                        allowRealAbsolutePath = allowRealAbsolutePath,
+                    ).let(guard(identityOf(BuiltinToolIds.STR_REPLACE_EDITOR))),
+                )
             }
         } else {
             if (BuiltinToolIds.WORKSPACE_READ_FILE in enabledIds) {
-                add(createReadFileTool(workspace, ::needsApproval, workspaceRepository, filesScope).let(guard(identityOf(BuiltinToolIds.WORKSPACE_READ_FILE))))
+                add(
+                    createReadFileTool(
+                        workspace = workspace,
+                        needsApproval = ::needsApproval,
+                        workspaceRepository = workspaceRepository,
+                        filesScope = filesScope,
+                        description = defaultDesc(BuiltinToolIds.WORKSPACE_READ_FILE),
+                        allowRealAbsolutePath = allowRealAbsolutePath,
+                        remotePath = remotePath,
+                    ).let(guard(identityOf(BuiltinToolIds.WORKSPACE_READ_FILE))),
+                )
             }
             if (BuiltinToolIds.WORKSPACE_WRITE_FILE in enabledIds) {
-                add(createWriteFileTool(workspace, ::needsApproval, workspaceRepository, filesScope).let(guard(identityOf(BuiltinToolIds.WORKSPACE_WRITE_FILE))))
+                add(
+                    createWriteFileTool(
+                        workspace = workspace,
+                        needsApproval = ::needsApproval,
+                        workspaceRepository = workspaceRepository,
+                        filesScope = filesScope,
+                        description = defaultDesc(BuiltinToolIds.WORKSPACE_WRITE_FILE),
+                        allowRealAbsolutePath = allowRealAbsolutePath,
+                    ).let(guard(identityOf(BuiltinToolIds.WORKSPACE_WRITE_FILE))),
+                )
             }
             if (BuiltinToolIds.WORKSPACE_EDIT_FILE in enabledIds) {
-                add(createEditFileTool(workspace, ::needsApproval, workspaceRepository, filesScope).let(guard(identityOf(BuiltinToolIds.WORKSPACE_EDIT_FILE))))
+                add(
+                    createEditFileTool(
+                        workspace = workspace,
+                        needsApproval = ::needsApproval,
+                        workspaceRepository = workspaceRepository,
+                        filesScope = filesScope,
+                        description = defaultDesc(BuiltinToolIds.WORKSPACE_EDIT_FILE),
+                        allowRealAbsolutePath = allowRealAbsolutePath,
+                        remotePath = remotePath,
+                    ).let(guard(identityOf(BuiltinToolIds.WORKSPACE_EDIT_FILE))),
+                )
             }
             if (BuiltinToolIds.WORKSPACE_SHELL in enabledIds) {
-                val shellCwd = cwd?.removePrefix("/workspace/")?.removePrefix("/workspace")
-                add(createShellTool(workspace, ::needsApproval, workspaceRepository, shellCwd, filesScope).let(guard(identityOf(BuiltinToolIds.WORKSPACE_SHELL))))
+                val shellCwd = if (workspace.remoteEnabled) {
+                    cwd
+                } else {
+                    cwd?.let(me.rerere.workspace.ssh.SshRemotePaths::stripVirtualWorkspacePrefix)
+                }
+                add(
+                    createShellTool(
+                        workspace = workspace,
+                        needsApproval = ::needsApproval,
+                        workspaceRepository = workspaceRepository,
+                        defaultCwd = shellCwd,
+                        filesScope = filesScope,
+                        description = defaultDesc(BuiltinToolIds.WORKSPACE_SHELL),
+                    ).let(guard(identityOf(BuiltinToolIds.WORKSPACE_SHELL))),
+                )
             }
         }
         // subagent 工具按启用面装配；includeSubagent=false 用于子代理 child，保持不可递归
@@ -187,6 +285,7 @@ internal fun buildWorkspaceTools(
                     catalog = subagentCatalog ?: captureSubagentCatalog(workspace, subagentHost),
                     filesScope = filesScope,
                     bookStore = bookStore,
+                    description = defaultDesc(BuiltinToolIds.SUBAGENT),
                 ).let(guard(identityOf(BuiltinToolIds.SUBAGENT))),
             )
         }
@@ -208,13 +307,16 @@ private fun createReadFileTool(
     needsApproval: (String) -> Boolean,
     workspaceRepository: WorkspaceRepository?,
     filesScope: String?,
+    description: String = BuiltinToolCatalog.require(BuiltinToolIds.WORKSPACE_READ_FILE).defaultDescription,
+    allowRealAbsolutePath: Boolean = false,
+    remotePath: String? = null,
 ) = Tool(
     name = BuiltinToolIds.WORKSPACE_READ_FILE,
-    description = BuiltinToolCatalog.require(BuiltinToolIds.WORKSPACE_READ_FILE).defaultDescription,
+    description = description,
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(required = true)
+                putPathProperty(required = true, remoteEnabled = workspace.remoteEnabled, allowRealAbsolutePath = allowRealAbsolutePath)
                 put("offset", buildJsonObject {
                     put("type", "integer")
                     put("description", "Text only. Zero-based UTF-16 offset (default 0). Continue at the returned nextOffset.")
@@ -232,7 +334,7 @@ private fun createReadFileTool(
     execute = {
         val repo = requireWorkspaceRepo(workspaceRepository)
         val params = it.jsonObject
-        val path = params.absolutePath("path")
+        val path = params.absolutePath("path", remoteEnabled = workspace.remoteEnabled)
         val offset = params.readFileInteger("offset", minimum = 0)
         val requestedMaxChars = params.readFileInteger("max_chars", minimum = 1)
         val paginated = offset != null || requestedMaxChars != null
@@ -241,25 +343,28 @@ private fun createReadFileTool(
                 require(!paginated) { "offset and max_chars are only supported for text files" }
                 repo.readImageInRootfs(workspace.id, path, filesScope)
             } else {
-                if (encodeWholeFile(path, "").length > WORKSPACE_READ_FILE_HARD_JSON_LIMIT) {
-                    readFileBudgetExceeded(path)
+                val inCodemode = currentCoroutineContext()[CodemodeExecutionElement.Key] != null
+                val hardLimit = if (inCodemode) CODEMODE_WORKSPACE_READ_FILE_HARD_JSON_LIMIT else WORKSPACE_READ_FILE_HARD_JSON_LIMIT
+                val defaultMax = if (inCodemode) CODEMODE_WORKSPACE_READ_FILE_HARD_JSON_LIMIT else WORKSPACE_READ_FILE_DEFAULT_MAX_CHARS
+                if (encodeWholeFile(path, "").length > hardLimit) {
+                    readFileBudgetExceeded(path, hardLimit)
                 }
-                val maxChars = requestedMaxChars?.coerceAtMost(WORKSPACE_READ_FILE_HARD_JSON_LIMIT.toLong())?.toInt()
-                    ?: WORKSPACE_READ_FILE_DEFAULT_MAX_CHARS
+                val maxChars = requestedMaxChars?.coerceAtMost(hardLimit.toLong())?.toInt()
+                    ?: defaultMax
                 val start = offset?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt() ?: 0
                 val window = repo.readRootfsTextWindow(
                     workspace.id,
                     path,
                     MAX_READ_FILE_BYTES,
                     start,
-                    if (paginated) maxChars else WORKSPACE_READ_FILE_HARD_JSON_LIMIT,
+                    if (paginated) maxChars else hardLimit,
                     filesScope,
                 )
-                listOf(UIMessagePart.Text(formatReadFileJson(path, window, start, maxChars, allowWholeFile = !paginated)))
+                listOf(UIMessagePart.Text(formatReadFileJson(path, window, start, maxChars, allowWholeFile = !paginated, budget = hardLimit)))
             }
         } catch (e: WorkspaceFileReadLimitExceededException) {
             val latest = repo.getById(workspace.id) ?: workspace
-            error(oversizedFileReadMessage(latest, path, e.bytesRead))
+            error(oversizedFileReadMessage(latest, path, e.bytesRead, remotePath))
         }
     },
 )
@@ -281,9 +386,9 @@ internal fun formatReadFileJson(
     offset: Int,
     maxChars: Int,
     allowWholeFile: Boolean,
+    budget: Int = WORKSPACE_READ_FILE_HARD_JSON_LIMIT,
 ): String {
     val (windowStart, text, totalChars) = window
-    val budget = WORKSPACE_READ_FILE_HARD_JSON_LIMIT
     if (allowWholeFile && totalChars <= budget) {
         val whole = encodeWholeFile(path, text)
         if (whole.length <= budget) return whole
@@ -339,9 +444,9 @@ internal fun formatReadFileJson(
     return best
 }
 
-private fun readFileBudgetExceeded(path: String): Nothing {
+private fun readFileBudgetExceeded(path: String, limit: Int = WORKSPACE_READ_FILE_HARD_JSON_LIMIT): Nothing {
     val pathPreview = path.take(120).dropLastWhile { it.isHighSurrogate() } + if (path.length > 120) "…" else ""
-    error("File response cannot fit the $WORKSPACE_READ_FILE_HARD_JSON_LIMIT-character JSON limit for path: $pathPreview")
+    error("File response cannot fit the $limit-character JSON limit for path: $pathPreview")
 }
 
 private fun createWriteFileTool(
@@ -349,13 +454,15 @@ private fun createWriteFileTool(
     needsApproval: (String) -> Boolean,
     workspaceRepository: WorkspaceRepository?,
     filesScope: String?,
+    description: String = BuiltinToolCatalog.require(BuiltinToolIds.WORKSPACE_WRITE_FILE).defaultDescription,
+    allowRealAbsolutePath: Boolean = false,
 ) = Tool(
     name = BuiltinToolIds.WORKSPACE_WRITE_FILE,
-    description = BuiltinToolCatalog.require(BuiltinToolIds.WORKSPACE_WRITE_FILE).defaultDescription,
+    description = description,
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(required = true)
+                putPathProperty(required = true, remoteEnabled = workspace.remoteEnabled, allowRealAbsolutePath = allowRealAbsolutePath)
                 put("text", buildJsonObject {
                     put("type", "string")
                     put("description", "UTF-8 text content to write")
@@ -374,7 +481,7 @@ private fun createWriteFileTool(
     execute = {
         val repo = requireWorkspaceRepo(workspaceRepository)
         val params = it.jsonObject
-        val path = params.absolutePath("path")
+        val path = params.absolutePath("path", remoteEnabled = workspace.remoteEnabled)
         val text = params.string("text") ?: error("text is required")
         val overwrite = params["overwrite"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true
         try {
@@ -391,13 +498,16 @@ private fun createEditFileTool(
     needsApproval: (String) -> Boolean,
     workspaceRepository: WorkspaceRepository?,
     filesScope: String?,
+    description: String = BuiltinToolCatalog.require(BuiltinToolIds.WORKSPACE_EDIT_FILE).defaultDescription,
+    allowRealAbsolutePath: Boolean = false,
+    remotePath: String? = null,
 ) = Tool(
     name = BuiltinToolIds.WORKSPACE_EDIT_FILE,
-    description = BuiltinToolCatalog.require(BuiltinToolIds.WORKSPACE_EDIT_FILE).defaultDescription,
+    description = description,
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(required = true)
+                putPathProperty(required = true, remoteEnabled = workspace.remoteEnabled, allowRealAbsolutePath = allowRealAbsolutePath)
                 put("old_text", buildJsonObject {
                     put("type", "string")
                     put("description", "Exact text to replace")
@@ -420,7 +530,7 @@ private fun createEditFileTool(
     execute = {
         val repo = requireWorkspaceRepo(workspaceRepository)
         val params = it.jsonObject
-        val path = params.absolutePath("path")
+        val path = params.absolutePath("path", remoteEnabled = workspace.remoteEnabled)
         val oldText = params.string("old_text") ?: error("old_text is required")
         val newText = params.string("new_text") ?: error("new_text is required")
         val replaceAll = params["replace_all"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
@@ -431,7 +541,7 @@ private fun createEditFileTool(
                 .toString(Charsets.UTF_8)
         } catch (e: WorkspaceFileReadLimitExceededException) {
             val latest = repo.getById(workspace.id) ?: workspace
-            error(oversizedFileReadMessage(latest, path, e.bytesRead))
+            error(oversizedFileReadMessage(latest, path, e.bytesRead, remotePath))
         }
         // 逐级尝试 exact -> line_trimmed -> block_anchor 替换器, 见 TextReplacers.kt
         val result = try {
@@ -466,15 +576,23 @@ private fun createPersistentBashTool(
     needsApproval: (String) -> Boolean,
     sessionManager: WorkspacePersistentBashSessionManager,
     filesScope: String?,
+    description: String = BuiltinToolCatalog.require(BuiltinToolIds.BASH).defaultDescription,
 ) = Tool(
     name = BuiltinToolIds.BASH,
-    description = BuiltinToolCatalog.require(BuiltinToolIds.BASH).defaultDescription,
+    description = description,
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
                 put("command", buildJsonObject {
                     put("type", "string")
-                    put("description", "The bash command to run. Relative path is preferred in the command.")
+                    put(
+                        "description",
+                        if (workspace.remoteEnabled) {
+                            "The shell command to run on the remote computer. Relative paths are preferred."
+                        } else {
+                            "The bash command to run. Relative path is preferred in the command."
+                        },
+                    )
                 })
             },
             required = listOf("command"),
@@ -495,9 +613,11 @@ private fun createStrReplaceEditorTool(
     needsApproval: (String) -> Boolean,
     workspaceRepository: WorkspaceRepository?,
     filesScope: String?,
+    description: String = BuiltinToolCatalog.require(BuiltinToolIds.STR_REPLACE_EDITOR).defaultDescription,
+    allowRealAbsolutePath: Boolean = false,
 ) = Tool(
     name = BuiltinToolIds.STR_REPLACE_EDITOR,
-    description = BuiltinToolCatalog.require(BuiltinToolIds.STR_REPLACE_EDITOR).defaultDescription,
+    description = description,
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -516,7 +636,18 @@ private fun createStrReplaceEditorTool(
                 })
                 put("path", buildJsonObject {
                     put("type", "string")
-                    put("description", "Absolute path to file or directory, e.g. `/workspace/file.py` or `/workspace`.")
+                    put(
+                        "description",
+                        if (workspace.remoteEnabled) {
+                            if (allowRealAbsolutePath) {
+                                "Virtual path under `/workspace` (e.g. `/workspace/file.py` or `/workspace`) or a real absolute path inside the connected remote directory."
+                            } else {
+                                "Virtual path under `/workspace` (e.g. `/workspace/file.py` or `/workspace`)."
+                            }
+                        } else {
+                            "Absolute path to file or directory, e.g. `/workspace/file.py` or `/workspace`."
+                        },
+                    )
                 })
                 put("file_text", buildJsonObject {
                     put("type", "string")
@@ -580,6 +711,7 @@ private fun createStrReplaceEditorTool(
             ),
             workspaceRepository = repo,
             filesScope = filesScope,
+            remoteEnabled = workspace.remoteEnabled,
         )
         listOf(UIMessagePart.Text(output))
     },
@@ -596,9 +728,10 @@ private fun createSubagentTool(
     catalog: SubagentCatalogSnapshot,
     filesScope: String?,
     bookStore: BookStore?,
+    description: String = BuiltinToolCatalog.require(BuiltinToolIds.SUBAGENT).defaultDescription,
 ) = Tool(
     name = BuiltinToolIds.SUBAGENT,
-    description = BuiltinToolCatalog.require(BuiltinToolIds.SUBAGENT).defaultDescription,
+    description = description,
     parameters = { subagentParameters(catalog.allowContext, catalog.available) },
     needsApproval = { needsApproval(BuiltinToolIds.SUBAGENT) },
     workspaceIdentity = workspaceToolIdentity(workspace, BuiltinToolIds.SUBAGENT),
@@ -656,6 +789,7 @@ private suspend fun dispatchSubagent(
         try {
             repo.runtimeGate.withSnapshot(workspace.id) { epochs ->
                 repo.getById(workspace.id)?.let { latest ->
+                    val latestRemotePath = if (latest.remoteEnabled) repo.remotePath(latest.id) else null
                     createWorkspaceToolSnapshot(
                         workspace = latest,
                         workspaceRepository = repo,
@@ -667,10 +801,15 @@ private suspend fun dispatchSubagent(
                         caller = WorkspaceToolCaller.SUBAGENT_CHILD,
                         loadWorkspace = { id -> repo.getById(id) },
                         overrides = emptyMap(), // child 不应用 Override：wire 名即稳定 ID
+                        placeholders = builtinToolPlaceholders(cwd = cwd, workspaceName = latest.name),
                         snapshotEpochs = epochs,
-                        exposedTargets = repo.executionMountTargets(latest.id, filesScope),
+                        exposedTargets = repo.executionMountTargets(latest, filesScope),
                         filesScope = filesScope,
                         bookStore = bookStore,
+                        remotePath = latestRemotePath,
+                        useSkillWireName = null,
+                        // 继承父生成的模板；child 不应用 Override，工具名按默认名
+                        texts = host.texts.withToolNames { it },
                     )
                 }
             }
@@ -699,6 +838,7 @@ private suspend fun dispatchSubagent(
                 allowContext = catalog.allowContext,
                 subagentModelId = catalog.workspaceModelId,
                 args = args,
+                texts = host.texts.withToolNames { it },
                 childTools = emptyList(),
                 toolContext = toolContext,
                 childToolSnapshotProvider = childToolSnapshotProvider,
@@ -718,25 +858,28 @@ private fun createShellTool(
     workspaceRepository: WorkspaceRepository?,
     defaultCwd: String? = null,
     filesScope: String? = null,
+    description: String = BuiltinToolCatalog.require(BuiltinToolIds.WORKSPACE_SHELL).defaultDescription,
 ) = Tool(
     name = BuiltinToolIds.WORKSPACE_SHELL,
-    description = BuiltinToolCatalog.require(BuiltinToolIds.WORKSPACE_SHELL).defaultDescription,
+    description = description,
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
                 put("command", buildJsonObject {
                     put("type", "string")
-                    put("description", "Shell command to run")
+                    put("description", if (workspace.remoteEnabled) "Shell command to run on the remote computer" else "Shell command to run")
                 })
                 put("cwd", buildJsonObject {
                     put("type", "string")
+                    val baseLabel = if (workspace.remoteEnabled) "connected remote directory" else "workspace files root"
+                    val displayDefault = defaultCwd?.let { me.rerere.workspace.ssh.SshRemotePaths.stripVirtualWorkspacePrefix(it) }
                     put(
                         "description",
-                        if (!defaultCwd.isNullOrBlank()) {
-                            "Working directory relative to the workspace files root. Defaults to '$defaultCwd'."
+                        if (!displayDefault.isNullOrBlank()) {
+                            "Working directory relative to the $baseLabel. Defaults to '$displayDefault'."
                         } else {
-                            "Working directory relative to the workspace files root. Defaults to root."
-                        }
+                            "Working directory relative to the $baseLabel. Defaults to root."
+                        },
                     )
                 })
                 put("timeout", buildJsonObject {
@@ -756,8 +899,8 @@ private fun createShellTool(
         val repo = requireWorkspaceRepo(workspaceRepository)
         val params = it.jsonObject
         val command = params.string("command") ?: error("command is required")
-        val cwd = (params.string("cwd") ?: defaultCwd.orEmpty())
-            .removePrefix("/workspace/").removePrefix("/workspace")
+        val rawCwd = params.string("cwd") ?: defaultCwd.orEmpty()
+        val cwd = if (workspace.remoteEnabled) rawCwd else me.rerere.workspace.ssh.SshRemotePaths.stripVirtualWorkspacePrefix(rawCwd)
         val timeoutMillis = params.string("timeout")?.toLongOrNull()
             ?.coerceIn(1L, SHELL_TIMEOUT_MAX_SECONDS)
             ?.times(1_000L)
@@ -800,29 +943,51 @@ internal fun formatShellResult(
 private fun kotlinx.serialization.json.JsonObject.string(name: String): String? =
     this[name]?.jsonPrimitive?.contentOrNull
 
-/** 超大文件错误文案：按 shell 族/编辑器的真实启用面给回读方案，不推荐已禁用工具。 */
+/** 超大文件错误文案：按 shell 族/编辑器的真实启用面给回读方案，不推荐已禁用或无法访问该路径的工具。 */
 internal fun oversizedFileReadMessage(
     workspace: WorkspaceEntity,
     path: String,
     sizeBytes: Long,
+    remotePath: String? = null,
 ): String {
     val sizeMb = "${sizeBytes / 1024 / 1024}MB"
     val maxMb = "${MAX_READ_FILE_BYTES / 1024 / 1024}MB"
     val prefix = "File is too large to read: $path ($sizeMb, max $maxMb)."
     val parsed = WorkspaceToolEnablement.tryParse(workspace.toolEnablement)
     val minimal = workspace.harnessMinimal
+    val normalizedPath = path.replace('\\', '/').trim()
+    val phoneLocalOnRemote = workspace.remoteEnabled && (
+        normalizedPath == me.rerere.rikkihub.data.workspace.WorkspaceRequestCapabilities.TOOL_OUTPUTS_GUEST_PATH ||
+            normalizedPath.startsWith("${me.rerere.rikkihub.data.workspace.WorkspaceRequestCapabilities.TOOL_OUTPUTS_GUEST_PATH}/") ||
+            normalizedPath == "/subagent_runs" ||
+            normalizedPath.startsWith("/subagent_runs/")
+        )
     val shellTool = when {
+        phoneLocalOnRemote -> null // 远程 shell 运行在电脑端，无法访问手机本地 /tool_outputs 与 /subagent_runs
         parsed == null -> null // 配置损坏 fail-closed：不推荐任何工具
         minimal -> BuiltinToolIds.BASH.takeIf { parsed.toolEnabled(it) }
         else -> BuiltinToolIds.WORKSPACE_SHELL.takeIf { parsed.toolEnabled(it) }
     }
     val editorTool = if (minimal) BuiltinToolIds.STR_REPLACE_EDITOR else null
     val editorEnabled = editorTool != null && parsed?.toolEnabled(editorTool) == true
+    val remoteNonPosix = workspace.remoteEnabled &&
+        me.rerere.rikkihub.data.workspace.inferRemotePathStyle(remotePath) != me.rerere.rikkihub.data.workspace.RemotePathStyle.POSIX
+    val onlyMode = workspace.resolvedCodemodeMode == CodemodeMode.ONLY
     return when {
-        shellTool != null ->
+        shellTool != null -> if (onlyMode) {
+            "$prefix Use `codemode` with `tools.$shellTool` to inspect parts of the file."
+        } else if (remoteNonPosix) {
+            "$prefix Use `$shellTool` with remote shell commands to inspect parts of the file."
+        } else {
             "$prefix Use `$shellTool` commands like head, tail, or grep to read parts of it."
-        editorEnabled ->
+        }
+        editorEnabled && !phoneLocalOnRemote -> if (onlyMode) {
+            "$prefix Use `codemode` with `tools.$editorTool` (command=view and view_range) to read it in chunks."
+        } else {
             "$prefix Use `$editorTool` with command=view and view_range to read it in chunks."
+        }
+        phoneLocalOnRemote ->
+            "$prefix This phone-local file exceeds the local reader size limit and cannot be accessed by remote shell commands."
         else ->
             "$prefix No shell or file-view tool is enabled for this workspace; " +
                 "ask the user to split the file or enable a readback tool."
@@ -834,12 +999,30 @@ private suspend fun WorkspaceRepository.readImageInRootfs(
     path: String,
     filesScope: String?,
 ): List<UIMessagePart> {
+    val vault = currentCoroutineContext()[CodemodeImageVaultElement]?.vault
+    val bytes = readRootfsBytesBounded(workspaceId, path, MAX_READ_FILE_BYTES, filesScope)
+    if (vault != null) {
+        val mime = when (path.substringAfterLast('.', "").lowercase()) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            else -> "image/png"
+        }
+        val handle = vault.stageBytes(bytes, mime)
+        val result = buildJsonObject {
+            put("path", path)
+            put("imageRef", handle)
+            put("mimeType", mime)
+            put("description", "Image staged for Codemode. Pass image(result.imageRef) to return it to the conversation.")
+        }.toString()
+        return listOf(UIMessagePart.Text(result))
+    }
     val result = buildJsonObject {
         put("path", path)
         put("description", "Image file read successfully")
     }.toString()
     if (result.length > WORKSPACE_READ_FILE_HARD_JSON_LIMIT) readFileBudgetExceeded(path)
-    val bytes = readRootfsBytesBounded(workspaceId, path, MAX_READ_FILE_BYTES, filesScope)
 
     val filesManager = getKoin().get<FilesManager>()
     val uris = filesManager.createChatFilesByByteArrays(listOf(bytes))
@@ -859,7 +1042,6 @@ private fun lockRefusal(workspace: WorkspaceEntity, error: BookLockedException, 
     }.toString()))
 }
 
-/** Book workspaces work without a Rootfs: their files are written in-process (atomically), not through a shell. */
 private suspend fun WorkspaceRepository.writeToolText(
     workspace: WorkspaceEntity,
     path: String,
@@ -867,18 +1049,19 @@ private suspend fun WorkspaceRepository.writeToolText(
     overwrite: Boolean,
     filesScope: String?,
 ): WorkspaceFileEntry =
-    if (workspace.bookMode) {
+    if (workspace.remoteEnabled) {
+        // Remote workspaces (both direct SSH and synced book) enforce path bounds, filesScope,
+        // symlink guards, and case-insensitive `.book` protection inside writeRootfsText.
+        writeRootfsText(workspace.id, path, text, overwrite, filesScope)
+    } else if (workspace.bookMode) {
         val relative = filesRelativePath(workspace.id, path, filesScope)
-        require(relative == null || !relative.isBookStructure()) {
-            "$path is maintained by the app and cannot be written with file tools. Use book_update to change the book structure."
+        require(relative == null || !me.rerere.workspace.ssh.SshRemotePaths.isProtectedBookStructureRelative(relative)) {
+            "$path is maintained by the app and cannot be modified directly with file tools."
         }
         writeRootfsText(workspace.id, path, text, overwrite, filesScope)
     } else {
         writeTextInRootfs(workspace.id, path, text, overwrite, filesScope)
     }
-
-private fun String.isBookStructure(): Boolean =
-    (this == BookStore.BOOK_DIR || startsWith("${BookStore.BOOK_DIR}/")) && !startsWith("${BookStore.BRANCHES_DIR}/")
 
 private suspend fun WorkspaceRepository.writeTextInRootfs(
     workspaceId: String,
@@ -1041,12 +1224,27 @@ private fun String.parseRootfsEntries(): List<WorkspaceFileEntry> {
     }
 }
 
-private fun kotlinx.serialization.json.JsonObject.absolutePath(name: String): String {
+private fun kotlinx.serialization.json.JsonObject.absolutePath(
+    name: String,
+    remoteEnabled: Boolean = false,
+): String {
     val path = string(name)?.replace('\\', '/')?.trim() ?: error("$name is required")
     require(path.isNotBlank()) { "$name is required" }
-    require(path.startsWith("/")) { "$name must be an absolute path inside Rootfs" }
     require(!path.contains('\u0000')) { "$name contains invalid character" }
     require(!path.split('/').any { it == ".." }) { "$name must not contain '..' segments" }
+    if (remoteEnabled) {
+        if (me.rerere.workspace.ssh.SshRemotePaths.isWindowsDriveRelativePath(path)) {
+            throw IllegalArgumentException("$name cannot be a drive-relative Windows path: $path")
+        }
+        if (me.rerere.workspace.ssh.SshRemotePaths.isStrictWindowsAbsolutePath(path)) {
+            return path
+        }
+        require(path.startsWith("/")) {
+            "$name must be a virtual `/workspace/...` path or a full absolute path inside the connected remote directory"
+        }
+        return path
+    }
+    require(path.startsWith("/")) { "$name must be an absolute path inside Rootfs" }
     return path
 }
 
@@ -1056,17 +1254,27 @@ private fun String.rootfsName(): String =
 private fun String.shellQuote(): String =
     "'" + replace("'", "'\"'\"'") + "'"
 
-private fun JsonObjectBuilder.putPathProperty(required: Boolean) {
+private fun JsonObjectBuilder.putPathProperty(
+    required: Boolean,
+    remoteEnabled: Boolean = false,
+    allowRealAbsolutePath: Boolean = false,
+) {
     put("path", buildJsonObject {
         put("type", "string")
-        put(
-            "description",
-            if (required) {
-                "Absolute path inside Rootfs. Use /workspace for the workspace files area."
+        val desc = if (remoteEnabled) {
+            val prefix = if (required) "" else "Optional "
+            val realNote = if (allowRealAbsolutePath) {
+                " or a real absolute path inside the connected remote directory"
             } else {
-                "Optional absolute path inside Rootfs. Use /workspace for the workspace files area."
+                ""
             }
-        )
+            "${prefix}virtual path under /workspace (e.g. /workspace/notes.md)$realNote."
+        } else if (required) {
+            "Absolute path inside Rootfs. Use /workspace for the workspace files area."
+        } else {
+            "Optional absolute path inside Rootfs. Use /workspace for the workspace files area."
+        }
+        put("description", desc)
     })
 }
 

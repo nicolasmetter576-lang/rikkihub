@@ -8,7 +8,45 @@ import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.workspace.Workspace
 import me.rerere.workspace.WorkspaceShellStatus
 
-enum class WorkspaceMode { NORMAL, HARNESS_MINIMAL, BOOK }
+enum class WorkspaceMode(val id: String) {
+    NORMAL("normal"),
+    HARNESS_MINIMAL("harness_minimal"),
+    BOOK("book"),
+}
+
+enum class CodemodeMode(val id: String) {
+    OFF("off"),
+    HYBRID("hybrid"),
+    ONLY("only");
+
+    companion object {
+        /** Reads stored DB value fail-closed (unknown/corrupt falls back to OFF). */
+        fun fromStored(raw: String?): CodemodeMode =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: OFF
+
+        /** Validates explicit writes fail-closed (rejects unknown values). */
+        fun parseStrict(raw: String): CodemodeMode =
+            entries.firstOrNull { it.id == raw }
+                ?: throw IllegalArgumentException("Invalid codemode_mode: $raw")
+    }
+}
+
+enum class CodemodeApprovalPolicy(val id: String) {
+    FOLLOW_TOOLS("follow_tools"),
+    ALWAYS("always"),
+    NEVER("never");
+
+    companion object {
+        /** Reads stored DB value fail-closed (unknown/corrupt falls back to ALWAYS). */
+        fun fromStored(raw: String?): CodemodeApprovalPolicy =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: ALWAYS
+
+        /** Validates explicit writes fail-closed (rejects unknown values). */
+        fun parseStrict(raw: String): CodemodeApprovalPolicy =
+            entries.firstOrNull { it.id == raw }
+                ?: throw IllegalArgumentException("Invalid codemode_approval: $raw")
+    }
+}
 
 @Entity(
     tableName = "workspaces",
@@ -69,6 +107,15 @@ data class WorkspaceEntity(
     // 作品模式的工具提示词语言，见 data.ai.tools.BookPromptLanguage
     @ColumnInfo("book_prompt_language", defaultValue = "zh")
     val bookPromptLanguage: String = "zh",
+    // 电脑网络直连（SSH/SFTP）：启用后 FILES 直接连接电脑目录，作品模式走本地写穿缓存双向同步
+    @ColumnInfo("remote_enabled", defaultValue = "0")
+    val remoteEnabled: Boolean = false,
+    // 脚本编排（Codemode）运行方式：off | hybrid | only（DB50 -> DB51）
+    @ColumnInfo("codemode_mode", defaultValue = "off")
+    val codemodeMode: String = CodemodeMode.OFF.id,
+    // 脚本编排三档审批策略：follow_tools | always | never（DB50 -> DB51）
+    @ColumnInfo("codemode_approval", defaultValue = "follow_tools")
+    val codemodeApproval: String = CodemodeApprovalPolicy.FOLLOW_TOOLS.id,
 ) {
     val mode: WorkspaceMode
         get() = when {
@@ -77,9 +124,15 @@ data class WorkspaceEntity(
             else -> WorkspaceMode.NORMAL
         }
 
-    /** 作品模式的文件类工具直接读写文件，不需要 Rootfs；其余模式的工具都要 READY。 */
+    val resolvedCodemodeMode: CodemodeMode
+        get() = CodemodeMode.fromStored(codemodeMode)
+
+    val resolvedCodemodeApproval: CodemodeApprovalPolicy
+        get() = CodemodeApprovalPolicy.fromStored(codemodeApproval)
+
+    /** 作品模式与远程电脑直连工作区不依赖本地 PRoot Rootfs。 */
     val toolsReady: Boolean
-        get() = bookMode || shellStatus == WorkspaceShellStatus.READY.name
+        get() = bookMode || remoteEnabled || shellStatus == WorkspaceShellStatus.READY.name
 
 
     fun toolApprovalOverrides(): Map<String, Boolean> = runCatching {
@@ -87,8 +140,8 @@ data class WorkspaceEntity(
     }.getOrDefault(emptyMap())
 
     fun exposedMountTargets(): Set<String> = buildSet {
-        if (exposeSkills) add("/skills")
-        if (exposeUpload) add("/upload")
+        if (!remoteEnabled && exposeSkills) add("/skills")
+        if (!remoteEnabled && exposeUpload) add("/upload")
         // /subagent_runs 与 /tool_outputs 共用一个暴露开关, 避免为日志目录新增 DB 列
         if (exposeToolOutputs) {
             add("/tool_outputs")

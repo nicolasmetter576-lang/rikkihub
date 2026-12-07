@@ -33,6 +33,8 @@ data class WorkspaceShellRequest(
     val extraEnv: Map<String, String> = emptyMap(),
     val shellCompatibilityMode: Boolean = false,
     val patchOptions: RootfsPatchOptionsSpec = RootfsPatchOptionsSpec(),
+    /** When true, remote shells exit immediately if changing into the target workspace directory fails. */
+    val requireInitialCwd: Boolean = false,
 )
 
 /** Serializable mirror of [RootfsPatchOptions] fields that callers may choose. */
@@ -50,6 +52,9 @@ interface WorkspacePty : AutoCloseable {
     fun resize(rows: Int, columns: Int)
     suspend fun awaitExit(): Int
     suspend fun awaitClosed(timeoutMillis: Long = 5_000L): Boolean
+    /** Attaches a readable/writable PTY/socket FD for Termux terminal rendering. */
+    fun attachTerminalFd(): android.os.ParcelFileDescriptor =
+        throw UnsupportedOperationException("Terminal FD attach is not supported")
 }
 
 /** Everything the app needs from the workspace runtime ([LocalWorkspaceBackend] = [WorkspaceManager] + PRoot). */
@@ -69,6 +74,29 @@ interface WorkspaceBackend {
     fun stat(root: String, path: String, area: WorkspaceStorageArea = WorkspaceStorageArea.FILES): WorkspacePathInfo
     fun readText(root: String, path: String): String
     fun readTextSnapshot(root: String, path: String, area: WorkspaceStorageArea = WorkspaceStorageArea.FILES): WorkspaceTextSnapshot
+    /**
+     * Lightweight single-file check for editor polling: returns the new snapshot when the file's revision
+     * differs from [expectedRevision], or `null` when unchanged or unavailable as editable text (not found,
+     * directory, too large, binary/non-UTF-8). Transport/session errors propagate so callers can handle or evict.
+     */
+    fun checkFileChanged(
+        root: String,
+        path: String,
+        expectedRevision: String,
+        area: WorkspaceStorageArea = WorkspaceStorageArea.FILES,
+    ): WorkspaceTextSnapshot? = try {
+        readTextSnapshot(root, path, area).takeIf { it.revision != expectedRevision }
+    } catch (e: WorkspaceFileOperationException) {
+        when (e.code) {
+            WorkspaceFileOperationException.FILE_NOT_FOUND,
+            WorkspaceFileOperationException.FILE_NOT_FILE,
+            WorkspaceFileOperationException.CONTENT_TOO_LARGE,
+            WorkspaceFileOperationException.FILE_NOT_UTF8,
+            WorkspaceFileOperationException.FILE_NOT_TEXT,
+            -> null
+            else -> throw e
+        }
+    }
     fun writeTextWithRevision(root: String, path: String, text: String, expectedRevision: String): WorkspaceTextWriteResult
     fun mkdir(root: String, path: String, area: WorkspaceStorageArea = WorkspaceStorageArea.FILES): WorkspaceFileEntry
     fun createFile(root: String, path: String, text: String = ""): WorkspaceFileEntry
@@ -151,4 +179,10 @@ interface WorkspaceBackend {
     fun openShell(root: String, request: WorkspaceShellRequest): WorkspacePty
 
     fun openSubprocess(root: String, request: WorkspaceSubprocessRequest): WorkspaceSubprocess
+
+    /** Returns false when the workspace's remote shell is non-POSIX (e.g. Windows cmd.exe / PowerShell). */
+    fun supportsPersistentPosixShell(root: String): Boolean = true
+
+    /** Human-readable shell dialect name when [supportsPersistentPosixShell] is false, or null for POSIX. */
+    fun nonPosixRemoteShellLabel(root: String): String? = null
 }

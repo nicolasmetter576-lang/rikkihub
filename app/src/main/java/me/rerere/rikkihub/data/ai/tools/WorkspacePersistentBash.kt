@@ -44,17 +44,15 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.math.roundToInt
 
 internal const val PERSISTENT_BASH_TIMEOUT_MS = 300_000L
-// 设备挂载失效复查间隔 (轻量 File 检查, 无 DB 读)
-private const val DEVICE_MOUNT_RECHECK_MS = 30_000L
+// 空闲会话回收的检查间隔
+private const val REAPER_INTERVAL_MS = 30_000L
 internal const val PERSISTENT_BASH_IDLE_TIMEOUT_MS = 10 * 60_000L
 internal const val PERSISTENT_BASH_MAX_OUTPUT_CHARS = 16_000
 internal const val PERSISTENT_BASH_READ_BUFFER_BYTES = 8_192
-internal const val PERSISTENT_BASH_INIT_SETTLE_MS = 150L
+internal const val PERSISTENT_BASH_INIT_TIMEOUT_MS = 10_000L
 // gate closer/publish 前对账用的进程退出等待上限：超时按失败上报 (quarantine), 不冒充已退出
 private const val SESSION_CLOSE_AWAIT_MS = 5_000L
 private const val TAG = "WorkspacePersistentBash"
-// end marker 到达后 exit code 数字可能还差几个字节, 重解析的短宽限
-private const val MARKER_STATUS_GRACE_MS = 500L
 // PTY EOF 后 waitFor 线程回填 exitCode 的宽限
 private const val PTY_EXIT_GRACE_MS = 1_000L
 
@@ -64,7 +62,6 @@ private const val LOST_PREFIX_MESSAGE =
     "<response clipped><NOTE>The beginning of this command output was dropped by the terminal scrollback limit. The following text is the earliest retained output.</NOTE>\n"
 private const val SHELL_RESET_MESSAGE =
     "The persistent bash shell was reset; the next bash call starts from the workspace with a fresh current directory and environment."
-private const val STTY_DISABLE_ECHO = "stty -echo\n"
 
 private val TRAILING_NEWLINE_REGEX = Regex("\\r?\\n$")
 private val LEADING_NEWLINE_REGEX = Regex("^\\r?\\n")
@@ -141,18 +138,45 @@ internal fun maybeTruncatePersistentBash(content: String, maxOutputChars: Int, i
 internal fun trimTrailingNewline(text: String): String = text.replace(TRAILING_NEWLINE_REGEX, "")
 
 internal fun commandOutputFromScrollback(text: String, marker: PersistentBashMarkers): PersistentBashCaptured? {
-    val end = text.lastIndexOf(marker.end)
-    if (end < 0) return null
-    val afterEnd = text.substring(end + marker.end.length)
-    val statusMatch = EXIT_STATUS_REGEX.find(afterEnd) ?: return null
-    val startMarker = text.lastIndexOf(marker.start, end)
-    val start = if (startMarker < 0) 0 else startMarker + marker.start.length
-    val raw = text.substring(start, end).replace(LEADING_NEWLINE_REGEX, "")
-    return PersistentBashCaptured(
-        text = trimTrailingNewline(raw),
-        incomplete = startMarker < 0,
-        exitCode = statusMatch.groupValues[1].toInt(),
-    )
+    // Scan from the last occurrence backward so an echoed command line containing literal marker.end
+    // (followed by quote instead of digits+newline) is skipped cleanly.
+    var searchFrom = text.length
+    while (searchFrom >= 0) {
+        val end = text.lastIndexOf(marker.end, searchFrom)
+        if (end < 0) return null
+        val afterEnd = text.substring(end + marker.end.length)
+        val statusMatch = EXIT_STATUS_REGEX.find(afterEnd)
+        if (statusMatch != null) {
+            val startMarker = text.lastIndexOf(marker.start, end)
+            val start = if (startMarker < 0) 0 else startMarker + marker.start.length
+            val raw = text.substring(start, end).replace(LEADING_NEWLINE_REGEX, "")
+            return PersistentBashCaptured(
+                text = trimTrailingNewline(raw),
+                incomplete = startMarker < 0,
+                exitCode = statusMatch.groupValues[1].toInt(),
+            )
+        }
+        searchFrom = end - 1
+    }
+    return null
+}
+
+internal fun hasCompletedEndMarker(text: CharSequence, endMarker: String): Boolean {
+    var searchFrom = text.length
+    while (searchFrom >= 0) {
+        val end = text.lastIndexOf(endMarker, searchFrom)
+        if (end < 0) return false
+        val afterStart = end + endMarker.length
+        var i = afterStart
+        while (i < text.length && text[i] in '0'..'9') i++
+        if (i > afterStart && i < text.length) {
+            if (text[i] == '\n' || (text[i] == '\r' && i + 1 < text.length && text[i + 1] == '\n')) {
+                return true
+            }
+        }
+        searchFrom = end - 1
+    }
+    return false
 }
 
 internal fun partialOutputFromScrollback(
@@ -225,8 +249,6 @@ class WorkspacePersistentBashSessionManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val reaperLock = Any()
     private var reaperJob: Job? = null
-    private val deferredMountRecheckIds = ConcurrentHashMap.newKeySet<String>()
-    @Volatile private var appInBackground: Boolean = false
 
     init {
         // closer 是 publish 对账路径：suspend 直到 PTY 真退出才返回；超时/失败抛出让
@@ -242,101 +264,98 @@ class WorkspacePersistentBashSessionManager(
                 synchronized(lifecycleLocks.getOrPut(change.workspaceId) { Any() }) {
                     lifecycleRevisions.getOrPut(change.workspaceId) { AtomicLong() }.incrementAndGet()
                 }
-                deferredMountRecheckIds.remove(change.workspaceId)
             }
         }
     }
 
-    fun onAppBackgroundChanged(inBackground: Boolean) {
-        appInBackground = inBackground
-        if (!inBackground && deferredMountRecheckIds.isNotEmpty()) {
-            scope.launch { recheckDeferredDeviceMounts() }
-            ensureReaperRunning()
-        }
-    }
+    private fun hasReaperWork(): Boolean = sessions.isNotEmpty() || !pendingCloses.isEmpty()
 
     private fun ensureReaperRunning() {
         synchronized(reaperLock) {
-            if (reaperJob == null && (sessions.isNotEmpty() || pendingCloses.pending().isNotEmpty())) {
-                reaperJob = scope.launch { runReaperLoop() }
+            if (reaperJob?.isActive != true && scope.isActive && hasReaperWork()) {
+                startReaperLocked()
             }
         }
+    }
+
+    private fun startReaperLocked() {
+        reaperJob = scope.launch { runReaperLoop() }
     }
 
     private suspend fun runReaperLoop() {
-        while (true) {
-            delay(DEVICE_MOUNT_RECHECK_MS)
-            retireIdle(PERSISTENT_BASH_IDLE_TIMEOUT_MS)
-            if (!appInBackground) {
-                recheckDeviceMounts()
-            } else {
-                sessions.values.forEach { deferredMountRecheckIds.add(it.workspaceId) }
-            }
-            val stop = synchronized(reaperLock) {
-                if (sessions.isEmpty() && pendingCloses.pending().isEmpty()) {
-                    reaperJob = null
-                    true
-                } else false
-            }
-            if (stop) return
-        }
-    }
-
-    private suspend fun recheckDeferredDeviceMounts() {
-        val ids = deferredMountRecheckIds.toList()
-        for (workspaceId in ids) {
-            deferredMountRecheckIds.remove(workspaceId)
-            runCatching { workspaceRepository.executionMounts(workspaceId) }
-                .onFailure {
-                    runCatching { closeWorkspaceAndAwait(workspaceId) }
-                        .onFailure { error -> Log.w(TAG, "close await failed for $workspaceId", error) }
+        val self = currentCoroutineContext()[Job]
+        try {
+            while (true) {
+                delay(REAPER_INTERVAL_MS)
+                try {
+                    retireIdle(PERSISTENT_BASH_IDLE_TIMEOUT_MS)
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Persistent bash reaper tick failed", e)
                 }
+                val stop = synchronized(reaperLock) {
+                    if (!hasReaperWork()) {
+                        if (reaperJob === self) reaperJob = null
+                        true
+                    } else false
+                }
+                if (stop) return
+            }
+        } finally {
+            synchronized(reaperLock) {
+                if (reaperJob === self) {
+                    reaperJob = null
+                    // Atomic successor handoff so newly registered sessions/pending closes never lose their reaper.
+                    if (scope.isActive && hasReaperWork()) {
+                        startReaperLocked()
+                    }
+                }
+            }
         }
     }
 
     suspend fun retireIdle(minIdleMs: Long = PERSISTENT_BASH_IDLE_TIMEOUT_MS) {
         val now = monotonicMs()
         for ((key, candidate) in sessions.entries.toList()) {
-            val deadOrIdle = candidate.isEof || candidate.pty.exitCode != null ||
-                (now - candidate.lastUsedAtMs >= minIdleMs)
-            if (!deadOrIdle) continue
-            val mutex = sessionMutexes[key] ?: continue
-            if (!mutex.tryLock()) continue
-            var removed: LiveSession? = null
             try {
-                val current = sessions[key]
-                if (current === candidate && (current.isEof || current.pty.exitCode != null ||
-                        monotonicMs() - current.lastUsedAtMs >= minIdleMs)
-                ) {
-                    synchronized(lifecycleLocks.getOrPut(current.workspaceId) { Any() }) {
-                        if (sessions.remove(key, current)) {
-                            pendingCloses.record(current)
-                            removed = current
+                val deadOrIdle = candidate.isEof || candidate.pty.exitCode != null ||
+                    (now - candidate.lastUsedAtMs >= minIdleMs)
+                if (!deadOrIdle) continue
+                val mutex = sessionMutexes[key] ?: continue
+                if (!mutex.tryLock()) continue
+                var removed: LiveSession? = null
+                try {
+                    val current = sessions[key]
+                    if (current === candidate && (current.isEof || current.pty.exitCode != null ||
+                            monotonicMs() - current.lastUsedAtMs >= minIdleMs)
+                    ) {
+                        synchronized(lifecycleLocks.getOrPut(current.workspaceId) { Any() }) {
+                            if (sessions.remove(key, current)) {
+                                pendingCloses.record(current)
+                                removed = current
+                            }
                         }
                     }
+                } finally {
+                    mutex.unlock()
                 }
-            } finally {
-                mutex.unlock()
-            }
-            if (removed != null) {
-                removed.close()
-                drainPendingClose(removed)
-                ensureReaperRunning()
+                if (removed != null) {
+                    removed.close()
+                    drainPendingClose(removed)
+                    ensureReaperRunning()
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Throwable) {
+                Log.w(TAG, "Retiring idle bash session $key failed", e)
             }
         }
-    }
-
-    private suspend fun recheckDeviceMounts() {
-        val workspaceIds = (sessions.values.map { it.workspaceId } + pendingCloses.pending().map { it.workspaceId })
-            .distinct()
-        deferredMountRecheckIds.removeAll(workspaceIds.toSet())
-        for (workspaceId in workspaceIds) {
-            runCatching { workspaceRepository.executionMounts(workspaceId) }
-                .onFailure {
-                    // source 失效主动关 shell；await 失败只记日志，不炸掉 reaper 循环
-                    runCatching { closeWorkspaceAndAwait(workspaceId) }
-                        .onFailure { error -> Log.w(TAG, "close await failed for $workspaceId", error) }
-                }
+        // Retry draining any pending close whose PTY has exited or whose earlier drain attempt failed.
+        for (pending in pendingCloses.pending()) {
+            if (!pending.drainActive.get() && pending.pty.exitCode != null) {
+                drainPendingClose(pending)
+            }
         }
     }
 
@@ -353,7 +372,7 @@ class WorkspacePersistentBashSessionManager(
         require(command.isNotBlank()) { "command must be a non-empty string" }
         val workspace = workspaceRepository.getById(workspaceId)
             ?: error("Workspace not found: $workspaceId")
-        require(workspace.shellStatus == WorkspaceShellStatus.READY.name) {
+        require(workspace.remoteEnabled || workspace.shellStatus == WorkspaceShellStatus.READY.name) {
             "Rootfs is not installed"
         }
         require(workspaceManager.hasRootfs(workspace.root)) { "Rootfs is not installed" }
@@ -365,12 +384,15 @@ class WorkspacePersistentBashSessionManager(
             filesScope,
         )
         return sessionMutexes.getOrPut(key) { Mutex() }.withLock {
-            if (deferredMountRecheckIds.remove(workspaceId)) {
-                runCatching { workspaceRepository.executionMounts(workspaceId) }
-                    .onFailure { error ->
-                        sessions[key]?.let(::dropSession)
-                        throw error
-                    }
+            if (workspace.remoteEnabled && !workspaceRepository.supportsPersistentPosixShell(workspaceId)) {
+                sessions[key]?.let(::dropSession)
+                return@withLock executeStatelessNonPosixRemote(
+                    workspaceId = workspaceId,
+                    command = command,
+                    timeoutMs = timeoutMs,
+                    maxOutputChars = maxOutputChars,
+                    filesScope = filesScope,
+                )
             }
             // 已死/被 gate 退役/封禁期不新鲜的 session 不复用，重建一条在新配置下登记的
             sessions[key]?.let { existing ->
@@ -383,13 +405,57 @@ class WorkspacePersistentBashSessionManager(
         }
     }
 
+    private suspend fun executeStatelessNonPosixRemote(
+        workspaceId: String,
+        command: String,
+        timeoutMs: Long,
+        maxOutputChars: Int,
+        filesScope: String?,
+    ): String {
+        val label = workspaceRepository.nonPosixRemoteShellLabel(workspaceId) ?: "non-POSIX remote shell"
+        var lockReports: List<me.rerere.rikkihub.data.book.history.LockReport> = emptyList()
+        val result = workspaceRepository.executeCommand(
+            id = workspaceId,
+            command = command,
+            cwd = filesScope.orEmpty(),
+            timeoutMillis = timeoutMs,
+            filesScope = filesScope,
+            onBookLocks = { reports -> lockReports = reports },
+        )
+        val combined = buildString {
+            if (result.stdout.isNotEmpty()) append(result.stdout)
+            if (result.stderr.isNotEmpty()) {
+                if (isNotEmpty() && !endsWith('\n')) append('\n')
+                append(result.stderr)
+            }
+        }
+        val renderedBody = maybeTruncatePersistentBash(
+            content = trimTrailingNewline(combined),
+            maxOutputChars = maxOutputChars,
+            incomplete = result.truncated,
+        )
+        val note = "[Note: Remote host uses $label (non-POSIX); ran as a stateless single command — cwd and environment reset each call.]"
+        val lockNote = if (lockReports.isNotEmpty()) {
+            val paths = lockReports.joinToString(", ") { it.path }
+            "[Note: Locked book content in ($paths) was restored after this command.]"
+        } else null
+        if (result.timedOut) {
+            val seconds = (timeoutMs / 1000.0).roundToInt().coerceAtLeast(1)
+            val base = appendStatusMarker(renderedBody, "[Command timed out after ${seconds}s]")
+            return listOfNotNull(base, lockNote, note).joinToString("\n")
+        }
+        val withStatus = result.exitCode.takeIf { it != 0 }?.let {
+            appendStatusMarker(renderedBody, "[exit code: $it]")
+        } ?: renderedBody
+        return listOfNotNull(withStatus.takeIf { it.isNotEmpty() }, lockNote, note).joinToString("\n")
+    }
+
     /**
      * 用户请求路径的同步 close（rootfs 重装/删除前的立即停会话）：把会话从活跃表移除并
      * 请求关闭，但 join 对象必须留在 [pendingCloses] —— 随后到来的
      * [closeWorkspaceAndAwait]（publish 对账）仍然等得到它的真实退出。
      */
     fun closeWorkspace(workspaceId: String) {
-        deferredMountRecheckIds.remove(workspaceId)
         val old = synchronized(lifecycleLocks.getOrPut(workspaceId) { Any() }) {
             lifecycleRevisions.getOrPut(workspaceId) { AtomicLong() }.incrementAndGet()
             removeWorkspaceSessionsLocked(workspaceId).onEach { pendingCloses.record(it) }
@@ -441,7 +507,13 @@ class WorkspacePersistentBashSessionManager(
         }
         val failures = mutableListOf<Throwable>()
         for (session in snapshot) {
-            runCatching { retireSession(session) }.onFailure { failures += it }
+            runCatching { retireSession(session) }.onFailure { err ->
+                if (err is CancellationException) throw err
+                failures += err
+                // Keep caller failure (quarantine), while scheduling idempotent background drain so pendingCloses + gate clear once PTY exits.
+                drainPendingClose(session)
+                ensureReaperRunning()
+            }
         }
         if (failures.isNotEmpty()) {
             throw WorkspaceGateCleanupException(
@@ -472,17 +544,37 @@ class WorkspacePersistentBashSessionManager(
         pendingCloses.complete(session)
     }
 
-    /** 同步 close 后的后台收尾：retire（含 gate 出册）→ 只有 retire 失败才继续靠
-     *  唯一 waiter 的 exitSignal 兜底出 pendingCloses。 */
+    /** 同步 close 或超时失败后的幂等后台收尾：等待真退出后重走 gate releaseHandle（若已登记）再出 pendingCloses。 */
     private fun drainPendingClose(session: LiveSession) {
+        if (!session.drainActive.compareAndSet(false, true)) return
         scope.launch {
-            runCatching { retireSession(session) }
-                .onFailure { error ->
+            var completed = false
+            try {
+                try {
+                    retireSession(session)
+                    completed = true
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (error: Throwable) {
                     Log.w(TAG, "bash session retire failed for ${session.workspaceId}", error)
-                    // retire 失败但进程真退了的话仍把记录消掉，避免永久堆积
-                    runCatching { session.pty.awaitExit() }
-                        .onSuccess { pendingCloses.complete(session) }
+                    session.pty.awaitExit()
+                    // Once the PTY exit is proven, retry retireSession so gate handle + pendingCloses stay consistent.
+                    if (session.gateToken != null) {
+                        retireSession(session)
+                    } else {
+                        pendingCloses.complete(session)
+                    }
+                    completed = true
                 }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (error: Throwable) {
+                Log.w(TAG, "bash session background drain failed for ${session.workspaceId}", error)
+            } finally {
+                if (!completed) {
+                    session.drainActive.set(false)
+                }
+            }
         }
     }
 
@@ -535,15 +627,35 @@ class WorkspacePersistentBashSessionManager(
                     rows = 24,
                     columns = 80,
                     patchOptions = me.rerere.workspace.RootfsPatchOptionsSpec(nameservers = appContext.activeDnsServers()),
+                    requireInitialCwd = workspace.remoteEnabled,
                 ), filesScope = filesScope)
                 LiveSession(workspaceId = workspaceId, key = key, pty = pty)
             },
         )
         val session = handle.value.also { it.gateToken = handle.token }
         try {
-            session.write(STTY_DISABLE_ECHO)
-            delay(PERSISTENT_BASH_INIT_SETTLE_MS)
-            session.clearScrollback()
+            // Explicit readiness handshake instead of a blind 150ms sleep:
+            // splitting the ready marker from '0' ensures echoed input never matches <readyMarker>0\n,
+            // and using $'...' verifies POSIX/ash quoting works before publishing the session.
+            val readyMarker = "__DSH_PERSISTENT_BASH_READY_${UUID.randomUUID()}:"
+            val readyWaiter = session.beginCapture(readyMarker)
+            val outcome = try {
+                withTimeoutOrNull(PERSISTENT_BASH_INIT_TIMEOUT_MS) {
+                    session.write("stty -echo 2>/dev/null || true; printf '%s%s\\n' \$'$readyMarker' '0'\n")
+                    readyWaiter.await()
+                }
+            } finally {
+                session.endCapture()
+            }
+            when (outcome) {
+                is LiveSession.CaptureOutcome.Completed -> session.clearScrollback()
+                is LiveSession.CaptureOutcome.Eof -> throw IllegalStateException(
+                    "Persistent bash shell exited during initialization (check workspace directory or remote login shell)",
+                )
+                null -> throw IllegalStateException(
+                    "Persistent bash shell initialization timed out after ${PERSISTENT_BASH_INIT_TIMEOUT_MS / 1000L}s",
+                )
+            }
             currentCoroutineContext().ensureActive()
             synchronized(lifecycleLock) {
                 // 登记后仍可能被并发 publish 退役/封禁：isHandleFresh=false 时不能把
@@ -576,26 +688,20 @@ class WorkspacePersistentBashSessionManager(
         val marker = persistentBashMarkers()
         val wrapped = wrapPersistentBashCommand(command, marker)
         session.clearScrollback()
-        val waiter = session.beginCapture(marker.end)
+        val waiter = session.beginCapture(marker.end, marker.start)
         try {
             session.write("$wrapped\n")
-            val completed = withTimeoutOrNull(timeoutMs) { waiter.await() } != null
-
-            var snapshot = session.snapshot()
-            var captured = commandOutputFromScrollback(snapshot.text, marker)
-            if (captured == null && completed && !session.isEof) {
-                // end marker 已出现但结尾的 exit code 可能还差几个字节, 短暂等待后重解析
-                withTimeoutOrNull(MARKER_STATUS_GRACE_MS) {
-                    while (captured == null && !session.isEof) {
-                        delay(10)
-                        snapshot = session.snapshot()
-                        captured = commandOutputFromScrollback(snapshot.text, marker)
-                    }
-                }
+            val outcome = withTimeoutOrNull(timeoutMs) { waiter.await() }
+            if (outcome is LiveSession.CaptureOutcome.Completed) {
+                outcome.captured?.let { return renderPersistentBashCaptured(it, maxOutputChars) }
             }
-            captured?.let { return renderPersistentBashCaptured(it, maxOutputChars) }
 
-            if (session.isEof) {
+            val snapshot = (outcome as? LiveSession.CaptureOutcome.Eof)?.snapshot ?: session.snapshot()
+            commandOutputFromScrollback(snapshot.text, marker)?.let {
+                return renderPersistentBashCaptured(it, maxOutputChars)
+            }
+
+            if (outcome is LiveSession.CaptureOutcome.Eof || session.isEof) {
                 // PTY EOF 时 waitFor 线程可能还没回填 exitCode, 留一点宽限
                 withTimeoutOrNull(PTY_EXIT_GRACE_MS) {
                     while (session.pty.exitCode == null) delay(25)
@@ -643,7 +749,8 @@ class WorkspacePersistentBashSessionManager(
 
     private class CaptureRequest(
         val endMarker: String,
-        val result: CompletableDeferred<Unit>,
+        val startMarker: String?,
+        val result: CompletableDeferred<LiveSession.CaptureOutcome>,
     )
 
     internal class LiveSession(
@@ -652,10 +759,15 @@ class WorkspacePersistentBashSessionManager(
         val key: String,
         val pty: me.rerere.workspace.WorkspacePty,
     ) {
+        sealed interface CaptureOutcome {
+            data class Completed(val captured: PersistentBashCaptured?) : CaptureOutcome
+            data class Eof(val snapshot: Snapshot) : CaptureOutcome
+        }
         /** gate 登记的 handle token：victim 清理/releaseHandle 共用这个身份，
          *  正常关闭路径统一走 releaseHandle（close+awaitClosed 串行门）。 */
         var gateToken: WorkspaceHandleToken? = null
         @Volatile var lastUsedAtMs: Long = System.nanoTime() / 1_000_000L
+        internal val drainActive = AtomicBoolean(false)
         private val lock = Any()
         private val closed = AtomicBoolean(false)
         private val scrollback = StringBuilder()
@@ -709,13 +821,13 @@ class WorkspacePersistentBashSessionManager(
         }
 
         /**
-         * 注册一次性的 end-marker 等待: reader 线程在 scrollback 中检测到 marker 或到达 EOF 时
-         * complete 返回的 deferred, 调用方据此 await, 不再轮询 snapshot
+         * 注册一次性的 end-marker 等待: reader 线程在 scrollback 中检测到完整 `<endMarker><digits>\r?\n`
+         * 或到达 EOF 时在同一把锁内拍定结果并 complete 返回的 deferred, 免疫回显与后续输出裁剪竞态。
          */
-        fun beginCapture(endMarker: String): CompletableDeferred<Unit> {
-            val deferred = CompletableDeferred<Unit>()
+        fun beginCapture(endMarker: String, startMarker: String? = null): CompletableDeferred<CaptureOutcome> {
+            val deferred = CompletableDeferred<CaptureOutcome>()
             synchronized(lock) {
-                pendingCapture = CaptureRequest(endMarker, deferred)
+                pendingCapture = CaptureRequest(endMarker, startMarker, deferred)
                 checkPendingLocked()
             }
             return deferred
@@ -729,8 +841,16 @@ class WorkspacePersistentBashSessionManager(
 
         private fun checkPendingLocked() {
             val request = pendingCapture ?: return
-            if (eof || scrollback.indexOf(request.endMarker) >= 0) {
-                request.result.complete(Unit)
+            if (hasCompletedEndMarker(scrollback, request.endMarker)) {
+                val captured = request.startMarker?.let { start ->
+                    commandOutputFromScrollback(scrollback.toString(), PersistentBashMarkers(start, request.endMarker))
+                }
+                pendingCapture = null
+                request.result.complete(CaptureOutcome.Completed(captured))
+            } else if (eof) {
+                val snap = Snapshot(text = scrollback.toString(), truncated = truncated)
+                pendingCapture = null
+                request.result.complete(CaptureOutcome.Eof(snap))
             }
         }
 
@@ -738,7 +858,10 @@ class WorkspacePersistentBashSessionManager(
             if (!closed.compareAndSet(false, true)) return
             synchronized(lock) {
                 eof = true
-                pendingCapture?.result?.complete(Unit)
+                pendingCapture?.let { req ->
+                    pendingCapture = null
+                    req.result.complete(CaptureOutcome.Eof(Snapshot(text = scrollback.toString(), truncated = truncated)))
+                }
             }
             pty.close()
         }

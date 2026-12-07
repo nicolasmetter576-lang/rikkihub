@@ -8,6 +8,7 @@ import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { Switch } from "~/components/ui/switch";
 import {
   ConfirmDeleteDialog,
   CreateNameDialog,
@@ -16,10 +17,19 @@ import {
   SettingsPageHeader,
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
-import { workspaceApi, workspaceMode, workspaceQueryKeys } from "@overlay/lib/workspace";
-import type { Workspace, WorkspaceMode } from "@overlay/types/workspace";
+import { WorkspaceRemoteDialog } from "@overlay/components/workspace/workspace-remote-dialog";
+import {
+  remoteHostBadgeText,
+  workspaceApi,
+  workspaceCodemodeMode,
+  workspaceMode,
+  workspaceQueryKeys,
+} from "@overlay/lib/workspace";
+import type { CodemodeMode, Workspace, WorkspaceMode } from "@overlay/types/workspace";
 
 const MODES: readonly WorkspaceMode[] = ["normal", "book", "minimal"];
+const STORAGE_SOURCES = ["local", "remote"] as const;
+type WorkspaceStorageSource = (typeof STORAGE_SOURCES)[number];
 
 export default function WorkspacesIndexPage() {
   const { t, i18n } = useTranslation("workspace");
@@ -28,6 +38,13 @@ export default function WorkspacesIndexPage() {
   const [createOpen, setCreateOpen] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
   const [mode, setMode] = React.useState<WorkspaceMode>("normal");
+  const [storageSource, setStorageSource] = React.useState<WorkspaceStorageSource>("local");
+  const [codemodeEnabled, setCodemodeEnabled] = React.useState(false);
+  const [pendingRemoteCreate, setPendingRemoteCreate] = React.useState<{
+    name?: string;
+    mode: WorkspaceMode;
+    codemodeMode: CodemodeMode;
+  } | null>(null);
   const [renameTarget, setRenameTarget] = React.useState<Workspace | null>(null);
   const [renaming, setRenaming] = React.useState(false);
   const [deleteTarget, setDeleteTarget] = React.useState<Workspace | null>(null);
@@ -83,25 +100,32 @@ export default function WorkspacesIndexPage() {
         </div>
       ) : (
         <SettingsList>
-          {workspaces.map((workspace) => (
-            <SettingsListCard
-              key={workspace.id}
-              title={workspace.name}
-              description={
-                workspaceMode(workspace) === "normal"
-                  ? t(`status.${workspace.shellStatus}`)
-                  : `${t(`status.${workspace.shellStatus}`)} · ${t(`list.mode_badge.${workspaceMode(workspace)}`)}`
-              }
-              badges={
-                <>
-                  <Badge variant={workspace.shellStatus === "READY" ? "default" : "secondary"}>
-                    {t(`status.${workspace.shellStatus}`)}
-                  </Badge>
-                  {workspaceMode(workspace) === "normal" ? null : (
-                    <Badge variant="outline">{t(`list.mode_badge.${workspaceMode(workspace)}`)}</Badge>
-                  )}
-                </>
-              }
+          {workspaces.map((workspace) => {
+            const sshBadge = remoteHostBadgeText(workspace);
+            const statusText = sshBadge ?? t(`status.${workspace.shellStatus}`);
+            const cmMode = workspaceCodemodeMode(workspace);
+            return (
+              <SettingsListCard
+                key={workspace.id}
+                title={workspace.name}
+                description={
+                  workspaceMode(workspace) === "normal"
+                    ? statusText
+                    : `${statusText} · ${t(`list.mode_badge.${workspaceMode(workspace)}`)}`
+                }
+                badges={
+                  <>
+                    <Badge variant={sshBadge || workspace.shellStatus === "READY" ? "default" : "secondary"}>
+                      {statusText}
+                    </Badge>
+                    {workspaceMode(workspace) === "normal" ? null : (
+                      <Badge variant="outline">{t(`list.mode_badge.${workspaceMode(workspace)}`)}</Badge>
+                    )}
+                    {cmMode !== "off" ? (
+                      <Badge variant="secondary">{t(`codemode.badge.${cmMode}`)}</Badge>
+                    ) : null}
+                  </>
+                }
               actions={
                 <>
                   <Button
@@ -129,8 +153,9 @@ export default function WorkspacesIndexPage() {
                   </Button>
                 </>
               }
-            />
-          ))}
+              />
+            );
+          })}
         </SettingsList>
       )}
 
@@ -138,47 +163,125 @@ export default function WorkspacesIndexPage() {
         open={createOpen}
         onOpenChange={(open) => {
           setCreateOpen(open);
-          if (!open) setMode("normal");
+          if (!open) {
+            setMode("normal");
+            setStorageSource("local");
+            setCodemodeEnabled(false);
+          }
         }}
         title={t("list.new")}
         placeholder={t("list.create_name_placeholder")}
+        submitLabel={storageSource === "remote" ? t("list.next_remote_setup") : undefined}
         extra={
-          <div className="divide-y rounded-lg border" role="radiogroup">
-            {MODES.map((value) => (
-              <label key={value} className="flex items-start gap-3 px-3 py-2 text-sm">
-                <input
-                  type="radio"
-                  name="workspace-mode"
-                  className="mt-1"
-                  checked={mode === value}
-                  onChange={() => setMode(value)}
-                />
-                <span>
-                  <span className="block font-medium">{t(`list.mode.${value}`)}</span>
-                  <span className="mt-1 block text-muted-foreground">{t(`list.mode_desc.${value}`)}</span>
-                </span>
-              </label>
-            ))}
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <p className="text-xs font-medium text-muted-foreground">{t("list.storage_source")}</p>
+              <div className="divide-y rounded-lg border" role="radiogroup">
+                {STORAGE_SOURCES.map((source) => (
+                  <label key={source} className="flex items-start gap-3 px-3 py-2 text-sm">
+                    <input
+                      type="radio"
+                      name="workspace-storage-source"
+                      className="mt-1"
+                      checked={storageSource === source}
+                      onChange={() => setStorageSource(source)}
+                    />
+                    <span>
+                      <span className="block font-medium">{t(`list.storage_${source}`)}</span>
+                      <span className="mt-0.5 block text-xs text-muted-foreground">
+                        {t(`list.storage_${source}_desc`)}
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div className="divide-y rounded-lg border" role="radiogroup">
+              {MODES.map((value) => (
+                <label key={value} className="flex items-start gap-3 px-3 py-2 text-sm">
+                  <input
+                    type="radio"
+                    name="workspace-mode"
+                    className="mt-1"
+                    checked={mode === value}
+                    onChange={() => setMode(value)}
+                  />
+                  <span>
+                    <span className="block font-medium">{t(`list.mode.${value}`)}</span>
+                    <span className="mt-1 block text-muted-foreground">{t(`list.mode_desc.${value}`)}</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          </div>
+        }
+        afterName={
+          <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
+            <div className="min-w-0 space-y-0.5">
+              <p className="text-sm font-medium">{t("codemode.create_switch_title")}</p>
+              <p className="text-xs text-muted-foreground">{t("codemode.create_switch_desc")}</p>
+            </div>
+            <Switch checked={codemodeEnabled} onCheckedChange={setCodemodeEnabled} />
           </div>
         }
         loading={creating}
         onSubmit={async (name) => {
+          const targetCodemode: CodemodeMode = codemodeEnabled ? "hybrid" : "off";
+          if (storageSource === "remote") {
+            setPendingRemoteCreate({
+              name: name.trim() || undefined,
+              mode,
+              codemodeMode: targetCodemode,
+            });
+            setCreateOpen(false);
+            setMode("normal");
+            setStorageSource("local");
+            setCodemodeEnabled(false);
+            return;
+          }
           setCreating(true);
           try {
             const workspace = await workspaceApi.create(
               name.trim() || undefined,
               mode,
               i18n.language.startsWith("zh") ? "zh" : "en",
+              undefined,
+              targetCodemode,
             );
             toast.success(t("list.created"));
             setCreateOpen(false);
             setMode("normal");
+            setStorageSource("local");
+            setCodemodeEnabled(false);
             void navigate(`/workspaces/${workspace.id}`);
           } catch (error) {
             reportSettingsError(error, t("list.create_failed"));
           } finally {
             setCreating(false);
           }
+        }}
+      />
+
+      <WorkspaceRemoteDialog
+        open={pendingRemoteCreate != null}
+        onOpenChange={(open) => {
+          if (!open) setPendingRemoteCreate(null);
+        }}
+        title={t("remote.dialog_create_title")}
+        submitLabel={t("remote.create_btn")}
+        onSubmit={async (remotePayload) => {
+          if (!pendingRemoteCreate) return;
+          const workspace = await workspaceApi.create(
+            pendingRemoteCreate.name,
+            pendingRemoteCreate.mode,
+            i18n.language.startsWith("zh") ? "zh" : "en",
+            remotePayload,
+            pendingRemoteCreate.codemodeMode,
+          );
+          toast.success(t("list.created"));
+          setPendingRemoteCreate(null);
+          await invalidateWorkspaces();
+          void navigate(`/workspaces/${workspace.id}`);
         }}
       />
 
@@ -214,7 +317,11 @@ export default function WorkspacesIndexPage() {
           if (!open) setDeleteTarget(null);
         }}
         title={t("list.delete")}
-        description={t("list.delete_confirm", { name: deleteTarget?.name ?? "" })}
+        description={
+          deleteTarget?.remoteEnabled
+            ? t("list.delete_remote_confirm", { name: deleteTarget.name })
+            : t("list.delete_confirm", { name: deleteTarget?.name ?? "" })
+        }
         loading={deleting}
         onConfirm={async () => {
           if (!deleteTarget) return;

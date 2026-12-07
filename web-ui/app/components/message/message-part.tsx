@@ -25,6 +25,7 @@ type ThinkingStep =
   | {
       type: "tool";
       tool: ToolPart;
+      partIndex: number;
     };
 
 type MessagePartBlock =
@@ -78,7 +79,7 @@ export function groupMessageParts(
         result.push({ type: "chart", spec, index });
         return;
       }
-      currentThinkingSteps.push({ type: "tool", tool: part });
+      currentThinkingSteps.push({ type: "tool", tool: part, partIndex: index });
       return;
     }
 
@@ -91,6 +92,8 @@ export function groupMessageParts(
 }
 
 interface MessagePartsProps {
+  conversationId?: string;
+  messageId?: string;
   parts: UIMessagePart[];
   /** Text to show instead of the stored one, by part index (MessageDto.display). */
   display?: Record<string, string> | null;
@@ -106,6 +109,7 @@ interface MessagePartsProps {
     approved: boolean,
     reason: string,
     answer?: string,
+    options?: { messageId?: string; partIndex?: number; expectedScriptSha256?: string },
   ) => void | Promise<void>;
   onClickCitation?: (id: string) => void;
 }
@@ -141,19 +145,21 @@ function renderContentPart(
 
 export const MessageParts = React.memo(
   ({
+    conversationId,
+    messageId,
     parts,
     display,
     charts,
     loading = false,
-    isCliSession = false,
+    isCliSession: _isCliSession = false,
     role,
     onToolApproval,
     onClickCitation,
   }: MessagePartsProps) => {
     const { t } = useTranslation("message");
     const shownParts = React.useMemo(
-      () => stripTitleFromParts(isCliSession ? parts : applyDisplay(parts, display), role ?? "", loading),
-      [isCliSession, parts, display, role, loading],
+      () => stripTitleFromParts(applyDisplay(parts, display), role ?? "", loading),
+      [parts, display, role, loading],
     );
     const groupedParts = React.useMemo(() => groupMessageParts(shownParts, charts), [shownParts, charts]);
 
@@ -202,11 +208,14 @@ export const MessageParts = React.memo(
                     );
                   }
 
-                  const stepKey = step.tool.toolCallId || `${blockIndex}-${stepIndex}`;
+                  const stepKey = `${step.partIndex}:${step.tool.toolCallId || `${blockIndex}-${stepIndex}`}`;
                   if (step.tool.toolName === ASK_USER_TOOL_NAME) {
                     return (
                       <AskUserToolPart
                         key={stepKey}
+                        conversationId={conversationId}
+                        messageId={messageId}
+                        partIndex={step.partIndex}
                         tool={step.tool}
                         loading={loading && step.tool.output.length === 0}
                         onToolApproval={onToolApproval}
@@ -219,6 +228,9 @@ export const MessageParts = React.memo(
                   return (
                     <ToolStepPart
                       key={stepKey}
+                      conversationId={conversationId}
+                      messageId={messageId}
+                      partIndex={step.partIndex}
                       tool={step.tool}
                       loading={loading && step.tool.output.length === 0}
                       onToolApproval={onToolApproval}

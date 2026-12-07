@@ -122,6 +122,46 @@ class UsageRecorder(
             .onFailure { Log.w(TAG, "Failed to record CLI usage", it) }
     }
 
+    internal fun recordDirectUsage(
+        source: UsageSource,
+        providerId: String?,
+        modelId: String?,
+        modelName: String,
+        assistantId: Uuid? = null,
+        conversationId: Uuid? = null,
+        usage: TokenUsage,
+        accountKey: String? = null,
+        startedAt: Long = clock(),
+        usageComplete: Boolean = true,
+        onRecorded: (suspend () -> Unit)? = null,
+    ) {
+        val record = UsageRecordEntity(
+            createdAt = clock(),
+            startedAt = startedAt,
+            usageComplete = usageComplete,
+            source = source.name,
+            providerId = providerId,
+            modelId = modelId,
+            modelName = modelName,
+            assistantId = assistantId?.toString(),
+            conversationId = conversationId?.toString(),
+            accountKey = accountKey,
+            promptTokens = usage.promptTokens.toLong(),
+            completionTokens = usage.completionTokens.toLong(),
+            cachedTokens = usage.cachedTokens.toLong(),
+            totalTokens = usage.totalTokens.toLong(),
+        )
+        scope.launch {
+            runCatching { dao.insert(record) }
+                .onSuccess {
+                    onRecorded?.let { callback ->
+                        runCatching { callback() }.onFailure { Log.w(TAG, "Direct usage callback failed", it) }
+                    }
+                }
+                .onFailure { Log.w(TAG, "Failed to record direct usage", it) }
+        }
+    }
+
     internal fun record(
         tag: UsageTag,
         providerSetting: ProviderSetting,

@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
@@ -24,6 +25,7 @@ import me.rerere.oauth.OAuthHttpClient
 import me.rerere.oauth.OAuthLoopbackCallbackServer
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.saveUploadFromBytes
 import me.rerere.rikkihub.data.model.Assistant
@@ -32,6 +34,28 @@ import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 import kotlin.io.encoding.Base64
 import kotlin.uuid.Uuid
+
+private const val MAX_MCP_IMAGE_DECODED_BYTES = 8L * 1024 * 1024
+
+data class LiveMcpToolPolicy(
+    val serverId: Uuid,
+    val serverName: String,
+    val tool: McpTool,
+    val needsApproval: Boolean,
+)
+
+data class McpStructuredImage(
+    val mimeType: String,
+    val bytes: ByteArray,
+)
+
+data class McpStructuredToolResult(
+    val isError: Boolean,
+    val texts: List<String> = emptyList(),
+    val structuredContent: JsonElement? = null,
+    val images: List<McpStructuredImage> = emptyList(),
+    val warnings: List<String> = emptyList(),
+)
 
 /**
  * MCP 子系统的公共入口。
@@ -117,6 +141,84 @@ class McpManager(
             }
     }
 
+    fun findLiveToolPolicy(
+        serverId: Uuid,
+        toolName: String,
+        assistantId: Uuid?,
+    ): LiveMcpToolPolicy? {
+        val settings = settingsStore.settingsFlow.value
+        val server = settings.mcpServers.firstOrNull { it.id == serverId } ?: return null
+        if (!server.commonOptions.enable) return null
+        if (assistantId != null) {
+            val assistant = settings.getAssistantById(assistantId) ?: return null
+            if (serverId !in assistant.mcpServers) return null
+        }
+        val tool = server.commonOptions.tools.firstOrNull { it.name == toolName && it.enable } ?: return null
+        return LiveMcpToolPolicy(
+            serverId = server.id,
+            serverName = server.commonOptions.name,
+            tool = tool,
+            needsApproval = tool.needsApproval,
+        )
+    }
+
+    suspend fun callToolStructured(
+        serverId: Uuid,
+        toolName: String,
+        args: JsonObject,
+        assistantId: Uuid? = null,
+    ): McpStructuredToolResult {
+        val live = findLiveToolPolicy(serverId, toolName, assistantId)
+            ?: return McpStructuredToolResult(
+                isError = true,
+                texts = listOf("MCP tool '$toolName' is currently disabled or unbound."),
+            )
+        val result = try {
+            sessionRegistry.callTool(live.serverId, live.tool.name, args)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: McpClientUnavailableException) {
+            return McpStructuredToolResult(
+                isError = true,
+                texts = listOf("Failed to execute MCP tool: ${e.message ?: e.javaClass.name}"),
+            )
+        }
+        val texts = ArrayList<String>()
+        val images = ArrayList<McpStructuredImage>()
+        val warnings = ArrayList<String>()
+        for (content in result.content) {
+            when (content) {
+                is TextContent -> texts += content.text
+                is ImageContent -> {
+                    val estimatedBytes = estimateBase64DecodedBytes(content.data)
+                    if (estimatedBytes > MAX_MCP_IMAGE_DECODED_BYTES) {
+                        warnings += "Skipped oversized MCP image (${estimatedBytes / (1024 * 1024)} MiB > 8 MiB limit)."
+                    } else {
+                        val decoded = runCatching { Base64.decode(content.data.trim()) }.getOrNull()
+                        if (decoded == null) {
+                            warnings += "Skipped malformed Base64 MCP image."
+                        } else if (decoded.size.toLong() > MAX_MCP_IMAGE_DECODED_BYTES) {
+                            warnings += "Skipped oversized MCP image (${decoded.size / (1024 * 1024)} MiB > 8 MiB limit)."
+                        } else {
+                            images += McpStructuredImage(
+                                mimeType = content.mimeType.ifBlank { "application/octet-stream" },
+                                bytes = decoded,
+                            )
+                        }
+                    }
+                }
+                else -> texts += JsonInstant.encodeToString(content)
+            }
+        }
+        return McpStructuredToolResult(
+            isError = result.isError == true,
+            texts = texts,
+            structuredContent = result.structuredContent,
+            images = images,
+            warnings = warnings,
+        )
+    }
+
     suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): List<UIMessagePart> {
         val result = try {
             sessionRegistry.callTool(serverId, toolName, args)
@@ -132,6 +234,11 @@ class McpManager(
                 else -> UIMessagePart.Text(JsonInstant.encodeToString(content))
             }
         }
+    }
+
+    private fun estimateBase64DecodedBytes(raw: String): Long {
+        val len = raw.length.toLong()
+        return (len * 3L) / 4L
     }
 
     fun onAppForegroundChanged(inForeground: Boolean) {

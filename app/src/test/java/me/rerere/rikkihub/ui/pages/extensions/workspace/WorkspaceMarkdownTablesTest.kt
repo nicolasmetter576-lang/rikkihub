@@ -284,4 +284,36 @@ class WorkspaceMarkdownTablesTest {
         runCurrent()
         assertEquals(initial, state.text.toString())
     }
+
+    @Test fun `undo back to the last self edited source still rebases table offsets`() = runTest {
+        val initial = "第一段\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n第二段"
+        val state = TextFieldState(initial)
+        val flush = WorkspaceEditorFlushController()
+        val coord = WorkspaceLiveTableCoordinator(state = state, initialScope = backgroundScope, initialFlushController = flush)
+        coord.syncFromRanges(WorkspaceMarkdownAnalyzer.analyze(initial).tables, initial)
+        val slot = coord.slots.single()
+
+        // Edit the table: S1 is the coordinator's own write.
+        coord.onCellEdited(slot, 0, 0, "x")
+        flush.flushNow()
+        val s1 = state.text.toString()
+        coord.onObservedTextChange(s1, markdown = true)
+
+        // Type above the table (S2), then undo that typing: the text is S1 again.
+        state.edit { replace(0, 0, "前面加的一行\n") }
+        coord.onObservedTextChange(state.text.toString(), markdown = true)
+        state.revertWorkspaceEditorTo(s1)
+        coord.onObservedTextChange(state.text.toString(), markdown = true)
+        assertEquals(s1.indexOf("| A"), slot.start)
+
+        // Editing the table now must replace only the table.
+        coord.onCellEdited(slot, 0, 1, "y")
+        flush.flushNow()
+        val doc = state.text.toString()
+        assertTrue(doc, doc.startsWith("第一段\n\n| A"))
+        assertTrue(doc, doc.endsWith("\n\n第二段"))
+        assertEquals(listOf("x", "y"), checkNotNull(WorkspaceMarkdownAnalyzer.analyze(doc).tables.singleOrNull()).let {
+            checkNotNull(WorkspaceMarkdownTables.parse(doc.substring(it.first, it.last + 1))).rows[0]
+        })
+    }
 }

@@ -26,6 +26,7 @@ import me.rerere.rikkihub.data.book.history.HistorySource
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.yield
@@ -69,6 +70,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkihub.data.ai.transformers.MessageTransformer
 import me.rerere.rikkihub.data.ai.transformers.OutputMessageTransformer
+import me.rerere.rikkihub.data.ai.transformers.VisualPass
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.ai.transformers.onGenerationFinish
 import me.rerere.rikkihub.data.ai.transformers.transforms
@@ -80,7 +82,11 @@ import me.rerere.rikkihub.data.ai.tools.local.PseudoIoNames
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.ui.TOOL_STEP_START_KEY
 import me.rerere.ai.ui.markedAsStepStart
+import me.rerere.common.prompt.PromptTexts
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.ChatToolSnapshot
+import me.rerere.rikkihub.data.ai.tools.ToolCategory
+import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.ai.tools.ToolExecutionConfig
 import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
 import me.rerere.rikkihub.data.ai.tools.withProviderWireToolRenames
@@ -130,6 +136,22 @@ internal const val EMPTY_TOOL_OUTPUT = "(no output)"
 internal const val TOOL_PROGRESS_COALESCE_MS = 200L
 /** 流式增量预览合并后的最短发送间隔（首帧与结构性事件零延迟直通）。 */
 internal const val STREAM_PREVIEW_COALESCE_MS = 20L
+/** 上游这么久没有新分片，就把最后一帧按定稿重新转换一次（节流的转换器可能还显示着旧结果）。 */
+internal const val STREAM_PREVIEW_SETTLE_MS = 200L
+
+/**
+ * 同 [channelFlow]，但生产侧失败时以该异常关闭通道而不是直接抛出：抛出会立刻取消收集方，
+ * 收集方若还没从 receive 恢复，刚交出去的那一帧（比如出错前补发的尾帧）就丢了。
+ */
+private fun <T> channelFlowDeliveringFailure(block: suspend ProducerScope<T>.() -> Unit): Flow<T> = channelFlow {
+    try {
+        block()
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (failure: Throwable) {
+        close(failure)
+    }
+}
 
 /**
  * 开启并行且本轮至少两个工具可并行时追加到工具系统提示的固定文案（内容不随状态变化，
@@ -191,7 +213,8 @@ private data class ToolPartRef(
  * 生产侧同步观测口 (仅 internal, 见 [GenerationLoop.generateTextObserved])。
  *
  * `generateText` 末尾 `flowOn(Dispatchers.IO)` 把生产/消费解耦进同一 channel;
- * 上游一旦抛错, 尚在通道中未被消费的事件会被丢弃 (collect 端补不回来)。
+ * 上游抛错时已发出的事件先交付再抛错（[channelFlowDeliveringFailure]），但默认缓冲的
+ * 消费者被取消时缓冲里的事件仍会丢弃。
  * 需要"每个成功步恰一次"精确统计的消费者 (如子代理 runStats) 实现本接口:
  * 它在生产协程内、与 emit 同一顺序收到 [GenerationChunk.StepFinished] /
  * [GenerationChunk.GenerationEnd], 不受通道丢弃影响。
@@ -253,6 +276,8 @@ sealed interface GenerationChunk {
          * calls BEFORE they are executed; channel consumers may ignore it.
          */
         val stepMessages: List<UIMessage>? = null,
+        /** 提供商在回答结束时顺带返回的会话标题（如 DeepSeek 原生会话标题）；未返回时为 null。 */
+        val conversationTitle: String? = null,
     ) : GenerationChunk
 
     /**
@@ -289,6 +314,7 @@ internal data class GenerationStepOutcome(
      * Override 反解 alias；固定 tools 调用者恒等于入参包装快照。
      */
     val toolSnapshot: ChatToolSnapshot? = null,
+    val conversationTitle: String? = null,
 )
 
 /**
@@ -321,6 +347,7 @@ private data class ProviderRequestInputs(
     val workspaceCwd: String?,
     val harnessMinimalWorkspace: Boolean,
     val exposeUpload: Boolean,
+    val requestConversationTitle: Boolean = false,
 )
 
 /**
@@ -440,7 +467,13 @@ class GenerationLoop(
         toolSnapshotProvider: (suspend () -> ChatToolSnapshot)? = null,
         /** 用量记到哪个来源；null = 对话（CHAT，记在 [conversationId] 与 [assistant] 名下） */
         usageTag: UsageTag? = null,
-    ): Flow<GenerationChunk> = channelFlow {
+        /** 本次生成的提示词模板：快照取不到时（拒绝、刷新失败）也用它，不回落出厂默认。 */
+        promptTexts: PromptTexts = PromptTexts.ORIGINAL_EN,
+        /** 是否请求支持原生会话标题的提供商（如 DeepSeek Flash）顺带返回会话标题。 */
+        requestConversationTitle: Boolean = false,
+        /** 可选同步检查点持久化回调：工具在关键状态转换（如 Codemode 启动前）写库，失败必须直接上抛。 */
+        persistToolCheckpoint: (suspend (List<UIMessage>) -> Unit)? = null,
+    ): Flow<GenerationChunk> = channelFlowDeliveringFailure {
         // channelFlow 而非 flow{}：工具执行经 gate 会切到带 WorkspaceOpElement 的
         // SupervisorJob 上下文，flow{} 的 SafeCollector 对外来 emit 做严格 context
         // 等值检查会抛 invariant violation；channelFlow 的 send 只走通道，跨上下文
@@ -481,7 +514,7 @@ class GenerationLoop(
                     progressDirty = true
                     if (progressFlushJob?.isActive != true) {
                         val wait = TOOL_PROGRESS_COALESCE_MS - (now - lastProgressSentAt)
-                        progressFlushJob = this@channelFlow.launch {
+                        progressFlushJob = this@channelFlowDeliveringFailure.launch {
                             delay(wait.coerceAtLeast(0))
                             messagesLock.withLock {
                                 if (progressDirty) {
@@ -507,7 +540,7 @@ class GenerationLoop(
         }
 
         // 固定 caller 的兼容快照（bindings 首重名保留 = 旧 `find{}` 语义）。
-        val fixedSnapshot = fixedToolsSnapshot(tools)
+        val fixedSnapshot = fixedToolsSnapshot(tools).copy(texts = promptTexts)
         // 本 run 最近一次成功 provider 请求使用的签发快照（响应名表随该请求冻结）。
         var lastIssuedSnapshot: ChatToolSnapshot? = null
         // 工具选取/审批/执行当前快照：provider 模式下每次取最新；取失败即抛出
@@ -533,6 +566,7 @@ class GenerationLoop(
         }
 
         var endReason: GenerationChunk.GenerationEnd.Reason? = null
+        var titleStillNeeded = requestConversationTitle
         for (stepIndex in 0 until maxSteps) {
             Log.i(TAG, "streamText: start step #$stepIndex (${model.id})")
 
@@ -582,16 +616,23 @@ class GenerationLoop(
                         // 本次快照取不到：明确受限，不回落旧表复活已关能力
                         approvalSnapshotFailure.isFailure -> ref.copy(
                             tool = tool.copy(
-                                output = unavailableToolParts(json, "SNAPSHOT_REFRESH_FAILED", tool.toolName)
+                                output = unavailableToolParts(json, "SNAPSHOT_REFRESH_FAILED", tool.toolName, fixedSnapshot.texts)
                             )
                         )
                         else -> {
                             val toolDef = approvalSnapshot?.bindings?.get(tool.toolName)
                             // 当前表里没有定义（模型幻觉/工具已关）→ 放行到执行阶段写
                             // "Tool not found" 错误 JSON 回灌，不置 Pending、不做近似匹配。
-                            if (toolDef != null && toolDef.needsApproval(tool.inputAsJson())) {
+                            val parsedArgs = tool.inputAsJson()
+                            if (toolDef != null && toolDef.needsApproval(parsedArgs)) {
                                 hasPendingApproval = true
-                                ref.copy(tool = tool.copy(approvalState = ToolApprovalState.Pending))
+                                val approvalMeta = toolDef.prepareApprovalMetadata?.invoke(parsedArgs)
+                                val mergedMeta = if (approvalMeta != null) {
+                                    replaceToolProgressMetadata(tool.metadata, approvalMeta)
+                                } else {
+                                    tool.metadata
+                                }
+                                ref.copy(tool = tool.copy(approvalState = ToolApprovalState.Pending, metadata = mergedMeta))
                             } else {
                                 ref
                             }
@@ -618,12 +659,13 @@ class GenerationLoop(
                 // 本轮助手消息已有的 part 来自之前的步骤（或续写前的内容），不再转换
                 val newPartsFrom = messages.lastOrNull()
                     ?.takeIf { it.role == MessageRole.ASSISTANT }?.parts?.size ?: 0
+                var lastShownReply: UIMessage? = null
                 val stepOutcome = generateInternal(
                     assistant = assistant,
                     settings = settings,
                     messages = messages,
                     snapshotProvider = requestSnapshotProvider,
-                    onUpdateMessages = { updated, attemptSnapshot ->
+                    onUpdateMessages = { updated, attemptSnapshot, pass ->
                         // 循环内部保留原始内容（think 标签等要等这一步结束才真正处理），
                         // 发出去的是本步新 part 做过视觉转换的版本
                         messages = updated
@@ -631,7 +673,7 @@ class GenerationLoop(
                         val shown = attemptSnapshot.pseudoIoFor(model)?.let { names ->
                             updated.replaceLast(PseudoIo.preview(updated.last(), newPartsFrom, names))
                         } ?: updated
-                        send(GenerationChunk.Messages(shown.withTransformedStep(newPartsFrom) {
+                        val transformed = shown.withTransformedStep(newPartsFrom) {
                             it.visualTransforms(
                                 transformers = outputTransformers,
                                 context = context,
@@ -639,9 +681,15 @@ class GenerationLoop(
                                 assistant = assistant,
                                 settings = settings,
                                 turn = turn,
-                                isStreamingPreview = true,
+                                visualPass = pass,
                             )
-                        }))
+                        }
+                        // 定稿帧和上一帧显示得一样就不再发，免得每次停顿都多一轮会话合并和通知
+                        val reply = transformed.lastOrNull()
+                        if (pass != VisualPass.SETTLED_PREVIEW || reply != lastShownReply) {
+                            lastShownReply = reply
+                            send(GenerationChunk.Messages(transformed))
+                        }
                     },
                     transformers = inputTransformers,
                     model = model,
@@ -657,10 +705,11 @@ class GenerationLoop(
                     workspaceCwd = workspaceCwd,
                     harnessMinimalWorkspace = harnessMinimalWorkspace,
                     exposeUpload = exposeUpload,
+                    requestConversationTitle = titleStillNeeded,
                     requestObserver = requestObserver,
                     onPreserveInterruptedAttempt = { updated, attemptSnapshot ->
                         val settled = updated.last()
-                            .settleInterruptedAttempt(newPartsFrom, attemptSnapshot.pseudoIoFor(model), json)
+                            .settleInterruptedAttempt(newPartsFrom, attemptSnapshot.pseudoIoFor(model), json, attemptSnapshot.texts)
                             ?: return@generateInternal false
                         val transformed = updated.replaceLast(settled).withTransformedStep(newPartsFrom) {
                             it.transforms(
@@ -759,12 +808,16 @@ class GenerationLoop(
                         ToolPartRef(messages.lastIndex, index, part)
                     } else null
                 }
+                if (!stepOutcome.conversationTitle.isNullOrBlank()) {
+                    titleStillNeeded = false
+                }
                 val stepFinished = GenerationChunk.StepFinished(
                     stepIndex = stepIndex,
                     usage = stepOutcome.usage,
                     finishReason = stepOutcome.finishReason,
                     pendingToolCount = toolCallRefs.size,
                     stepMessages = messages,
+                    conversationTitle = stepOutcome.conversationTitle,
                 )
                 notifyObserver(eventsObserver, stepFinished)
                 send(stepFinished)
@@ -817,9 +870,15 @@ class GenerationLoop(
                                     UIMessagePart.Text(
                                         json.encodeToString(
                                             buildJsonObject {
+                                                val runTexts = (lastIssuedSnapshot ?: fixedSnapshot).texts
                                                 put(
                                                     "error",
-                                                    JsonPrimitive("Tool execution denied by user. Reason: ${reason.ifBlank { "No reason provided" }}")
+                                                    JsonPrimitive(
+                                                        runTexts.text(
+                                                            "result.f01",
+                                                            "reason" to reason.ifBlank { runTexts.text("fragment.f28.no_reason") },
+                                                        )
+                                                    )
                                                 )
                                             }
                                         )
@@ -866,6 +925,7 @@ class GenerationLoop(
                                             json,
                                             "SNAPSHOT_REFRESH_FAILED",
                                             tool.toolName,
+                                            fixedSnapshot.texts,
                                         )
                                     )
                                 )
@@ -879,12 +939,27 @@ class GenerationLoop(
                                     "callId=${tool.toolCallId}, " +
                                     "provider=${provider::class.simpleName}, model=${model.modelId})",
                             )
+                            val cmCaps = executionSnapshot.workspaceCapabilities
+                            val cmHint = if (cmCaps != null &&
+                                cmCaps.codemodeMode == me.rerere.rikkihub.data.db.entity.CodemodeMode.ONLY &&
+                                cmCaps.codemodeWireName != null
+                            ) {
+                                val jsName = cmCaps.codemodeCallableTools[tool.toolName]
+                                    ?: cmCaps.codemodeCallableTools.values.firstOrNull { it == tool.toolName }
+                                if (jsName != null) {
+                                    "This workspace is in Codemode ONLY mode. Call `${cmCaps.codemodeWireName}` with `await tools.$jsName(...)` instead of calling `${tool.toolName}` directly."
+                                } else {
+                                    "This workspace is in Codemode ONLY mode. Call workspace/memory/search/MCP tools inside `${cmCaps.codemodeWireName}` via `tools.<name>(args)`."
+                                }
+                            } else null
                             executedTools += ref.copy(
                                 tool = tool.copy(
                                     output = toolNotFoundParts(
                                         json,
                                         tool.toolName,
                                         executionSnapshot.bindings.keys,
+                                        executionSnapshot.texts,
+                                        codemodeHint = cmHint,
                                     )
                                 )
                             )
@@ -904,7 +979,7 @@ class GenerationLoop(
                             )
                             executedTools += ref.copy(
                                 tool = tool.copy(
-                                    output = invalidToolArgumentsParts(json, tool.toolName, parseFailure)
+                                    output = invalidToolArgumentsParts(json, tool.toolName, parseFailure, executionSnapshot.texts)
                                 )
                             )
                             return
@@ -925,19 +1000,66 @@ class GenerationLoop(
                         // 调用的发布经 publishProgress 加锁（并合流限频）。定位按选取
                         // 时记录的下标, 不按 toolCallId: 空 id / 重复 id / 同 id 复用
                         // 已执行 call 时, 进度只写进本次调用自己的 part。
+                        // 防护：已持久化 runId+startedAt 的 Codemode 卡片绝不二次重跑
+                        if (tool.startedAt != null &&
+                            tool.metadata?.get("codemode_run_id") != null
+                        ) {
+                            executedTools += ref.copy(
+                                tool = tool.copy(
+                                    output = listOf(
+                                        UIMessagePart.Text(
+                                            buildJsonObject {
+                                                put("status", JsonPrimitive("outcome_unknown"))
+                                                put("started", JsonPrimitive(true))
+                                                put("tool", JsonPrimitive(tool.toolName))
+                                                put("error", JsonPrimitive("Codemode script already started previously and will not be re-executed automatically."))
+                                            }.toString()
+                                        )
+                                    )
+                                )
+                            )
+                            return
+                        }
+                        val ownerMessageId = messages.getOrNull(ref.messageIndex)?.id?.toString()
                         val toolExecutionContext = ToolExecutionContext(
                             toolCallId = tool.toolCallId,
-                        ) { metadata ->
-                            publishProgress { current ->
-                                updateToolPartMetadataAt(
-                                    messages = current,
-                                    messageIndex = ref.messageIndex,
-                                    partIndex = ref.partIndex,
-                                    expectedToolCallId = ref.tool.toolCallId,
-                                    metadata = metadata,
-                                )
-                            }
-                        }
+                            publishMetadataCallback = { metadata ->
+                                publishProgress { current ->
+                                    updateToolPartMetadataAt(
+                                        messages = current,
+                                        messageIndex = ref.messageIndex,
+                                        partIndex = ref.partIndex,
+                                        expectedToolCallId = ref.tool.toolCallId,
+                                        metadata = metadata,
+                                    )
+                                }
+                            },
+                            persistCheckpointCallback = { mutator ->
+                                val candidateMessages = messagesLock.withLock {
+                                    progressFlushJob?.cancel()
+                                    progressFlushJob = null
+                                    val msg = messages.getOrNull(ref.messageIndex)
+                                    val currentPart = msg?.parts?.getOrNull(ref.partIndex) as? UIMessagePart.Tool
+                                    if (msg != null && currentPart != null && currentPart.toolCallId == ref.tool.toolCallId) {
+                                        val mutated = mutator(currentPart)
+                                        val updatedParts = msg.parts.toMutableList().apply { set(ref.partIndex, mutated) }
+                                        messages.toMutableList().apply { set(ref.messageIndex, msg.copy(parts = updatedParts)) }
+                                    } else {
+                                        messages
+                                    }
+                                }
+                                // 同步落盘：失败直接上抛阻断进入 QuickJS，绝不吞错也不污染内存 messages！
+                                persistToolCheckpoint?.invoke(candidateMessages)
+                                messagesLock.withLock {
+                                    messages = candidateMessages
+                                    send(GenerationChunk.Messages(candidateMessages))
+                                    lastProgressSentAt = nowMillis()
+                                    progressDirty = false
+                                }
+                            },
+                            messageId = ownerMessageId,
+                            partIndex = ref.partIndex,
+                        )
                         // 先把开始时间写进消息，界面才能在执行期间实时显示耗时
                         val startedAt = Clock.System.now()
                         publishProgress { current ->
@@ -977,6 +1099,7 @@ class GenerationLoop(
                                         json,
                                         tool.toolName,
                                         policyCancelled,
+                                        executionSnapshot.texts,
                                     )
                                 )
                             )
@@ -997,10 +1120,17 @@ class GenerationLoop(
                                                 buildJsonObject {
                                                     put(
                                                         "error",
-                                                        JsonPrimitive(buildString {
-                                                            append("[${failure.javaClass.name}] ${failure.message}")
-                                                            append("\n${failure.stackTraceToString().take(MAX_TOOL_ERROR_CHARS)}")
-                                                        })
+                                                        JsonPrimitive(
+                                                            toolFailureText(
+                                                                texts = executionSnapshot.textsFor(
+                                                                    executionSnapshot.builtinToolId(tool.toolName, settings.toolOverrides),
+                                                                ),
+                                                                failure = failure,
+                                                                ambient = toolArgumentsAsVars(json, tool.input),
+                                                                builtinTool = executionSnapshot.builtinToolId(tool.toolName, settings.toolOverrides) != null,
+                                                                maxStackChars = MAX_TOOL_ERROR_CHARS,
+                                                            )
+                                                        )
                                                     )
                                                 }
                                             )
@@ -1032,11 +1162,17 @@ class GenerationLoop(
                             tool = timedTool.copy(
                                 output = maybeTruncateToolOutput(
                                     toolCallId = tool.toolCallId,
-                                    exempt = isToolOutputTruncationExempt(tool.toolName, settings.toolOverrides),
-                                    output = result,
+                                    exempt = isToolOutputTruncationExempt(
+                                        toolName = tool.toolName,
+                                        overrides = settings.toolOverrides,
+                                        stableId = toolDef.workspaceIdentity?.stableId,
+                                    ),
+                                    output = executionSnapshot.builtinToolId(tool.toolName, settings.toolOverrides)?.let { toolId ->
+                                        localizeToolOutput(json, executionSnapshot.textsFor(toolId), toolArgumentsAsVars(json, tool.input), result, toolId)
+                                    } ?: result,
                                     capabilities = outputSnapshot.workspaceCapabilities,
                                     fallbackCanSave = fallbackCanSave,
-                                ).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
+                                ).ifEmpty { listOf(UIMessagePart.Text(executionSnapshot.texts.text("result.f09"))) }
                             )
                         )
                     }
@@ -1402,7 +1538,7 @@ class GenerationLoop(
         assistant: Assistant,
         settings: Settings,
         messages: List<UIMessage>,
-        onUpdateMessages: suspend (List<UIMessage>, ChatToolSnapshot) -> Unit,
+        onUpdateMessages: suspend (List<UIMessage>, ChatToolSnapshot, VisualPass) -> Unit,
         transformers: List<MessageTransformer>,
         model: Model,
         providerImpl: Provider<ProviderSetting>,
@@ -1418,6 +1554,7 @@ class GenerationLoop(
         workspaceCwd: String? = null,
         harnessMinimalWorkspace: Boolean = false,
         exposeUpload: Boolean = true,
+        requestConversationTitle: Boolean = false,
         requestObserver: ProviderRequestObserver? = null,
         onPreserveInterruptedAttempt: suspend (List<UIMessage>, ChatToolSnapshot) -> Boolean = { _, _ -> false },
     ): GenerationStepOutcome {
@@ -1439,6 +1576,7 @@ class GenerationLoop(
             workspaceCwd = workspaceCwd,
             harnessMinimalWorkspace = harnessMinimalWorkspace,
             exposeUpload = exposeUpload,
+            requestConversationTitle = requestConversationTitle,
         )
         suspend fun buildCurrentAttempt(allowStreamedToolArguments: Boolean = true): ProviderAttemptRequest =
             buildCurrentProviderRequest(requestInputs, messages, allowStreamedToolArguments)
@@ -1447,6 +1585,7 @@ class GenerationLoop(
         // 统计被丢弃, 保证“一次成功的 provider 请求恰一次 StepFinished”的口径。
         var stepUsage: TokenUsage? = null
         var stepFinishReason: String? = null
+        var stepConversationTitle: String? = null
         // 本次 step 成功 attempt 使用的工具快照（签发绑定/审批判定的冻结表）。
         var stepSnapshot: ChatToolSnapshot? = null
         try {
@@ -1484,6 +1623,8 @@ class GenerationLoop(
                 )
                 var retryCount = 0
                 var rateLimitRetries = 0
+                var malformedToolCallRetries = 0
+                var transientMalformedHint: String? = null
                 var credentialSwitched = false
                 var disableStreamedToolArgumentsForStep = false
 
@@ -1495,11 +1636,17 @@ class GenerationLoop(
                         allowStreamedToolArguments = !disableStreamedToolArgumentsForStep,
                     )
                     val attemptSnapshot = attempt.snapshot
-                    val internalMessages = attempt.internalMessages
+                    val internalMessages = transientMalformedHint?.let { hint ->
+                        attempt.internalMessages + UIMessage(
+                            role = MessageRole.USER,
+                            parts = listOf(UIMessagePart.Text(hint)),
+                        )
+                    } ?: attempt.internalMessages
                     val params = attempt.params
                     val streamChunkHandler = StreamChunkHandler(model)
                     var attemptMessages = responseBaseMessages
                     var attemptFinishReason: String? = null
+                    var attemptConversationTitle: String? = null
                     // TPS 只算模型实际生成的时间：从首个 chunk 到响应结束
                     var firstChunk: TimeMark? = null
                     val flushMutex = Mutex()
@@ -1510,17 +1657,32 @@ class GenerationLoop(
                     var hasFlushedVisibleDelta = false
                     var lastFlushMark: TimeMark? = null
                     var trailingFlushJob: Job? = null
+                    var settleJob: Job? = null
                     var handlingError: Throwable? = null
 
                     suspend fun flushPreviewLocked() {
                         if (!dirty) return
-                        dirty = false
                         attemptMessages = streamChunkHandler.snapshot()
                         lastFlushMark = generationTimeSource.markNow()
-                        onUpdateMessages(
-                            attemptMessages.withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage),
-                            attemptSnapshot,
-                        )
+                        val published = attemptMessages.withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage)
+                        onUpdateMessages(published, attemptSnapshot, VisualPass.PREVIEW)
+                        // 交付成功才算刷过：挂在 send 上被取消时，尾帧留给出错收尾补发
+                        dirty = false
+                        settleJob?.cancel()
+                        settleJob = previewScope.launch {
+                            delay(STREAM_PREVIEW_SETTLE_MS)
+                            flushMutex.withLock {
+                                if (dirty || handlingError != null) return@withLock
+                                try {
+                                    // 同一份输入（含统计）再转换一次，不重算耗时
+                                    onUpdateMessages(published, attemptSnapshot, VisualPass.SETTLED_PREVIEW)
+                                } catch (cancel: CancellationException) {
+                                    throw cancel
+                                } catch (err: Throwable) {
+                                    handlingError = err
+                                }
+                            }
+                        }
                     }
 
                     try {
@@ -1542,7 +1704,10 @@ class GenerationLoop(
                                             processingStatus.value = null
                                             credentialSwitched = false
                                         }
-                                        if (chunk is StreamChunk.Finish) attemptFinishReason = chunk.finishReason
+                                        if (chunk is StreamChunk.Finish) {
+                                            attemptFinishReason = chunk.finishReason
+                                            attemptConversationTitle = chunk.conversationTitle
+                                        }
                                         streamChunkHandler.ingest(attemptMessages, chunk)
                                         hasIngested = true
                                         dirty = true
@@ -1584,9 +1749,8 @@ class GenerationLoop(
                                 }
                             }
                         }
-                        trailingFlushJob?.cancel()
                         previewScopeJob.cancel()
-                        trailingFlushJob?.join()
+                        previewScopeJob.join()
                         flushMutex.withLock {
                             handlingError?.let { throw StreamChunkHandlingException(it) }
                             if (hasIngested) {
@@ -1594,18 +1758,24 @@ class GenerationLoop(
                             }
                             dirty = false
                         }
+                        if (attemptFinishReason == "MALFORMED_FUNCTION_CALL" && malformedToolCallRetries < 1) {
+                            malformedToolCallRetries++
+                            transientMalformedHint = MALFORMED_TOOL_CALL_RETRY_HINT
+                            Log.w(TAG, "generateInternal: Gemini/AI Studio MALFORMED_FUNCTION_CALL on stream; retrying once with formatting hint")
+                            continue
+                        }
                         messages = attemptMessages.withStepStats(
                             firstChunk, streamChunkHandler.hasCompleteUsage, stepFinished = true,
                         )
                         stepUsage = streamChunkHandler.usage
                         stepFinishReason = attemptFinishReason
+                        stepConversationTitle = attemptConversationTitle
                         stepSnapshot = attemptSnapshot
                         break
                     } catch (error: Throwable) {
-                        trailingFlushJob?.cancel()
                         previewScopeJob.cancel()
                         if (error is CancellationException) throw error
-                        trailingFlushJob?.join()
+                        previewScopeJob.join()
                         val effectiveError = if (error !is StreamChunkHandlingException && handlingError != null) {
                             StreamChunkHandlingException(handlingError!!)
                         } else {
@@ -1624,6 +1794,13 @@ class GenerationLoop(
                             .filterIsInstance<ToolStreamProtocolException>()
                             .firstOrNull()
                         if (protocolError != null) {
+                            // Vertex MALFORMED_FUNCTION_CALL 单次轻量重试（不留中断分支、不进网络重试额度）
+                            if (protocolError.rawFinishReason == "MALFORMED_FUNCTION_CALL" && malformedToolCallRetries < 1) {
+                                malformedToolCallRetries++
+                                transientMalformedHint = MALFORMED_TOOL_CALL_RETRY_HINT
+                                Log.w(TAG, "generateInternal: Vertex MALFORMED_FUNCTION_CALL on stream; retrying once with formatting hint")
+                                continue
+                            }
                             // 回滚到这一步开始前的消息（含之前步骤的统计）
                             val baseMessage = stepBase ?: responseBaseMessages.last()
                             Log.w(
@@ -1649,7 +1826,21 @@ class GenerationLoop(
                         }
                         if (hasIngested) {
                             attemptMessages = streamChunkHandler.snapshot()
+                            // 无论接下来重试还是失败，先把已收到的全部内容按定稿显示：合并缓冲里没发的
+                            // 尾巴、节流还没追上的转换结果。等重试（可能好几秒）期间按停止，保存的也是它。
+                            try {
+                                onUpdateMessages(
+                                    attemptMessages.withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage),
+                                    attemptSnapshot,
+                                    VisualPass.SETTLED_PREVIEW,
+                                )
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (publishError: Exception) {
+                                Log.w(TAG, "generateInternal: publishing the failed attempt's tail failed", publishError)
+                            }
                         }
+                        dirty = false
                         if (
                             awaitRateLimitRetry(
                                 error = effectiveError,
@@ -1660,30 +1851,13 @@ class GenerationLoop(
                         ) {
                             rateLimitRetries++
                         } else {
-                            try {
-                                retryCount = awaitNetworkRetryOrThrow(
-                                    error = effectiveError,
-                                    retryCount = retryCount,
-                                    processingStatus = processingStatus,
-                                    enabled = settings.networkSetting.enableAutoRetry,
-                                )
-                            } catch (nonRetryable: Throwable) {
-                                if (nonRetryable !is CancellationException && dirty) {
-                                    dirty = false
-                                    runCatching {
-                                        onUpdateMessages(
-                                            attemptMessages.withStepStats(
-                                                firstChunk,
-                                                streamChunkHandler.hasCompleteUsage,
-                                            ),
-                                            attemptSnapshot,
-                                        )
-                                    }
-                                }
-                                throw nonRetryable
-                            }
+                            retryCount = awaitNetworkRetryOrThrow(
+                                error = effectiveError,
+                                retryCount = retryCount,
+                                processingStatus = processingStatus,
+                                enabled = settings.networkSetting.enableAutoRetry,
+                            )
                         }
-                        dirty = false
                         // 确定要重试了：这次尝试已经显示出来的内容结算成「已中断」留在前一个分支，
                         // 重试写进一条新 id 的助手消息，Conversation.updateCurrentMessages 让它成为当前分支。
                         currentCoroutineContext().ensureActive()
@@ -1711,35 +1885,53 @@ class GenerationLoop(
             } else {
                 // 非流式拿不到首 token 时间，只能统计最后一次尝试的整个请求耗时
                 var requestMark = generationTimeSource.markNow()
-                val result = executeProviderRequestWithRetry(
-                    processingStatus = processingStatus,
-                    network = settings.networkSetting,
-                ) {
-                    // 非流式同样每 attempt 重建（快照/提示/能力/策略一致），
-                    // 且构建后复查时效——发送面不落半更新快照。
-                    val attempt = buildCurrentAttempt()
-                    stepSnapshot = attempt.snapshot
-                    notifyRequestObserver(
-                        requestObserver,
-                        provider,
-                        attempt.internalMessages,
-                        attempt.params,
-                        messages,
-                    )
-                    requestMark = generationTimeSource.markNow()
-                    var switched = false
-                    withCredentialSwitchObserver(
+                var nonStreamMalformedRetries = 0
+                var nonStreamMalformedHint: String? = null
+                var result: me.rerere.ai.provider.TextGenerationResult
+                while (true) {
+                    result = executeProviderRequestWithRetry(
                         processingStatus = processingStatus,
-                        onSwitched = { switched = true },
+                        network = settings.networkSetting,
                     ) {
-                        providerImpl.generateText(
-                            providerSetting = provider,
-                            messages = attempt.internalMessages,
-                            params = attempt.params,
+                        // 非流式同样每 attempt 重建（快照/提示/能力/策略一致），
+                        // 且构建后复查时效——发送面不落半更新快照。
+                        val attempt = buildCurrentAttempt()
+                        stepSnapshot = attempt.snapshot
+                        val reqMessages = nonStreamMalformedHint?.let { hint ->
+                            attempt.internalMessages + UIMessage(
+                                role = MessageRole.USER,
+                                parts = listOf(UIMessagePart.Text(hint)),
+                            )
+                        } ?: attempt.internalMessages
+                        notifyRequestObserver(
+                            requestObserver,
+                            provider,
+                            reqMessages,
+                            attempt.params,
+                            messages,
                         )
-                    }.also {
-                        if (switched) processingStatus.value = null
+                        requestMark = generationTimeSource.markNow()
+                        var switched = false
+                        withCredentialSwitchObserver(
+                            processingStatus = processingStatus,
+                            onSwitched = { switched = true },
+                        ) {
+                            providerImpl.generateText(
+                                providerSetting = provider,
+                                messages = reqMessages,
+                                params = attempt.params,
+                            )
+                        }.also {
+                            if (switched) processingStatus.value = null
+                        }
                     }
+                    if (result.finishReason == "MALFORMED_FUNCTION_CALL" && nonStreamMalformedRetries < 1) {
+                        nonStreamMalformedRetries++
+                        nonStreamMalformedHint = MALFORMED_TOOL_CALL_RETRY_HINT
+                        Log.w(TAG, "generateInternal: non-stream MALFORMED_FUNCTION_CALL; retrying once with formatting hint")
+                        continue
+                    }
+                    break
                 }
                 val requestMillis = requestMark.elapsedNow().inWholeMilliseconds
                 // 同流式：本步从清空的统计开始，一次请求只有一份 usage，再与之前的步骤累加
@@ -1762,9 +1954,10 @@ class GenerationLoop(
                         stepFinished = true,
                     )
                     .withModelSnapshot(model)
-                stepSnapshot?.let { onUpdateMessages(messages, it) }
+                stepSnapshot?.let { onUpdateMessages(messages, it, VisualPass.PREVIEW) }
                 stepUsage = result.usage
                 stepFinishReason = result.finishReason
+                stepConversationTitle = result.conversationTitle
             }
         } finally {
             processingStatus.value = null
@@ -1774,6 +1967,7 @@ class GenerationLoop(
             usage = stepUsage,
             finishReason = stepFinishReason,
             toolSnapshot = stepSnapshot,
+            conversationTitle = stepConversationTitle,
         )
     }
 
@@ -1805,7 +1999,7 @@ class GenerationLoop(
                 appendLine()
                 append(tool.systemPrompt(model, messages))
             }
-            parallelToolCallsPrompt(settings.toolExecution, snapshot.tools)?.let {
+            parallelToolCallsPrompt(settings.toolExecution, snapshot.tools, snapshot.texts)?.let {
                 appendLine()
                 append(it)
             }
@@ -1867,6 +2061,7 @@ class GenerationLoop(
             workspaceToolPolicy = snapshot.wirePolicy,
             toolWireRenames = snapshot.wireRenames,
             allowStreamedToolArguments = allowStreamedToolArguments,
+            requestConversationTitle = requestConversationTitle,
         )
         ProviderAttemptRequest(snapshot, internalMessages, params)
     }
@@ -2242,7 +2437,12 @@ internal const val INTERRUPTED_TOOL_CALL_REASON = "RESPONSE_INTERRUPTED"
  * 伪工具读写走 [PseudoIo.settleInterrupted]（write 变文字）。其余这一步里还没执行的调用写上
  * unavailable 结果：永远不会再执行，这个分支以后被接着聊时也是成对的调用与结果。
  */
-internal fun UIMessage.settleInterruptedAttempt(newPartsFrom: Int, pseudoIo: PseudoIoNames?, json: Json): UIMessage? {
+internal fun UIMessage.settleInterruptedAttempt(
+    newPartsFrom: Int,
+    pseudoIo: PseudoIoNames?,
+    json: Json,
+    texts: PromptTexts = PromptTexts.ORIGINAL_EN,
+): UIMessage? {
     pseudoIo?.let { names -> PseudoIo.settleInterrupted(this, newPartsFrom, names)?.let { return it } }
     val keepFrom = newPartsFrom.coerceIn(0, parts.size)
     fun isPseudoCall(part: UIMessagePart.Tool) = pseudoIo != null && part.toolName in setOf(pseudoIo.read, pseudoIo.write)
@@ -2256,7 +2456,7 @@ internal fun UIMessage.settleInterruptedAttempt(newPartsFrom: Int, pseudoIo: Pse
         when {
             index < keepFrom || part !is UIMessagePart.Tool || part.isExecuted -> part
             isPseudoCall(part) -> null
-            else -> part.copy(output = unavailableToolParts(json, INTERRUPTED_TOOL_CALL_REASON, part.toolName))
+            else -> part.copy(output = unavailableToolParts(json, INTERRUPTED_TOOL_CALL_REASON, part.toolName, texts))
         }
     })
 }
@@ -2327,13 +2527,24 @@ internal fun UIMessage.withModelSnapshot(model: Model): UIMessage =
         this
     }
 
+/** 本次快照里 [wireName] 对应的内置工具稳定 ID；MCP 工具即使名字撞上内置别名也不算。 */
+private fun ChatToolSnapshot.builtinToolId(wireName: String, overrides: Map<String, ToolOverride>): String? {
+    if (toolCategories[wireName] == ToolCategory.MCP) return null
+    return resolveBuiltinToolId(wireName, overrides).takeIf { BuiltinToolCatalog[it] != null }
+}
+
+/** 搜索工具的报错只跟全局模板（和它的参数一样），其余跟本次生成的模板。 */
+private fun ChatToolSnapshot.textsFor(toolId: String?): PromptTexts =
+    if (toolId == BuiltinToolIds.SEARCH_WEB || toolId == BuiltinToolIds.SCRAPE_WEB) globalTexts else texts
+
 /** 开启并行且至少两个工具可并行时的提示文案（子代理可并行时追加子代理句）。 */
-internal fun parallelToolCallsPrompt(config: ToolExecutionConfig, tools: List<Tool>): String? {
+internal fun parallelToolCallsPrompt(config: ToolExecutionConfig, tools: List<Tool>, texts: PromptTexts = PromptTexts.ORIGINAL_EN): String? {
     if (config.effectiveLimit() <= 1) return null
     val parallelTools = tools.filter { it.concurrency.mayRunInParallel }
     if (parallelTools.size < 2) return null
     val subagentParallel = parallelTools.any { it.workspaceIdentity?.stableId == BuiltinToolIds.SUBAGENT }
-    return if (subagentParallel) "$PARALLEL_TOOL_CALLS_PROMPT $PARALLEL_SUBAGENTS_PROMPT" else PARALLEL_TOOL_CALLS_PROMPT
+    val base = texts.text("prompt.f10")
+    return if (subagentParallel) "$base ${texts.text("prompt.f27")}" else base
 }
 
 /**
@@ -2387,12 +2598,17 @@ internal fun updateToolPartMetadataAt(
     return messages.toMutableList().apply { set(messageIndex, updated) }
 }
 
-// Provider-issued signature/order provenance on a tool call part. Gemini 3+ rejects the next
-// request with HTTP 400 when the step's first function call comes back without its thoughtSignature.
+private const val MALFORMED_TOOL_CALL_RETRY_HINT =
+    "Your previous tool call was rejected by the API with MALFORMED_FUNCTION_CALL (likely due to invalid JSON or complex string escaping). Please retry once with cleanly formatted valid JSON arguments and simpler string quoting."
+
+// Provider-issued signature/order provenance and server-issued Codemode approval grant.
+// Gemini 3+ rejects the next request with HTTP 400 when the step's first function call comes back
+// without its thoughtSignature; Codemode requires preserving its signed approval grant across progress updates.
 private val PROVIDER_TOOL_METADATA_KEYS = setOf(
     "thoughtSignature",
     "interactions_signature", "interactions_step_index", "interactions_content_index", "interactions_exchange_key",
     TOOL_STEP_START_KEY,
+    "codemode_approval_grant",
 )
 
 /** Progress replaces its own UI metadata, but never erases provider provenance or forges it. */

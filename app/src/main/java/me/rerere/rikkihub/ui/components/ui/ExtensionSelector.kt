@@ -84,13 +84,7 @@ fun ExtensionSelector(
     }
 
     val isCliSession = conversation?.cliSession != null
-    val tabs = remember(isCliSession) {
-        if (isCliSession) {
-            listOf(ExtensionTab.QUICK_MESSAGES, ExtensionTab.MODE_INJECTIONS, ExtensionTab.SKILLS)
-        } else {
-            ExtensionTab.entries
-        }
-    }
+    val tabs = remember { ExtensionTab.entries }
     val pagerState = rememberPagerState(pageCount = { tabs.size })
     LaunchedEffect(tabs.size) {
         if (pagerState.currentPage >= tabs.size) {

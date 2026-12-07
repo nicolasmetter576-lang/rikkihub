@@ -586,6 +586,10 @@ class WorkspaceDeviceDirectoryServiceTest {
         override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = 0
         override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long) = 0
         override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) = 0
+        override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = 0
+        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = 0
+        override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0
+        override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = 0
         override suspend fun deleteById(id: String): Int = if (rows.remove(id) != null) 1 else 0
         // updateInTransaction / mergeToolApprovals / mergeToolEnablement 用接口默认实现
     }

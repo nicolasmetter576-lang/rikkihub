@@ -60,6 +60,12 @@ class CredentialSwitchObserver(
 /** 仅附着非敏感标签（备注 / projectId / 脱敏尾号）供请求日志展示。 */
 data class CredentialLogTag(val label: String)
 
+/** 标记包含敏感内容（如截图或截屏 OCR 文本）的请求，请求日志拦截器不得采集其正文。 */
+object SensitiveBodyLogTag
+
+fun okhttp3.Request.Builder.tagSensitiveIf(sensitive: Boolean): okhttp3.Request.Builder =
+    apply { if (sensitive) tag(SensitiveBodyLogTag::class.java, SensitiveBodyLogTag) }
+
 class UpstreamStreamRateLimitException(
     message: String,
     val statusCode: Int,

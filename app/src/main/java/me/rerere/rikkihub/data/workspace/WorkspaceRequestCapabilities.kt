@@ -2,6 +2,7 @@ package me.rerere.rikkihub.data.workspace
 
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.db.entity.CodemodeMode
 
 /**
  * 单个 provider 请求的工作区能力快照（提示/输出按真实能力渲染）。
@@ -44,22 +45,59 @@ data class WorkspaceRequestCapabilities(
     val rootfsEnvironment: String = "",
     /** Book workspaces: the book has locked chapters or passages (the reminder then adds one line about them). */
     val bookLocked: Boolean = false,
+    /** Remote SSH workspaces: shell tools execute on the remote PC and cannot access phone-local `/tool_outputs` or `/subagent_runs`. */
+    val remoteEnabled: Boolean = false,
+    /** Raw configured remote directory path (never trimmed) captured for remote prompt/tool rendering. */
+    val remotePath: String? = null,
+    /** Final wire name of the skill loader tool in this request; null when no skill tool is declared (e.g. no enabled skills or subagent child). */
+    val useSkillWireName: String? = BuiltinToolIds.USE_SKILL,
+    /** Effective overrides captured at snapshot time so provider wire renames re-render with the same overrides. */
+    val effectiveReminderOverrides: Map<String, me.rerere.rikkihub.data.ai.tools.ToolOverride>? = null,
+    /** Active Codemode mode for this request (`OFF` keeps prompts/surfaces byte-for-byte identical). */
+    val codemodeMode: CodemodeMode = CodemodeMode.OFF,
+    /** Stable ID -> JS identifier inside `tools.*` for tools callable inside Codemode. */
+    val codemodeCallableTools: Map<String, String> = emptyMap(),
+    /** Pre-rendered Codemode routing note (`HYBRID`) or compact TS catalog (`ONLY`) injected outside user templates. */
+    val codemodeCatalogBlock: String = "",
+    /** Final wire name of `codemode` when exposed in this request. */
+    val codemodeWireName: String? = null,
+    /** Total tools callable inside Codemode (for context usage breakdown UI). */
+    val codemodeManagedToolCount: Int = 0,
+    /** Deferred MCP tools callable inside Codemode without top-level schema bloat. */
+    val codemodeDeferredMcpCount: Int = 0,
 ) {
     /** [stableId] 对应的本次 wire 名（null = 未启用/不在快照）。 */
     fun wireNameOf(stableId: String): String? = availableToolNames[stableId]
 
-    /** [stableId] 本次是否可用。 */
-    fun hasTool(stableId: String): Boolean = stableId in availableToolNames
+    /** [stableId] 本次是否可用（顶层直接可用或 Codemode 内部可调）。 */
+    fun hasTool(stableId: String): Boolean =
+        stableId in availableToolNames || (codemodeMode != CodemodeMode.OFF && stableId in codemodeCallableTools)
 
-    /** 按偏好序取第一个可用回读工具的 stableId：shell 族优先于查看族。 */
+    /**
+     * 按偏好序取第一个可用回读工具的 stableId：
+     * - 本地工作区：shell 族优先于查看族；
+     * - 远程 SSH 工作区：shell 跑在远端电脑，读不到手机本地 `/tool_outputs` 与 `/subagent_runs`，仅允许文件读取工具；
+     * - Codemode ONLY 模式：顶层折叠工具仍可通过 `codemode` 内 `tools.*` 回读 `/tool_outputs`。
+     */
     val readbackStableId: String?
-        get() = READBACK_TOOL_IDS.firstOrNull { it in availableToolNames }
+        get() {
+            val candidates = if (remoteEnabled) LOCAL_FILE_READBACK_TOOL_IDS else READBACK_TOOL_IDS
+            return candidates.firstOrNull { it in availableToolNames }
+                ?: if (codemodeMode == CodemodeMode.ONLY && codemodeWireName != null) {
+                    candidates.firstOrNull { it in codemodeCallableTools }
+                } else {
+                    null
+                }
+        }
 
-    /** 任一可回读 `/tool_outputs` 的工具可用：read/bash/shell/editor 之一。 */
+    /** 任一可回读 `/tool_outputs` 的工具可用：本地为 read/bash/shell/editor 之一，远程为 read/editor 之一。 */
     val hasReadbackTool: Boolean get() = readbackStableId != null
 
-    /** 回读工具的 wire 名（用于提示文案展示真实名）。 */
-    val readbackWireName: String? get() = readbackStableId?.let { availableToolNames[it] }
+    /** 回读工具的 wire 名（ONLY 折叠时返回 `tools.<jsName>` 供指引按脚本调用）。 */
+    val readbackWireName: String?
+        get() = readbackStableId?.let { id ->
+            availableToolNames[id] ?: codemodeCallableTools[id]?.let { "tools.$it" }
+        }
 
     /** `/tool_outputs` 是否在本次快照的挂载目标里。 */
     val exposesToolOutputs: Boolean get() = TOOL_OUTPUTS_GUEST_PATH in exposedTargets
@@ -72,6 +110,12 @@ data class WorkspaceRequestCapabilities(
 
     companion object {
         const val TOOL_OUTPUTS_GUEST_PATH = "/tool_outputs"
+
+        /** 可回读手机本地挂载目录的文件读取工具稳定 ID（远程工作区专用）。 */
+        val LOCAL_FILE_READBACK_TOOL_IDS: List<String> = listOf(
+            BuiltinToolIds.WORKSPACE_READ_FILE,
+            BuiltinToolIds.STR_REPLACE_EDITOR,
+        )
 
         /** 可回读工具输出的稳定 ID，按提示偏好排序（shell 族优先，可直接 grep/cat）。 */
         val READBACK_TOOL_IDS: List<String> = listOf(

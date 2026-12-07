@@ -63,6 +63,7 @@ import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.UIAvatar
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.hooks.EditStateContent
 import me.rerere.rikkihub.ui.hooks.heroAnimation
@@ -83,6 +84,7 @@ fun AssistantDetailPage(id: String) {
     val privateMemoryCount by vm.privateMemoryCount.collectAsStateWithLifecycle()
     val globalMemoryCount by vm.globalMemoryCount.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
+    val settings = LocalSettings.current
     val nameState = useEditState<String> { name ->
         vm.update(assistant.copy(name = name.trim()))
     }
@@ -149,7 +151,7 @@ fun AssistantDetailPage(id: String) {
                 )
             }
 
-            if (assistant.defaultCliAgentId != null && assistant.workspaceId != null) {
+            if (assistant.defaultCliAgentId != null && (assistant.workspaceId != null || !settings.sharedCliWorkspaceId.isNullOrBlank())) {
                 item {
                     Surface(
                         modifier = Modifier

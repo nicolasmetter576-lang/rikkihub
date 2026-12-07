@@ -58,3 +58,23 @@
 -dontwarn org.apache.logging.log4j.spi.ExtendedLoggerWrapper
 -dontwarn reactor.blockhound.BlockHound$Builder
 -dontwarn reactor.blockhound.integration.BlockHoundIntegration
+
+# JSch (SSH / SFTP remote workspace): reflection-loaded algorithm, auth and channel classes.
+# Do NOT keep org.bouncycastle.** broadly so R8 shakes out unused BC ciphers/algorithms.
+-keep class com.jcraft.jsch.** { *; }
+-dontwarn org.newsclub.net.unix.**
+-dontwarn com.sun.jna.**
+-dontwarn javax.security.sasl.**
+-dontwarn org.ietf.jgss.**
+
+# ONNX Runtime Android (offline PaddleOCR): JNI classes referenced from libonnxruntime4j_jni.so.
+-keep class ai.onnxruntime.** { *; }
+
+# QuickJS-kt Android (Codemode): JNI classes referenced from libquickjs.so (consumer rules omit MemoryUsage).
+-keep class com.dokar.quickjs.MemoryUsage { *; }
+-keep class com.dokar.quickjs.QuickJs { *; }
+-keep class com.dokar.quickjs.QuickJsException { *; }
+-keep class com.dokar.quickjs.QuickJsInterruptedException { *; }
+-keep class com.dokar.quickjs.binding.JsFunction { *; }
+-keep class com.dokar.quickjs.binding.JsObject { *; }
+-keep class com.dokar.quickjs.binding.JsProperty { *; }

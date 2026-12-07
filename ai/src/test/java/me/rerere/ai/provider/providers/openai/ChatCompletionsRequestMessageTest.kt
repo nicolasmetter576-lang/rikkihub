@@ -37,28 +37,16 @@ class ChatCompletionsRequestMessageTest {
         api = ChatCompletionsAPI(OkHttpClient())
     }
 
-    // Helper to invoke private buildMessages method via reflection
     private fun invokeBuildMessages(
         messages: List<UIMessage>,
         includeHistoryReasoning: Boolean = true,
         includeOpenRouterReasoningDetails: Boolean = false,
-    ): JsonArray {
-        val method = ChatCompletionsAPI::class.java.getDeclaredMethod(
-            "buildMessages",
-            List::class.java,
-            Boolean::class.javaPrimitiveType,
-            Boolean::class.javaPrimitiveType,
-            List::class.java
-        )
-        method.isAccessible = true
-        return method.invoke(
-            api,
-            messages,
-            includeHistoryReasoning,
-            includeOpenRouterReasoningDetails,
-            listOf(Modality.TEXT, Modality.IMAGE)
-        ) as JsonArray
-    }
+    ): JsonArray = api.buildMessages(
+        messages = messages,
+        includeHistoryReasoning = includeHistoryReasoning,
+        includeOpenRouterReasoningDetails = includeOpenRouterReasoningDetails,
+        supportInputModalities = listOf(Modality.TEXT, Modality.IMAGE),
+    )
 
     private fun invokeParseMessage(message: JsonObject): UIMessage {
         val method = ChatCompletionsAPI::class.java.getDeclaredMethod(
