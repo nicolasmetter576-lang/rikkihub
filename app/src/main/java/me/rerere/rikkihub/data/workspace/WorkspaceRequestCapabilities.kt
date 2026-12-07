@@ -49,6 +49,8 @@ data class WorkspaceRequestCapabilities(
     val remoteEnabled: Boolean = false,
     /** Raw configured remote directory path (never trimmed) captured for remote prompt/tool rendering. */
     val remotePath: String? = null,
+    /** Whether a Linux/remote shell environment is ready (false for lightweight no-Linux local workspaces). */
+    val shellReady: Boolean = true,
     /** Final wire name of the skill loader tool in this request; null when no skill tool is declared (e.g. no enabled skills or subagent child). */
     val useSkillWireName: String? = BuiltinToolIds.USE_SKILL,
     /** Effective overrides captured at snapshot time so provider wire renames re-render with the same overrides. */

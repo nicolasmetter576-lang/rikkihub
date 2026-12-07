@@ -119,9 +119,19 @@ val repositoryModule = module {
         )
     }
 
+    single { me.rerere.rikkihub.data.workspace.WorkspaceRuntimeCoordinator() }
+
+    // Monotonic topology cache: root -> (updatedAt, linuxRuntimeId); never wiped by stale Flow snapshots!
+    single(qualifier = org.koin.core.qualifier.named("workspaceRuntimeTopologyCache")) {
+        ConcurrentHashMap<String, Pair<Long, String?>>()
+    }
+
     single {
         val context: Context = get()
         val filesRoot = context.filesDir.canonicalFile
+        val sharedLinuxDir = File(File(filesRoot, "workspace_runtimes"), "shared")
+        val runtimeTopologyCache: ConcurrentHashMap<String, Pair<Long, String?>> =
+            get(qualifier = org.koin.core.qualifier.named("workspaceRuntimeTopologyCache"))
         WorkspaceManager(
             baseDir = File(filesRoot, "workspaces"),
             shellRunner = ProotShellRunner(
@@ -157,8 +167,21 @@ val repositoryModule = module {
                     target = WorkspaceUrlHandoff.GUEST_DIR,
                 ),
             ),
+            linuxDirResolver = { root ->
+                if (runtimeTopologyCache[root]?.second == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED) {
+                    sharedLinuxDir
+                } else {
+                    File(File(File(filesRoot, "workspaces"), root), "linux")
+                }
+            },
+            isSharedRuntimeResolver = { root ->
+                runtimeTopologyCache[root]?.second == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED
+            },
+            sharedLinuxDirProvider = { sharedLinuxDir },
         )
     }
+
+    single { RootfsInstaller(get()) }
 
     single { WorkspaceRemoteSecretStore(get<Context>()) }
 
@@ -182,7 +205,7 @@ val repositoryModule = module {
         val manager: WorkspaceManager = get()
         LocalWorkspaceBackend(
             manager = manager,
-            installer = RootfsInstaller(manager),
+            installer = get(),
             nativeLibraryDir = File(context.applicationInfo.nativeLibraryDir),
             deviceGuard = runCatching {
                 WorkspaceDeviceDirectoryGuard(Environment.getExternalStorageDirectory())
@@ -225,6 +248,8 @@ val repositoryModule = module {
 
     single<WorkspaceBackend> {
         val modeCache: ConcurrentHashMap<String, Pair<Long, WorkspaceBackendKind>> = get()
+        val runtimeTopologyCache: ConcurrentHashMap<String, Pair<Long, String?>> =
+            get(qualifier = org.koin.core.qualifier.named("workspaceRuntimeTopologyCache"))
         val workspaceDao = get<me.rerere.rikkihub.data.db.dao.WorkspaceDAO>()
         fun kindOf(ws: me.rerere.rikkihub.data.db.entity.WorkspaceEntity): WorkspaceBackendKind = when {
             !ws.remoteEnabled -> WorkspaceBackendKind.LOCAL
@@ -233,15 +258,16 @@ val repositoryModule = module {
         }
         workspaceDao.listFlow()
             .onEach { list ->
-                val seenRoots = HashSet<String>(list.size)
                 for (ws in list) {
-                    seenRoots += ws.root
                     val nextKind = kindOf(ws)
                     modeCache.compute(ws.root) { _, prev ->
                         if (prev != null && ws.updatedAt < prev.first) prev else ws.updatedAt to nextKind
                     }
+                    val nextRuntimeId = if (ws.remoteEnabled) null else ws.linuxRuntimeId
+                    runtimeTopologyCache.compute(ws.root) { _, prev ->
+                        if (prev != null && ws.updatedAt < prev.first) prev else ws.updatedAt to nextRuntimeId
+                    }
                 }
-                modeCache.keys.retainAll(seenRoots)
             }
             .launchIn(get<AppScope>())
 
@@ -262,6 +288,9 @@ val repositoryModule = module {
     single {
         val context: Context = get()
         val modeCache: ConcurrentHashMap<String, Pair<Long, WorkspaceBackendKind>> = get()
+        val runtimeTopologyCache: ConcurrentHashMap<String, Pair<Long, String?>> =
+            get(qualifier = org.koin.core.qualifier.named("workspaceRuntimeTopologyCache"))
+        val koin = this
         WorkspaceRepository(
             dao = get(), manager = get(), settingsStore = get(),
             runtimeGate = get(), sessionInvalidation = get(),
@@ -278,6 +307,13 @@ val repositoryModule = module {
             },
             syncedBookBackend = get(),
             remoteConfigDao = get(),
+            runtimeCoordinator = get(),
+            runtimeManagerProvider = { koin.get<me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager>() },
+            localWorkspaceManager = get(),
+            onTopologyDeleted = { root ->
+                modeCache.remove(root)
+                runtimeTopologyCache.remove(root)
+            },
             onBackendTopologyChanged = { ws ->
                 val nextKind = when {
                     !ws.remoteEnabled -> WorkspaceBackendKind.LOCAL
@@ -286,6 +322,10 @@ val repositoryModule = module {
                 }
                 modeCache.compute(ws.root) { _, prev ->
                     if (prev != null && ws.updatedAt < prev.first) prev else ws.updatedAt to nextKind
+                }
+                val nextRuntimeId = if (ws.remoteEnabled) null else ws.linuxRuntimeId
+                runtimeTopologyCache.compute(ws.root) { _, prev ->
+                    if (prev != null && ws.updatedAt < prev.first) prev else ws.updatedAt to nextRuntimeId
                 }
                 // 绑定或解除电脑目录后书稿换了目录（镜像 / 手机本地稿），文件索引缓存按新目录重量
                 runCatching { get<BookStore>().forget(ws.id) }
@@ -355,6 +395,14 @@ val repositoryModule = module {
     single { me.rerere.rikkihub.data.cli.AgyGuardConfigStore() }
 
     single { me.rerere.rikkihub.data.cli.AgyProfileStore(File(get<Context>().filesDir, me.rerere.rikkihub.data.cli.AgyProfileStore.DIR)) }
+
+    single {
+        me.rerere.rikkihub.data.cli.CliCatalogStore(
+            File(get<Context>().filesDir, me.rerere.rikkihub.data.cli.CliCatalogStore.FILE_NAME),
+        ).also { store ->
+            get<AppScope>().launch { store.ensureLoaded() }
+        }
+    }
 
     single { FileManagerPicks() }
 

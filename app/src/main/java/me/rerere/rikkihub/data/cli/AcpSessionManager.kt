@@ -19,11 +19,14 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceHandleClass
@@ -58,6 +61,10 @@ data class CliLaunch(
     val usesSharedWorkspace: Boolean = false,
     /** Minimal exposed mount targets when [usesSharedWorkspace] is true (e.g. `/upload` for attachments). */
     val exposedTargetsOverride: Set<String> = emptySet(),
+    /** Whether to bind `CliHistory` at `/.antihistory`; disabled for ephemeral catalog probes. */
+    val mountHistory: Boolean = true,
+    /** Explicit isolated `/workspace` directory for ephemeral probes so shared pure-chat workspace is never touched. */
+    val explicitWorkspaceDir: java.io.File? = null,
 )
 
 /** Another conversation's CLI is running a turn; only one agent process is kept (memory). */
@@ -106,6 +113,7 @@ class AcpSessionManager internal constructor(
     val history: CliHistory,
     val profileStore: AgyProfileStore? = null,
     val guardConfigStore: AgyGuardConfigStore = AgyGuardConfigStore(),
+    val catalogStore: CliCatalogStore? = null,
     private val idleTimeoutMs: Long = IDLE_TIMEOUT_MS,
     private val backgroundIdleTimeoutMs: Long = BACKGROUND_IDLE_TIMEOUT_MS,
     private val nowMonoMs: () -> Long = { System.nanoTime() / 1_000_000L },
@@ -117,12 +125,14 @@ class AcpSessionManager internal constructor(
         history: CliHistory,
         profileStore: AgyProfileStore? = null,
         guardConfigStore: AgyGuardConfigStore = AgyGuardConfigStore(),
+        catalogStore: CliCatalogStore? = null,
     ) : this(
         context = context,
         workspaceRepository = workspaceRepository,
         history = history,
         profileStore = profileStore,
         guardConfigStore = guardConfigStore,
+        catalogStore = catalogStore,
         idleTimeoutMs = IDLE_TIMEOUT_MS,
         backgroundIdleTimeoutMs = BACKGROUND_IDLE_TIMEOUT_MS,
         nowMonoMs = { System.nanoTime() / 1_000_000L },
@@ -133,10 +143,12 @@ class AcpSessionManager internal constructor(
         val session: AcpSession,
         internal val process: WorkspaceSubprocess,
         internal val promptFile: String?,
+        internal val promptHostFile: java.io.File? = null,
         val bridge: AcpLocalBridge? = null,
         initialMonoMs: Long = System.nanoTime() / 1_000_000L,
     ) {
         internal var token: WorkspaceHandleToken? = null
+        internal var catalogObserver: Job? = null
         @Volatile internal var busy = false
         private val worldInfoLock = Any()
         private var worldInfoSessionId: String? = null
@@ -339,8 +351,9 @@ class AcpSessionManager internal constructor(
                 started
             }
             currentCoroutineContext().ensureActive()
+            val gateId = workspaceRepository.cliHostGateId(launch.workspaceId)
             return workspaceRepository.runtimeGate.withOperation(
-                workspaceId = launch.workspaceId,
+                workspaceId = gateId,
                 kind = WorkspaceOperationKind.GENERATION,
                 handleClass = WorkspaceHandleClass.CLI_SESSION,
             ) {
@@ -371,6 +384,129 @@ class AcpSessionManager internal constructor(
         }
     }
 
+    /** Records an observed ACP runtime catalog snapshot immediately (e.g. right after `session/new` before applying user overrides). */
+    suspend fun recordRuntimeCatalog(agentId: String, workspaceId: String, runtime: AcpRuntimeInfo) {
+        catalogStore?.record(agentId, workspaceId, runtime)
+    }
+
+    /**
+     * Lightweight, ephemeral catalog probe (`initialize` + `session/new` + bounded `closeSession`)
+     * that discovers available models/modes/configOptions without sending a chat message, without
+     * polluting `CliHistory` or shared pure-chat `/workspace`, and without publishing to [state].
+     */
+    suspend fun probeCatalog(workspaceId: String, agent: CliAgent): AcpRuntimeInfo {
+        val probeId = Uuid.random()
+        val probeDir = java.io.File(appContext.cacheDir, "cli-probe-$probeId")
+        val probeLaunch = CliLaunch(
+            conversationId = probeId,
+            agent = agent,
+            workspaceId = workspaceId,
+            filesScope = null,
+            cwd = me.rerere.workspace.WorkspaceManager.ROOTFS_WORKSPACE_DIR,
+            promptFileText = "".takeIf { agent.usesPromptFile },
+            agyProfileMountSource = null,
+            agyAgentName = null,
+            useLocalBridge = false,
+            usesSharedWorkspace = true,
+            exposedTargetsOverride = emptySet(),
+            mountHistory = false,
+            explicitWorkspaceDir = probeDir,
+        )
+        var victimToRetire: Live? = null
+        var pending: PendingStart? = null
+        val reusedRuntime: AcpRuntimeInfo? = mutex.withLock {
+            val existing = live
+            if (existing != null) {
+                if (existing.busy) throw CliBusyException(existing.launch.conversationId)
+                val freshToken = existing.token?.let { workspaceRepository.runtimeGate.isHandleFresh(it) } == true
+                if (!existing.session.isClosed &&
+                    existing.process.isAlive &&
+                    freshToken &&
+                    existing.launch.agent == agent &&
+                    existing.launch.workspaceId == workspaceId &&
+                    existing.session.runtime.value.hasCatalogChoices
+                ) {
+                    return@withLock existing.session.runtime.value
+                }
+            }
+            starting?.let { active -> throw CliBusyException(active.launch.conversationId) }
+            if (existing != null) {
+                victimToRetire = detachLiveLocked(existing)
+            }
+            pending = PendingStart(probeLaunch).also { starting = it }
+            null
+        }
+        if (reusedRuntime != null) {
+            catalogStore?.record(agent.id, workspaceId, reusedRuntime)
+            return reusedRuntime
+        }
+        val activePending = pending!!
+        return try {
+            coroutineScope {
+                val job = async {
+                    var started: Live? = null
+                    try {
+                        if (victimToRetire != null) {
+                            withContext(NonCancellable) { retireHandle(victimToRetire) }
+                        }
+                        currentCoroutineContext().ensureActive()
+                        withContext(Dispatchers.IO) { probeDir.mkdirs() }
+                        val canonicalProbeLaunch = probeLaunch.copy(explicitWorkspaceDir = probeDir.canonicalFile)
+                        val gateId = workspaceRepository.cliHostGateId(workspaceId)
+                        val liveProbe = withTimeout(PROBE_TIMEOUT_MS) {
+                            start(canonicalProbeLaunch)
+                        }.also { started = it }
+                        workspaceRepository.runtimeGate.withOperation(
+                            workspaceId = gateId,
+                            kind = WorkspaceOperationKind.GENERATION,
+                            handleClass = WorkspaceHandleClass.CLI_SESSION,
+                        ) {
+                            val opened = withTimeout(PROBE_TIMEOUT_MS) {
+                                liveProbe.session.open(
+                                    savedSessionId = null,
+                                    cwd = me.rerere.workspace.WorkspaceManager.ROOTFS_WORKSPACE_DIR,
+                                    newSessionMeta = null,
+                                )
+                            }
+                            val captured = liveProbe.session.runtime.value
+                            withTimeoutOrNull(PROBE_CLOSE_SESSION_MS) {
+                                liveProbe.session.closeSession(opened.sessionId)
+                            }
+                            captured
+                        }
+                    } finally {
+                        withContext(NonCancellable) {
+                            started?.let { retireHandle(it) }
+                            if (probeDir.exists()) {
+                                runCatching {
+                                    me.rerere.workspace.WorkspaceSafeDelete.deleteTreeNoFollow(probeDir)
+                                }
+                            }
+                        }
+                    }
+                }
+                activePending.startJob = job
+                if (activePending.cancelled) {
+                    job.cancel(CancellationException("CLI catalog probe cancelled"))
+                }
+                job.await()
+            }.also { runtime ->
+                catalogStore?.record(agent.id, workspaceId, runtime)
+            }
+        } finally {
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    if (starting === activePending) starting = null
+                }
+                if (probeDir.exists()) {
+                    runCatching {
+                        me.rerere.workspace.WorkspaceSafeDelete.deleteTreeNoFollow(probeDir)
+                    }
+                }
+            }
+        }
+    }
+
     /** The conversation's agent session while its process is alive. */
     fun liveSession(conversationId: Uuid): AcpSession? =
         live?.takeIf { it.launch.conversationId == conversationId && !it.session.isClosed }?.session
@@ -383,6 +519,28 @@ class AcpSessionManager internal constructor(
     fun liveBridgeForWorkspace(workspaceId: String): Pair<Uuid, AcpLocalBridge>? =
         live?.takeIf { it.launch.workspaceId == workspaceId && !it.session.isClosed && it.bridge != null }
             ?.let { it.launch.conversationId to it.bridge!! }
+
+    data class LivePreviewSnapshot(
+        val processAlive: Boolean,
+        val processBusy: Boolean,
+        val activeSessionId: String?,
+        val workspaceId: String,
+        val injectedWorldInfoHashes: Map<String, String>,
+    )
+
+    /** Non-blocking read-only snapshot of the conversation's live process without starting or locking it. */
+    fun livePreviewSnapshot(conversationId: Uuid, acpSessionId: String?): LivePreviewSnapshot? {
+        val current = live?.takeIf { it.launch.conversationId == conversationId && !it.session.isClosed } ?: return null
+        val activeId = current.session.sessionId
+        val dedupSession = acpSessionId ?: activeId
+        return LivePreviewSnapshot(
+            processAlive = true,
+            processBusy = current.busy,
+            activeSessionId = activeId,
+            workspaceId = current.launch.workspaceId,
+            injectedWorldInfoHashes = if (dedupSession != null) current.worldInfoInjectedSnapshot(dedupSession) else emptyMap(),
+        )
+    }
 
     fun isRunning(conversationId: Uuid): Boolean = live?.let { it.launch.conversationId == conversationId && it.busy } == true
 
@@ -410,12 +568,17 @@ class AcpSessionManager internal constructor(
     }
 
     suspend fun closeWorkspace(workspaceId: String) {
+        var pendingJob: Job? = null
         val victim = mutex.withLock {
-            starting?.takeIf { it.launch.workspaceId == workspaceId }?.cancelStart()
+            starting?.takeIf { it.launch.workspaceId == workspaceId }?.let {
+                it.cancelStart()
+                pendingJob = it.startJob
+            }
             live?.takeIf { it.launch.workspaceId == workspaceId }?.let { detachLiveLocked(it) }
         }
-        if (victim != null) {
-            withContext(NonCancellable) { retireHandle(victim) }
+        withContext(NonCancellable) {
+            runCatching { pendingJob?.join() }
+            if (victim != null) retireHandle(victim)
         }
     }
 
@@ -464,6 +627,8 @@ class AcpSessionManager internal constructor(
 
     private suspend fun retireHandle(existing: Live) {
         withContext(NonCancellable) {
+            existing.catalogObserver?.cancel()
+            existing.catalogObserver = null
             val token = existing.token
             runCatching {
                 if (token != null) {
@@ -478,14 +643,22 @@ class AcpSessionManager internal constructor(
             if (existing.launch.agyProfileMountSource != null) {
                 profileStore?.clearRuntimeEnv(existing.launch.conversationId)
             }
-            deletePromptFileQuietly(existing.launch.workspaceId, existing.promptFile)
+            deletePromptFileQuietly(existing.launch.workspaceId, existing.promptFile, existing.promptHostFile)
         }
     }
 
-    private suspend fun deletePromptFileQuietly(workspaceId: String, promptFile: String?) {
+    private suspend fun deletePromptFileQuietly(
+        workspaceId: String,
+        promptFile: String?,
+        promptHostFile: java.io.File? = null,
+    ) {
+        if (promptHostFile != null) {
+            runCatching { java.nio.file.Files.deleteIfExists(promptHostFile.toPath()) }
+            return
+        }
         val path = promptFile ?: return
         runCatching {
-            workspaceRepository.deleteFile(workspaceId, WorkspaceStorageArea.LINUX, path.removePrefix("/"), false)
+            workspaceRepository.deleteRootfsFile(workspaceId, path)
         }
     }
 
@@ -494,7 +667,8 @@ class AcpSessionManager internal constructor(
             .getOrElse { "CLI mode is not supported for direct PC (remote SSH) workspaces." }
 
     private suspend fun start(launch: CliLaunch): Live {
-        if (workspaceRepository.getById(launch.workspaceId)?.remoteEnabled == true) {
+        val isStandaloneShared = launch.workspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID
+        if (!isStandaloneShared && workspaceRepository.getById(launch.workspaceId)?.remoteEnabled == true) {
             throw CliRemoteWorkspaceUnsupportedException(remoteCliUnsupportedMessage())
         }
         val agent = launch.agent
@@ -503,10 +677,13 @@ class AcpSessionManager internal constructor(
             throw CliHookDependencyMissingException(agent, CliAgent.INSTALL_CURL_COMMAND)
         }
         val env = agent.envVars.filter { CliAgent.isAllowedEnvName(it.name) }.associate { it.name to it.value }
+        val gateId = workspaceRepository.cliHostGateId(launch.workspaceId)
         val handle = workspaceRepository.runtimeGate.createHandle(
-            workspaceId = launch.workspaceId,
+            workspaceId = gateId,
             handleClass = WorkspaceHandleClass.CLI_SESSION,
             close = { it: Live ->
+                it.catalogObserver?.cancel()
+                it.catalogObserver = null
                 it.session.close()
                 runCatching { it.bridge?.close() }
             },
@@ -515,21 +692,24 @@ class AcpSessionManager internal constructor(
                     check(it.process.awaitClosed(CLOSE_AWAIT_MS)) { "CLI process did not exit within ${CLOSE_AWAIT_MS}ms" }
                     withTimeoutOrNull(CLOSE_AWAIT_MS) { it.session.awaitReaders() }
                 } finally {
+                    it.catalogObserver?.cancel()
+                    it.catalogObserver = null
                     runCatching { it.bridge?.close() }
                     if (it.launch.agyProfileMountSource != null) {
                         profileStore?.clearRuntimeEnv(it.launch.conversationId)
                     }
-                    deletePromptFileQuietly(it.launch.workspaceId, it.promptFile)
+                    deletePromptFileQuietly(it.launch.workspaceId, it.promptFile, it.promptHostFile)
                 }
             },
             spawn = {
-                if (workspaceRepository.getById(launch.workspaceId)?.remoteEnabled == true) {
+                if (!isStandaloneShared && workspaceRepository.getById(launch.workspaceId)?.remoteEnabled == true) {
                     throw CliRemoteWorkspaceUnsupportedException(remoteCliUnsupportedMessage())
                 }
                 val bridge = if (launch.useLocalBridge || hasAgyProfile) {
                     AcpLocalBridge().start()
                 } else null
                 var promptFile: String? = null
+                var promptHostFile: java.io.File? = null
                 try {
                     if (hasAgyProfile && bridge != null) {
                         profileStore?.writeRuntimeEnv(
@@ -541,6 +721,9 @@ class AcpSessionManager internal constructor(
                     promptFile = launch.promptFileText?.let { text ->
                         "/tmp/rikki-cli-prompt-${launch.conversationId}-${Uuid.random()}.md".also { path ->
                             workspaceRepository.writeRootfsText(launch.workspaceId, path, text, overwrite = true)
+                            promptHostFile = runCatching {
+                                workspaceRepository.resolveRootfsFile(launch.workspaceId, path)
+                            }.getOrNull()
                         }
                     }
                     val baseArgs = agent.args.map { it.replace(CliAgent.PROMPT_FILE_PLACEHOLDER, promptFile.orEmpty()) }
@@ -550,13 +733,15 @@ class AcpSessionManager internal constructor(
                         baseArgs
                     }
                     val extraBinds = buildList {
-                        add(
-                            WorkspaceBindMount(
-                                source = history.mountSource(launch.conversationId),
-                                target = CliHistory.GUEST_DIR,
-                                required = true,
-                            ),
-                        )
+                        if (launch.mountHistory) {
+                            add(
+                                WorkspaceBindMount(
+                                    source = history.mountSource(launch.conversationId),
+                                    target = CliHistory.GUEST_DIR,
+                                    required = true,
+                                ),
+                            )
+                        }
                         launch.agyProfileMountSource?.let { profileSrc ->
                             add(
                                 WorkspaceBindMount(
@@ -570,7 +755,7 @@ class AcpSessionManager internal constructor(
                     val process = workspaceRepository.openSubprocess(
                         launch.workspaceId,
                         WorkspaceSubprocessRequest(
-                            command = listOf(agent.executable) + args,
+                            command = buildLaunchCommand(agent.executable, args, hasAgyProfile),
                             cwd = launch.cwd,
                             env = env,
                             mounts = if (launch.usesSharedWorkspace) {
@@ -581,6 +766,7 @@ class AcpSessionManager internal constructor(
                             patchOptions = RootfsPatchOptionsSpec(nameservers = appContext.activeDnsServers()),
                             extraBinds = extraBinds,
                             isolatedEmptyWorkspace = launch.usesSharedWorkspace,
+                            explicitWorkspaceDir = launch.explicitWorkspaceDir,
                         ),
                         filesScope = if (launch.usesSharedWorkspace) null else launch.filesScope,
                     )
@@ -589,6 +775,7 @@ class AcpSessionManager internal constructor(
                         session = AcpSession(process.stdout, process.stdin, process.stderr, scope, process::close),
                         process = process,
                         promptFile = promptFile,
+                        promptHostFile = promptHostFile,
                         bridge = bridge,
                         initialMonoMs = nowMonoMs(),
                     )
@@ -596,7 +783,7 @@ class AcpSessionManager internal constructor(
                     withContext(NonCancellable) {
                         runCatching { bridge?.close() }
                         if (hasAgyProfile) profileStore?.clearRuntimeEnv(launch.conversationId)
-                        deletePromptFileQuietly(launch.workspaceId, promptFile)
+                        deletePromptFileQuietly(launch.workspaceId, promptFile, promptHostFile)
                     }
                     throw t
                 }
@@ -608,6 +795,19 @@ class AcpSessionManager internal constructor(
             env.keys.firstNotNullOfOrNull { agent.apiKeyAuth[it] }
                 ?.takeIf { method -> started.session.agent.authMethods.any { it.id == method } }
                 ?.let { started.session.authenticate(it) }
+            if (catalogStore != null && launch.mountHistory) {
+                started.catalogObserver = scope.launch {
+                    started.session.runtime
+                        .map { Triple(it.configOptions, it.models, it.modes) }
+                        .distinctUntilChanged()
+                        .collect {
+                            val current = started.session.runtime.value
+                            if (current.hasCatalogChoices) {
+                                catalogStore.record(launch.agent.id, launch.workspaceId, current)
+                            }
+                        }
+                }
+            }
             return started
         } catch (error: Throwable) {
             var exit: Int? = null
@@ -650,5 +850,26 @@ class AcpSessionManager internal constructor(
         internal const val BACKGROUND_IDLE_TIMEOUT_MS = 60_000L
         private const val CLOSE_AWAIT_MS = 4_000L
         private const val EXIT_PROBE_MS = 1_500L
+        internal const val PROBE_TIMEOUT_MS = 45_000L
+        internal const val PROBE_CLOSE_SESSION_MS = 3_000L
+
+        // Managed `agy` mounts `/.rikkihub-agy/antigravity-cli -> /root/.gemini/antigravity-cli`.
+        // Ensure the target directory exists inside the mounted rootfs before `agy` calls Go's
+        // `os.MkdirAll` on the symlink (which fails with `EEXIST` if the symlink is dangling).
+        internal const val MANAGED_AGY_PREAMBLE =
+            "cmd=\$1; shift; " +
+                "command -v \"\$cmd\" >/dev/null 2>&1 || { printf '%s: command not found\\n' \"\$cmd\" >&2; exit 127; }; " +
+                "(umask 077 && mkdir -p -- ${AgyProfileStore.CONTAINER_ANTIGRAVITY_CLI_DIR}) || exit \$?; " +
+                "exec \"\$cmd\" \"\$@\""
+
+        internal fun buildLaunchCommand(
+            executable: String,
+            args: List<String>,
+            hasAgyProfile: Boolean,
+        ): List<String> = if (hasAgyProfile) {
+            listOf("/bin/sh", "-c", MANAGED_AGY_PREAMBLE, "sh", executable) + args
+        } else {
+            listOf(executable) + args
+        }
     }
 }

@@ -3,17 +3,20 @@ package me.rerere.rikkihub.ui.components.ai
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -24,6 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
@@ -33,7 +37,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import me.rerere.hugeicons.HugeIcons
@@ -59,6 +65,7 @@ import me.rerere.rikkihub.ui.components.prompt.SectionLabel
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.tavern.prompt.ExtensionPromptType
 import me.rerere.rikkihub.AppScope
 import org.koin.compose.koinInject
@@ -96,28 +103,40 @@ internal fun ConversationTavernSheet(
         sheetState = sheetState,
         sheetGesturesEnabled = false,
         dragHandle = {
-            IconButton(onClick = {
-                scope.launch {
-                    sheetState.hide()
-                    onDismiss()
+            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                IconButton(
+                    onClick = {
+                        scope.launch {
+                            sheetState.hide()
+                            onDismiss()
+                        }
+                    },
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(HugeIcons.ArrowDown01, null, modifier = Modifier.size(18.dp))
                 }
-            }) {
-                Icon(HugeIcons.ArrowDown01, null)
             }
         },
     ) {
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.85f)
-                .padding(horizontal = 16.dp),
+                .padding(horizontal = 12.dp),
         ) {
             SecondaryTabRow(selectedTabIndex = pagerState.currentPage) {
                 listOf(R.string.tavern_sheet_note to 0, R.string.tavern_sheet_variables to 1).forEach { (label, page) ->
                     Tab(
                         selected = pagerState.currentPage == page,
                         onClick = { scope.launch { pagerState.animateScrollToPage(page) } },
-                        text = { Text(stringResource(label)) },
+                        modifier = Modifier.heightIn(min = 38.dp),
+                        text = {
+                            Text(
+                                stringResource(label),
+                                style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp, lineHeight = 16.sp),
+                            )
+                        },
                     )
                 }
             }
@@ -152,9 +171,16 @@ internal fun ConversationTavernSheet(
                     )
                 }
             }
-            TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) {
+            TextButton(
+                onClick = onDismiss,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .align(Alignment.End)
+                    .heightIn(min = 32.dp),
+            ) {
                 Text(stringResource(R.string.prompt_page_confirm))
             }
+        }
         }
     }
 }
@@ -176,8 +202,8 @@ private fun AuthorsNotePage(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Hint(R.string.tavern_note_desc)
         CommitOnDoneTextField(
@@ -189,16 +215,19 @@ private fun AuthorsNotePage(
             label = { Text(stringResource(R.string.tavern_note_text)) },
         )
         SectionLabel(R.string.worldinfo_position)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             listOf(
                 ExtensionPromptType.IN_PROMPT to R.string.tavern_note_pos_after_prompt,
                 ExtensionPromptType.IN_CHAT to R.string.tavern_note_pos_in_chat,
                 ExtensionPromptType.BEFORE_PROMPT to R.string.tavern_note_pos_before_prompt,
             ).forEach { (position, label) ->
-                FilterChip(
+                CliChoiceChip(
+                    label = stringResource(label),
                     selected = fields.position == position,
                     onClick = { change { it.copy(position = position) } },
-                    label = { Text(stringResource(label)) },
                 )
             }
         }
@@ -224,10 +253,21 @@ private fun AuthorsNotePage(
         )
         Hint(if (own) R.string.tavern_note_own else R.string.tavern_note_following_default)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { onMetadata(TavernConversationState::clearNoteFields) }, enabled = own, shape = MaterialTheme.shapes.medium) {
+            OutlinedButton(
+                onClick = { onMetadata(TavernConversationState::clearNoteFields) },
+                enabled = own,
+                shape = MaterialTheme.shapes.medium,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.heightIn(min = 34.dp),
+            ) {
                 Text(stringResource(R.string.tavern_note_use_default))
             }
-            OutlinedButton(onClick = { onSaveDefaults(fields) }, shape = MaterialTheme.shapes.medium) {
+            OutlinedButton(
+                onClick = { onSaveDefaults(fields) },
+                shape = MaterialTheme.shapes.medium,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.heightIn(min = 34.dp),
+            ) {
                 Text(stringResource(R.string.tavern_note_save_default))
             }
         }
@@ -245,8 +285,8 @@ private fun VariablesPage(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Hint(R.string.tavern_vars_desc)
         VariableSection(R.string.tavern_vars_chat, chatVariables, onChatVariables)
@@ -260,7 +300,9 @@ private fun VariableSection(title: Int, variables: JsonObject, onChange: ((JsonO
     var editing by rememberSaveable(title) { mutableStateOf<String?>(null) }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(stringResource(title), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-        IconButton(onClick = { editing = "" }) { Icon(HugeIcons.Add01, stringResource(R.string.tavern_vars_add)) }
+        IconButton(onClick = { editing = "" }, modifier = Modifier.size(34.dp)) {
+            Icon(HugeIcons.Add01, stringResource(R.string.tavern_vars_add), modifier = Modifier.size(18.dp))
+        }
     }
     if (variables.isEmpty()) {
         Text(stringResource(R.string.tavern_vars_empty), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -277,8 +319,12 @@ private fun VariableSection(title: Int, variables: JsonObject, onChange: ((JsonO
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            IconButton(onClick = { editing = name }) { Icon(HugeIcons.Edit02, stringResource(R.string.prompt_page_edit)) }
-            IconButton(onClick = { onChange { it.withoutVariable(name) } }) { Icon(HugeIcons.Delete01, stringResource(R.string.prompt_page_delete)) }
+            IconButton(onClick = { editing = name }, modifier = Modifier.size(34.dp)) {
+                Icon(HugeIcons.Edit02, stringResource(R.string.prompt_page_edit), modifier = Modifier.size(18.dp))
+            }
+            IconButton(onClick = { onChange { it.withoutVariable(name) } }, modifier = Modifier.size(34.dp)) {
+                Icon(HugeIcons.Delete01, stringResource(R.string.prompt_page_delete), modifier = Modifier.size(18.dp))
+            }
         }
     }
     editing?.let { name ->

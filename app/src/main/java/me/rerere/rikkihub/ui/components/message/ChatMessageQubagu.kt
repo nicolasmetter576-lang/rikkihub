@@ -4,8 +4,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -13,6 +15,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SheetValue
@@ -21,16 +24,21 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import me.rerere.ai.ui.UIMessage
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Clean
@@ -92,51 +100,82 @@ fun QubaguSheet(message: UIMessage, records: List<QubaguPartRecord>, actions: Qu
         onDismissRequest = onDismiss,
         sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
     ) {
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+        val compactBtnPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp)
+                .padding(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(stringResource(R.string.qubagu_title), style = MaterialTheme.typography.titleLarge)
+            Text(
+                stringResource(R.string.qubagu_title),
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 15.5.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+            )
             Text(
                 text = if (total == 0) stringResource(R.string.qubagu_test_none) else stringResource(R.string.qubagu_sheet_summary, applied, total),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.testTag("qubagu-summary"),
             )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 OutlinedButton(
                     onClick = { actions.setApplied(message, null, null, true) },
                     enabled = applied < total && !refining,
-                    modifier = Modifier.testTag("qubagu-apply-all"),
+                    contentPadding = compactBtnPadding,
+                    modifier = Modifier
+                        .heightIn(min = 30.dp)
+                        .testTag("qubagu-apply-all"),
                     shape = MaterialTheme.shapes.medium,
-                ) { Text(stringResource(R.string.qubagu_apply_all)) }
+                ) { Text(stringResource(R.string.qubagu_apply_all), style = MaterialTheme.typography.labelMedium) }
                 OutlinedButton(
                     onClick = { actions.setApplied(message, null, null, false) },
                     enabled = applied > 0 && !refining,
-                    modifier = Modifier.testTag("qubagu-restore-all"),
+                    contentPadding = compactBtnPadding,
+                    modifier = Modifier
+                        .heightIn(min = 30.dp)
+                        .testTag("qubagu-restore-all"),
                     shape = MaterialTheme.shapes.medium,
-                ) { Text(stringResource(R.string.qubagu_restore_all)) }
+                ) { Text(stringResource(R.string.qubagu_restore_all), style = MaterialTheme.typography.labelMedium) }
                 OutlinedButton(
                     onClick = { actions.refine(message) },
                     enabled = total > 0 && !refining,
-                    modifier = Modifier.testTag("qubagu-refine"),
+                    contentPadding = compactBtnPadding,
+                    modifier = Modifier
+                        .heightIn(min = 30.dp)
+                        .testTag("qubagu-refine"),
                     shape = MaterialTheme.shapes.medium,
                 ) {
                     if (refining) {
                         CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                        Text(stringResource(R.string.qubagu_refining), modifier = Modifier.padding(start = 6.dp))
+                        Text(
+                            stringResource(R.string.qubagu_refining),
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(start = 6.dp),
+                        )
                     } else {
-                        Text(stringResource(R.string.qubagu_section_refine))
+                        Text(stringResource(R.string.qubagu_section_refine), style = MaterialTheme.typography.labelMedium)
                     }
                 }
                 OutlinedButton(
                     onClick = { actions.scan(message) },
                     enabled = !refining,
-                    modifier = Modifier.testTag("qubagu-rescan"),
+                    contentPadding = compactBtnPadding,
+                    modifier = Modifier
+                        .heightIn(min = 30.dp)
+                        .testTag("qubagu-rescan"),
                     shape = MaterialTheme.shapes.medium,
-                ) { Text(stringResource(R.string.qubagu_rescan)) }
+                ) { Text(stringResource(R.string.qubagu_rescan), style = MaterialTheme.typography.labelMedium) }
             }
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (entry in records) {
                     itemsIndexed(entry.record.edits, key = { index, _ -> "${entry.part}-$index" }) { index, edit ->
                         QubaguEditRow(edit = edit, config = config, modifier = Modifier.testTag("qubagu-edit")) {
@@ -144,11 +183,13 @@ fun QubaguSheet(message: UIMessage, records: List<QubaguPartRecord>, actions: Qu
                                 checked = edit.applied,
                                 enabled = !refining,
                                 onCheckedChange = { actions.setApplied(message, entry.part, index, it) },
+                                modifier = Modifier.scale(0.86f),
                             )
                         }
                     }
                 }
             }
+        }
         }
     }
 }

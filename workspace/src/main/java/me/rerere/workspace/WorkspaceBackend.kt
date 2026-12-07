@@ -18,6 +18,8 @@ data class WorkspaceMountSelection(
     val unavailableDeviceAliases: List<String> = emptyList(),
     /** FILES-relative directory the agent is confined to ([WorkspaceFilesScope]); null = whole FILES area. */
     val filesScope: String? = null,
+    /** When false (lightweight no-Linux workspace), system paths outside /workspace, mounts & /device are refused. */
+    val allowSystemRootfs: Boolean = true,
 )
 
 /** A user-approved device directory: alias + absolute shared-storage path. */
@@ -35,6 +37,8 @@ data class WorkspaceShellRequest(
     val patchOptions: RootfsPatchOptionsSpec = RootfsPatchOptionsSpec(),
     /** When true, remote shells exit immediately if changing into the target workspace directory fails. */
     val requireInitialCwd: Boolean = false,
+    /** When true (e.g. persistent AI bash tool), disables shell history persistence via HISTFILE=/dev/null. */
+    val disableHistory: Boolean = false,
 )
 
 /** Serializable mirror of [RootfsPatchOptions] fields that callers may choose. */
@@ -123,7 +127,15 @@ interface WorkspaceBackend {
     /** Host file behind a guest path, for backends whose files live on this device; null when there is none. */
     fun resolveRootfsFile(root: String, path: String, mounts: WorkspaceMountSelection): java.io.File? = null
     fun listRootfs(root: String, path: String, mounts: WorkspaceMountSelection): List<WorkspaceFileEntry>
-    fun writeRootfsText(root: String, path: String, text: String, overwrite: Boolean, mounts: WorkspaceMountSelection): WorkspaceFileEntry
+    fun writeRootfsText(
+        root: String,
+        path: String,
+        text: String,
+        overwrite: Boolean,
+        mounts: WorkspaceMountSelection,
+        createMissingParents: Boolean = false,
+    ): WorkspaceFileEntry
+    fun deleteRootfsFile(root: String, path: String, mounts: WorkspaceMountSelection = WorkspaceMountSelection()): Boolean = false
 
     fun deleteFile(root: String, path: String, recursive: Boolean = false, area: WorkspaceStorageArea = WorkspaceStorageArea.FILES): Boolean
     suspend fun deleteFiles(root: String, paths: List<String>, area: WorkspaceStorageArea = WorkspaceStorageArea.FILES): WorkspaceDeleteResult

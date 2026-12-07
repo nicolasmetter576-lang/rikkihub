@@ -92,7 +92,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Überwachungsprozess
   - Funktionen mit Root-Zugriff
 - Editor
-  - Schriftart, Größe und Abstände des Dateieditors im Arbeitsbereich und seiner Vorschau. Der Web-Editor hat eigene Einstellungen.
+  - Schriftart und Abstände für Editor und Vorschau auf dem Gerät (getrennt vom Web).
   - Paare automatisch schließen [switch]
   - Blättermodus
   - Mit Lautstärketasten blättern [switch]
@@ -125,6 +125,12 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - MCP
 - CC-Tarnung
 - Cache-Keep-Alive
+- Arbeitsbereich-CLI
+  - Standard-Genehmigung
+  - Geteilte CLI-Laufzeit (Nur Chat)
+  - Standardmodelle und Optionen
+  - Integriert
+  - Eigene
 
 ## Chat & Assistenten
 

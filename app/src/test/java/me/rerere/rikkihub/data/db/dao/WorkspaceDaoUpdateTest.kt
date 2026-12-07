@@ -230,6 +230,26 @@ class WorkspaceDaoUpdateTest {
                 publish()
                 1
             }
+        override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long): Int =
+            statement.withLock {
+                val row = rows[id] ?: return@withLock 0
+                rows[id] = row.copy(linuxRuntimeId = runtimeId, updatedAt = updatedAt)
+                publish()
+                1
+            }
+        override suspend fun updateShellStatusForIds(ids: List<String>, shellStatus: String, updatedAt: Long): Int =
+            statement.withLock {
+                var c = 0
+                for (id in ids) {
+                    val row = rows[id] ?: continue
+                    if (!row.remoteEnabled && row.shellStatus != "BROKEN") {
+                        rows[id] = row.copy(shellStatus = shellStatus, updatedAt = updatedAt)
+                        c++
+                    }
+                }
+                publish()
+                c
+            }
 
         override suspend fun updateInTransaction(
             id: String,

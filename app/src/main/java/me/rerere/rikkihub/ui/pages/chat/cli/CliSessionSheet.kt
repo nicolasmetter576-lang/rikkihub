@@ -1,11 +1,13 @@
 package me.rerere.rikkihub.ui.pages.chat.cli
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -13,21 +15,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
@@ -36,25 +39,33 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import me.rerere.ai.provider.CustomHeader
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.CommandLine
 import me.rerere.rikkihub.R
@@ -65,12 +76,14 @@ import me.rerere.rikkihub.data.cli.AgyGuardConfigStore
 import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.AgyProfileStore
 import me.rerere.rikkihub.data.cli.AgySelfTestReport
+import me.rerere.rikkihub.data.cli.AgyTranscriptStepDetail
 import me.rerere.rikkihub.data.cli.AgyTranscriptTrace
 import me.rerere.rikkihub.data.cli.CliAgent
-import me.rerere.rikkihub.data.cli.CliEnvOverride
+import me.rerere.rikkihub.data.cli.CliCatalogSnapshot
+import me.rerere.rikkihub.data.cli.CliCatalogStore
 import me.rerere.rikkihub.data.cli.CliPermissionMode
 import me.rerere.rikkihub.data.cli.CliProcessState
-import me.rerere.rikkihub.data.cli.CustomCliAgentConfig
+import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.cli.WorkspaceAgentDescriptor
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
@@ -78,8 +91,9 @@ import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.pages.setting.upsertCliAgentDefault
+import me.rerere.rikkihub.ui.theme.AppSpacing
 import org.koin.compose.koinInject
-import me.rerere.rikkihub.ui.components.ui.CompactListItem
 
 /** What the top bar shows for a chat's workspace CLI. */
 enum class CliBarState { OFF, DORMANT, RUNNING, AWAITING_APPROVAL }
@@ -108,11 +122,21 @@ fun CliTopBarButton(state: CliBarState, onClick: () -> Unit) {
 
 /**
  * Takes the model picker's place in a CLI chat: the model the agent reports while its process
- * runs, else the agent's name. Opens the CLI panel, where the mode and the rest are.
+ * runs, or the pre-selected model resolved from the cached catalog when dormant, else the agent's name.
  */
 @Composable
-fun CliModelCapsule(agentName: String, runtime: AcpRuntimeInfo?, onClick: () -> Unit) {
-    val label = runtime?.currentModelName ?: runtime?.currentModeName ?: agentName
+fun CliModelCapsule(
+    agentName: String,
+    runtime: AcpRuntimeInfo?,
+    onClick: () -> Unit,
+    cliSession: ConversationCliSession? = null,
+    catalogSnapshot: CliCatalogSnapshot? = null,
+    hostKey: String? = null,
+) {
+    val label = catalogSnapshot?.resolveCapsuleLabel(agentName, cliSession, runtime, hostKey)
+        ?: runtime?.currentModelName
+        ?: runtime?.currentModeName
+        ?: agentName
     Surface(
         onClick = onClick,
         shape = CircleShape,
@@ -131,6 +155,60 @@ fun CliModelCapsule(agentName: String, runtime: AcpRuntimeInfo?, onClick: () -> 
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.widthIn(max = 120.dp),
+            )
+        }
+    }
+}
+
+/** Compact selectable chip without M3 FilterChip's 48dp invisible vertical inflation. */
+@Composable
+internal fun CliChoiceChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val shape = RoundedCornerShape(8.dp)
+    val containerColor = when {
+        !enabled -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+        selected -> MaterialTheme.colorScheme.secondaryContainer
+        else -> Color.Transparent
+    }
+    val contentColor = when {
+        !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+        selected -> MaterialTheme.colorScheme.onSecondaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val borderColor = when {
+        !enabled -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+        selected -> Color.Transparent
+        else -> MaterialTheme.colorScheme.outlineVariant
+    }
+    Surface(
+        shape = shape,
+        color = containerColor,
+        contentColor = contentColor,
+        border = if (selected) null else BorderStroke(1.dp, borderColor),
+        modifier = modifier
+            .clip(shape)
+            .selectable(
+                selected = selected,
+                enabled = enabled,
+                role = Role.RadioButton,
+                onClick = onClick,
+            )
+            .heightIn(min = 26.dp),
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -176,11 +254,23 @@ fun CliSessionSheet(
     onWorkspaceAgent: (String?) -> Unit = {},
     onReplaceWorkspaceAgentBody: (Boolean) -> Unit = {},
     onBuildAgyPreview: suspend () -> Pair<AgyContextPreview, AgyTranscriptTrace>? = { null },
+    onLoadAgyTraceDetail: suspend (String, Int) -> AgyTranscriptStepDetail? = { _, _ -> null },
     onRunAgySelfTest: suspend () -> AgySelfTestReport = { AgySelfTestReport(0, 0, emptyList()) },
+    onOpenCliSettings: () -> Unit = {},
+    onProbeCatalog: (suspend (agentId: String) -> AcpRuntimeInfo)? = null,
 ) {
     val workspaceRepository: WorkspaceRepository = koinInject()
     val agyGuardConfigStore: AgyGuardConfigStore = koinInject()
     val agyProfileStore: AgyProfileStore = koinInject()
+    val catalogStore: CliCatalogStore = koinInject()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(catalogStore) {
+        catalogStore.ensureLoaded()
+    }
+
+    val catalogSnapshot by catalogStore.catalogs.collectAsState()
     val agents = remember(settings.customCliAgents, settings.builtInCliEnvOverrides) { CliAgent.all(settings) }
     var installed by remember { mutableStateOf<Set<String>?>(null) }
     var curlAvailable by remember(workspaceId) { mutableStateOf<Boolean?>(null) }
@@ -188,7 +278,7 @@ fun CliSessionSheet(
     var deniedCount by remember(workspaceId) { mutableStateOf(0) }
     var wsMainAgents by remember(workspaceId) { mutableStateOf<List<WorkspaceAgentDescriptor>>(emptyList()) }
     var guardRefreshTick by remember { mutableStateOf(0) }
-    LaunchedEffect(workspaceId, remoteWorkspace, workspaceResolved, agents.map { it.executable }, guardRefreshTick) {
+    LaunchedEffect(workspaceId, remoteWorkspace, workspaceResolved, usesSharedWorkspace, agents.map { it.executable }, guardRefreshTick) {
         if (workspaceId == null || remoteWorkspace || !workspaceResolved) {
             installed = emptySet()
             curlAvailable = null
@@ -197,70 +287,84 @@ fun CliSessionSheet(
             installed = runCatching { workspaceRepository.installedExecutables(workspaceId, agents.map { it.executable }.distinct()) }
                 .getOrDefault(emptySet())
             curlAvailable = runCatching { workspaceRepository.hasRootfsCurl(workspaceId) }.getOrNull()
-            val wsDir = workspaceRepository.localWorkspaceDir(workspaceId)
-            val filesDir = workspaceRepository.localFilesDir(workspaceId)
+            val wsDir = workspaceRepository.localWorkspaceDir(workspaceId, createIfMissing = false)
+            val filesDir = if (usesSharedWorkspace) null else workspaceRepository.localFilesDir(workspaceId)
             if (wsDir != null) {
                 guardConfig = withContext(Dispatchers.IO) { agyGuardConfigStore.load(wsDir) }
                 deniedCount = withContext(Dispatchers.IO) { agyGuardConfigStore.readLogs(wsDir).size }
             }
             if (filesDir != null) {
-                val scope = if (conversation.workspaceCwdScoped) {
+                val scopeDir = if (conversation.workspaceCwdScoped) {
                     me.rerere.workspace.WorkspaceFilesScope.normalize(conversation.workspaceCwd)
                 } else null
                 wsMainAgents = withContext(Dispatchers.IO) {
-                    agyProfileStore.scanWorkspaceAgents(filesDir, scope).filter { it.mainAgent }
+                    agyProfileStore.scanWorkspaceAgents(filesDir, scopeDir).filter { it.mainAgent }
                 }
+            } else {
+                wsMainAgents = emptyList()
             }
         }
     }
-    var showManage by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
-    var agyGuardSheetTab by remember { mutableStateOf<Int?>(null) }
+    var showAgyGuardSheet by remember { mutableStateOf(false) }
     val cli = conversation.cliSession
     val selected = cli?.let { current -> agents.firstOrNull { it.id == current.agentId } }
     val live = processState?.takeIf { it.conversationId == conversation.id }
     val runtime by (live?.runtime ?: remember { MutableStateFlow(AcpRuntimeInfo()) }).collectAsState()
+    var probing by remember(selected?.id, workspaceId) { mutableStateOf(false) }
+    var probeError by remember(selected?.id, workspaceId) { mutableStateOf<String?>(null) }
+    var savedDefaultFeedback by remember(selected?.id, cli?.modelId, cli?.modeId, cli?.configValues) { mutableStateOf(false) }
+
+    val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+    val compactBtnPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+    val chipRowH = Arrangement.spacedBy(5.dp)
+    val chipRowV = Arrangement.spacedBy(4.dp)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
     ) {
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = AppSpacing.sm)
+                .padding(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Text(stringResource(R.string.cli_title), style = MaterialTheme.typography.titleLarge)
+            Text(
+                text = stringResource(R.string.cli_title),
+                style = MaterialTheme.typography.titleSmall.copy(fontSize = 14.sp, lineHeight = 18.sp),
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+            )
             if (usesSharedWorkspace && !remoteWorkspace) {
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer,
-                    shape = MaterialTheme.shapes.medium,
+                    shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
                         text = stringResource(R.string.cli_shared_pure_chat_banner),
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.labelSmall.copy(lineHeight = 14.sp),
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(12.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                     )
                 }
             }
             if (remoteWorkspace) {
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
-                    shape = MaterialTheme.shapes.medium,
+                    shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
                             text = stringResource(R.string.cli_error_remote_workspace),
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 15.sp),
                             color = MaterialTheme.colorScheme.onErrorContainer,
                         )
                         if (cli != null) {
@@ -276,10 +380,13 @@ fun CliSessionSheet(
                                     containerColor = MaterialTheme.colorScheme.error,
                                     contentColor = MaterialTheme.colorScheme.onError,
                                 ),
-                                modifier = Modifier.testTag("cli_exit_ordinary_chat"),
-                                shape = MaterialTheme.shapes.medium,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 28.dp)
+                                    .testTag("cli_exit_ordinary_chat"),
+                                shape = RoundedCornerShape(8.dp),
                             ) {
-                                Text(stringResource(R.string.cli_exit_ordinary_chat))
+                                Text(stringResource(R.string.cli_exit_ordinary_chat), style = MaterialTheme.typography.labelSmall)
                             }
                         }
                     }
@@ -289,16 +396,16 @@ fun CliSessionSheet(
             if (workspaceId == null) {
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
-                    shape = MaterialTheme.shapes.medium,
+                    shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
                             text = stringResource(R.string.cli_error_no_workspace),
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 15.sp),
                             color = MaterialTheme.colorScheme.onErrorContainer,
                         )
                         if (cli != null) {
@@ -314,10 +421,13 @@ fun CliSessionSheet(
                                     containerColor = MaterialTheme.colorScheme.error,
                                     contentColor = MaterialTheme.colorScheme.onError,
                                 ),
-                                modifier = Modifier.testTag("cli_exit_ordinary_chat"),
-                                shape = MaterialTheme.shapes.medium,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 28.dp)
+                                    .testTag("cli_exit_ordinary_chat"),
+                                shape = RoundedCornerShape(8.dp),
                             ) {
-                                Text(stringResource(R.string.cli_exit_ordinary_chat))
+                                Text(stringResource(R.string.cli_exit_ordinary_chat), style = MaterialTheme.typography.labelSmall)
                             }
                         }
                     }
@@ -325,54 +435,60 @@ fun CliSessionSheet(
             }
             if (conversation.messageNodes.isNotEmpty()) {
                 Text(
-                    stringResource(R.string.cli_new_chat_hint),
-                    style = MaterialTheme.typography.bodySmall,
+                    text = stringResource(R.string.cli_new_chat_hint),
+                    style = MaterialTheme.typography.labelSmall.copy(lineHeight = 14.sp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp),
                 )
             }
 
-            AgentRow(
-                title = stringResource(R.string.cli_off),
-                subtitle = null,
-                selected = cli == null,
-                onClick = { onSelectAgent(null) },
-                tag = "cli_agent_off",
-            )
-            agents.forEach { agent ->
-                val status = when {
-                    installed == null -> stringResource(R.string.cli_status_checking)
-                    agent.executable in installed.orEmpty() -> stringResource(R.string.cli_status_installed)
-                    else -> stringResource(R.string.cli_status_missing)
-                }
-                val state = when {
-                    live?.agentId != agent.id -> null
-                    live.busy -> stringResource(R.string.cli_state_running)
-                    else -> stringResource(R.string.cli_state_idle)
-                }
+            Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
                 AgentRow(
-                    title = agent.name,
-                    subtitle = listOfNotNull("${agent.executable} · $status", state).joinToString(" · "),
-                    selected = cli?.agentId == agent.id,
-                    enabled = workspaceId != null,
-                    onClick = { onSelectAgent(agent.id) },
-                    tag = "cli_agent_${agent.executable}",
+                    title = stringResource(R.string.cli_off),
+                    subtitle = null,
+                    selected = cli == null,
+                    onClick = { onSelectAgent(null) },
+                    tag = "cli_agent_off",
                 )
+                agents.forEach { agent ->
+                    val status = when {
+                        installed == null -> stringResource(R.string.cli_status_checking)
+                        agent.executable in installed.orEmpty() -> stringResource(R.string.cli_status_installed)
+                        else -> stringResource(R.string.cli_status_missing)
+                    }
+                    val state = when {
+                        live?.agentId != agent.id -> null
+                        live.busy -> stringResource(R.string.cli_state_running)
+                        else -> stringResource(R.string.cli_state_idle)
+                    }
+                    AgentRow(
+                        title = agent.name,
+                        subtitle = listOfNotNull("${agent.executable} · $status", state).joinToString(" · "),
+                        selected = cli?.agentId == agent.id,
+                        enabled = workspaceId != null,
+                        onClick = { onSelectAgent(agent.id) },
+                        tag = "cli_agent_${agent.executable}",
+                    )
+                }
             }
 
             if (cli != null && selected != null) {
-                HorizontalDivider()
-                Text(stringResource(R.string.cli_permission), style = MaterialTheme.typography.titleSmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
+                HorizontalDivider(color = dividerColor, modifier = Modifier.padding(vertical = 1.dp))
+                CliSectionHeader(stringResource(R.string.cli_permission))
+                FlowRow(
+                    horizontalArrangement = chipRowH,
+                    verticalArrangement = chipRowV,
+                ) {
+                    CliChoiceChip(
+                        label = stringResource(R.string.cli_permission_ask),
                         selected = cli.permissionMode == CliPermissionMode.ASK,
                         onClick = { onPermissionMode(CliPermissionMode.ASK) },
-                        label = { Text(stringResource(R.string.cli_permission_ask)) },
                         modifier = Modifier.testTag("cli_permission_ask"),
                     )
-                    FilterChip(
+                    CliChoiceChip(
+                        label = stringResource(R.string.cli_permission_auto),
                         selected = cli.permissionMode == CliPermissionMode.AUTO,
                         onClick = { onPermissionMode(CliPermissionMode.AUTO) },
-                        label = { Text(stringResource(R.string.cli_permission_auto)) },
                         modifier = Modifier.testTag("cli_permission_auto"),
                     )
                 }
@@ -383,17 +499,21 @@ fun CliSessionSheet(
                         guardConfig = guardConfig,
                         usesSharedWorkspace = usesSharedWorkspace,
                     )
-                    HorizontalDivider()
-                    Text(stringResource(R.string.cli_agy_profile_mode), style = MaterialTheme.typography.titleSmall)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
+                    HorizontalDivider(color = dividerColor, modifier = Modifier.padding(vertical = 1.dp))
+                    CliSectionHeader(stringResource(R.string.cli_agy_profile_mode))
+                    FlowRow(
+                        horizontalArrangement = chipRowH,
+                        verticalArrangement = chipRowV,
+                    ) {
+                        CliChoiceChip(
+                            label = stringResource(R.string.cli_agy_mode_native),
                             selected = effectiveMode == AgyProfileMode.NATIVE_ALIGNED,
                             onClick = { onProfileMode(AgyProfileMode.NATIVE_ALIGNED) },
-                            label = { Text(stringResource(R.string.cli_agy_mode_native)) },
                             modifier = Modifier.testTag("cli_agy_mode_native"),
                         )
                         if (!usesSharedWorkspace) {
-                            FilterChip(
+                            CliChoiceChip(
+                                label = stringResource(R.string.cli_agy_mode_workspace),
                                 selected = effectiveMode == AgyProfileMode.WORKSPACE_AGENT,
                                 enabled = wsMainAgents.isNotEmpty(),
                                 onClick = {
@@ -402,13 +522,12 @@ fun CliSessionSheet(
                                         wsMainAgents.firstOrNull()?.name?.let(onWorkspaceAgent)
                                     }
                                 },
-                                label = { Text(stringResource(R.string.cli_agy_mode_workspace)) },
                                 modifier = Modifier.testTag("cli_agy_mode_workspace"),
                             )
-                            FilterChip(
+                            CliChoiceChip(
+                                label = stringResource(R.string.cli_agy_mode_raw),
                                 selected = effectiveMode == AgyProfileMode.RAW_AGY,
                                 onClick = { onProfileMode(AgyProfileMode.RAW_AGY) },
-                                label = { Text(stringResource(R.string.cli_agy_mode_raw)) },
                                 modifier = Modifier.testTag("cli_agy_mode_raw"),
                             )
                         }
@@ -417,31 +536,35 @@ fun CliSessionSheet(
                         if (wsMainAgents.isEmpty()) {
                             Text(
                                 stringResource(R.string.cli_agy_workspace_agent_none),
-                                style = MaterialTheme.typography.bodySmall,
+                                style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp),
                             )
                         } else {
-                            Text(stringResource(R.string.cli_agy_workspace_agent), style = MaterialTheme.typography.labelLarge)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                stringResource(R.string.cli_agy_workspace_agent),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            )
+                            FlowRow(
+                                horizontalArrangement = chipRowH,
+                                verticalArrangement = chipRowV,
+                            ) {
                                 val selectedWsName = cli.workspaceAgentName ?: wsMainAgents.firstOrNull()?.name
                                 wsMainAgents.forEach { desc ->
-                                    FilterChip(
+                                    CliChoiceChip(
+                                        label = desc.name,
                                         selected = desc.name.equals(selectedWsName, ignoreCase = true),
                                         onClick = { onWorkspaceAgent(desc.name) },
-                                        label = { Text(desc.name) },
                                     )
                                 }
                             }
-                            CompactListItem(
-                                headlineContent = { Text(stringResource(R.string.cli_agy_replace_body)) },
-                                supportingContent = { Text(stringResource(R.string.cli_agy_replace_body_desc)) },
-                                trailingContent = {
-                                    Switch(
-                                        checked = cli.replaceWorkspaceAgentBody,
-                                        onCheckedChange = onReplaceWorkspaceAgentBody,
-                                    )
-                                },
-                                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                            CliSwitchRow(
+                                title = stringResource(R.string.cli_agy_replace_body),
+                                subtitle = stringResource(R.string.cli_agy_replace_body_desc),
+                                checked = cli.replaceWorkspaceAgentBody,
+                                onCheckedChange = onReplaceWorkspaceAgentBody,
                             )
                         }
                     }
@@ -450,142 +573,404 @@ fun CliSessionSheet(
                         guardConfig.enabled -> stringResource(R.string.cli_agy_guard_status_enabled, deniedCount)
                         else -> stringResource(R.string.cli_agy_guard_status_disabled)
                     }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = { showAgyGuardSheet = true },
+                        contentPadding = compactBtnPadding,
+                        modifier = Modifier
+                            .heightIn(min = 24.dp)
+                            .testTag("cli_agy_open_guard"),
+                    ) {
+                        Text(
+                            text = "${stringResource(R.string.cli_agy_guard_entry)} · $statusBadge",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = dividerColor, modifier = Modifier.padding(vertical = 1.dp))
+                val liveHasChoices = live != null && runtime.hasCatalogChoices
+                val cachedCatalog = remember(catalogSnapshot, selected.id, workspaceId) {
+                    catalogSnapshot.resolve(selected.id, workspaceId)
+                }
+                val hasCachedChoices = cachedCatalog?.hasChoices == true
+                val canSaveCurrentAsDefault = liveHasChoices ||
+                    (hasCachedChoices && (cli.configValues.isNotEmpty() || !cli.modelId.isNullOrBlank() || !cli.modeId.isNullOrBlank()))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    CliSectionHeader(
+                        text = stringResource(R.string.cli_session_settings),
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (canSaveCurrentAsDefault) {
                         TextButton(
-                            onClick = { agyGuardSheetTab = 0 },
-                            modifier = Modifier.testTag("cli_agy_open_guard"),
+                            onClick = {
+                                val nextConfigValues = if (liveHasChoices && runtime.configOptions.isNotEmpty()) {
+                                    runtime.configOptions.associate { it.id to it.currentValue }.filterValues { it.isNotBlank() }
+                                } else {
+                                    cli.configValues
+                                }
+                                val nextModelId = if (liveHasChoices && runtime.configOptions.isEmpty()) {
+                                    runtime.currentModelId
+                                } else if (cachedCatalog?.configOptions.isNullOrEmpty()) {
+                                    cli.modelId
+                                } else {
+                                    null
+                                }
+                                val nextModeId = if (liveHasChoices && runtime.configOptions.isEmpty()) {
+                                    runtime.currentModeId
+                                } else if (cachedCatalog?.configOptions.isNullOrEmpty()) {
+                                    cli.modeId
+                                } else {
+                                    null
+                                }
+                                onUpdateSettings { latest ->
+                                    latest.copy(
+                                        cliAgentDefaults = upsertCliAgentDefault(latest.cliAgentDefaults, selected.id) {
+                                            it.copy(
+                                                modelId = nextModelId,
+                                                modeId = nextModeId,
+                                                configValues = nextConfigValues,
+                                            )
+                                        },
+                                    )
+                                }
+                                savedDefaultFeedback = true
+                            },
+                            contentPadding = compactBtnPadding,
+                            modifier = Modifier
+                                .heightIn(min = 24.dp)
+                                .testTag("cli_save_as_default"),
                         ) {
-                            Text("${stringResource(R.string.cli_agy_guard_entry)} · $statusBadge")
+                            Text(
+                                text = stringResource(
+                                    if (savedDefaultFeedback) R.string.cli_saved_as_default else R.string.cli_save_as_default,
+                                ),
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+                            )
                         }
+                    }
+                    if (!liveHasChoices && workspaceId != null && onProbeCatalog != null) {
                         TextButton(
-                            onClick = { agyGuardSheetTab = 2 },
-                            modifier = Modifier.testTag("cli_agy_open_preview"),
+                            enabled = !probing,
+                            onClick = {
+                                scope.launch {
+                                    probing = true
+                                    probeError = null
+                                    try {
+                                        val probed = onProbeCatalog(selected.id)
+                                        if (!probed.hasCatalogChoices) {
+                                            probeError = context.getString(R.string.cli_probe_no_options)
+                                        }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Throwable) {
+                                        probeError = e.message?.ifBlank { null } ?: e.toString()
+                                    } finally {
+                                        probing = false
+                                    }
+                                }
+                            },
+                            contentPadding = compactBtnPadding,
+                            modifier = Modifier
+                                .heightIn(min = 24.dp)
+                                .testTag("cli_sheet_probe_options"),
                         ) {
-                            Text(stringResource(R.string.cli_agy_preview_entry))
+                            if (probing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier
+                                        .size(11.dp)
+                                        .padding(end = 4.dp),
+                                    strokeWidth = 1.5.dp,
+                                )
+                                Text(
+                                    text = stringResource(R.string.cli_loading_options),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+                                )
+                            } else {
+                                Text(
+                                    text = stringResource(
+                                        if (hasCachedChoices) R.string.cli_refresh_options else R.string.cli_load_options,
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+                                )
+                            }
                         }
                     }
                 }
 
-                HorizontalDivider()
-                Text(stringResource(R.string.cli_session_settings), style = MaterialTheme.typography.titleSmall)
-                val hasChoices = runtime.configOptions.isNotEmpty() || runtime.models.isNotEmpty() || runtime.modes.isNotEmpty()
-                if (live == null || !hasChoices) {
+                if (!probeError.isNullOrBlank()) {
                     Text(
-                        stringResource(R.string.cli_session_settings_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = probeError.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(horizontal = 4.dp),
                     )
-                } else if (runtime.configOptions.isNotEmpty()) {
-                    runtime.configOptions.forEach { option ->
-                        Text(option.name, style = MaterialTheme.typography.labelLarge)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            option.options.forEach { choice ->
-                                FilterChip(
-                                    selected = option.currentValue == choice.id,
-                                    onClick = { onConfigOption(option.id, choice.id) },
-                                    label = { Text(choice.name) },
-                                )
+                }
+
+                if (liveHasChoices) {
+                    if (runtime.configOptions.isNotEmpty()) {
+                        runtime.configOptions.forEach { option ->
+                            Text(
+                                text = option.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            )
+                            FlowRow(
+                                horizontalArrangement = chipRowH,
+                                verticalArrangement = chipRowV,
+                            ) {
+                                option.options.forEach { choice ->
+                                    CliChoiceChip(
+                                        label = choice.name.ifBlank { choice.id },
+                                        selected = option.currentValue == choice.id,
+                                        onClick = { onConfigOption(option.id, choice.id) },
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        if (runtime.models.isNotEmpty()) {
+                            Text(
+                                text = stringResource(R.string.cli_model),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            )
+                            FlowRow(
+                                horizontalArrangement = chipRowH,
+                                verticalArrangement = chipRowV,
+                            ) {
+                                runtime.models.forEach { model ->
+                                    CliChoiceChip(
+                                        label = model.name.ifBlank { model.id },
+                                        selected = runtime.currentModelId == model.id,
+                                        onClick = { onModel(model.id) },
+                                    )
+                                }
+                            }
+                        }
+                        if (runtime.modes.isNotEmpty()) {
+                            Text(
+                                text = stringResource(R.string.cli_mode),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            )
+                            FlowRow(
+                                horizontalArrangement = chipRowH,
+                                verticalArrangement = chipRowV,
+                            ) {
+                                runtime.modes.forEach { mode ->
+                                    CliChoiceChip(
+                                        label = mode.name.ifBlank { mode.id },
+                                        selected = runtime.currentModeId == mode.id,
+                                        onClick = { onMode(mode.id) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if (cachedCatalog != null && cachedCatalog.hasChoices) {
+                    Text(
+                        text = stringResource(R.string.cli_options_cached_hint),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                    if (cachedCatalog.configOptions.isNotEmpty()) {
+                        cachedCatalog.configOptions.forEach { option ->
+                            val selectedValue = when {
+                                option.category == "model" && !cli.modelId.isNullOrBlank() -> cli.modelId
+                                option.category == "mode" && !cli.modeId.isNullOrBlank() -> cli.modeId
+                                else -> cli.configValues[option.id]?.takeIf { it.isNotBlank() } ?: option.currentValue
+                            }
+                            Text(
+                                text = option.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            )
+                            FlowRow(
+                                horizontalArrangement = chipRowH,
+                                verticalArrangement = chipRowV,
+                            ) {
+                                option.options.forEach { choice ->
+                                    CliChoiceChip(
+                                        label = choice.name.ifBlank { choice.id },
+                                        selected = selectedValue == choice.id,
+                                        onClick = { onConfigOption(option.id, choice.id) },
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        if (cachedCatalog.models.isNotEmpty()) {
+                            val selectedModelId = cli.modelId?.takeIf { it.isNotBlank() } ?: cachedCatalog.defaultModelId
+                            Text(
+                                text = stringResource(R.string.cli_model),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            )
+                            FlowRow(
+                                horizontalArrangement = chipRowH,
+                                verticalArrangement = chipRowV,
+                            ) {
+                                cachedCatalog.models.forEach { model ->
+                                    CliChoiceChip(
+                                        label = model.name.ifBlank { model.id },
+                                        selected = selectedModelId == model.id,
+                                        onClick = { onModel(model.id) },
+                                    )
+                                }
+                            }
+                        }
+                        if (cachedCatalog.modes.isNotEmpty()) {
+                            val selectedModeId = cli.modeId?.takeIf { it.isNotBlank() } ?: cachedCatalog.defaultModeId
+                            Text(
+                                text = stringResource(R.string.cli_mode),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            )
+                            FlowRow(
+                                horizontalArrangement = chipRowH,
+                                verticalArrangement = chipRowV,
+                            ) {
+                                cachedCatalog.modes.forEach { mode ->
+                                    CliChoiceChip(
+                                        label = mode.name.ifBlank { mode.id },
+                                        selected = selectedModeId == mode.id,
+                                        onClick = { onMode(mode.id) },
+                                    )
+                                }
                             }
                         }
                     }
                 } else {
-                    if (runtime.models.isNotEmpty()) {
-                        Text(stringResource(R.string.cli_model), style = MaterialTheme.typography.labelLarge)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            runtime.models.forEach { model ->
-                                FilterChip(
-                                    selected = runtime.currentModelId == model.id,
-                                    onClick = { onModel(model.id) },
-                                    label = { Text(model.name) },
-                                )
-                            }
-                        }
-                    }
-                    if (runtime.modes.isNotEmpty()) {
-                        Text(stringResource(R.string.cli_mode), style = MaterialTheme.typography.labelLarge)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            runtime.modes.forEach { mode ->
-                                FilterChip(
-                                    selected = runtime.currentModeId == mode.id,
-                                    onClick = { onMode(mode.id) },
-                                    label = { Text(mode.name) },
-                                )
-                            }
-                        }
-                    }
+                    Text(
+                        text = stringResource(R.string.cli_options_empty_cache_hint),
+                        style = MaterialTheme.typography.labelSmall.copy(lineHeight = 14.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
                 }
 
-                HorizontalDivider()
-                CompactListItem(
-                    headlineContent = { Text(stringResource(R.string.cli_default_for_assistant)) },
-                    trailingContent = {
-                        Switch(
-                            checked = assistant.defaultCliAgentId == cli.agentId,
-                            onCheckedChange = onAssistantDefault,
-                        )
-                    },
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                HorizontalDivider(color = dividerColor, modifier = Modifier.padding(vertical = 1.dp))
+                CliSwitchRow(
+                    title = stringResource(R.string.cli_default_for_assistant),
+                    subtitle = null,
+                    checked = assistant.defaultCliAgentId == cli.agentId,
+                    onCheckedChange = onAssistantDefault,
                 )
-                CompactListItem(
-                    headlineContent = { Text(stringResource(R.string.cli_restart)) },
-                    supportingContent = { Text(stringResource(R.string.cli_restart_desc)) },
+                CliActionRow(
+                    title = stringResource(R.string.cli_restart),
+                    subtitle = stringResource(R.string.cli_restart_desc),
+                    actionLabel = stringResource(R.string.confirm),
+                    onAction = onRestart,
                     modifier = Modifier.testTag("cli_restart"),
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    trailingContent = { TextButton(onClick = onRestart) { Text(stringResource(R.string.confirm)) } },
                 )
             }
 
-            HorizontalDivider()
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            HorizontalDivider(color = dividerColor, modifier = Modifier.padding(vertical = 1.dp))
+            FlowRow(
+                horizontalArrangement = chipRowH,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 if (workspaceId != null) {
                     val installCommand = selected?.installCommand?.takeIf { selected.executable !in installed.orEmpty() }
-                    TextButton(onClick = { onOpenTerminal(installCommand ?: selected?.loginCommand) }) {
-                        Text(stringResource(R.string.cli_open_terminal))
+                    TextButton(
+                        onClick = { onOpenTerminal(installCommand ?: selected?.loginCommand) },
+                        contentPadding = compactBtnPadding,
+                        modifier = Modifier.heightIn(min = 26.dp),
+                    ) {
+                        Text(
+                            stringResource(R.string.cli_open_terminal),
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+                        )
                     }
                 }
-                TextButton(onClick = { showManage = true }, modifier = Modifier.testTag("cli_manage")) {
-                    Text(stringResource(R.string.cli_manage))
+                TextButton(
+                    onClick = onOpenCliSettings,
+                    contentPadding = compactBtnPadding,
+                    modifier = Modifier
+                        .heightIn(min = 26.dp)
+                        .testTag("cli_manage"),
+                ) {
+                    Text(
+                        stringResource(R.string.cli_manage),
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+                    )
                 }
                 if (live != null) {
-                    TextButton(onClick = { showLog = !showLog }) { Text(stringResource(R.string.cli_stderr)) }
+                    TextButton(
+                        onClick = { showLog = !showLog },
+                        contentPadding = compactBtnPadding,
+                        modifier = Modifier.heightIn(min = 26.dp),
+                    ) {
+                        Text(
+                            stringResource(R.string.cli_stderr),
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+                        )
+                    }
                 }
             }
             if (showLog) {
                 SelectionContainer {
                     Text(
                         text = stderrTail()?.takeLast(4_000)?.ifBlank { null } ?: stringResource(R.string.cli_stderr_empty),
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        modifier = Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState()),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, lineHeight = 14.sp),
+                        modifier = Modifier
+                            .heightIn(max = 200.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 4.dp),
                     )
                 }
             }
         }
+        }
     }
 
-    if (showManage) {
-        CliAgentsSheet(settings = settings, onDismiss = { showManage = false }, onUpdateSettings = onUpdateSettings)
-    }
-
-    val openGuardTab = agyGuardSheetTab
-    if (openGuardTab != null && workspaceId != null && !remoteWorkspace) {
+    if (showAgyGuardSheet && workspaceId != null && !remoteWorkspace) {
+        val activeFilesScope = if (!usesSharedWorkspace && conversation.workspaceCwdScoped) {
+            me.rerere.workspace.WorkspaceFilesScope.normalize(conversation.workspaceCwd)
+        } else null
         AgyGuardSheet(
-            initialTab = openGuardTab,
+            conversationId = conversation.id,
             workspaceId = workspaceId,
             workspace = workspace,
             assistant = assistant,
+            usesSharedWorkspace = usesSharedWorkspace,
+            filesScope = activeFilesScope,
             curlAvailable = curlAvailable,
             onDismiss = {
-                agyGuardSheetTab = null
+                showAgyGuardSheet = false
                 guardRefreshTick++
             },
             onOpenTerminal = { cmd ->
-                agyGuardSheetTab = null
+                showAgyGuardSheet = false
                 onOpenTerminal(cmd)
             },
             onBuildPreview = onBuildAgyPreview,
+            onLoadStepDetail = onLoadAgyTraceDetail,
             onRunSelfTest = onRunAgySelfTest,
         )
     }
+}
+
+@Composable
+private fun CliSectionHeader(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, lineHeight = 14.sp),
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier.padding(horizontal = 4.dp),
+    )
 }
 
 @Composable
@@ -598,186 +983,139 @@ private fun AgentRow(
     enabled: Boolean = true,
 ) {
     val muted = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-    CompactListItem(
-        headlineContent = { Text(title, color = if (enabled) Color.Unspecified else muted) },
-        supportingContent = subtitle?.let { { Text(it, color = if (enabled) Color.Unspecified else muted) } },
-        leadingContent = { RadioButton(selected = selected, onClick = null, enabled = enabled) },
+    val subColor = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else muted
+    Row(
         modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
             .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
-            .testTag(tag),
-        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-    )
-}
-
-private fun envText(vars: List<CustomHeader>): String = vars.joinToString("\n") { "${it.name}=${it.value}" }
-
-private fun parseEnv(text: String): List<CustomHeader> = text.lines().mapNotNull { line ->
-    val index = line.indexOf('=')
-    if (index <= 0) return@mapNotNull null
-    CustomHeader(line.substring(0, index).trim(), line.substring(index + 1))
-}.filter { CliAgent.isAllowedEnvName(it.name) }
-
-/** Built-in agents' environment (API keys) and the user's own ACP agents. */
-@Composable
-private fun CliAgentsSheet(
-    settings: Settings,
-    onDismiss: () -> Unit,
-    onUpdateSettings: ((Settings) -> Settings) -> Unit,
-) {
-    val workspaceRepository: WorkspaceRepository = koinInject()
-    val allWorkspaces by workspaceRepository.listFlow().collectAsState(initial = emptyList())
-    val localReadyWorkspaces = remember(allWorkspaces) {
-        allWorkspaces.filter { !it.remoteEnabled && it.shellStatus == me.rerere.workspace.WorkspaceShellStatus.READY.name }
-    }
-    var editing by remember { mutableStateOf<CustomCliAgentConfig?>(null) }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
+            .testTag(tag)
+            .heightIn(min = 28.dp)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        RadioButton(
+            selected = selected,
+            onClick = null,
+            enabled = enabled,
+            modifier = Modifier.size(16.dp),
+        )
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(0.dp),
         ) {
-            Text(stringResource(R.string.cli_manage), style = MaterialTheme.typography.titleLarge)
-
-            Text(stringResource(R.string.cli_shared_env_title), style = MaterialTheme.typography.titleSmall)
             Text(
-                stringResource(R.string.cli_shared_env_desc),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = title,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, lineHeight = 16.sp),
+                color = if (enabled) Color.Unspecified else muted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = settings.sharedCliWorkspaceId.isNullOrBlank(),
-                    onClick = { onUpdateSettings { it.copy(sharedCliWorkspaceId = null) } },
-                    label = { Text(stringResource(R.string.cli_shared_env_off)) },
-                )
-                FilterChip(
-                    selected = settings.sharedCliWorkspaceId == Settings.SHARED_CLI_WORKSPACE_AUTO,
-                    onClick = { onUpdateSettings { it.copy(sharedCliWorkspaceId = Settings.SHARED_CLI_WORKSPACE_AUTO) } },
-                    label = { Text(stringResource(R.string.cli_shared_env_auto)) },
-                )
-                localReadyWorkspaces.forEach { ws ->
-                    FilterChip(
-                        selected = settings.sharedCliWorkspaceId == ws.id,
-                        onClick = { onUpdateSettings { it.copy(sharedCliWorkspaceId = ws.id) } },
-                        label = { Text(ws.name) },
-                    )
-                }
-            }
-            HorizontalDivider()
-
-            Text(stringResource(R.string.cli_env_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(stringResource(R.string.cli_builtin), style = MaterialTheme.typography.titleSmall)
-            CliAgent.BUILT_IN.forEach { agent ->
-                val stored = settings.builtInCliEnvOverrides.firstOrNull { it.id == agent.id }?.envVars.orEmpty()
-                var text by remember(agent.id) { mutableStateOf(envText(stored)) }
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    label = { Text("${agent.name} · ${stringResource(R.string.cli_field_env)}") },
-                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    modifier = Modifier.fillMaxWidth().testTag("cli_env_${agent.executable}"),
-                    minLines = 2,
-                )
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(
-                        onClick = {
-                            val vars = parseEnv(text)
-                            onUpdateSettings { current ->
-                                current.copy(builtInCliEnvOverrides = current.builtInCliEnvOverrides.filter { it.id != agent.id } +
-                                    listOfNotNull(CliEnvOverride(agent.id, vars).takeIf { vars.isNotEmpty() }))
-                            }
-                        },
-                        modifier = Modifier.testTag("cli_env_save_${agent.executable}"),
-                    ) { Text(stringResource(R.string.chat_page_save)) }
-                }
-            }
-
-            HorizontalDivider()
-            Text(stringResource(R.string.cli_custom), style = MaterialTheme.typography.titleSmall)
-            Text(stringResource(R.string.cli_custom_note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            settings.customCliAgents.forEach { config ->
-                CompactListItem(
-                    headlineContent = { Text(config.name.ifBlank { config.executable }) },
-                    supportingContent = { Text((listOf(config.executable) + config.args).joinToString(" ")) },
-                    trailingContent = {
-                        Row {
-                            TextButton(onClick = { editing = config }) { Text(stringResource(R.string.edit)) }
-                            TextButton(onClick = {
-                                onUpdateSettings { current -> current.copy(customCliAgents = current.customCliAgents.filter { it.id != config.id }) }
-                            }) { Text(stringResource(R.string.delete)) }
-                        }
-                    },
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, lineHeight = 13.sp),
+                    color = subColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            TextButton(onClick = { editing = CustomCliAgentConfig() }) { Text(stringResource(R.string.cli_add_custom)) }
-
-            editing?.let { config ->
-                CustomAgentEditor(
-                    config = config,
-                    onCancel = { editing = null },
-                    onSave = { saved ->
-                        onUpdateSettings { current ->
-                            val exists = current.customCliAgents.any { it.id == saved.id }
-                            current.copy(customCliAgents = if (exists) {
-                                current.customCliAgents.map { if (it.id == saved.id) saved else it }
-                            } else {
-                                current.customCliAgents + saved
-                            })
-                        }
-                        editing = null
-                    },
-                )
-            }
-            Spacer(Modifier.size(8.dp))
         }
     }
 }
 
 @Composable
-private fun CustomAgentEditor(config: CustomCliAgentConfig, onCancel: () -> Unit, onSave: (CustomCliAgentConfig) -> Unit) {
-    var name by remember(config.id) { mutableStateOf(config.name) }
-    var executable by remember(config.id) { mutableStateOf(config.executable) }
-    var args by remember(config.id) { mutableStateOf(config.args.joinToString(" ")) }
-    var env by remember(config.id) { mutableStateOf(envText(config.envVars)) }
-    var login by remember(config.id) { mutableStateOf(config.loginCommand) }
-    var install by remember(config.id) { mutableStateOf(config.installCommand) }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(name, { name = it }, label = { Text(stringResource(R.string.cli_field_name)) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-        OutlinedTextField(executable, { executable = it }, label = { Text(stringResource(R.string.cli_field_executable)) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-        OutlinedTextField(args, { args = it }, label = { Text(stringResource(R.string.cli_field_args)) }, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(
-            env, { env = it },
-            label = { Text(stringResource(R.string.cli_field_env)) },
-            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 2,
+private fun CliSwitchRow(
+    title: String,
+    subtitle: String?,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .heightIn(min = 28.dp)
+            .padding(horizontal = 4.dp, vertical = 1.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(0.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, lineHeight = 16.sp),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, lineHeight = 13.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+            modifier = Modifier.scale(0.82f),
         )
-        OutlinedTextField(login, { login = it }, label = { Text(stringResource(R.string.cli_field_login)) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-        OutlinedTextField(install, { install = it }, label = { Text(stringResource(R.string.cli_field_install)) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            TextButton(onClick = onCancel) { Text(stringResource(R.string.cancel)) }
-            TextButton(
-                enabled = executable.isNotBlank(),
-                onClick = {
-                    onSave(
-                        config.copy(
-                            name = name.trim(),
-                            executable = executable.trim(),
-                            args = args.split(Regex("\\s+")).filter { it.isNotBlank() },
-                            envVars = parseEnv(env),
-                            loginCommand = login.trim(),
-                            installCommand = install.trim(),
-                        )
-                    )
-                },
-            ) { Text(stringResource(R.string.chat_page_save)) }
+    }
+}
+
+@Composable
+private fun CliActionRow(
+    title: String,
+    subtitle: String?,
+    actionLabel: String,
+    onAction: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 28.dp)
+            .padding(horizontal = 4.dp, vertical = 1.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(0.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, lineHeight = 16.sp),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, lineHeight = 13.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        TextButton(
+            onClick = onAction,
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+            modifier = Modifier.heightIn(min = 24.dp),
+        ) {
+            Text(
+                text = actionLabel,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+            )
         }
     }
 }

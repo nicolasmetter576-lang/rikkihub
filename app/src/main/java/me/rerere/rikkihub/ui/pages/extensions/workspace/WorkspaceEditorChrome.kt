@@ -1,16 +1,15 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
 import androidx.annotation.StringRes
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.LocalTextStyle
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
@@ -26,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
 import androidx.compose.ui.unit.sp
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.CustomColors
 
 /**
@@ -88,14 +88,13 @@ internal fun WorkspaceEditorToolbarTextButton(
 /** Standard / Compact / Mini, on 设置-偏好设置-工作区 and the editor's Aa sheet. */
 @Composable
 internal fun WorkspaceEditorToolbarSizeSelector(selected: WorkspaceEditorToolbarSize, onChange: (WorkspaceEditorToolbarSize) -> Unit) {
-    val sizes = WorkspaceEditorToolbarSize.entries
-    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-        sizes.forEachIndexed { index, size ->
-            SegmentedButton(
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        WorkspaceEditorToolbarSize.entries.forEach { size ->
+            CliChoiceChip(
+                label = stringResource(size.label),
                 selected = size == selected,
                 onClick = { onChange(size) },
-                shape = SegmentedButtonDefaults.itemShape(index = index, count = sizes.size),
-            ) { Text(stringResource(size.label)) }
+            )
         }
     }
 }
@@ -104,13 +103,13 @@ internal fun WorkspaceEditorToolbarSizeSelector(selected: WorkspaceEditorToolbar
 @Composable
 internal fun WorkspaceEditorToolbarPositionSelector(atBottom: Boolean, onChange: (Boolean) -> Unit) {
     val options = listOf(false to R.string.setting_workspace_editor_toolbar_position_top, true to R.string.setting_workspace_editor_toolbar_position_bottom)
-    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-        options.forEachIndexed { index, (value, label) ->
-            SegmentedButton(
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        options.forEach { (value, label) ->
+            CliChoiceChip(
+                label = stringResource(label),
                 selected = atBottom == value,
                 onClick = { onChange(value) },
-                shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
-            ) { Text(stringResource(label)) }
+            )
         }
     }
 }

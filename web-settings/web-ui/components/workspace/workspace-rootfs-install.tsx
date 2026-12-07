@@ -17,8 +17,17 @@ import { Input } from "~/components/ui/input";
 import { Progress } from "~/components/ui/progress";
 import { cn } from "~/lib/utils";
 import { reportSettingsError } from "@overlay/components/settings/settings-ui";
-import { formatWorkspaceBytes, workspaceApi, workspaceQueryKeys } from "@overlay/lib/workspace";
-import type { RootfsInstallState, Workspace } from "@overlay/types/workspace";
+import {
+  formatWorkspaceBytes,
+  parseSharedRuntimeReplaceConflict,
+  workspaceApi,
+  workspaceQueryKeys,
+} from "@overlay/lib/workspace";
+import type {
+  RootfsInstallState,
+  SharedRuntimeReplaceConflict,
+  Workspace,
+} from "@overlay/types/workspace";
 
 export const rootfsQueryKey = (workspaceId: string) => ["workspaces", workspaceId, "rootfs"] as const;
 
@@ -59,6 +68,10 @@ export function WorkspaceRootfsInstall({
   const queryClient = useQueryClient();
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [url, setUrl] = React.useState("");
+  const [sharedConflict, setSharedConflict] = React.useState<{
+    url: string;
+    conflict: SharedRuntimeReplaceConflict;
+  } | null>(null);
 
   const statusQuery = useQuery({
     queryKey: rootfsQueryKey(workspace.id),
@@ -85,13 +98,22 @@ export function WorkspaceRootfsInstall({
   };
 
   const startMutation = useMutation({
-    mutationFn: (installUrl: string) => workspaceApi.installRootfs(workspace.id, installUrl.trim() || null),
+    mutationFn: (vars: { installUrl: string; confirmReplace?: boolean }) =>
+      workspaceApi.installRootfs(workspace.id, vars.installUrl.trim() || null, vars.confirmReplace),
     onSuccess: (next) => {
       queryClient.setQueryData(rootfsQueryKey(workspace.id), next);
       setDialogOpen(false);
+      setSharedConflict(null);
       refreshAll();
     },
-    onError: (error) => reportSettingsError(error, t("rootfs.start_failed")),
+    onError: (error, vars) => {
+      const conflict = parseSharedRuntimeReplaceConflict(error);
+      if (conflict) {
+        setSharedConflict({ url: vars.installUrl, conflict });
+        return;
+      }
+      reportSettingsError(error, t("rootfs.start_failed"));
+    },
   });
 
   const cancelMutation = useMutation({
@@ -162,7 +184,7 @@ export function WorkspaceRootfsInstall({
             className="space-y-3"
             onSubmit={(event) => {
               event.preventDefault();
-              startMutation.mutate(url);
+              startMutation.mutate({ installUrl: url });
             }}
           >
             <div className="space-y-1.5">
@@ -188,6 +210,45 @@ export function WorkspaceRootfsInstall({
               </Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={sharedConflict != null}
+        onOpenChange={(open) => {
+          if (!open && !startMutation.isPending) setSharedConflict(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("rootfs.shared_replace_confirm_title")}</DialogTitle>
+            <DialogDescription>
+              {t("rootfs.shared_replace_confirm_desc", {
+                count: sharedConflict?.conflict.sharedWorkspaceIds.length ?? 0,
+              })}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={startMutation.isPending}
+              onClick={() => setSharedConflict(null)}
+            >
+              {t("files.cancel")}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={startMutation.isPending}
+              onClick={() => {
+                if (!sharedConflict) return;
+                startMutation.mutate({ installUrl: sharedConflict.url, confirmReplace: true });
+              }}
+            >
+              {t("files.confirm")}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

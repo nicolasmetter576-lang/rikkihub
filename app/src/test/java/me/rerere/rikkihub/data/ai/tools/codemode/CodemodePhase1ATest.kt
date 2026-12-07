@@ -97,6 +97,8 @@ class CodemodePhase1ATest {
         override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(harnessMinimal = enabled) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = patch(id, updatedAt) { it.copy(codemodeMode = mode) }
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = patch(id, updatedAt) { it.copy(codemodeApproval = approval) }
+        override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long) = patch(id, updatedAt) { it.copy(linuxRuntimeId = runtimeId) }
+        override suspend fun updateShellStatusForIds(ids: List<String>, shellStatus: String, updatedAt: Long) = ids.sumOf { patch(it, updatedAt) { ws -> ws.copy(shellStatus = shellStatus) } }
         override suspend fun deleteById(id: String) = if (rows.remove(id) != null) { publish(); 1 } else 0
         override suspend fun updateInTransaction(id: String, transform: suspend (WorkspaceEntity) -> WorkspaceEntity): WorkspaceEntity? =
             lock.withLock { super.updateInTransaction(id, transform) }

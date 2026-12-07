@@ -6,7 +6,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -27,6 +29,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
@@ -83,21 +86,25 @@ internal fun WorkspaceSelectSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+                .padding(horizontal = 12.dp)
+                .padding(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(
                 text = stringResource(R.string.workspace_select),
-                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                modifier = Modifier.padding(vertical = 8.dp),
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 15.5.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
             )
 
             Column(
                 modifier = Modifier
                     .heightIn(max = 360.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 // 不绑定
                 WorkspaceSelectRow(
@@ -127,12 +134,12 @@ internal fun WorkspaceSelectSheet(
                 }
             }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+            HorizontalDivider(modifier = Modifier.padding(vertical = 3.dp))
 
             // 管理工作区
             CompactListItem(
                 leadingContent = {
-                    Icon(HugeIcons.Codesandbox, contentDescription = null)
+                    Icon(HugeIcons.Codesandbox, contentDescription = null, modifier = Modifier.size(20.dp))
                 },
                 headlineContent = {
                     Text(stringResource(R.string.workspace_manage))
@@ -142,11 +149,12 @@ internal fun WorkspaceSelectSheet(
                         imageVector = HugeIcons.ArrowRight01,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
                     )
                 },
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                 modifier = Modifier
-                    .clip(MaterialTheme.shapes.large)
+                    .clip(RoundedCornerShape(12.dp))
                     .clickable { onManage() },
             )
         }
@@ -162,7 +170,7 @@ private fun WorkspaceSelectRow(
 ) {
     CompactListItem(
         leadingContent = {
-            Icon(HugeIcons.Codesandbox, contentDescription = null)
+            Icon(HugeIcons.Codesandbox, contentDescription = null, modifier = Modifier.size(20.dp))
         },
         headlineContent = {
             Text(
@@ -188,6 +196,7 @@ private fun WorkspaceSelectRow(
                     imageVector = HugeIcons.Tick02,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
                 )
             }
         } else null,
@@ -199,7 +208,7 @@ private fun WorkspaceSelectRow(
             }
         ),
         modifier = Modifier
-            .clip(MaterialTheme.shapes.large)
+            .clip(RoundedCornerShape(12.dp))
             .clickable { onClick() },
     )
 }

@@ -33,6 +33,8 @@ data class WorkspaceConfigPatch(
     val harnessMinimal: Boolean? = null,
     val codemodeMode: String? = null,
     val codemodeApproval: String? = null,
+    val hasLinuxRuntimeId: Boolean = false,
+    val linuxRuntimeId: String? = null,
 ) {
     /** 是否有任何列差异; 无差异时调用方只需 touch updated_at */
     val hasChanges: Boolean
@@ -42,7 +44,8 @@ data class WorkspaceConfigPatch(
             firstMessageFileSnapshotDepth != null ||
             toolApprovals != null || toolEnablement != null || subagentPresets != null ||
             bookMode != null || bookPromptLanguage != null || remoteEnabled != null ||
-            harnessMinimal != null || codemodeMode != null || codemodeApproval != null
+            harnessMinimal != null || codemodeMode != null || codemodeApproval != null ||
+            hasLinuxRuntimeId
 
     companion object {
         /** 计算 [from] → [to] 的列差异 (不校验身份字段, 由调用方 require) */
@@ -70,6 +73,8 @@ data class WorkspaceConfigPatch(
                 harnessMinimal = to.harnessMinimal.takeIf { it != from.harnessMinimal },
                 codemodeMode = to.codemodeMode.takeIf { it != from.codemodeMode },
                 codemodeApproval = to.codemodeApproval.takeIf { it != from.codemodeApproval },
+                hasLinuxRuntimeId = to.linuxRuntimeId != from.linuxRuntimeId,
+                linuxRuntimeId = to.linuxRuntimeId.takeIf { to.linuxRuntimeId != from.linuxRuntimeId },
             )
     }
 }

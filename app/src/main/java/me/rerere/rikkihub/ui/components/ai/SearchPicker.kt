@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -59,6 +60,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
@@ -256,9 +258,9 @@ private fun SearchPicker(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp)
-            .padding(bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 12.dp)
+            .padding(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -266,17 +268,23 @@ private fun SearchPicker(
         ) {
             Text(
                 text = stringResource(R.string.search_picker_title),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f)
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 16.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 4.dp)
             )
             IconButton(
                 onClick = {
                     onDismiss()
                     navBackStack.navigate(Screen.SettingSearch)
-                }
+                },
+                modifier = Modifier.size(36.dp),
             ) {
-                Icon(HugeIcons.Settings03, contentDescription = null)
+                Icon(HugeIcons.Settings03, contentDescription = null, modifier = Modifier.size(20.dp))
             }
         }
 
@@ -284,7 +292,7 @@ private fun SearchPicker(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(IntrinsicSize.Min),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             SearchModeCard(
                 title = stringResource(R.string.search_picker_local_title),
@@ -385,10 +393,10 @@ private fun SearchModeCard(
     Card(
         onClick = onClick,
         modifier = modifier,
-        shape = MaterialTheme.shapes.large,
+        shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = containerColor),
         border = if (selected) {
-            BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
         } else {
             null
         }
@@ -396,12 +404,12 @@ private fun SearchModeCard(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp)
+                .padding(12.dp)
         ) {
             Column {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(34.dp)
                         .background(
                             color = if (selected) {
                                 MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
@@ -415,7 +423,7 @@ private fun SearchModeCard(
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
-                        modifier = Modifier.size(22.dp),
+                        modifier = Modifier.size(19.dp),
                         tint = if (selected) {
                             MaterialTheme.colorScheme.primary
                         } else {
@@ -423,11 +431,14 @@ private fun SearchModeCard(
                         }
                     )
                 }
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontSize = 14.5.sp,
+                        lineHeight = 19.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
                 )
                 Text(
                     text = description,
@@ -441,7 +452,7 @@ private fun SearchModeCard(
                     contentDescription = null,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .size(20.dp),
+                        .size(18.dp),
                     tint = MaterialTheme.colorScheme.primary
                 )
             }
@@ -463,26 +474,29 @@ private fun SearchProviderPicker(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp),
+                .padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            IconButton(onClick = onBack) {
-                Icon(HugeIcons.ArrowLeft01, contentDescription = null)
+            IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
+                Icon(HugeIcons.ArrowLeft01, contentDescription = null, modifier = Modifier.size(20.dp))
             }
             Text(
                 text = stringResource(R.string.search_picker_select_provider),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 16.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
             )
         }
         LazyVerticalGrid(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(16.dp),
+                .padding(12.dp),
             columns = GridCells.Adaptive(150.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             itemsIndexed(settings.searchServices) { index, service ->
                 val containerColor = animateColorAsState(
@@ -507,25 +521,29 @@ private fun SearchProviderPicker(
                     onClick = {
                         onUpdateSearchService(index)
                     },
-                    shape = MaterialTheme.shapes.large
+                    shape = RoundedCornerShape(12.dp)
                 ) {
                     Row(
                         modifier = Modifier
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .padding(horizontal = 12.dp, vertical = 9.dp)
                             .fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AutoAIIcon(
                             name = service.displayName,
-                            modifier = Modifier.size(24.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                         Column(
                             modifier = Modifier.weight(1f),
                         ) {
                             Text(
                                 text = service.displayName,
-                                style = MaterialTheme.typography.titleMedium,
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontSize = 14.5.sp,
+                                    lineHeight = 19.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
                             )
                             SearchAbilityTagLine(
                                 options = service,

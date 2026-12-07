@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
@@ -24,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,7 +39,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ContextCheckpointKind
 import me.rerere.hugeicons.HugeIcons
@@ -78,12 +83,13 @@ fun ContextRecordsSheet(
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
         ),
     ) {
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = 12.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -92,38 +98,45 @@ fun ContextRecordsSheet(
                 Icon(
                     imageVector = HugeIcons.TransactionHistory,
                     contentDescription = null,
-                    modifier = Modifier.size(20.dp),
+                    modifier = Modifier.size(18.dp),
                 )
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
                 Text(
                     text = stringResource(R.string.chat_page_context_records),
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = 15.5.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(
                     onClick = { showClearConfirm = true },
                     enabled = canClear && !isBusy,
-                    modifier = Modifier.testTag("context_records_clear_button"),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .heightIn(min = 30.dp)
+                        .testTag("context_records_clear_button"),
                 ) {
-                    Icon(HugeIcons.Clean, null, modifier = Modifier.size(16.dp))
+                    Icon(HugeIcons.Clean, null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(stringResource(R.string.chat_page_context_clear))
+                    Text(stringResource(R.string.chat_page_context_clear), style = MaterialTheme.typography.labelMedium)
                 }
             }
 
             if (records.isEmpty()) {
                 Text(
                     text = stringResource(R.string.chat_page_context_records_empty),
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 24.dp),
+                    modifier = Modifier.padding(vertical = 16.dp),
                 )
             } else {
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = 460.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     items(records.asReversed(), key = { it.nodeId.toString() }) { record ->
                         ContextRecordCard(
@@ -144,6 +157,7 @@ fun ContextRecordsSheet(
                     }
                 }
             }
+        }
         }
     }
 
@@ -256,15 +270,15 @@ private fun ContextRecordCard(
     }
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = Modifier
             .fillMaxWidth()
             .testTag("context_record_card"),
     ) {
         Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -407,28 +421,35 @@ private fun ContextRecordCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
             ) {
                 TextButton(
                     onClick = onJump,
-                    modifier = Modifier.testTag("context_record_jump_${record.nodeId}"),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier
+                        .heightIn(min = 28.dp)
+                        .testTag("context_record_jump_${record.nodeId}"),
                 ) {
-                    Text(stringResource(R.string.chat_page_context_record_jump))
+                    Text(stringResource(R.string.chat_page_context_record_jump), style = MaterialTheme.typography.labelMedium)
                 }
                 TextButton(
                     onClick = onRevokeClick,
                     enabled = !isBusy,
-                    modifier = Modifier.testTag("context_record_revoke_${record.nodeId}"),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier
+                        .heightIn(min = 28.dp)
+                        .testTag("context_record_revoke_${record.nodeId}"),
                 ) {
                     Icon(
                         HugeIcons.Delete01,
                         contentDescription = null,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(14.dp),
                         tint = MaterialTheme.colorScheme.error,
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
                         stringResource(R.string.chat_page_context_record_revoke),
+                        style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.error,
                     )
                 }

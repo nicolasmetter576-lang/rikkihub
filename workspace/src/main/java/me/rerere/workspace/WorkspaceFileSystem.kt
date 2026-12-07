@@ -292,29 +292,96 @@ class WorkspaceFileSystem(
         text: String,
         overwrite: Boolean = true,
         charset: Charset = StandardCharsets.UTF_8,
+        createMissingParents: Boolean = false,
     ): WorkspaceFileEntry = WorkspaceFileMutations.withLock(root) {
-        writeTextUnlocked(root, path, text, overwrite, charset)
+        writeTextUnlocked(root, path, text, overwrite, charset, createMissingParents)
     }
 
-    private fun writeTextUnlocked(root: File, path: String, text: String, overwrite: Boolean, charset: Charset): WorkspaceFileEntry {
-        if (!overwrite) return createFileUnlocked(root, path, text, charset)
+    private fun writeTextUnlocked(
+        root: File,
+        path: String,
+        text: String,
+        overwrite: Boolean,
+        charset: Charset,
+        createMissingParents: Boolean = false,
+    ): WorkspaceFileEntry {
+        if (!overwrite) {
+            if (createMissingParents) {
+                val normalized = normalizeToolCreatePath(path)
+                val parentRel = normalized.substringBeforeLast('/', "")
+                if (parentRel.isNotEmpty()) {
+                    ensureParentDirectoriesNoFollow(root.canonicalFile, parentRel)
+                }
+                return createFileUnlocked(root, normalized, text, charset)
+            }
+            return createFileUnlocked(root, path, text, charset)
+        }
         val bytes = text.toByteArray(charset)
         require(bytes.size <= config.maxWriteBytes) {
             "Content is too large to write: ${bytes.size} bytes"
         }
         val rootCanonical = root.canonicalFile
         val file = resolvePath(rootCanonical, path)
+        val filePath = file.toPath()
+        require(!Files.isSymbolicLink(filePath)) { "Refusing to write through symbolic link: $path" }
         require(!file.exists() || file.isFile) { "Path is not a file: $path" }
         if (file.exists()) {
             WorkspaceChanges.notify(WorkspaceChange.Overwrite(file) { bytes })
-            atomicWorkspaceTextSave(file.toPath(), bytes, textSaveIo) {}
+            atomicWorkspaceTextSave(filePath, bytes, textSaveIo) {}
             WorkspaceChanges.notifyDone(WorkspaceChange.Written(file) { bytes })
         } else {
-            file.parentFile?.mkdirs()
-            file.writeBytes(bytes)
+            val relParent = file.parentFile?.relativeToOrNull(rootCanonical)?.path?.replace(File.separatorChar, '/')
+            if (!relParent.isNullOrEmpty() && relParent != ".") {
+                ensureParentDirectoriesNoFollow(rootCanonical, relParent)
+            }
+            require(!Files.isSymbolicLink(filePath)) { "Refusing to write through symbolic link: $path" }
+            writeOverwriteFileNoFollow(filePath, bytes)
             WorkspaceChanges.notifyDone(WorkspaceChange.Created(file) { bytes })
         }
         return file.toEntry(rootCanonical)
+    }
+
+    private fun normalizeToolCreatePath(path: String): String {
+        val unified = path.replace('\\', '/')
+        require('\u0000' !in unified) { "Path contains invalid character" }
+        require(!unified.endsWith('/')) { "Creation target must be a file path, not a directory: $path" }
+        val rawSegments = unified.trimStart('/').split('/')
+        val leaf = rawSegments.lastOrNull()?.takeIf { it.isNotEmpty() && it != "." && it != ".." }
+            ?: throw IllegalArgumentException("Invalid file name: $path")
+        val parentSegments = rawSegments.dropLast(1).filter { it.isNotEmpty() && it != "." }
+        require(parentSegments.none { it == ".." }) { "Path escapes workspace root: $path" }
+        return (parentSegments + leaf).joinToString("/")
+    }
+
+    private fun ensureParentDirectoriesNoFollow(rootCanonical: File, relativeParent: String) {
+        var current = rootCanonical.toPath()
+        for (segment in relativeParent.split('/').filter { it.isNotEmpty() && it != "." }) {
+            require(segment != "..") { "Path escapes workspace root: $relativeParent" }
+            current = current.resolve(segment)
+            if (Files.isSymbolicLink(current)) {
+                throw IllegalArgumentException("Refusing to traverse symbolic link directory: $relativeParent")
+            }
+            if (!Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
+                Files.createDirectory(current)
+            } else if (!Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS)) {
+                throw IllegalArgumentException("Parent path is not a directory: $relativeParent")
+            }
+        }
+    }
+
+    private fun writeOverwriteFileNoFollow(path: Path, bytes: ByteArray) {
+        Files.newByteChannel(
+            path,
+            setOf<OpenOption>(
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                LinkOption.NOFOLLOW_LINKS,
+            ),
+        ).use { channel ->
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) channel.write(buffer)
+        }
     }
 
     /** 用 [source] 整个换掉 [path]（不存在就新建）：先拷进同目录的临时文件再改名，原文件要么不变要么整个换掉。 */

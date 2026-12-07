@@ -171,10 +171,10 @@
     "manage": "管理工作区",
     "open_settings": "工作区设置",
     "status": {
-      "DISABLED": "未安装",
+      "DISABLED": "文件就绪",
       "INSTALLING": "安装中",
       "READY": "就绪",
-      "BROKEN": "异常"
+      "BROKEN": "目录缺失"
     }
   }
 }

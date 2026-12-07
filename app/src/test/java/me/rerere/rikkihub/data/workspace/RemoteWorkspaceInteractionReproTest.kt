@@ -146,7 +146,7 @@ class RemoteWorkspaceInteractionReproTest {
         )
         val execCount = AtomicInteger(0)
         val (repo, _, _) = newRepoEnv(ws, executeCounter = execCount)
-        val rootfsInstaller = WorkspaceRootfsInstallService(repo, scope) { _, _ -> }
+        val rootfsInstaller = WorkspaceRootfsInstallService(repo, scope, closeSessions = { _, _ -> })
         val prefs = Proxy.newProxyInstance(
             SharedPreferences::class.java.classLoader,
             arrayOf(SharedPreferences::class.java),
@@ -376,7 +376,7 @@ class RemoteWorkspaceInteractionReproTest {
         // Rootfs install service must refuse remote workspaces before closing sessions or mutating shellStatus.
         val (repo, _, _) = newRepoEnv(remoteReady)
         var closeCalls = 0
-        val installer = WorkspaceRootfsInstallService(repo, scope) { _, _ -> closeCalls++ }
+        val installer = WorkspaceRootfsInstallService(repo, scope, closeSessions = { _, _ -> closeCalls++ })
         try {
             installer.start(remoteReady.id, "https://example.invalid/rootfs.tar.gz")
             fail("Expected remote rootfs install to be rejected")
@@ -517,6 +517,8 @@ class RemoteWorkspaceInteractionReproTest {
         override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = update(id, updatedAt) { it.copy(harnessMinimal = enabled) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = update(id, updatedAt) { it.copy(codemodeMode = mode) }
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = update(id, updatedAt) { it.copy(codemodeApproval = approval) }
+        override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long) = update(id, updatedAt) { it.copy(linuxRuntimeId = runtimeId) }
+        override suspend fun updateShellStatusForIds(ids: List<String>, shellStatus: String, updatedAt: Long) = ids.sumOf { update(it, updatedAt) { ws -> ws.copy(shellStatus = shellStatus) } }
         override suspend fun deleteById(id: String): Int = if (map.remove(id) != null) { publish(); 1 } else 0
 
         private fun update(id: String, updatedAt: Long, f: (WorkspaceEntity) -> WorkspaceEntity): Int {

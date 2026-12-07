@@ -12,16 +12,19 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -29,7 +32,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import me.rerere.rikkihub.ui.components.ui.CardGroupCorner
+import me.rerere.rikkihub.ui.components.ui.CardGroupDivider
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
@@ -44,6 +50,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
@@ -70,69 +77,72 @@ fun LanguageSelectionDialog(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .padding(horizontal = 12.dp)
+                .padding(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             // 标题
             Text(
                 text = stringResource(R.string.translation_language_selection_title),
-                style = MaterialTheme.typography.headlineSmall,
-                modifier = Modifier.fillMaxWidth()
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 15.5.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
             )
 
             // 语言列表
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
+            Surface(
+                shape = RoundedCornerShape(CardGroupCorner),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                items(languages) { language ->
-                    Card(
-                        onClick = {
-                            onLanguageSelected(language)
-                        },
-                        shape = MaterialTheme.shapes.medium
-                    ) {
+                LazyColumn(modifier = Modifier.fillMaxWidth()) {
+                    itemsIndexed(languages) { index, language ->
+                        if (index > 0) CardGroupDivider()
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier
-                                .padding(16.dp)
                                 .fillMaxWidth()
+                                .clickable { onLanguageSelected(language) }
+                                .heightIn(min = 42.dp)
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
                         ) {
                             Icon(
                                 imageVector = HugeIcons.LanguageCircle,
                                 contentDescription = null,
-                                modifier = Modifier.size(24.dp)
+                                modifier = Modifier.size(20.dp),
                             )
                             Text(
                                 text = translationLanguageName(language),
-                                style = MaterialTheme.typography.titleMedium,
+                                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 14.5.sp, lineHeight = 19.sp),
                             )
                         }
                     }
-                }
 
-                item {
-                    Card(
-                        onClick = {
-                            onClearTranslation()
-                        },
-                        shape = MaterialTheme.shapes.medium
-                    ) {
+                    item {
+                        if (languages.isNotEmpty()) CardGroupDivider()
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier
-                                .padding(16.dp)
                                 .fillMaxWidth()
+                                .clickable { onClearTranslation() }
+                                .heightIn(min = 42.dp)
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
                         ) {
                             Icon(
                                 imageVector = HugeIcons.Cancel01,
                                 contentDescription = null,
+                                modifier = Modifier.size(20.dp),
                             )
                             Text(
                                 text = stringResource(R.string.translation_clear),
-                                style = MaterialTheme.typography.titleMedium,
+                                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 14.5.sp, lineHeight = 19.sp),
                             )
                         }
                     }

@@ -187,6 +187,7 @@ import me.rerere.rikkihub.ui.pages.files.FileManagerEditorPage
 import me.rerere.rikkihub.ui.pages.files.FileManagerPage
 import me.rerere.rikkihub.data.files.FileManagerRoot
 import me.rerere.rikkihub.ui.pages.setting.SettingAboutPage
+import me.rerere.rikkihub.ui.pages.setting.SettingCliPage
 import me.rerere.rikkihub.ui.pages.setting.SettingMcpPage
 import me.rerere.rikkihub.ui.pages.setting.SettingModelPage
 import me.rerere.rikkihub.ui.pages.setting.SettingPage
@@ -930,6 +931,10 @@ class RouteActivity : ComponentActivity() {
                                 SettingMcpPage()
                             }
 
+                            entry<Screen.SettingCli> {
+                                SettingCliPage()
+                            }
+
                             entry<Screen.SettingFiles> {
                                 SettingFilesPage()
                             }
@@ -1330,6 +1335,9 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingMcp : Screen
+
+    @Serializable
+    data object SettingCli : Screen
 
     @Serializable
     data object SettingFiles : Screen

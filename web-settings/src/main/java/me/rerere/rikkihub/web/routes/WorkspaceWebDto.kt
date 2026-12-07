@@ -96,6 +96,10 @@ data class CreateWorkspaceRequest(
     val codemodeMode: String? = null,
     /** "follow_tools" | "always" | "never"; null = follow_tools. */
     val codemodeApproval: String? = null,
+    /** Optional: also trigger installing global shared Linux runtime after creating a local workspace. */
+    val setupSharedEnv: Boolean = false,
+    /** Optional mirror preference ("CHINA" | "OFFICIAL") when [setupSharedEnv] is true. */
+    val mirror: String? = null,
 )
 
 @Serializable
@@ -153,6 +157,113 @@ data class WorkspaceDto(
     val remote: WorkspaceRemoteWebDto? = null,
     val codemodeMode: String = CodemodeMode.OFF.id,
     val codemodeApproval: String = CodemodeApprovalPolicy.FOLLOW_TOOLS.id,
+    val linuxRuntimeId: String? = null,
+    val filesReady: Boolean = true,
+    val shellReady: Boolean = false,
+    val isolatedLinuxBytes: Long? = null,
+    val hasOrphanIsolatedDir: Boolean = false,
+)
+
+@Serializable
+data class SharedRuntimeDto(
+    val status: String,
+    val ready: Boolean,
+    val installing: Boolean,
+    val runtimeGeneration: String = "",
+    val distro: String? = null,
+    val agyInstalled: Boolean = false,
+    val curlAvailable: Boolean = false,
+    val sharedWorkspaceIds: List<String> = emptyList(),
+    val hasSharedCliState: Boolean = false,
+    val shellCompatibilityMode: Boolean = false,
+    val mirror: String = "OFFICIAL",
+    val sharedSizeBytes: Long? = null,
+    val rootfsCacheBytes: Long? = null,
+    val systemCacheBytes: Long? = null,
+    val orphanIsolatedWorkspaceIds: List<String> = emptyList(),
+    val installState: me.rerere.rikkihub.data.workspace.RootfsInstallState? = null,
+    val defaultRootfsUrl: String = "",
+    val builtinChinaUrl: String = "",
+    val builtinOfficialUrl: String = "",
+    val revision: Long = 0L,
+)
+
+@Serializable
+data class SharedRuntimeInstallRequest(
+    val url: String? = null,
+    val mirror: String? = null,
+    val confirmReplace: Boolean = false,
+)
+
+@Serializable
+data class SharedRuntimeSettingsRequest(
+    val shellCompatibilityMode: Boolean? = null,
+    val mirror: String? = null,
+)
+
+@Serializable
+data class SharedRuntimeCleanCacheRequest(
+    val scope: String = "download_cache",
+)
+
+@Serializable
+data class SharedRuntimePromoteRequest(
+    val workspaceId: String,
+)
+
+@Serializable
+data class RuntimeModePreflightRequest(
+    val mode: String,
+)
+
+@Serializable
+data class RuntimeModePreflightDto(
+    val allowed: Boolean,
+    val activeModelExecution: Boolean = false,
+    val activeCliGeneration: Boolean = false,
+    val requiredFreeBytes: Long? = null,
+    val availableFreeBytes: Long? = null,
+    val insufficientStorage: Boolean = false,
+)
+
+@Serializable
+data class RuntimeModeSwitchRequest(
+    val mode: String,
+    val confirm: Boolean = false,
+)
+
+@Serializable
+data class EnvSetupStartRequest(
+    val components: List<String> = emptyList(),
+    val mirror: String? = null,
+    val installSharedIfNeeded: Boolean = false,
+)
+
+@Serializable
+data class EnvComponentStatusDto(
+    val id: String,
+    val installed: Boolean,
+    val version: String? = null,
+)
+
+@Serializable
+data class EnvSetupStatusDto(
+    val active: Boolean = false,
+    val running: Boolean = false,
+    val stage: String? = null,
+    val error: String? = null,
+    val log: String = "",
+    val selectedComponents: List<String> = emptyList(),
+    val components: List<EnvComponentStatusDto> = emptyList(),
+)
+
+@Serializable
+data class SharedRuntimeReplaceConflictDto(
+    val error: String,
+    val code: Int = 409,
+    val errorCode: String = "SHARED_RUNTIME_CONFIRM_REQUIRED",
+    val sharedWorkspaceIds: List<String> = emptyList(),
+    val hasSharedCliState: Boolean = false,
 )
 
 @Serializable
@@ -274,6 +385,7 @@ fun me.rerere.rikkihub.data.workspace.WorkspaceRemoteStatus.toRemoteDto(): Works
 
 fun WorkspaceEntity.toDto(
     remoteStatus: me.rerere.rikkihub.data.workspace.WorkspaceRemoteStatus? = null,
+    storageStats: me.rerere.rikkihub.data.workspace.RuntimeStorageStats? = null,
 ): WorkspaceDto = WorkspaceDto(
     id = id,
     name = name,
@@ -301,6 +413,11 @@ fun WorkspaceEntity.toDto(
     remote = remoteStatus?.toRemoteDto(),
     codemodeMode = resolvedCodemodeMode.id,
     codemodeApproval = resolvedCodemodeApproval.id,
+    linuxRuntimeId = linuxRuntimeId,
+    filesReady = filesReady,
+    shellReady = shellReady,
+    isolatedLinuxBytes = storageStats?.isolatedSizes?.get(id),
+    hasOrphanIsolatedDir = storageStats?.orphanIsolatedWorkspaceIds?.contains(id) == true,
 )
 
 fun WorkspaceFileEntry.toDto(): WorkspaceFileEntryDto = WorkspaceFileEntryDto(

@@ -123,6 +123,26 @@ private val REMOTE_HARNESS_MINIMAL_REMINDER_TEMPLATE = """
     {{extra_mounts}}{{cwd_line}}</workspace>
 """.trimIndent()
 
+private val LIGHT_WORKSPACE_REMINDER_TEMPLATE = """
+    <workspace>
+    You have access to a persistent workspace named "{{workspace_name}}".
+    - The workspace files area is mounted at `/workspace`. Use it as your working directory; files written there persist across turns of this conversation.
+    - All paths passed to workspace tools must be absolute under `/workspace` or the mounted directories below (for example `/workspace/notes.md`).
+    - No Linux environment is installed for this workspace, so shell commands are unavailable.
+    {{available_tools}}
+    {{extra_mounts}}{{cwd_line}}</workspace>
+""".trimIndent()
+
+private val LIGHT_HARNESS_MINIMAL_REMINDER_TEMPLATE = """
+    <workspace>
+    You have access to a persistent workspace named "{{workspace_name}}".
+    - The workspace files area is mounted at `/workspace`. Use it as your working directory; files written there persist across turns of this conversation.
+    - This workspace uses the DeepSeek Harness minimal tool surface. Do not call `workspace_read_file`, `workspace_write_file`, `workspace_edit_file`, or `workspace_shell`.
+    - No Linux environment is installed for this workspace, so shell commands are unavailable.
+    {{available_tools}}
+    {{extra_mounts}}{{cwd_line}}</workspace>
+""".trimIndent()
+
 internal fun remoteWorkspaceToolDescription(
     stableId: String,
     promptLanguage: BookPromptLanguage?,
@@ -246,7 +266,11 @@ internal fun remoteWorkspaceToolDescription(
     }
 }
 
-private fun legacyToolLines(harnessMinimal: Boolean, remoteContext: RemotePromptContext? = null): List<String> {
+private fun legacyToolLines(
+    harnessMinimal: Boolean,
+    remoteContext: RemotePromptContext? = null,
+    shellReady: Boolean = true,
+): List<String> {
     if (remoteContext != null) {
         val realNote = if (remoteContext.allowRealAbsolutePathInFileTools) " or real paths inside the connected remote directory" else ""
         return if (harnessMinimal) {
@@ -261,6 +285,20 @@ private fun legacyToolLines(harnessMinimal: Boolean, remoteContext: RemotePrompt
                 "  - `workspace_write_file` / `workspace_edit_file`: create remote files, or make precise edits to existing remote files.",
                 "  - `workspace_shell`: run shell commands directly on the remote computer (accepts `cwd` relative to the connected remote directory).",
                 "  - `subagent`: dispatch a nested workspace worker for a bounded task on this remote workspace. It cannot call `subagent` itself.",
+            )
+        }
+    }
+    if (!shellReady) {
+        return if (harnessMinimal) {
+            listOf(
+                "  - `str_replace_editor`: view, create, replace, or insert files. Paths must be absolute under `/workspace` (for example `/workspace/notes.md`).",
+                "  - `subagent`: dispatch a nested workspace worker for a bounded task. It cannot call `subagent` itself.",
+            )
+        } else {
+            listOf(
+                "  - `workspace_read_file`: read file contents.",
+                "  - `workspace_write_file` / `workspace_edit_file`: create files, or make precise edits to existing files.",
+                "  - `subagent`: dispatch a nested workspace worker for a bounded task. It cannot call `subagent` itself.",
             )
         }
     }
@@ -285,6 +323,7 @@ private fun capabilityToolLine(
     stableId: String,
     wireName: String,
     remoteContext: RemotePromptContext? = null,
+    shellReady: Boolean = true,
 ): String {
     if (remoteContext != null) {
         val realNote = if (remoteContext.allowRealAbsolutePathInFileTools) " or real paths inside the connected remote directory" else ""
@@ -317,7 +356,11 @@ private fun capabilityToolLine(
         BuiltinToolIds.BASH ->
             "  - `$wireName`: a persistent bash shell. Current directory and environment persist across calls."
         BuiltinToolIds.STR_REPLACE_EDITOR ->
-            "  - `$wireName`: view, create, replace, or insert files. Paths must be absolute inside Rootfs (for example `/workspace/notes.md`)."
+            if (shellReady) {
+                "  - `$wireName`: view, create, replace, or insert files. Paths must be absolute inside Rootfs (for example `/workspace/notes.md`)."
+            } else {
+                "  - `$wireName`: view, create, replace, or insert files. Paths must be absolute under `/workspace` (for example `/workspace/notes.md`)."
+            }
         BuiltinToolIds.SUBAGENT ->
             "  - `$wireName`: dispatch a nested workspace worker for a bounded task. It cannot dispatch further subagents."
         BuiltinToolIds.CODEMODE ->
@@ -369,12 +412,14 @@ internal fun availableWorkspaceToolsBlockInternal(
     capabilities: WorkspaceRequestCapabilities?,
     harnessMinimalFallback: Boolean = false,
     remoteContextOverride: RemotePromptContext? = null,
+    shellReadyOverride: Boolean? = null,
 ): String {
     val remoteContext = remoteContextOverride ?: if (capabilities?.remoteEnabled == true) {
         buildRemotePromptContext(capabilities.remotePath, capabilities.filesScope)
     } else {
         null
     }
+    val effectiveShellReady = shellReadyOverride ?: capabilities?.shellReady ?: true
     if (capabilities == null) {
         val shellTasks = if (remoteContext != null && remoteContext.pathStyle != RemotePathStyle.POSIX) {
             "remote shell commands"
@@ -383,11 +428,17 @@ internal fun availableWorkspaceToolsBlockInternal(
         }
         return buildString {
             appendLine("- Available tools:")
-            legacyToolLines(harnessMinimalFallback, remoteContext).forEach { appendLine(it) }
-            append("- Prefer `" + (if (harnessMinimalFallback) "bash" else "workspace_shell") +
-                "` for tasks that $shellTasks handle well, and prefer `" +
-                (if (harnessMinimalFallback) "str_replace_editor` with `str_replace`" else "workspace_edit_file`") +
-                " for targeted edits over rewriting whole files.")
+            legacyToolLines(harnessMinimalFallback, remoteContext, effectiveShellReady).forEach { appendLine(it) }
+            if (effectiveShellReady || remoteContext != null) {
+                append("- Prefer `" + (if (harnessMinimalFallback) "bash" else "workspace_shell") +
+                    "` for tasks that $shellTasks handle well, and prefer `" +
+                    (if (harnessMinimalFallback) "str_replace_editor` with `str_replace`" else "workspace_edit_file`") +
+                    " for targeted edits over rewriting whole files.")
+            } else {
+                append("- Prefer `" +
+                    (if (harnessMinimalFallback) "str_replace_editor` with `str_replace`" else "workspace_edit_file`") +
+                    " for targeted edits over rewriting whole files.")
+            }
         }
     }
     val ordered = LinkedHashSet<String>().apply {
@@ -397,7 +448,9 @@ internal fun availableWorkspaceToolsBlockInternal(
         addAll(capabilities.availableToolNames.keys)
     }
     val lines = ordered.mapNotNull { stableId ->
-        capabilities.availableToolNames[stableId]?.let { capabilityToolLine(stableId, it, remoteContext) }
+        capabilities.availableToolNames[stableId]?.let {
+            capabilityToolLine(stableId, it, remoteContext, effectiveShellReady)
+        }
     }
     val codemodeWire = capabilities.codemodeWireName
     return buildString {
@@ -445,7 +498,7 @@ fun workspaceMountPromptLines(
     } else {
         appendLine("- This workspace does not mount `/skills`.")
     }
-    append(builtinSkillsMountGuidance(exposedTargets))
+    append(builtinSkillsMountGuidance(exposedTargets, capabilities?.shellReady ?: true))
     if ("/upload" in exposedTargets) {
         if (canReadFiles) {
             appendLine("- Files the user uploaded are mounted at `/upload`. Treat `/upload` as READ-ONLY: read uploaded files from `/upload/<file-name>`, but never modify, overwrite, or delete anything there. If you need to change an uploaded file, copy it into `/workspace` first and edit the copy.")
@@ -501,12 +554,17 @@ fun workspaceScopePromptLine(filesScope: String, remoteEnabled: Boolean = false)
 }
 
 /** Management read-only guidance, not an OS/PRoot write restriction. Only actual exposure. */
-fun builtinSkillsMountGuidance(exposedTargets: Set<String>): String {
+fun builtinSkillsMountGuidance(exposedTargets: Set<String>, shellReady: Boolean = true): String {
     if ("/builtin_skills" !in exposedTargets) return ""
+    val policyTail = if (shellReady) {
+        "This is a management policy, not an OS restriction; shell writes can modify the bound source.\n"
+    } else {
+        "This is a management policy.\n"
+    }
     return "- Packaged skills are mounted separately at `/builtin_skills/<directory-name>/`. " +
         "Treat this tree as READ-ONLY: copy a skill to `/skills` to customize it. " +
         "User skills take precedence by frontmatter name, not by directory name. " +
-        "This is a management policy, not an OS restriction; shell writes can modify the bound source.\n"
+        policyTail
 }
 
 /** Only validated guest aliases, never source host paths. */
@@ -564,11 +622,13 @@ fun workspaceReminderPrompt(
     remotePath: String? = capabilities?.remotePath,
     hideRemotePath: Boolean = false,
     texts: PromptTexts = PromptTexts.ORIGINAL_EN,
+    shellReady: Boolean = capabilities?.shellReady ?: true,
 ): String {
     if (capabilities?.promptLanguage != null) {
         return bookReminderPrompt(capabilities.promptLanguage, workspaceName, cwd, overrides, capabilities, texts)
     }
     val effectiveHarnessMinimal = capabilities?.harnessMinimal ?: harnessMinimal
+    val effectiveShellReady = if (remoteEnabled) true else (capabilities?.shellReady ?: shellReady)
     val spec = BuiltinToolCatalog.require(
         if (effectiveHarnessMinimal) BuiltinToolIds.HARNESS_MINIMAL_REMINDER else BuiltinToolIds.WORKSPACE_REMINDER,
     )
@@ -581,17 +641,20 @@ fun workspaceReminderPrompt(
     } else {
         null
     }
-    val defaultTemplate = if (remoteEnabled) {
-        if (effectiveHarnessMinimal) REMOTE_HARNESS_MINIMAL_REMINDER_TEMPLATE else REMOTE_WORKSPACE_REMINDER_TEMPLATE
-    } else {
-        spec.defaultSystemPrompt.orEmpty()
+    val defaultTemplate = when {
+        remoteEnabled ->
+            if (effectiveHarnessMinimal) REMOTE_HARNESS_MINIMAL_REMINDER_TEMPLATE else REMOTE_WORKSPACE_REMINDER_TEMPLATE
+        !effectiveShellReady ->
+            if (effectiveHarnessMinimal) LIGHT_HARNESS_MINIMAL_REMINDER_TEMPLATE else LIGHT_WORKSPACE_REMINDER_TEMPLATE
+        else ->
+            spec.defaultSystemPrompt.orEmpty()
     }
     val customTemplate = overrides[spec.id]?.systemPrompt?.takeIf { it.isNotBlank() }
     val template = customTemplate ?: defaultTemplate
-    val effectiveEnvironment = if (remoteContext != null) {
-        remoteEnvironmentPromptLines(remoteContext, isBookMode = false)
-    } else {
-        rootfsEnvironment
+    val effectiveEnvironment = when {
+        remoteContext != null -> remoteEnvironmentPromptLines(remoteContext, isBookMode = false)
+        !effectiveShellReady -> ""
+        else -> rootfsEnvironment
     }
     val codemodeBlock = capabilities?.codemodeCatalogBlock
         ?.takeIf { capabilities.codemodeMode != me.rerere.rikkihub.data.db.entity.CodemodeMode.OFF && it.isNotBlank() }
@@ -615,13 +678,19 @@ fun workspaceReminderPrompt(
         cwd = cwd,
         workspaceName = workspaceName,
         extraMounts = extraMounts,
+        shellReady = effectiveShellReady,
     ) + mapOf(
         WORKSPACE_TOOLS_PLACEHOLDER to
-            availableWorkspaceToolsBlockInternal(capabilities, effectiveHarnessMinimal, remoteContext),
+            availableWorkspaceToolsBlockInternal(capabilities, effectiveHarnessMinimal, remoteContext, effectiveShellReady),
         ROOTFS_ENVIRONMENT_PLACEHOLDER to effectiveEnvironment,
     )
-    // 本地工作区没有用户覆写时，系统提示取当前模板的文字（远程工作区的模板仍是代码里的常量）
-    val templateKey = "tool.${spec.id}.system_prompt"
+    // 本地工作区没有用户覆写时，系统提示取当前模板的文字（无 Linux 轻量模式使用专用 prompt.*_light 键，远程工作区仍用代码常量）
+    val templateKey = if (!effectiveShellReady) {
+        if (effectiveHarnessMinimal) "prompt.harness_minimal_reminder_light"
+        else "prompt.workspace_reminder_light"
+    } else {
+        "tool.${spec.id}.system_prompt"
+    }
     val rendered = if (customTemplate == null && !remoteEnabled && texts.has(templateKey)) {
         texts.text(templateKey, placeholders).trim()
     } else {

@@ -39,6 +39,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -194,6 +197,11 @@ fun WorkspaceDetailPage(id: String) {
     var showInstallDialog by remember { mutableStateOf(false) }
     var showRemoteDialog by remember { mutableStateOf(false) }
     val remoteStatus by vm.remoteStatus.collectAsStateWithLifecycle()
+    val sharedRuntimeSnapshot by vm.sharedRuntimeState.collectAsStateWithLifecycle()
+    val storageStats by vm.storageStats.collectAsStateWithLifecycle()
+    val runtimeModeBusy by vm.runtimeModeBusy.collectAsStateWithLifecycle()
+    var confirmSharedReinstall by rememberSaveable { mutableStateOf(false) }
+    var confirmMergeToShared by rememberSaveable { mutableStateOf(false) }
 
     BackHandler(enabled = tabs.getOrNull(pagerState.currentPage) == WorkspaceDetailTab.FILES && state.path.isNotBlank()) {
         vm.goUp()
@@ -217,7 +225,7 @@ fun WorkspaceDetailPage(id: String) {
                     }) {
                         Icon(HugeIcons.Refresh01, contentDescription = null)
                     }
-                    if (state.workspace?.remoteEnabled == true || state.workspace?.shellStatus != WorkspaceShellStatus.DISABLED.name) {
+                    if (state.workspace?.shellReady == true) {
                         IconButton(onClick = { navController.navigate(Screen.WorkspaceTerminal(id)) }) {
                             Icon(HugeIcons.ComputerTerminal01, contentDescription = null)
                         }
@@ -256,8 +264,25 @@ fun WorkspaceDetailPage(id: String) {
                     onOpenRemoteConfig = { showRemoteDialog = true },
                     presetVm = vm,
                     installProgress = installProgress,
-                    onInstallRootfs = { showInstallDialog = true },
+                    onInstallRootfs = {
+                        val ws = state.workspace
+                        if (ws?.isSharedRuntime == true && ws.shellReady) {
+                            confirmSharedReinstall = true
+                        } else {
+                            showInstallDialog = true
+                        }
+                    },
                     onCancelInstall = vm::cancelRootfsInstall,
+                    sharedRuntimeSnapshot = sharedRuntimeSnapshot,
+                    hasOrphanIsolatedDir = storageStats?.orphanIsolatedWorkspaceIds?.contains(id) == true,
+                    runtimeModeBusy = runtimeModeBusy,
+                    onSwitchRuntimeMode = { action ->
+                        if (action == "merge_to_shared") {
+                            confirmMergeToShared = true
+                        } else {
+                            vm.switchRuntimeMode(action)
+                        }
+                    },
                     envSetup = envSetup,
                     envStatus = envStatus,
                     onOpenEnvSetup = {
@@ -306,6 +331,34 @@ fun WorkspaceDetailPage(id: String) {
                 )
             }
         }
+    }
+
+    RikkaConfirmDialog(
+        show = confirmSharedReinstall,
+        title = stringResource(R.string.workspace_shared_runtime_reinstall),
+        confirmText = stringResource(R.string.common_confirm),
+        dismissText = stringResource(R.string.common_cancel),
+        onConfirm = {
+            confirmSharedReinstall = false
+            showInstallDialog = true
+        },
+        onDismiss = { confirmSharedReinstall = false },
+    ) {
+        Text(stringResource(R.string.workspace_shared_runtime_reinstall_confirm, sharedRuntimeSnapshot.sharedWorkspaceIds.size))
+    }
+
+    RikkaConfirmDialog(
+        show = confirmMergeToShared,
+        title = stringResource(R.string.workspace_shared_runtime_merge_action),
+        confirmText = stringResource(R.string.common_confirm),
+        dismissText = stringResource(R.string.common_cancel),
+        onConfirm = {
+            confirmMergeToShared = false
+            vm.switchRuntimeMode("merge_to_shared")
+        },
+        onDismiss = { confirmMergeToShared = false },
+    ) {
+        Text(stringResource(R.string.workspace_runtime_merge_confirm))
     }
 
     state.workspace?.let { workspace ->
@@ -399,6 +452,10 @@ private fun WorkspaceBasicPage(
     installProgress: RootfsInstallProgress?,
     onInstallRootfs: () -> Unit,
     onCancelInstall: () -> Unit,
+    sharedRuntimeSnapshot: me.rerere.rikkihub.data.workspace.SharedRuntimeSnapshot,
+    hasOrphanIsolatedDir: Boolean,
+    runtimeModeBusy: Boolean,
+    onSwitchRuntimeMode: (String) -> Unit,
     envSetup: WorkspaceEnvSetupState?,
     envStatus: WorkspaceEnvStatus?,
     onOpenEnvSetup: () -> Unit,
@@ -524,6 +581,73 @@ private fun WorkspaceBasicPage(
                             }
                         },
                     )
+                    if (workspace != null) {
+                        item(
+                            headlineContent = { Text(stringResource(R.string.workspace_runtime_mode_title)) },
+                            supportingContent = {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        stringResource(
+                                            if (workspace.isSharedRuntime) R.string.workspace_runtime_mode_shared_desc
+                                            else R.string.workspace_runtime_mode_isolated_desc,
+                                        ),
+                                    )
+                                    @OptIn(ExperimentalLayoutApi::class)
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        if (workspace.isSharedRuntime) {
+                                            if (sharedRuntimeSnapshot.ready) {
+                                                OutlinedButton(
+                                                    onClick = { onSwitchRuntimeMode("isolated_clone") },
+                                                    enabled = !installing && !runtimeModeBusy,
+                                                    contentPadding = ButtonDefaults.SmallContentPadding,
+                                                ) {
+                                                    Text(stringResource(R.string.workspace_runtime_detach_clone))
+                                                }
+                                            }
+                                            OutlinedButton(
+                                                onClick = { onSwitchRuntimeMode("isolated_fresh") },
+                                                enabled = !installing && !runtimeModeBusy,
+                                                contentPadding = ButtonDefaults.SmallContentPadding,
+                                            ) {
+                                                Text(stringResource(R.string.workspace_runtime_detach_fresh))
+                                            }
+                                            if (hasOrphanIsolatedDir) {
+                                                OutlinedButton(
+                                                    onClick = { onSwitchRuntimeMode("clean_orphan") },
+                                                    enabled = !installing && !runtimeModeBusy,
+                                                    contentPadding = ButtonDefaults.SmallContentPadding,
+                                                ) {
+                                                    Text(stringResource(R.string.workspace_runtime_orphan_clean))
+                                                }
+                                            }
+                                        } else {
+                                            if (!sharedRuntimeSnapshot.ready && workspace.shellReady) {
+                                                FilledTonalButton(
+                                                    onClick = { onSwitchRuntimeMode("promote_to_shared") },
+                                                    enabled = !installing && !runtimeModeBusy,
+                                                    contentPadding = ButtonDefaults.SmallContentPadding,
+                                                ) {
+                                                    Text(stringResource(R.string.workspace_shared_runtime_promote_action))
+                                                }
+                                            }
+                                            if (sharedRuntimeSnapshot.ready) {
+                                                OutlinedButton(
+                                                    onClick = { onSwitchRuntimeMode("merge_to_shared") },
+                                                    enabled = !installing && !runtimeModeBusy,
+                                                    contentPadding = ButtonDefaults.SmallContentPadding,
+                                                ) {
+                                                    Text(stringResource(R.string.workspace_shared_runtime_merge_action))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    }
                 }
                 if (workspace != null) {
                     val modeOptions = listOf(
@@ -1162,7 +1286,7 @@ private fun WorkspaceSubagentGroup(
 }
 
 @Composable
-private fun RootfsProgress(progress: RootfsInstallProgress) {
+internal fun RootfsProgress(progress: RootfsInstallProgress) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1258,9 +1382,9 @@ private fun InstallRootfsDialog(
 
 @Composable
 internal fun String.toShellStatusLabel(): String = when (this) {
-    WorkspaceShellStatus.DISABLED.name -> stringResource(R.string.workspace_detail_shell_disabled)
+    WorkspaceShellStatus.DISABLED.name -> stringResource(R.string.workspace_status_light_ready)
     WorkspaceShellStatus.INSTALLING.name -> stringResource(R.string.workspace_detail_shell_installing)
     WorkspaceShellStatus.READY.name -> stringResource(R.string.workspace_detail_shell_ready)
-    WorkspaceShellStatus.BROKEN.name -> stringResource(R.string.workspace_detail_shell_broken)
+    WorkspaceShellStatus.BROKEN.name -> stringResource(R.string.workspace_status_missing_dir)
     else -> lowercase()
 }

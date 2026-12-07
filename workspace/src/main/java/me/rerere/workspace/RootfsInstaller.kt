@@ -8,8 +8,13 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.GZIPInputStream
+import kotlin.concurrent.withLock
 import org.tukaani.xz.XZInputStream
 
 class RootfsInstaller(
@@ -23,27 +28,212 @@ class RootfsInstaller(
     ) {
         require(url.isNotBlank()) { "Rootfs download url is required" }
         manager.ensureWorkspace(root)
-        val format = ArchiveFormat.fromUrl(url)
-        val tempDir = manager.tempDir(root)
-        val archive = File(tempDir, "rootfs.${format.extension}")
-        val stagingDir = File(tempDir, "rootfs-staging")
         val linuxDir = manager.linuxDir(root)
+        val stagingParent = linuxDir.parentFile ?: manager.workspaceDir(root)
+        installTo(
+            targetLinuxDir = linuxDir,
+            stagingParentDir = stagingParent,
+            primaryUrl = url,
+            onProgress = onProgress,
+        )
+    }
+
+    /**
+     * Installs a rootfs archive into any [targetLinuxDir] using a two-step crash-recoverable atomic
+     * directory swap inside [stagingParentDir], optional fallback URLs, SHA-256 verification, and
+     * per-[cacheKey]-locked download caching under [cacheDir].
+     */
+    fun installTo(
+        targetLinuxDir: File,
+        stagingParentDir: File,
+        primaryUrl: String,
+        fallbackUrls: List<String> = emptyList(),
+        expectedSha256: String? = null,
+        cacheDir: File? = null,
+        cacheKey: String? = null,
+        writeTxnJournal: Boolean = false,
+        onBeforeSwap: (() -> Unit)? = null,
+        onProgress: (RootfsInstallProgress) -> Unit = {},
+    ) {
+        require(primaryUrl.isNotBlank()) { "Rootfs download url is required" }
+        stagingParentDir.mkdirs()
+        val format = ArchiveFormat.fromUrl(primaryUrl)
+        val opId = UUID.randomUUID().toString().replace("-", "").take(12)
+        val stagingDir = File(stagingParentDir, "${targetLinuxDir.name}.staging.$opId")
+        val oldDir = File(stagingParentDir, "${targetLinuxDir.name}.old.$opId")
+        val tempArchive = File(stagingParentDir, ".rootfs-download-$opId.${format.extension}")
+        val urls = (listOf(primaryUrl) + fallbackUrls).filter { it.isNotBlank() }.distinct()
+        val effectiveCacheKey = cacheKey?.takeIf { it.isNotBlank() }
+            ?: "url-${sha256String(primaryUrl).take(24)}.${format.extension}"
 
         try {
-            stagingDir.deleteRecursively()
+            WorkspaceSafeDelete.deleteTreeNoFollow(stagingDir)
             stagingDir.mkdirs()
-            download(url, archive, onProgress)
-            extractTar(archive, stagingDir, format, onProgress)
-            linuxDir.deleteRecursively()
-            require(stagingDir.renameTo(linuxDir)) {
-                "Failed to move rootfs into workspace"
+
+            if (cacheDir != null) {
+                extractWithCache(
+                    cacheDir = cacheDir,
+                    cacheKey = effectiveCacheKey,
+                    urls = urls,
+                    format = format,
+                    expectedSha256 = expectedSha256,
+                    stagingDir = stagingDir,
+                    onProgress = onProgress,
+                )
+            } else {
+                downloadWithFallback(urls, tempArchive, expectedSha256, onProgress)
+                extractTar(tempArchive, stagingDir, format, onProgress)
             }
-            patcher.patch(linuxDir)
+
+            // Patch & mark complete BEFORE touching targetLinuxDir so live swap is instantaneously ready.
+            patcher.patch(stagingDir)
+            WorkspaceRuntimeTxn.markComplete(stagingDir)
+            onBeforeSwap?.invoke()
+
+            if (writeTxnJournal) {
+                WorkspaceRuntimeTxn.writeAtomic(
+                    stagingParentDir,
+                    WorkspaceRuntimeTxn(
+                        op = WorkspaceRuntimeTxn.OP_SWAP,
+                        targetName = targetLinuxDir.name,
+                        stagingName = stagingDir.name,
+                        oldName = oldDir.name,
+                    ),
+                )
+            }
+
+            var movedOld = false
+            if (targetLinuxDir.exists()) {
+                require(targetLinuxDir.renameTo(oldDir)) {
+                    "Failed to move existing rootfs out of the way: ${targetLinuxDir.name}"
+                }
+                movedOld = true
+            }
+            if (!stagingDir.renameTo(targetLinuxDir)) {
+                if (movedOld && oldDir.exists()) {
+                    oldDir.renameTo(targetLinuxDir)
+                }
+                if (writeTxnJournal) {
+                    WorkspaceRuntimeTxn.delete(stagingParentDir)
+                }
+                error("Failed to move rootfs into target directory: ${targetLinuxDir.name}")
+            }
+
+            if (writeTxnJournal) {
+                WorkspaceRuntimeTxn.delete(stagingParentDir)
+            }
+            ProotShellRunner.invalidatePatchedLinuxDir(targetLinuxDir)
             onProgress(RootfsInstallProgress(stage = RootfsInstallStage.INSTALLED))
         } finally {
-            archive.delete()
-            stagingDir.deleteRecursively()
+            runCatching { tempArchive.delete() }
+            WorkspaceSafeDelete.deleteTreeNoFollow(stagingDir)
+            if (oldDir.exists() && WorkspaceManager.isUsableRootfs(targetLinuxDir)) {
+                WorkspaceSafeDelete.deleteTreeNoFollow(oldDir)
+            }
         }
+    }
+
+    private fun extractWithCache(
+        cacheDir: File,
+        cacheKey: String,
+        urls: List<String>,
+        format: ArchiveFormat,
+        expectedSha256: String?,
+        stagingDir: File,
+        onProgress: (RootfsInstallProgress) -> Unit,
+    ) {
+        val cacheRoot = File(cacheDir, CACHE_SUBDIR).apply { mkdirs() }
+        val cachedFile = File(cacheRoot, cacheKey)
+        val lock = cacheLockFor(cacheKey)
+        // Attempt 1: reuse cached archive if valid; if extract fails on a corrupt cached archive,
+        // purge cache and re-download once.
+        var triedCacheHit = false
+        for (attempt in 0..1) {
+            val archiveToExtract: File? = lock.withLock {
+                if (attempt == 0 && cachedFile.isFile && cachedFile.length() > 0L) {
+                    val hashOk = expectedSha256 == null ||
+                        sha256File(cachedFile).equals(expectedSha256, ignoreCase = true)
+                    if (hashOk) {
+                        triedCacheHit = true
+                        onProgress(
+                            RootfsInstallProgress(
+                                stage = RootfsInstallStage.EXTRACTING,
+                                bytesRead = cachedFile.length(),
+                                totalBytes = cachedFile.length(),
+                            ),
+                        )
+                        cachedFile
+                    } else {
+                        cachedFile.delete()
+                        null
+                    }
+                } else {
+                    null
+                }
+            }
+
+            if (archiveToExtract != null) {
+                try {
+                    lock.withLock {
+                        extractTar(archiveToExtract, stagingDir, format, onProgress)
+                    }
+                    return
+                } catch (e: InterruptedException) {
+                    throw e
+                } catch (e: Throwable) {
+                    if (!triedCacheHit || attempt == 1) throw e
+                    lock.withLock { runCatching { cachedFile.delete() } }
+                    WorkspaceSafeDelete.cleanDirectoryContentsNoFollow(stagingDir)
+                }
+            }
+
+            // Download outside cache read-only window, then atomically publish under cacheKey lock.
+            val partFile = File(cacheRoot, "$cacheKey.part.${UUID.randomUUID().toString().take(8)}")
+            try {
+                downloadWithFallback(urls, partFile, expectedSha256, onProgress)
+                lock.withLock {
+                    if (!partFile.renameTo(cachedFile)) {
+                        Files.move(
+                            partFile.toPath(),
+                            cachedFile.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        )
+                    }
+                    extractTar(cachedFile, stagingDir, format, onProgress)
+                }
+                return
+            } finally {
+                if (partFile.exists()) runCatching { partFile.delete() }
+            }
+        }
+    }
+
+    private fun downloadWithFallback(
+        urls: List<String>,
+        target: File,
+        expectedSha256: String?,
+        onProgress: (RootfsInstallProgress) -> Unit,
+    ) {
+        var lastError: Throwable? = null
+        for (url in urls) {
+            checkInterrupted()
+            try {
+                download(url, target, onProgress)
+                if (expectedSha256 != null) {
+                    val actual = sha256File(target)
+                    require(actual.equals(expectedSha256, ignoreCase = true)) {
+                        "Rootfs checksum mismatch for $url: expected $expectedSha256, got $actual"
+                    }
+                }
+                return
+            } catch (e: InterruptedException) {
+                throw e
+            } catch (e: Throwable) {
+                lastError = e
+                runCatching { target.delete() }
+            }
+        }
+        throw lastError ?: IOException("Rootfs download failed")
     }
 
     private fun download(
@@ -449,5 +639,146 @@ class RootfsInstaller(
         private const val CONNECT_TIMEOUT_MS = 30_000
         private const val CANCEL_POLL_MS = 100L
         private const val READ_TIMEOUT_MS = 60_000
+        const val CACHE_SUBDIR = "rootfs_cache"
+
+        private val cacheKeyLocks = ConcurrentHashMap<String, ReentrantLock>()
+
+        fun cacheLockFor(cacheKey: String): ReentrantLock =
+            cacheKeyLocks.computeIfAbsent(cacheKey) { ReentrantLock() }
+
+        fun sha256File(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buf = ByteArray(BUFFER_SIZE)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read < 0) break
+                    digest.update(buf, 0, read)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        private fun sha256String(text: String): String =
+            MessageDigest.getInstance("SHA-256")
+                .digest(text.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+
+        fun downloadCacheSizeBytes(cacheDir: File): Long {
+            val cacheRoot = File(cacheDir, CACHE_SUBDIR)
+            if (!cacheRoot.isDirectory) return 0L
+            return WorkspaceSafeDelete.directorySizeBytesNoFollow(cacheRoot)
+        }
+
+        /** Safely clears all cached rootfs tarballs under per-key locks, returning freed bytes. */
+        fun cleanDownloadCache(cacheDir: File): Long {
+            val cacheRoot = File(cacheDir, CACHE_SUBDIR)
+            if (!cacheRoot.isDirectory) return 0L
+            var freed = 0L
+            val children = cacheRoot.listFiles().orEmpty()
+            for (file in children) {
+                val key = file.name.substringBefore(".part.")
+                cacheLockFor(key).withLock {
+                    if (file.exists()) {
+                        val size = if (file.isFile) file.length() else WorkspaceSafeDelete.directorySizeBytesNoFollow(file)
+                        if (WorkspaceSafeDelete.deleteTreeNoFollow(file)) {
+                            freed += size
+                        }
+                    }
+                }
+            }
+            return freed
+        }
+
+        /**
+         * Recover-before-clean state machine for interrupted `swap` / `uninstall` transactions in [runtimeBaseDir].
+         * NEVER deletes `shared.old.*` while `shared` is missing and `old` is the only intact system!
+         * Returns the pending `promote` transaction (if any) for the DB layer to finish forward recovery.
+         */
+        fun recoverRuntimeTransactions(runtimeBaseDir: File, targetName: String = "shared"): WorkspaceRuntimeTxn? {
+            if (!runtimeBaseDir.isDirectory) return null
+            val targetDir = File(runtimeBaseDir, targetName)
+            val txn = WorkspaceRuntimeTxn.read(runtimeBaseDir)
+
+            if (txn != null) {
+                when (txn.op) {
+                    WorkspaceRuntimeTxn.OP_SWAP -> {
+                        val staging = txn.stagingName?.let { File(runtimeBaseDir, it) }
+                        val old = txn.oldName?.let { File(runtimeBaseDir, it) }
+                        when {
+                            WorkspaceManager.isUsableRootfs(targetDir) -> {
+                                // Swap already landed: safe to clean residual old/staging.
+                                staging?.let(WorkspaceSafeDelete::deleteTreeNoFollow)
+                                old?.let(WorkspaceSafeDelete::deleteTreeNoFollow)
+                            }
+                            staging != null && WorkspaceRuntimeTxn.isMarkedComplete(staging) -> {
+                                // Process died between target->old and staging->target with complete staging: roll forward.
+                                if (targetDir.exists()) WorkspaceSafeDelete.deleteTreeNoFollow(targetDir)
+                                if (staging.renameTo(targetDir)) {
+                                    old?.let(WorkspaceSafeDelete::deleteTreeNoFollow)
+                                }
+                            }
+                            old != null && WorkspaceManager.isUsableRootfs(old) -> {
+                                // Staging incomplete, old is the only intact system: roll back!
+                                if (targetDir.exists()) WorkspaceSafeDelete.deleteTreeNoFollow(targetDir)
+                                if (old.renameTo(targetDir)) {
+                                    staging?.let(WorkspaceSafeDelete::deleteTreeNoFollow)
+                                }
+                            }
+                            else -> {
+                                staging?.let(WorkspaceSafeDelete::deleteTreeNoFollow)
+                                old?.let(WorkspaceSafeDelete::deleteTreeNoFollow)
+                            }
+                        }
+                        WorkspaceRuntimeTxn.delete(runtimeBaseDir)
+                    }
+
+                    WorkspaceRuntimeTxn.OP_UNINSTALL -> {
+                        txn.trashName?.let { WorkspaceSafeDelete.deleteTreeNoFollow(File(runtimeBaseDir, it)) }
+                        WorkspaceRuntimeTxn.delete(runtimeBaseDir)
+                    }
+
+                    WorkspaceRuntimeTxn.OP_PROMOTE -> {
+                        // Return to DB layer so it can roll forward DB commit if shared already moved.
+                        return txn
+                    }
+
+                    else -> WorkspaceRuntimeTxn.delete(runtimeBaseDir)
+                }
+            }
+
+            // Even without a txn file, recover any orphaned `targetName.old.*` if targetDir is missing!
+            val orphans = runtimeBaseDir.listFiles().orEmpty()
+            if (!WorkspaceManager.isUsableRootfs(targetDir)) {
+                val completeStaging = orphans.firstOrNull {
+                    it.name.startsWith("$targetName.staging.") && WorkspaceRuntimeTxn.isMarkedComplete(it)
+                }
+                val intactOld = orphans.firstOrNull {
+                    it.name.startsWith("$targetName.old.") && WorkspaceManager.isUsableRootfs(it)
+                }
+                when {
+                    completeStaging != null -> {
+                        if (targetDir.exists()) WorkspaceSafeDelete.deleteTreeNoFollow(targetDir)
+                        completeStaging.renameTo(targetDir)
+                    }
+                    intactOld != null -> {
+                        if (targetDir.exists()) WorkspaceSafeDelete.deleteTreeNoFollow(targetDir)
+                        intactOld.renameTo(targetDir)
+                    }
+                }
+            }
+
+            // Now safe to clean residual staging / old / trash directories.
+            runtimeBaseDir.listFiles().orEmpty().forEach { entry ->
+                val name = entry.name
+                if (name.startsWith("$targetName.staging.") ||
+                    name.startsWith("$targetName.old.") ||
+                    name.startsWith("$targetName.trash.")
+                ) {
+                    WorkspaceSafeDelete.deleteTreeNoFollow(entry)
+                }
+            }
+            return null
+        }
     }
 }

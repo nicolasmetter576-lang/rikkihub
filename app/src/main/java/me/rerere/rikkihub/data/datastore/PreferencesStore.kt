@@ -68,6 +68,9 @@ import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV5Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV6Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV7Migration
 import me.rerere.rikkihub.data.assistive.AssistiveBallConfig
+import me.rerere.rikkihub.data.cli.CliAgentDefaultConfig
+import me.rerere.rikkihub.data.cli.CliPermissionMode
+import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV10Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV9Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV8Migration
 import me.rerere.rikkihub.data.model.AssistantPresets
@@ -155,6 +158,7 @@ private val Context.settingsStore by preferencesDataStore(
             PreferenceStoreV7Migration(context),
             PreferenceStoreV8Migration(),
             PreferenceStoreV9Migration(),
+            PreferenceStoreV10Migration(),
         )
     }
 )
@@ -345,6 +349,8 @@ class SettingsStore private constructor(
         val CUSTOM_CLI_AGENTS = stringPreferencesKey("custom_cli_agents")
         val BUILT_IN_CLI_ENV_OVERRIDES = stringPreferencesKey("built_in_cli_env_overrides")
         val SHARED_CLI_WORKSPACE_ID = stringPreferencesKey("shared_cli_workspace_id")
+        val DEFAULT_CLI_PERMISSION_MODE = stringPreferencesKey("default_cli_permission_mode")
+        val CLI_AGENT_DEFAULTS = stringPreferencesKey("cli_agent_defaults")
 
         // 统计
         val LAUNCH_COUNT = intPreferencesKey("launch_count")
@@ -547,6 +553,15 @@ class SettingsStore private constructor(
                     val sharedId = settings.sharedCliWorkspaceId?.trim()?.takeIf { it.isNotEmpty() }
                     if (sharedId == null) preferences.remove(SHARED_CLI_WORKSPACE_ID)
                     else preferences[SHARED_CLI_WORKSPACE_ID] = sharedId
+                }
+                if (old == null || old.defaultCliPermissionMode != settings.defaultCliPermissionMode) {
+                    preferences[DEFAULT_CLI_PERMISSION_MODE] = when (settings.defaultCliPermissionMode) {
+                        CliPermissionMode.AUTO -> "auto"
+                        CliPermissionMode.ASK -> "ask"
+                    }
+                }
+                if (old == null || old.cliAgentDefaults != settings.cliAgentDefaults) {
+                    preferences[CLI_AGENT_DEFAULTS] = JsonInstant.encodeToString(settings.cliAgentDefaults)
                 }
                 if (old == null || old.sponsorAlertDismissedAt != settings.sponsorAlertDismissedAt)
                     preferences[SPONSOR_ALERT_DISMISSED_AT] = settings.sponsorAlertDismissedAt
@@ -1109,6 +1124,13 @@ class SettingsStore private constructor(
                     runCatching { JsonInstant.decodeFromString<List<CliEnvOverride>>(it) }.getOrNull()
                 } ?: emptyList(),
                 sharedCliWorkspaceId = preferences[SHARED_CLI_WORKSPACE_ID]?.trim()?.takeIf { it.isNotEmpty() },
+                defaultCliPermissionMode = when (preferences[DEFAULT_CLI_PERMISSION_MODE]?.trim()?.lowercase()) {
+                    "auto" -> CliPermissionMode.AUTO
+                    else -> CliPermissionMode.ASK
+                },
+                cliAgentDefaults = preferences[CLI_AGENT_DEFAULTS]?.let {
+                    runCatching { JsonInstant.decodeFromString<List<CliAgentDefaultConfig>>(it) }.getOrNull()
+                } ?: emptyList(),
                 sponsorAlertDismissedAt = preferences[SPONSOR_ALERT_DISMISSED_AT] ?: 0,
             )
     }
@@ -1515,6 +1537,10 @@ data class Settings(
     val builtInCliEnvOverrides: List<CliEnvOverride> = emptyList(),
     /** 共享 CLI 运行环境：null = 关闭，"auto" = 自动选已装 agy 的本地工作区，或指定本地工作区 ID。 */
     val sharedCliWorkspaceId: String? = null,
+    /** 全局默认的工作区 CLI 审批策略：新建或手动开启 CLI 会话时继承。 */
+    val defaultCliPermissionMode: CliPermissionMode = CliPermissionMode.ASK,
+    /** 每个 CLI 智能体的默认模型 / 模式 / 配置选项（按 agentId 一项，供新建 CLI 对话预填）。 */
+    val cliAgentDefaults: List<CliAgentDefaultConfig> = emptyList(),
     val sponsorAlertDismissedAt: Int = 0,
 ) {
     companion object {

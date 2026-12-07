@@ -34,6 +34,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItemColors
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Scaffold
@@ -48,11 +49,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEachIndexed
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
@@ -177,7 +181,12 @@ fun CardGroupScope.switchItem(
     supportingContent = supportingContent,
     leadingContent = leadingContent,
     trailingContent = {
-        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
+            modifier = Modifier.scale(0.86f),
+        )
     },
     searchKey = searchKey,
     headlineContent = headlineContent,
@@ -273,8 +282,8 @@ private fun CardGroupFormItem(
         color = CustomColors.listItemColors.containerColor,
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.sm),
-            verticalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+            modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (item.headlineContent != null || item.leadingContent != null || item.trailingContent != null) {
                 Row(
@@ -285,16 +294,22 @@ private fun CardGroupFormItem(
                     item.leadingContent?.invoke()
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(1.dp),
                     ) {
                         item.headlineContent?.let { headline ->
-                            ProvideTextStyle(MaterialTheme.typography.bodyLarge, headline)
+                            ProvideTextStyle(
+                                MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp, lineHeight = 19.sp),
+                                headline,
+                            )
                         }
                         item.supportingContent?.let { supporting ->
                             CompositionLocalProvider(
                                 LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant
                             ) {
-                                ProvideTextStyle(MaterialTheme.typography.bodySmall, supporting)
+                                ProvideTextStyle(
+                                    MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                                    supporting,
+                                )
                             }
                         }
                     }
@@ -322,7 +337,7 @@ private fun CardGroupListItem(item: CardGroupItem) {
 }
 
 /**
- * 参数同 M3 ListItem，但更紧凑：单行约 48dp、左右 12dp（M3 单行 56dp、两行 72dp、左右 16dp）。
+ * 参数同 M3 ListItem，对齐 Kelivo 紧凑尺度：单行约 42~44dp、带副标题约 54~56dp、左右 12dp。
  * 点击由调用方在 modifier 上加。
  */
 @Composable
@@ -339,9 +354,8 @@ fun CompactListItem(
         modifier = modifier
             .fillMaxWidth()
             .background(colors.containerColor)
-            .heightIn(min = 48.dp)
-            // 带说明文字的两行项上下各 10dp（约 62dp，原 M3 为 72dp）
-            .padding(horizontal = AppSpacing.sm, vertical = if (supportingContent != null) 10.dp else AppSpacing.sm),
+            .heightIn(min = 42.dp)
+            .padding(horizontal = AppSpacing.sm, vertical = if (supportingContent != null) 7.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
     ) {
@@ -350,25 +364,34 @@ fun CompactListItem(
         }
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             overlineContent?.let { overline ->
                 CompositionLocalProvider(LocalContentColor provides colors.overlineContentColor) {
-                    ProvideTextStyle(MaterialTheme.typography.labelSmall, overline)
+                    ProvideTextStyle(MaterialTheme.typography.labelSmall.copy(lineHeight = 14.sp), overline)
                 }
             }
             CompositionLocalProvider(LocalContentColor provides colors.contentColor) {
-                ProvideTextStyle(MaterialTheme.typography.bodyLarge, headlineContent)
+                ProvideTextStyle(
+                    MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp, lineHeight = 19.sp),
+                    headlineContent,
+                )
             }
             supportingContent?.let { supporting ->
                 CompositionLocalProvider(LocalContentColor provides colors.supportingContentColor) {
-                    ProvideTextStyle(MaterialTheme.typography.bodySmall, supporting)
+                    ProvideTextStyle(
+                        MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                        supporting,
+                    )
                 }
             }
         }
         trailingContent?.let { trailing ->
-            CompositionLocalProvider(LocalContentColor provides colors.trailingContentColor) {
-                ProvideTextStyle(MaterialTheme.typography.bodyMedium, trailing)
+            CompositionLocalProvider(
+                LocalContentColor provides colors.trailingContentColor,
+                LocalMinimumInteractiveComponentSize provides Dp.Unspecified,
+            ) {
+                ProvideTextStyle(MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 17.sp), trailing)
             }
         }
     }
@@ -429,8 +452,8 @@ fun CardGroup(
     Column(modifier = modifier) {
         if (title != null) {
             CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
-                ProvideTextStyle(MaterialTheme.typography.titleSmallEmphasized) {
-                    Box(modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 8.dp)) {
+                ProvideTextStyle(MaterialTheme.typography.titleSmallEmphasized.copy(fontSize = 13.sp, lineHeight = 17.sp)) {
+                    Box(modifier = Modifier.padding(start = 4.dp, top = 4.dp, bottom = 5.dp)) {
                         title()
                     }
                 }

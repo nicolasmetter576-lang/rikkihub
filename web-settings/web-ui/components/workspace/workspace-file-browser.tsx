@@ -79,14 +79,23 @@ export function WorkspaceFileBrowser({
   workspaceId,
   remoteEnabled = false,
   topologyKey,
+  linuxTopologyKey,
+  shellReady = true,
+  isSharedRuntime = false,
   initialFile = null,
   onInitialFileClosed,
 }: {
   workspaceId: string;
   /** 远程直连模式下不显示本机 Linux rootfs 区域 */
   remoteEnabled?: boolean;
-  /** 连接拓扑/模式指纹；变化时自动重置目录并重拉列表，同时保护未保存草稿 */
+  /** FILES 区域拓扑指纹；变化时自动重置目录并重拉列表，同时保护未保存草稿 */
   topologyKey?: string;
+  /** 仅 LINUX 区域的运行环境拓扑指纹；切换共享/独立或装卸 Linux 时只重置 LINUX 区，绝不打断 FILES 编辑 */
+  linuxTopologyKey?: string;
+  /** Linux rootfs 是否已就绪；未就绪时在 LINUX 区显示空状态并禁用写操作 */
+  shellReady?: boolean;
+  /** 当前工作区是否使用全局共享 Linux 环境 */
+  isSharedRuntime?: boolean;
   /** FILES 里要直接打开的文本文件（作品目录点进来） */
   initialFile?: string | null;
   /** 关掉 initialFile 的编辑器之后（回到作品目录） */
@@ -123,12 +132,21 @@ export function WorkspaceFileBrowser({
   const initialOpened = React.useRef(false);
   const loadSeqRef = React.useRef(0);
   const prevTopologyKeyRef = React.useRef(topologyKey);
+  const prevLinuxTopologyKeyRef = React.useRef(linuxTopologyKey);
   const [saving, setSaving] = React.useState(false);
   const [previewUrl, setPreviewUrl] = React.useState<string | null>(null);
   const [batchBusy, setBatchBusy] = React.useState(false);
 
+  const isLinuxNotReady = area === "LINUX" && !shellReady;
+
   const load = React.useCallback(async () => {
     const seq = ++loadSeqRef.current;
+    if (isLinuxNotReady) {
+      setEntries([]);
+      selection.clear();
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const result = await workspaceApi.listFiles(workspaceId, area, path);
@@ -144,7 +162,20 @@ export function WorkspaceFileBrowser({
     }
     // selection.setSelected 是稳定引用
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [area, path, reloadNonce, t, workspaceId]);
+  }, [area, isLinuxNotReady, path, reloadNonce, t, workspaceId]);
+
+  React.useEffect(() => {
+    if (linuxTopologyKey === undefined || linuxTopologyKey === prevLinuxTopologyKeyRef.current) return;
+    prevLinuxTopologyKeyRef.current = linuxTopologyKey;
+    if (area === "LINUX") {
+      setPath("");
+      setEntries([]);
+      selection.clear();
+      setReloadNonce((n) => n + 1);
+    }
+    // selection.clear 稳定
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [area, linuxTopologyKey]);
 
   React.useEffect(() => {
     if (topologyKey === undefined || topologyKey === prevTopologyKeyRef.current) return;
@@ -247,12 +278,12 @@ export function WorkspaceFileBrowser({
     onInitialFileClosed?.();
   }, [editor, onInitialFileClosed]);
 
-  // 上传对两个区都开放: 后端 upload 路由不限 area (LINUX 区只是文本只读)
+  // 上传对两个区都开放，但未安装 Linux 环境时禁用 LINUX 区拖拽上传
   const { dragActive, uploadRef, dragHandlers, handleFileInputChange } = useWorkspaceDragUpload({
     workspaceId,
     area,
     path,
-    enabled: true,
+    enabled: !isLinuxNotReady,
     onUploaded: load,
   });
 
@@ -365,11 +396,17 @@ export function WorkspaceFileBrowser({
             <RefreshCw className="size-4" />
             {t("detail.refresh")}
           </Button>
-          <Button type="button" size="sm" variant="outline" onClick={() => {
-            // Preserve the pre-existing LINUX mkdir UI; no new creation capability there.
-            if (area === "FILES") openCreateDirectory();
-            else setMkdirOpen(true);
-          }}>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={isLinuxNotReady}
+            onClick={() => {
+              // Preserve the pre-existing LINUX mkdir UI; no new creation capability there.
+              if (area === "FILES") openCreateDirectory();
+              else setMkdirOpen(true);
+            }}
+          >
             <FolderPlus className="size-4" />
             {t("files.new_folder")}
           </Button>
@@ -382,6 +419,7 @@ export function WorkspaceFileBrowser({
           <Button
             type="button"
             size="sm"
+            disabled={isLinuxNotReady}
             onClick={() => uploadRef.current?.click()}
           >
             <Upload className="size-4" />
@@ -426,8 +464,21 @@ export function WorkspaceFileBrowser({
         />
       ) : null}
 
+      {area === "LINUX" && shellReady && isSharedRuntime ? (
+        <div
+          className="rounded-lg border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+          data-testid="linux-shared-warning"
+        >
+          {t("files.linux_shared_warning")}
+        </div>
+      ) : null}
+
       <div className="overflow-hidden rounded-xl border">
-        {loading ? (
+        {isLinuxNotReady ? (
+          <p className="px-4 py-10 text-center text-sm text-muted-foreground" data-testid="linux-not-installed-hint">
+            {t("files.linux_not_installed_hint")}
+          </p>
+        ) : loading ? (
           <p className="px-4 py-10 text-center text-sm text-muted-foreground">{t("list.loading")}</p>
         ) : entries.length === 0 ? (
           <p className="px-4 py-10 text-center text-sm text-muted-foreground">{t("files.empty")}</p>

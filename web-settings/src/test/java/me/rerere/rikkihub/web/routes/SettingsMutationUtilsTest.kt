@@ -652,7 +652,7 @@ class SettingsMutationUtilsTest {
     }
 
     @Test
-    fun `Assistant withWorkspace preserves defaultCliAgentId only when workspaceId is unchanged and non-null`() {
+    fun `Assistant withWorkspace preserves defaultCliAgentId and permission override when workspaceId is unchanged including null`() {
         val ws1 = Uuid.random()
         val ws2 = Uuid.random()
         val assistant = Assistant(
@@ -669,11 +669,22 @@ class SettingsMutationUtilsTest {
         val rebound = assistant.withWorkspace(ws2)
         assertEquals(ws2, rebound.workspaceId)
         assertNull(rebound.defaultCliAgentId)
-        assertEquals(CliPermissionMode.AUTO, rebound.defaultCliPermissionMode)
+        assertNull(rebound.defaultCliPermissionMode)
 
         val unbound = assistant.withWorkspace(null)
         assertNull(unbound.workspaceId)
         assertNull(unbound.defaultCliAgentId)
+        assertNull(unbound.defaultCliPermissionMode)
+
+        val sharedCliAssistant = Assistant(
+            workspaceId = null,
+            defaultCliAgentId = "builtin:agy",
+            defaultCliPermissionMode = CliPermissionMode.AUTO,
+        )
+        val sameUnbound = sharedCliAssistant.withWorkspace(null)
+        assertNull(sameUnbound.workspaceId)
+        assertEquals("builtin:agy", sameUnbound.defaultCliAgentId)
+        assertEquals(CliPermissionMode.AUTO, sameUnbound.defaultCliPermissionMode)
     }
 
     @Test
@@ -698,7 +709,7 @@ class SettingsMutationUtilsTest {
     }
 
     @Test
-    fun `mergeAssistant clears defaultCliAgentId when workspaceId changes or becomes null`() {
+    fun `mergeAssistant preserves CLI defaults when workspaceId is unchanged including null and clears on rebind`() {
         val ws1 = Uuid.random()
         val ws2 = Uuid.random()
         val existing = Assistant(
@@ -711,13 +722,27 @@ class SettingsMutationUtilsTest {
         val kept = mergeAssistant(existing, Assistant(name = "renamed", workspaceId = ws1))
         assertEquals(ws1, kept.workspaceId)
         assertEquals("builtin:agy", kept.defaultCliAgentId)
+        assertEquals(CliPermissionMode.AUTO, kept.defaultCliPermissionMode)
 
         val switched = mergeAssistant(existing, Assistant(name = "rebound", workspaceId = ws2))
         assertEquals(ws2, switched.workspaceId)
         assertNull(switched.defaultCliAgentId)
+        assertNull(switched.defaultCliPermissionMode)
 
         val unbound = mergeAssistant(existing, Assistant(name = "unbound", workspaceId = null))
         assertNull(unbound.workspaceId)
         assertNull(unbound.defaultCliAgentId)
+        assertNull(unbound.defaultCliPermissionMode)
+
+        val sharedExisting = Assistant(
+            name = "shared-cli",
+            workspaceId = null,
+            defaultCliAgentId = "builtin:agy",
+            defaultCliPermissionMode = CliPermissionMode.AUTO,
+        )
+        val sharedRenamed = mergeAssistant(sharedExisting, Assistant(name = "shared-renamed", workspaceId = null))
+        assertNull(sharedRenamed.workspaceId)
+        assertEquals("builtin:agy", sharedRenamed.defaultCliAgentId)
+        assertEquals(CliPermissionMode.AUTO, sharedRenamed.defaultCliPermissionMode)
     }
 }

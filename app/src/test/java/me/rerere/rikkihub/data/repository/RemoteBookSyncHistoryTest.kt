@@ -388,6 +388,8 @@ class RemoteBookSyncHistoryTest {
         override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = 0
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = 0
+        override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long) = 0
+        override suspend fun updateShellStatusForIds(ids: List<String>, shellStatus: String, updatedAt: Long) = 0
         override suspend fun deleteById(id: String): Int = if (rows.remove(id) != null) 1 else 0
     }
 

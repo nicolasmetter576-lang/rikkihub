@@ -1038,6 +1038,19 @@ class BookHistory(
         return locks to notices
     }
 
+    /** Strictly read-only preview of [cliLockNews]: never updates [cliDigests] or marks notices delivered. */
+    suspend fun peekCliLockNews(workspaceId: String, conversationId: String, fresh: Boolean): Pair<Map<String, FileLocks>, List<LockNotice>>? {
+        val store = books[workspaceId] ?: return null
+        val locks = io { store.locks() }
+        val kinds = setOf(LockNotice.Kind.RESTORED, LockNotice.Kind.NOT_RESTORED, LockNotice.Kind.NO_SPACE)
+        val notices = io { store.notices() }.filter { it.conversationId == conversationId && !it.delivered && it.kind in kinds }
+        val digest = locks.hashCode()
+        val changed = cliDigests[conversationId] != digest
+        if (!fresh && !changed && notices.isEmpty()) return null
+        if (locks.isEmpty() && notices.isEmpty()) return null
+        return locks to notices
+    }
+
     /** [file]（绝对路径）是不是整章锁定的章节（系统文件选择器同步问）。 */
     fun chapterLocked(file: File): Boolean {
         val canonical = file.canonicalFile

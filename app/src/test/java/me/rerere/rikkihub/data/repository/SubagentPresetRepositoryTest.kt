@@ -135,6 +135,10 @@ class SubagentPresetRepositoryTest {
             patch(id, updatedAt) { it.copy(codemodeMode = mode) }
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) =
             patch(id, updatedAt) { it.copy(codemodeApproval = approval) }
+        override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long) =
+            patch(id, updatedAt) { it.copy(linuxRuntimeId = runtimeId) }
+        override suspend fun updateShellStatusForIds(ids: List<String>, shellStatus: String, updatedAt: Long) =
+            ids.sumOf { patch(it, updatedAt) { ws -> ws.copy(shellStatus = shellStatus) } }
         override suspend fun updateInTransaction(id: String, transform: suspend (WorkspaceEntity) -> WorkspaceEntity): WorkspaceEntity? =
             transaction.withLock { yield(); super.updateInTransaction(id, transform) }
         override suspend fun mergeToolApprovals(id: String, patch: Map<String, Boolean>, updatedAt: Long) =

@@ -31,6 +31,18 @@ data class CliEnvOverride(
     val envVars: List<CustomHeader> = emptyList(),
 )
 
+/** Per-agent default model/mode/config options for new CLI conversations; keyed by [id] for settings merge. */
+@Serializable
+data class CliAgentDefaultConfig(
+    val id: String,
+    val modelId: String? = null,
+    val modeId: String? = null,
+    val configValues: Map<String, String> = emptyMap(),
+) {
+    val isEmpty: Boolean
+        get() = modelId.isNullOrBlank() && modeId.isNullOrBlank() && configValues.isEmpty()
+}
+
 /**
  * The CLI state of one conversation. Written only through `ChatService.updateSessionMetadata`
  * (its own column); full conversation saves keep the stored value.
@@ -61,12 +73,18 @@ data class ConversationCliSession(
     val agentProfileHash: String? = null,
     /** True when this CLI conversation borrows the global shared `agy` container in isolated pure-chat mode. */
     val usesSharedWorkspace: Boolean = false,
+    /** Runtime host identity (`"__shared_runtime__"` or workspaceId) that owns [acpSessionId]; mismatch triggers rebuild. */
+    val hostKey: String? = null,
+    /** Shared runtime generation UUID when [acpSessionId] was created; reinstall/uninstall bumps it to invalidate resume. */
+    val runtimeGeneration: String? = null,
 ) {
     /** Forget the agent-side session; the next turn opens a new one seeded with the history. */
     fun reset(): ConversationCliSession = copy(
         acpSessionId = null,
         systemPromptHash = null,
         agentProfileHash = null,
+        hostKey = null,
+        runtimeGeneration = null,
         needsHistorySeed = true,
     )
 }
@@ -175,5 +193,36 @@ data class CliAgent(
         }
 
         fun find(settings: Settings, id: String): CliAgent? = all(settings).firstOrNull { it.id == id }
+
+        /**
+         * Builds the initial [ConversationCliSession] for [agentId] using consistent precedence:
+         * permissionMode = explicit -> current -> assistant override -> global default;
+         * model/mode/configOptions = seeded once from [agentDefaults] for [agentId].
+         */
+        fun initialSession(
+            agentId: String,
+            defaultPermissionMode: CliPermissionMode = CliPermissionMode.ASK,
+            assistantPermissionMode: CliPermissionMode? = null,
+            currentPermissionMode: CliPermissionMode? = null,
+            explicitPermissionMode: CliPermissionMode? = null,
+            agentDefaults: List<CliAgentDefaultConfig> = emptyList(),
+            usesSharedWorkspace: Boolean = false,
+            profileMode: AgyProfileMode? = null,
+        ): ConversationCliSession {
+            val seeded = agentDefaults.firstOrNull { it.id == agentId }
+            val resolvedPermission = explicitPermissionMode
+                ?: currentPermissionMode
+                ?: assistantPermissionMode
+                ?: defaultPermissionMode
+            return ConversationCliSession(
+                agentId = agentId,
+                permissionMode = resolvedPermission,
+                modelId = seeded?.modelId?.takeIf { it.isNotBlank() },
+                modeId = seeded?.modeId?.takeIf { it.isNotBlank() },
+                configValues = seeded?.configValues.orEmpty(),
+                usesSharedWorkspace = usesSharedWorkspace,
+                profileMode = if (usesSharedWorkspace) AgyProfileMode.NATIVE_ALIGNED else profileMode,
+            )
+        }
     }
 }

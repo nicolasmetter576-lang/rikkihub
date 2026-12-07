@@ -92,7 +92,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Keep-alive watchdog
   - Features using Root
 - Editor
-  - Font, size and spacing of the workspace file editor and its preview. The Web editor has its own settings.
+  - Font and spacing for the on-device editor and preview (separate from Web).
   - Auto-close pairs [switch]
   - Page turn mode
   - Turn pages with volume keys [switch]
@@ -125,6 +125,12 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - MCP
 - CC Disguise Config
 - Cache keep-alive
+- Workspace CLI
+  - Default approval mode
+  - Shared CLI runtime (pure chat)
+  - Default models and options
+  - Built in
+  - Custom
 
 ## Chat & Assistants
 

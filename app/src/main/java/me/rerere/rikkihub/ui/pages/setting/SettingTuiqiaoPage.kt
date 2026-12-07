@@ -96,11 +96,10 @@ fun SettingTuiqiaoPage(vm: SettingVM = koinViewModel()) {
             state = rememberSettingSearchListState(),
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding + PaddingValues(8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item("candidates") { TuiqiaoCandidateSettings(config, vm::updateTuiqiao) }
             item("roles") { TuiqiaoRoleSettings(settings, vm::updateTuiqiao, onEdit = { editing = it }) }
-            item("files") { TuiqiaoFileSettings(config, vm::updateTuiqiao) }
             item("prompts") {
                 Column(Modifier.padding(horizontal = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SectionTitle(stringResource(R.string.tuiqiao_config_section_prompts))
@@ -116,6 +115,7 @@ fun SettingTuiqiaoPage(vm: SettingVM = koinViewModel()) {
                     }
                 }
             }
+            item("files") { TuiqiaoFileSettings(config, vm::updateTuiqiao) }
         }
     }
     editing?.let { role ->

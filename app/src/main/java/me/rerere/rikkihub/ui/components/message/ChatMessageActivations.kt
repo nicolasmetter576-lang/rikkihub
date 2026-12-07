@@ -15,7 +15,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.tavern.ActivationSummary
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
@@ -32,11 +34,18 @@ fun WorldInfoActivationSheet(summary: ActivationSummary, onDismiss: () -> Unit) 
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 12.dp)
+                .padding(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(stringResource(R.string.worldinfo_activations_title), style = MaterialTheme.typography.titleLarge)
+            Text(
+                stringResource(R.string.worldinfo_activations_title),
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 15.5.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+            )
             Text(
                 text = stringResource(R.string.worldinfo_activations_hint),
                 style = MaterialTheme.typography.bodySmall,
@@ -67,7 +76,7 @@ fun WorldInfoActivationSheet(summary: ActivationSummary, onDismiss: () -> Unit) 
                             text = stringResource(R.string.worldinfo_activations_more, summary.more),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         )
                     }
                 }

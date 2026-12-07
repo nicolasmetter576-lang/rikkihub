@@ -15,7 +15,13 @@ import { Button } from "~/components/ui/button";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "~/components/ui/popover";
 import { Switch } from "~/components/ui/switch";
 import { WorkspaceCwdDialog } from "~/components/conversation-settings-menu";
-import { remoteHostBadgeText, workspaceApi, workspaceQueryKeys } from "@overlay/lib/workspace";
+import {
+  isWorkspaceFilesReady,
+  isWorkspaceShellReady,
+  remoteHostBadgeText,
+  workspaceApi,
+  workspaceQueryKeys,
+} from "@overlay/lib/workspace";
 import type { Workspace } from "@overlay/types/workspace";
 
 import { PickerErrorAlert } from "./picker-error-alert";
@@ -43,7 +49,7 @@ export function WorkspaceTerminalButton({ disabled = false }: { disabled?: boole
     staleTime: 30_000,
   });
   const bound = workspaces.find((workspace) => workspace.id === currentAssistant?.workspaceId);
-  if (!bound || (bound.shellStatus === "DISABLED" && !bound.remoteEnabled)) return null;
+  if (!bound || !isWorkspaceShellReady(bound)) return null;
 
   return (
     <Button
@@ -130,7 +136,7 @@ export function WorkspacePickerButton({
   });
 
   const busy = bindMutation.isPending || scopeMutation.isPending;
-  const showCwd = Boolean(conversation && bound && (bound.shellStatus === "READY" || bound.remoteEnabled));
+  const showCwd = Boolean(conversation && bound && isWorkspaceFilesReady(bound));
 
   return (
     <>

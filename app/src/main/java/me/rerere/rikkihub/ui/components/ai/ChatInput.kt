@@ -401,7 +401,7 @@ fun ChatInput(
                             }
 
                             boundWorkspace?.takeIf {
-                                it.remoteEnabled || it.shellStatus != WorkspaceShellStatus.DISABLED.name
+                                it.shellReady
                             }?.let { workspace ->
                                 ToolbarIconButton(
                                     onClick = { navController.navigate(Screen.WorkspaceTerminal(workspace.id)) },

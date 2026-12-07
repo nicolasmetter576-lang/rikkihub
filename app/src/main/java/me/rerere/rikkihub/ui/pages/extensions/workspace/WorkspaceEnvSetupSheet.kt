@@ -14,6 +14,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -21,17 +22,22 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.workspace.WorkspaceEnvGroup
 import me.rerere.rikkihub.data.workspace.WorkspaceEnvItem
@@ -93,7 +99,9 @@ private fun WorkspaceEnvMirrorRow(mirror: WorkspaceEnvMirror, onMirrorChange: (W
         Switch(
             checked = mirror == WorkspaceEnvMirror.CHINA,
             onCheckedChange = { onMirrorChange(if (it) WorkspaceEnvMirror.CHINA else WorkspaceEnvMirror.OFFICIAL) },
-            modifier = Modifier.testTag("workspace_env_mirror"),
+            modifier = Modifier
+                .testTag("workspace_env_mirror")
+                .scale(0.86f),
         )
     }
 }
@@ -126,20 +134,29 @@ internal fun WorkspaceEnvSetupSheet(
     onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = 12.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(stringResource(R.string.workspace_env_title), style = MaterialTheme.typography.titleLarge)
+            Text(
+                stringResource(R.string.workspace_env_title),
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 15.5.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+            )
             if (setup == null) {
                 WorkspaceEnvPicker(status, initialMirror, onStart)
             } else {
                 WorkspaceEnvProgress(setup, onCancel, onDismissResult)
             }
+        }
         }
     }
 }
@@ -188,8 +205,9 @@ private fun WorkspaceEnvPicker(
         enabled = selection.isNotEmpty(),
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 38.dp)
             .testTag("workspace_env_start"),
-            shape = MaterialTheme.shapes.medium,
+        shape = MaterialTheme.shapes.medium,
     ) {
         Text(stringResource(R.string.workspace_env_start))
     }
@@ -201,6 +219,7 @@ private fun WorkspaceEnvItemRow(item: WorkspaceEnvItem, checked: Boolean, instal
         modifier = Modifier
             .fillMaxWidth()
             .toggleable(value = checked, role = Role.Checkbox, onValueChange = onCheckedChange)
+            .padding(vertical = 2.dp)
             .testTag("workspace_env_item_${item.id}"),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -234,7 +253,7 @@ private fun WorkspaceEnvProgress(setup: WorkspaceEnvSetupState, onCancel: () -> 
     }
     Text(
         text = headline,
-        style = MaterialTheme.typography.titleMedium,
+        style = MaterialTheme.typography.titleSmall.copy(fontSize = 14.5.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold),
         color = if (setup.status == WorkspaceEnvSetupState.Status.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
         modifier = Modifier.testTag("workspace_env_headline"),
     )

@@ -103,6 +103,8 @@ class CodemodeWorkspaceRoutesTest {
         override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = mutate(id) { it.copy(harnessMinimal = enabled, updatedAt = updatedAt) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = mutate(id) { it.copy(codemodeMode = mode, updatedAt = updatedAt) }
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = mutate(id) { it.copy(codemodeApproval = approval, updatedAt = updatedAt) }
+        override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long) = mutate(id) { it.copy(linuxRuntimeId = runtimeId, updatedAt = updatedAt) }
+        override suspend fun updateShellStatusForIds(ids: List<String>, shellStatus: String, updatedAt: Long) = ids.sumOf { mutate(it) { ws -> ws.copy(shellStatus = shellStatus, updatedAt = updatedAt) } }
         override suspend fun deleteById(id: String): Int = if (map.remove(id) != null) { syncFlow(); 1 } else 0
     }
 

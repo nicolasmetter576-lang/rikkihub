@@ -108,6 +108,13 @@ object CliPrompts {
         return applyStaticMacros(assembled, userName = userName, charName = assistant.name)
     }
 
+    /** Named section captured during [rikkihubAppendixDetailed] / [CliTavernAdapter.buildStablePromptDetailed] without changing output bytes. */
+    data class PromptSection(
+        val key: String,
+        val label: String,
+        val content: String,
+    )
+
     /** RikkiHub's own CLI sections (workspace env, Book Mode guide, memory prompt, skills, bridged tool cheat sheet, `<rk-title>`). */
     fun rikkihubAppendix(
         assistant: Assistant,
@@ -120,7 +127,32 @@ object CliPrompts {
         memoryFiles: List<MemoryFile> = emptyList(),
         bookPromptLanguage: BookPromptLanguage? = null,
         bridgedToolCheatSheet: String? = null,
-    ): String {
+    ): String = rikkihubAppendixDetailed(
+        assistant = assistant,
+        settings = settings,
+        exposedTargets = exposedTargets,
+        filesScope = filesScope,
+        rootfsEnvironment = rootfsEnvironment,
+        allSkills = allSkills,
+        usesSharedWorkspace = usesSharedWorkspace,
+        memoryFiles = memoryFiles,
+        bookPromptLanguage = bookPromptLanguage,
+        bridgedToolCheatSheet = bridgedToolCheatSheet,
+    ).first
+
+    /** Same byte-exact text as [rikkihubAppendix], paired with ordered section metadata for transparent previews. */
+    fun rikkihubAppendixDetailed(
+        assistant: Assistant,
+        settings: Settings,
+        exposedTargets: Set<String> = emptySet(),
+        filesScope: String? = null,
+        rootfsEnvironment: RootfsEnvironment? = null,
+        allSkills: List<SkillMetadata> = emptyList(),
+        usesSharedWorkspace: Boolean = false,
+        memoryFiles: List<MemoryFile> = emptyList(),
+        bookPromptLanguage: BookPromptLanguage? = null,
+        bridgedToolCheatSheet: String? = null,
+    ): Pair<String, List<PromptSection>> {
         val envSection = if (usesSharedWorkspace) {
             null
         } else {
@@ -205,9 +237,15 @@ object CliPrompts {
 
         val cheatSheetSection = bridgedToolCheatSheet?.trim()?.takeIf { it.isNotEmpty() }
 
-        return listOfNotNull(envSection, bookSection, memorySection, skillsSection, cheatSheetSection, titleSection)
-            .filter { it.isNotBlank() }
-            .joinToString("\n\n")
+        val sections = buildList {
+            envSection?.takeIf { it.isNotBlank() }?.let { add(PromptSection("workspace_env", "Workspace environment", it)) }
+            bookSection?.takeIf { it.isNotBlank() }?.let { add(PromptSection("book_workspace", "Book workspace guide", it)) }
+            memorySection?.takeIf { it.isNotBlank() }?.let { add(PromptSection("memory", "Memory catalog", it)) }
+            skillsSection?.takeIf { it.isNotBlank() }?.let { add(PromptSection("skills", "Enabled skills", it)) }
+            cheatSheetSection?.takeIf { it.isNotBlank() }?.let { add(PromptSection("bridged_tools", "Bridged MCP tools", it)) }
+            titleSection?.takeIf { it.isNotBlank() }?.let { add(PromptSection("message_title", "Title instruction", it)) }
+        }
+        return sections.joinToString("\n\n") { it.content } to sections
     }
 
     /** Concise Book Mode writing workspace guidance adapted to `agy` built-in file tools. */

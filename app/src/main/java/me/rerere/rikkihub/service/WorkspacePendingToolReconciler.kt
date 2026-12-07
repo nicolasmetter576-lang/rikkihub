@@ -225,8 +225,10 @@ internal fun buildWorkspacePendingToolJudge(
         }
 
     val codemodeWireName = BuiltinToolCatalog.require(BuiltinToolIds.CODEMODE).resolvedName(toolOverrides)
-    val codemodeOnly = sessionWorkspace?.resolvedCodemodeMode == CodemodeMode.ONLY
-    val codemodeEnabled = sessionWorkspace != null && sessionWorkspace.resolvedCodemodeMode != CodemodeMode.OFF
+    val codemodeEnabled = sessionWorkspace != null &&
+        sessionWorkspace.filesReady &&
+        sessionWorkspace.resolvedCodemodeMode != CodemodeMode.OFF
+    val codemodeOnly = codemodeEnabled && sessionWorkspace?.resolvedCodemodeMode == CodemodeMode.ONLY
 
     return WorkspacePendingToolJudge { part, _ ->
         val cmMeta = part.metadataAs<CodemodeMetadata>()

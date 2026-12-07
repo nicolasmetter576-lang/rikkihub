@@ -84,8 +84,16 @@ class WorkspaceAgentsTransformerTest {
         assertTrue(text(ready.transform(ctx(null), emptyList()).single()).contains("legacy rules"))
         assertEquals(3, reads) // legacy uses its own context cwd
         val input = listOf(UIMessage.user("hello"))
-        val disabled = WorkspaceReminderTransformer({ workspace.copy(shellStatus = WorkspaceShellStatus.DISABLED.name) }) { _, _, _ -> error("no read") }
-        assertSame(input, disabled.transform(ctx(null), input))
+        val broken = WorkspaceReminderTransformer({ workspace.copy(shellStatus = WorkspaceShellStatus.BROKEN.name) }) { _, _, _ -> error("no read") }
+        assertSame(input, broken.transform(ctx(null), input))
+        val disabledReads = mutableListOf<String>()
+        val disabled = WorkspaceReminderTransformer({ workspace.copy(shellStatus = WorkspaceShellStatus.DISABLED.name) }) { _, p, _ ->
+            disabledReads += p
+            "light rules"
+        }
+        val disabledOut = text(disabled.transform(ctx(null), emptyList()).single())
+        assertTrue(disabledOut.contains("light rules"))
+        assertFalse(disabledReads.contains("/AGENTS.md"))
         val missing = WorkspaceReminderTransformer({ null }) { _, _, _ -> error("no read") }
         assertSame(input, missing.transform(ctx(null), input))
     }

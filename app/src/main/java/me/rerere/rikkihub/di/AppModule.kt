@@ -116,11 +116,53 @@ val appModule = module {
     }
 
     single {
-        AcpSessionManager(get(), get(), get(), get(), get())
+        AcpSessionManager(get(), get(), get(), get(), get(), get())
     }
 
     single {
         WebWorkspaceTerminalManager(get(), get())
+    }
+
+    single {
+        val context: Context = get()
+        val appTerminals = get<WorkspaceTerminalSessionManager>()
+        val persistentBash = get<WorkspacePersistentBashSessionManager>()
+        val webTerminals = get<WebWorkspaceTerminalManager>()
+        val cliSessions = get<AcpSessionManager>()
+        val runtimeTopologyCache: java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String?>> =
+            get(qualifier = org.koin.core.qualifier.named("workspaceRuntimeTopologyCache"))
+        val koin = this
+        me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager(
+            filesRoot = context.filesDir.canonicalFile,
+            cacheDir = context.cacheDir.canonicalFile,
+            workspaceManager = get(),
+            installer = get(),
+            dao = get(),
+            runtimeGate = get(),
+            coordinator = get(),
+            scope = get<AppScope>(),
+            onTopologyChanged = { ws ->
+                val nextRuntimeId = if (ws.remoteEnabled) null else ws.linuxRuntimeId
+                runtimeTopologyCache.compute(ws.root) { _, prev ->
+                    if (prev != null && ws.updatedAt < prev.first) prev else ws.updatedAt to nextRuntimeId
+                }
+            },
+            closeRuntimeSessions = { runtimeKey, participants ->
+                koin.get<WorkspaceEnvSetupService>().cancelRunningAndAwait(runtimeKey)
+                for ((wsId, root) in participants) {
+                    appTerminals.closeWorkspace(root)
+                    persistentBash.closeWorkspaceAndAwait(wsId)
+                    webTerminals.closeWorkspace(wsId)
+                    cliSessions.closeWorkspace(wsId)
+                    if (root != wsId) {
+                        webTerminals.closeWorkspace(root)
+                        cliSessions.closeWorkspace(root)
+                    }
+                }
+            },
+            nativeLibraryDir = java.io.File(context.applicationInfo.nativeLibraryDir),
+            urlHandoffDir = get<me.rerere.rikkihub.data.workspace.WorkspaceUrlOpener>().dir,
+        )
     }
 
     // Rootfs 安装改为服务级任务（App 工作区页与 Web 共用，离开页面不中断）
@@ -134,22 +176,28 @@ val appModule = module {
             repository = get(),
             scope = get<AppScope>(),
             closeSessions = { workspaceId, root ->
+                koin.get<WorkspaceEnvSetupService>().cancelRunningAndAwait(workspaceId)
                 appTerminals.closeWorkspace(root)
-                persistentBash.closeWorkspace(workspaceId)
+                persistentBash.closeWorkspaceAndAwait(workspaceId)
                 webTerminals.closeWorkspace(workspaceId)
                 cliSessions.closeWorkspace(workspaceId)
-                koin.get<WorkspaceEnvSetupService>().cancelRunning(workspaceId)
+            },
+            runtimeManager = get(),
+            onRuntimeChanged = { key ->
+                koin.get<WorkspaceEnvSetupService>().invalidateEnvStatus(key)
             },
         )
     }
 
-    // 工作区基础环境一键配置（服务级任务，离开页面不中断；可接在 Rootfs 安装之后）
+    // 工作区基础环境一键配置（服务级任务，离开页面不中断；支持 0 工作区共享环境）
     single {
         WorkspaceEnvSetupService(
             repository = get(),
             rootfsInstallService = get(),
             scope = get<AppScope>(),
             prefs = get<Context>().getSharedPreferences("workspace_env", Context.MODE_PRIVATE),
+            runtimeManager = get(),
+            nativeLibraryDir = File(get<Context>().applicationInfo.nativeLibraryDir),
         )
     }
 
@@ -456,6 +504,7 @@ val appModule = module {
             ),
             remoteService = get(),
             acpSessionManager = get(),
+            envSetupService = get(),
         )
     }
 }

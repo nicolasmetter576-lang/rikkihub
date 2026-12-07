@@ -193,10 +193,11 @@ class WorkspaceTerminalSessionManager internal constructor(
         // root==workspace id in this app (create() uses id as root), but go through the repo
         // list/getById so a renamed/missing workspace fails with a clear status instead of
         // silently opening a bare rootfs session.
-        val workspace = workspaceRepository?.let { repo ->
+        val isStandaloneShared = root == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID
+        val workspace = if (isStandaloneShared) null else workspaceRepository?.let { repo ->
             repo.list().firstOrNull { it.root == root } ?: repo.getById(root)
         }
-        if (workspaceRepository != null && workspace == null) {
+        if (workspaceRepository != null && !isStandaloneShared && workspace == null) {
             Log.w(TAG, "No workspace row for root $root; refusing terminal creation")
             updateState(root) {
                 it.copy(
@@ -207,15 +208,17 @@ class WorkspaceTerminalSessionManager internal constructor(
             return@withContext
         }
 
-        val viewEpoch = workspace?.let { workspaceRepository?.runtimeGate?.currentViewEpoch(it.id) }
+        val targetHostId = if (isStandaloneShared) root else workspace?.id
+        val gateId = targetHostId?.let { workspaceRepository?.cliHostGateId(it) }
+        val viewEpoch = gateId?.let { workspaceRepository?.runtimeGate?.currentViewEpoch(it) }
         val gateChanged: () -> Boolean = {
-            workspace != null && workspaceRepository?.runtimeGate?.let { gate ->
-                val status = gate.snapshot(workspace.id)
-                status.sealed || status.closed || status.quarantined || gate.currentViewEpoch(workspace.id) != viewEpoch
+            gateId != null && workspaceRepository?.runtimeGate?.let { gate ->
+                val status = gate.snapshot(gateId)
+                status.sealed || status.closed || status.quarantined || gate.currentViewEpoch(gateId) != viewEpoch
             } == true
         }
 
-        if (workspaceRepository == null || workspace == null) {
+        if (workspaceRepository == null || targetHostId == null) {
             updateState(root) { it.copy(readiness = WorkspaceTerminalReadiness.Unavailable, isCreating = false) }
             return@withContext
         }
@@ -224,7 +227,7 @@ class WorkspaceTerminalSessionManager internal constructor(
             true
         } else {
             try {
-                workspaceRepository.rootfsReady(workspace.id)
+                workspaceRepository.rootfsReady(targetHostId)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
@@ -264,7 +267,7 @@ class WorkspaceTerminalSessionManager internal constructor(
         // lost /device/<alias>.
         val pty = try {
             workspaceRepository.openShell(
-                workspace.id,
+                targetHostId,
                 WorkspaceShellRequest(
                     patchOptions = RootfsPatchOptionsSpec(nameservers = appContext.activeDnsServers()),
                 ),
@@ -272,7 +275,7 @@ class WorkspaceTerminalSessionManager internal constructor(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
-            Log.w(TAG, "Failed to open shell for ${workspace.id}", error)
+            Log.w(TAG, "Failed to open shell for $targetHostId", error)
             updateState(root) {
                 it.copy(readiness = WorkspaceTerminalReadiness.Unavailable, isCreating = false)
             }

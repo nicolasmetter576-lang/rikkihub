@@ -1,8 +1,15 @@
 package me.rerere.rikkihub.ui.components.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialogDefaults
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ButtonColors
@@ -20,6 +27,8 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -55,17 +64,31 @@ fun AlertDialog(
     properties = properties,
 )
 
+private val CompactSheetShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+
+@Composable
+private fun CompactSheetDragHandle() {
+    Box(
+        modifier = Modifier
+            .semantics { contentDescription = "Drag handle" }
+            .padding(top = 8.dp, bottom = 6.dp)
+            .size(width = 40.dp, height = 4.dp)
+            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.2f), CircleShape),
+    )
+}
+
 @Composable
 fun ModalBottomSheet(
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
     sheetState: SheetState = rememberModalBottomSheetState(),
     sheetGesturesEnabled: Boolean = true,
-    dragHandle: @Composable (() -> Unit)? = { BottomSheetDefaults.DragHandle() },
+    dragHandle: @Composable (() -> Unit)? = { CompactSheetDragHandle() },
+    contentWindowInsets: @Composable () -> WindowInsets = { BottomSheetDefaults.modalWindowInsets },
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val outline = amoledOutlineBorder()
-    val shape = BottomSheetDefaults.ExpandedShape
+    val shape = CompactSheetShape
     androidx.compose.material3.ModalBottomSheet(
         onDismissRequest = onDismissRequest,
         // 面板拖动/滑入的位移在这个修饰符之后才生效，描边要按面板当前的偏移画
@@ -82,7 +105,9 @@ fun ModalBottomSheet(
         },
         sheetState = sheetState,
         sheetGesturesEnabled = sheetGesturesEnabled,
+        shape = shape,
         dragHandle = dragHandle,
+        contentWindowInsets = contentWindowInsets,
         content = content,
     )
 }

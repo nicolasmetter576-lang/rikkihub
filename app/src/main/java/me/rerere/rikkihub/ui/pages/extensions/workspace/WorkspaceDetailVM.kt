@@ -111,27 +111,43 @@ class WorkspaceDetailVM(
     private val _terminalState = MutableStateFlow(WorkspaceTerminalState())
     val terminalState = _terminalState.asStateFlow()
 
-    // Rootfs 安装在服务级跑（App/Web 共用，离开页面不中断），这里只投影本工作区的状态。
-    val installProgress = rootfsInstallService.states
-        .map { states -> states[id]?.takeIf { it.installing }?.toProgress() }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    private val runtimeKeyFlow = repository.getByIdFlow(id)
+        .map { ws ->
+            if (ws?.isSharedRuntime == true) me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED
+            else id
+        }
+        .distinctUntilChanged()
+
+    // Rootfs 安装在服务级跑（App/Web 共用，离开页面不中断），按 runtimeKey 动态订阅共享或独立任务。
+    val installProgress = combine(rootfsInstallService.states, runtimeKeyFlow) { states, key ->
+        states[key]?.takeIf { it.installing }?.toProgress()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private val _installStartError = MutableStateFlow<String?>(null)
-    val installError = combine(rootfsInstallService.states, _installStartError) { states, startError ->
-        startError ?: states[id]?.takeIf { it.status == RootfsInstallState.STATUS_FAILED }?.error
+    val installError = combine(rootfsInstallService.states, runtimeKeyFlow, _installStartError) { states, key, startError ->
+        startError ?: states[key]?.takeIf { it.status == RootfsInstallState.STATUS_FAILED }?.error
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private val _settingsError = MutableStateFlow<String?>(null)
     val settingsError = _settingsError.asStateFlow()
 
-    /** This workspace's one-click environment setup run (service-level, survives leaving the page). */
-    val envSetup = envSetupService.states
-        .map { it[id] }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    /** This workspace's (or global shared runtime's) one-click environment setup run. */
+    val envSetup = combine(envSetupService.states, runtimeKeyFlow) { states, key ->
+        states[key]
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /** What the READY rootfs already has; null until checked (or while not READY). */
     private val _envStatus = MutableStateFlow<WorkspaceEnvStatus?>(null)
     val envStatus = _envStatus.asStateFlow()
+
+    val sharedRuntimeState = repository.sharedRuntimeManager()?.sharedRuntimeState
+        ?: MutableStateFlow(me.rerere.rikkihub.data.workspace.SharedRuntimeSnapshot())
+
+    val storageStats = repository.sharedRuntimeManager()?.storageStats
+        ?: MutableStateFlow(null)
+
+    private val _runtimeModeBusy = MutableStateFlow(false)
+    val runtimeModeBusy = _runtimeModeBusy.asStateFlow()
 
     val lastEnvMirror: WorkspaceEnvMirror get() = envSetupService.lastMirror
 
@@ -248,7 +264,7 @@ class WorkspaceDetailVM(
         viewModelScope.launch {
             combine(
                 repository.getByIdFlow(id),
-                envSetupService.states.map { it[id]?.active == true },
+                envSetup.map { it?.active == true },
             ) { workspace, running -> shouldCheckWorkspaceEnv(workspace, running) }
                 .distinctUntilChanged()
                 .collect { checkable ->
@@ -262,13 +278,15 @@ class WorkspaceDetailVM(
                     }
                 }
         }
-        // 装完（不论哪一端发起）刷新文件列表：rootfs 区此前是空的
+        // 装完（不论哪一端发起）只在浏览 LINUX 区时刷新文件列表，不打断 FILES 区
         viewModelScope.launch {
-            rootfsInstallService.states
-                .map { it[id]?.installing == true }
+            installProgress
+                .map { it != null }
                 .distinctUntilChanged()
                 .drop(1)
-                .collect { installing -> if (!installing) refresh() }
+                .collect { installing ->
+                    if (!installing && _state.value.area == WorkspaceStorageArea.LINUX) refresh()
+                }
         }
         // 统一观察工作区实体与远程连接配置，避免首帧占位 null 误重置目录，并在切远程/换机/切模式时单飞刷新
         viewModelScope.launch {
@@ -286,6 +304,8 @@ class WorkspaceDetailVM(
                         username = status?.config?.username,
                         remotePath = status?.config?.remotePath,
                         configUpdatedAt = status?.config?.updatedAt,
+                        linuxRuntimeId = ws.linuxRuntimeId,
+                        shellReady = ws.shellReady,
                     )
                 }
                 currentTopology = nextTopology
@@ -1301,30 +1321,51 @@ class WorkspaceDetailVM(
         }
     }
 
+    private fun activeRuntimeKey(): String =
+        if (state.value.workspace?.isSharedRuntime == true) {
+            me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED
+        } else {
+            id
+        }
+
     fun startEnvSetup(items: Set<WorkspaceEnvItem>, mirror: WorkspaceEnvMirror) {
-        envSetupService.dismiss(id)
-        runCatching { envSetupService.start(id, items, mirror) }
+        val key = activeRuntimeKey()
+        envSetupService.dismiss(key)
+        runCatching {
+            if (state.value.workspace?.isSharedRuntime == true) {
+                envSetupService.startShared(items, mirror)
+            } else {
+                envSetupService.start(id, items, mirror)
+            }
+        }
     }
 
     fun cancelEnvSetup() {
-        envSetupService.cancel(id)
+        envSetupService.cancel(activeRuntimeKey())
     }
 
     fun dismissEnvSetup() {
-        envSetupService.dismiss(id)
+        envSetupService.dismiss(activeRuntimeKey())
     }
 
     /** [envMirror] non-null: run the default one-click setup from that source once the rootfs is READY. */
     fun installRootfs(url: String, envMirror: WorkspaceEnvMirror? = null) {
+        val isShared = state.value.workspace?.isSharedRuntime == true
         if (envMirror != null) {
             _installStartError.value = null
-            envSetupService.dismiss(id)
-            runCatching { envSetupService.installRootfsThenSetup(id, url, WorkspaceEnvItem.DEFAULT, envMirror) }
+            envSetupService.dismiss(activeRuntimeKey())
+            runCatching {
+                if (isShared) {
+                    envSetupService.installSharedThenSetup(url = url, items = WorkspaceEnvItem.DEFAULT, mirror = envMirror)
+                } else {
+                    envSetupService.installRootfsThenSetup(id, url, WorkspaceEnvItem.DEFAULT, envMirror)
+                }
+            }
             return
         }
         viewModelScope.launch {
             _installStartError.value = null
-            rootfsInstallService.dismiss(id)
+            if (isShared) rootfsInstallService.dismissShared() else rootfsInstallService.dismiss(id)
             try {
                 rootfsInstallService.start(id, url)
             } catch (e: CancellationException) {
@@ -1338,12 +1379,41 @@ class WorkspaceDetailVM(
     }
 
     fun cancelRootfsInstall() {
-        rootfsInstallService.cancel(id)
+        if (state.value.workspace?.isSharedRuntime == true) {
+            rootfsInstallService.cancelShared()
+        } else {
+            rootfsInstallService.cancel(id)
+        }
     }
 
     fun dismissInstallError() {
         _installStartError.value = null
-        rootfsInstallService.dismiss(id)
+        if (state.value.workspace?.isSharedRuntime == true) {
+            rootfsInstallService.dismissShared()
+        } else {
+            rootfsInstallService.dismiss(id)
+        }
+    }
+
+    fun switchRuntimeMode(action: String) {
+        val rt = repository.sharedRuntimeManager() ?: return
+        viewModelScope.launch {
+            _runtimeModeBusy.value = true
+            _settingsError.value = null
+            try {
+                when (action) {
+                    "isolated_clone" -> rt.detachSharedToIsolatedClone(id)
+                    "isolated_fresh" -> rt.detachSharedToFreshIsolated(id)
+                    "merge_to_shared" -> rt.mergeIsolatedToShared(id)
+                    "promote_to_shared" -> rt.promoteWorkspaceToShared(id)
+                    "clean_orphan" -> rt.cleanOrphanIsolatedDir(id)
+                }
+            } catch (t: Throwable) {
+                _settingsError.value = t.message
+            } finally {
+                _runtimeModeBusy.value = false
+            }
+        }
     }
 
     fun executeTerminalCommand(command: String) {
@@ -1444,6 +1514,8 @@ internal data class WorkspaceBrowserTopology(
     val username: String? = null,
     val remotePath: String? = null,
     val configUpdatedAt: Long? = null,
+    val linuxRuntimeId: String? = null,
+    val shellReady: Boolean = false,
 ) {
     fun sameLocationTarget(other: WorkspaceBrowserTopology): Boolean =
         remoteEnabled == other.remoteEnabled &&
@@ -1469,6 +1541,12 @@ internal fun resolveWorkspaceBrowserUpdate(
         return WorkspaceBrowserRefreshAction.REFRESH_IN_PLACE
     }
     if (!previousTopology.sameLocationTarget(nextTopology)) {
+        return WorkspaceBrowserRefreshAction.RESET_TO_FILES_ROOT
+    }
+    // Changing shared/isolated runtime or Linux install readiness ONLY affects LINUX area, never resets FILES!
+    if (currentArea == WorkspaceStorageArea.LINUX &&
+        (previousTopology.linuxRuntimeId != nextTopology.linuxRuntimeId || previousTopology.shellReady != nextTopology.shellReady)
+    ) {
         return WorkspaceBrowserRefreshAction.RESET_TO_FILES_ROOT
     }
     if (previousTopology.bookMode != nextTopology.bookMode) {

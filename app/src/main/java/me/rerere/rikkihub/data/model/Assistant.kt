@@ -68,17 +68,19 @@ data class Assistant(
     val tavernMode: Boolean = false,
     // 每轮标题：在系统提示词末尾附上约定，让模型在回复末行写 <rk-title>（普通模式与酒馆模式共用）
     val enableMessageTitle: Boolean = false,
-    // 新对话默认开启的工作区 CLI（agentId）；null = 普通对话。解绑工作区时清空
+    // 新对话默认开启的工作区 CLI（agentId）；null = 普通对话。更换工作区时清空
     val defaultCliAgentId: String? = null,
-    val defaultCliPermissionMode: me.rerere.rikkihub.data.cli.CliPermissionMode = me.rerere.rikkihub.data.cli.CliPermissionMode.ASK,
+    // 助手级默认审批策略覆盖；null = 跟随全局 Settings.defaultCliPermissionMode
+    val defaultCliPermissionMode: me.rerere.rikkihub.data.cli.CliPermissionMode? = null,
     // 双栏助手卡片展示偏好：手写备注（留空不显示）与手动固定整行显示
     val cardNote: String = "",
     val cardWide: Boolean = false,
 ) {
-    /** 更新助手绑定的工作区；解绑或更换工作区时同步清空依赖原工作区的默认 CLI 选择。 */
+    /** 更新助手绑定的工作区；实际更换/解绑工作区时清空默认 CLI 与其审批覆盖，未变更（含 null -> null）时保留。 */
     fun withWorkspace(newWorkspaceId: Uuid?): Assistant = copy(
         workspaceId = newWorkspaceId,
-        defaultCliAgentId = if (newWorkspaceId == null || newWorkspaceId != workspaceId) null else defaultCliAgentId,
+        defaultCliAgentId = if (newWorkspaceId != workspaceId) null else defaultCliAgentId,
+        defaultCliPermissionMode = if (newWorkspaceId != workspaceId) null else defaultCliPermissionMode,
     )
 }
 

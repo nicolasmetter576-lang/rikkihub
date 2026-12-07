@@ -156,6 +156,28 @@
   ]
  },
  {
+  "key": "prompt.workspace_reminder_light",
+  "group": "02-工作区工具",
+  "title": "工作区提示（标准 · 无 Linux 轻量模式）",
+  "vars": [
+   "workspace_name",
+   "cwd_line",
+   "extra_mounts",
+   "available_tools"
+  ]
+ },
+ {
+  "key": "prompt.harness_minimal_reminder_light",
+  "group": "02-工作区工具",
+  "title": "工作区提示（DeepSeek Harness · 无 Linux 轻量模式）",
+  "vars": [
+   "workspace_name",
+   "cwd_line",
+   "extra_mounts",
+   "available_tools"
+  ]
+ },
+ {
   "key": "tool.search_web.description",
   "group": "05-记忆-搜索-历史对话-技能",
   "title": "search_web · 说明",

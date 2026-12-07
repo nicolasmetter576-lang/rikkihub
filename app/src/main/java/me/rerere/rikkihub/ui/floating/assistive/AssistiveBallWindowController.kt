@@ -2903,7 +2903,8 @@ internal class AssistiveBallWindowController(
             .distinctUntilChanged()
             .flatMapLatest { settingVal ->
                 val repo = org.koin.java.KoinJavaComponent.getKoin().get<me.rerere.rikkihub.data.repository.WorkspaceRepository>()
-                repo.listFlow().map { repo.resolveSharedCliWorkspaceId(settingVal) != null }
+                val rtFlow = repo.sharedRuntimeManager()?.sharedRuntimeState ?: flowOf(null)
+                combine(repo.listFlow(), rtFlow) { _, _ -> repo.resolveSharedCliWorkspaceId(settingVal) != null }
             }
             .distinctUntilChanged()
         val source = combine(getConversationFlow(id), getReplyMessageIdFlow(id), settingsStore.settingsFlow, remoteFlow, sharedCliFlow) { conversation, reply, settings, isRemote, sharedAvailable ->

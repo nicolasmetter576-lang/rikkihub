@@ -32,11 +32,17 @@ import { WorkspaceSubagentLibrary } from "@overlay/components/workspace/workspac
 import { WorkspaceFileBrowser } from "@overlay/components/workspace/workspace-file-browser";
 import { WorkspaceTerminal } from "@overlay/components/workspace/workspace-terminal";
 import { WorkspaceRootfsInstall } from "@overlay/components/workspace/workspace-rootfs-install";
+import {
+  WorkspaceEnvSetupPanel,
+  WorkspaceRuntimeModeCard,
+} from "@overlay/components/workspace/workspace-shared-runtime";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "~/components/ui/select";
 
 import { bookQueryKey } from "@overlay/lib/book";
 import {
   WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED,
+  isWorkspaceSharedRuntime,
+  isWorkspaceShellReady,
   parseModeChangeConflict,
   remoteHostBadgeText,
   resolveWorkspaceToolWireName,
@@ -45,6 +51,7 @@ import {
   workspaceCodemodeApproval,
   workspaceCodemodeMode,
   workspaceFileBrowserKey,
+  workspaceLinuxBrowserKey,
   workspaceMode,
   workspaceQueryKeys,
   workspaceToolEnablementIds,
@@ -329,6 +336,16 @@ export default function WorkspaceDetailPage() {
           }
         />
       ) : null}
+
+      <WorkspaceRuntimeModeCard workspace={workspace} />
+
+      {remoteEnabled ? null : (
+        <WorkspaceEnvSetupPanel
+          mode={isWorkspaceSharedRuntime(workspace) ? "shared" : "workspace"}
+          workspaceId={workspace.id}
+          ready={isWorkspaceShellReady(workspace)}
+        />
+      )}
 
       <div className="space-y-3 rounded-xl border p-3" data-testid="workspace-remote-card">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -675,6 +692,9 @@ export default function WorkspaceDetailPage() {
           workspaceId={workspace.id}
           remoteEnabled={remoteEnabled}
           topologyKey={workspaceFileBrowserKey(workspace)}
+          linuxTopologyKey={workspaceLinuxBrowserKey(workspace)}
+          shellReady={isWorkspaceShellReady(workspace)}
+          isSharedRuntime={isWorkspaceSharedRuntime(workspace)}
           initialFile={searchParams.get("file")}
           onInitialFileClosed={() =>
             setSearchParams((current) => {
@@ -687,7 +707,7 @@ export default function WorkspaceDetailPage() {
       ) : tab === "terminal" ? (
         <WorkspaceTerminal
           workspaceId={workspace.id}
-          ready={workspace.shellStatus === "READY" || remoteEnabled}
+          ready={isWorkspaceShellReady(workspace)}
           notReadyAction={remoteEnabled ? undefined : <WorkspaceRootfsInstall workspace={workspace} className="text-left" />}
         />
       ) : (

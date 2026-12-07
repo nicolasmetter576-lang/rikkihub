@@ -8,13 +8,15 @@ import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkihub.ui.pages.assistant.detail.PromptEntrySwitches
 import androidx.annotation.StringRes
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import me.rerere.hugeicons.stroke.AiSearch02
 import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
@@ -23,6 +25,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -37,16 +40,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.MaterialTheme
+import me.rerere.rikkihub.ui.components.ui.CardGroupCorner
+import me.rerere.rikkihub.ui.components.ui.CardGroupDivider
+import me.rerere.rikkihub.ui.components.ui.CardGroupDividerThickness
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.components.ui.cardGroupDividerColor
 import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,9 +68,9 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -158,7 +168,9 @@ internal fun FilesPicker(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)
+            .padding(horizontal = 12.dp)
+            .padding(bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // 上传文件在输入栏工具条上已有按钮，这里不再重复
         val searchMode = currentSearchMode(assistant.enableWebSearch, chatModel)
@@ -197,16 +209,17 @@ internal fun FilesPicker(
                 }
             }
             Surface(
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(CardGroupCorner),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(CardGroupCorner))
+                    .amoledOutline(RoundedCornerShape(CardGroupCorner))
                     .clickable { onOpenContextBreakdown() }
                     .testTag("files_picker_context_breakdown"),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -360,96 +373,121 @@ internal fun FilesPicker(
             ConversationTavernSheet(conversation = conversation, settings = settings, onDismiss = { showTavernSheet = false })
         }
 
-        if (workspaces.isNotEmpty()) {
-            WorkspacePickerListItem(
-                assistant = assistant,
-                conversation = conversation,
-                workspaces = workspaces,
-                onUpdateAssistant = onUpdateAssistant,
-                onUpdateConversation = onUpdateConversation,
-                onNavigateToDetail = { id ->
-                    onDismiss()
-                    navController.navigate(Screen.WorkspaceDetail(id))
-                },
-                onNavigateToManage = {
-                    onDismiss()
-                    navController.navigate(Screen.Workspaces)
-                },
-            )
+        val boundWorkspace = remember(workspaces, assistant.workspaceId) {
+            workspaces.find { it.id == assistant.workspaceId?.toString() }
         }
-
-        if (settings.mcpServers.isNotEmpty()) {
-            McpPickerListItem(
-                assistant = assistant,
-                servers = settings.mcpServers,
-                mcpManager = mcpManager,
-                onUpdateAssistant = onUpdateAssistant,
-                modifier = Modifier.amoledOutline(MaterialTheme.shapes.large),
-            )
-            if (isCliSession) {
+        val showWorkspaceRow = workspaces.isNotEmpty()
+        val showCwdRow = boundWorkspace != null && boundWorkspace.filesReady
+        val showMcpRow = settings.mcpServers.isNotEmpty()
+        if (showWorkspaceRow || showCwdRow || showMcpRow) {
+            val groupShape = RoundedCornerShape(CardGroupCorner)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(groupShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .amoledOutline(groupShape),
+            ) {
+                var hasPreviousRow = false
+                if (showWorkspaceRow) {
+                    WorkspacePickerListItem(
+                        assistant = assistant,
+                        conversation = conversation,
+                        workspaces = workspaces,
+                        onUpdateAssistant = onUpdateAssistant,
+                        onUpdateConversation = onUpdateConversation,
+                        onNavigateToDetail = { id ->
+                            onDismiss()
+                            navController.navigate(Screen.WorkspaceDetail(id))
+                        },
+                        onNavigateToManage = {
+                            onDismiss()
+                            navController.navigate(Screen.Workspaces)
+                        },
+                    )
+                    hasPreviousRow = true
+                }
+                if (showCwdRow) {
+                    if (hasPreviousRow) CardGroupDivider()
+                    var showCwdSheet by remember { mutableStateOf(false) }
+                    // 工作目录 + 「仅此目录」开关并排：开且选了子目录时模型只看得到该目录。
+                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 42.dp)
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextButton(
+                                onClick = { showCwdSheet = true },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 32.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.Folder01,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = conversation.workspaceCwd ?: "/workspace",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Text(
+                                text = stringResource(R.string.workspace_cwd_scoped),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (conversation.workspaceCwd != null) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Switch(
+                                checked = conversation.workspaceCwdScoped,
+                                onCheckedChange = { checked ->
+                                    onUpdateConversation(conversation.copy(workspaceCwdScoped = checked))
+                                },
+                                modifier = Modifier.scale(0.86f),
+                            )
+                        }
+                    }
+                    if (showCwdSheet) {
+                        WorkspaceCwdPickerSheet(
+                            workspaceId = boundWorkspace.id,
+                            currentCwd = conversation.workspaceCwd,
+                            onSelectCwd = { newCwd ->
+                                onUpdateConversation(conversation.copy(workspaceCwd = newCwd))
+                            },
+                            onDismiss = { showCwdSheet = false },
+                        )
+                    }
+                    hasPreviousRow = true
+                }
+                if (showMcpRow) {
+                    if (hasPreviousRow) CardGroupDivider()
+                    McpPickerListItem(
+                        assistant = assistant,
+                        servers = settings.mcpServers,
+                        mcpManager = mcpManager,
+                        containerColor = Color.Transparent,
+                        shape = RectangleShape,
+                        onUpdateAssistant = onUpdateAssistant,
+                    )
+                }
+            }
+            if (showMcpRow && isCliSession) {
                 Text(
                     text = stringResource(R.string.cli_mcp_http_hint),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                )
-            }
-        }
-
-        // Workspace CWD
-        val boundWorkspace = remember(workspaces, assistant.workspaceId) {
-            workspaces.find { it.id == assistant.workspaceId?.toString() }
-        }
-        if (boundWorkspace != null && boundWorkspace.toolsReady) {
-            var showCwdSheet by remember { mutableStateOf(false) }
-            // 工作目录 + 「仅此目录」开关并排：开且选了子目录时模型只看得到该目录。
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(
-                    onClick = { showCwdSheet = true },
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                ) {
-                    Icon(
-                        imageVector = HugeIcons.Folder01,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = conversation.workspaceCwd ?: "/workspace",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Text(
-                    text = stringResource(R.string.workspace_cwd_scoped),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (conversation.workspaceCwd != null) {
-                        MaterialTheme.colorScheme.onSurface
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
-                Spacer(Modifier.width(8.dp))
-                Switch(
-                    checked = conversation.workspaceCwdScoped,
-                    onCheckedChange = { checked ->
-                        onUpdateConversation(conversation.copy(workspaceCwdScoped = checked))
-                    },
-                    modifier = Modifier.padding(end = 12.dp),
-                )
-            }
-            if (showCwdSheet) {
-                WorkspaceCwdPickerSheet(
-                    workspaceId = boundWorkspace.id,
-                    currentCwd = conversation.workspaceCwd,
-                    onSelectCwd = { newCwd ->
-                        onUpdateConversation(conversation.copy(workspaceCwd = newCwd))
-                    },
-                    onDismiss = { showCwdSheet = false },
+                    modifier = Modifier.padding(horizontal = 4.dp),
                 )
             }
         }
@@ -467,10 +505,10 @@ private fun ContextUsageRing(fraction: Float) {
     CircularProgressIndicator(
         progress = { fraction.coerceIn(0f, 1f) },
         modifier = Modifier
-            .size(28.dp)
+            .size(24.dp)
             .testTag("context_usage_ring"),
         color = color,
-        strokeWidth = 3.dp,
+        strokeWidth = 2.5.dp,
         // AMOLED 强劲模式下 surfaceContainerHighest 是纯黑，轨道改用描边色
         trackColor = if (LocalAmoledStrong.current) MaterialTheme.colorScheme.outlineVariant
         else MaterialTheme.colorScheme.surfaceContainerHighest,
@@ -497,6 +535,7 @@ private fun WorkspacePickerListItem(
             Icon(
                 imageVector = HugeIcons.Codesandbox,
                 contentDescription = stringResource(R.string.assistant_page_workspace),
+                modifier = Modifier.size(20.dp),
             )
         },
         headlineContent = {
@@ -514,22 +553,23 @@ private fun WorkspacePickerListItem(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (boundWorkspace != null) {
-                    IconButton(onClick = { onNavigateToDetail(boundWorkspace.id) }) {
+                    IconButton(
+                        onClick = { onNavigateToDetail(boundWorkspace.id) },
+                        modifier = Modifier.size(34.dp),
+                    ) {
                         Icon(
                             imageVector = HugeIcons.Settings02,
                             contentDescription = stringResource(R.string.workspace_detail),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
             }
         },
         colors = ListItemDefaults.colors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer
+            containerColor = Color.Transparent
         ),
-        modifier = Modifier
-            .amoledOutline(MaterialTheme.shapes.large)
-            .clip(MaterialTheme.shapes.large)
-            .clickable { showSheet = true },
+        modifier = Modifier.clickable { showSheet = true },
     )
 
     if (showSheet) {
@@ -625,17 +665,25 @@ private fun AssistantSwitchSheet(
                 .fillMaxWidth()
                 .fillMaxHeight(0.75f)
                 .verticalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = stringResource(title),
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = 15.5.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = onOpenSettings) {
-                    Icon(HugeIcons.Settings03, contentDescription = stringResource(R.string.chat_more_open_assistant_settings))
+                IconButton(onClick = onOpenSettings, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        HugeIcons.Settings03,
+                        contentDescription = stringResource(R.string.chat_more_open_assistant_settings),
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
             }
             content()
@@ -656,28 +704,54 @@ private class AttachmentAction(
     val testTag: String? = null,
 )
 
-private const val ATTACHMENT_GRID_COLUMNS = 4
+private const val ATTACHMENT_GRID_COLUMNS = 5
 
-/** 「+」面板顶部的方块：每行四个等宽，不满一行用空位补齐，方块大小始终一致。 */
+/** 「+」面板顶部的快捷宫格：每行五个等宽，和主设置页一样整张分组卡片加细线分隔。 */
 @Composable
 private fun AttachmentGrid(
     actions: List<AttachmentAction>,
     modifier: Modifier = Modifier,
 ) {
+    val shape = RoundedCornerShape(CardGroupCorner)
+    val dividerColor = cardGroupDividerColor()
     Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .amoledOutline(shape),
     ) {
-        actions.chunked(ATTACHMENT_GRID_COLUMNS).forEach { row ->
+        val rows = actions.chunked(ATTACHMENT_GRID_COLUMNS)
+        rows.forEachIndexed { rowIndex, row ->
+            if (rowIndex > 0) CardGroupDivider()
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
             ) {
-                row.forEach { action ->
-                    AttachmentTile(action = action, modifier = Modifier.weight(1f))
-                }
-                repeat(ATTACHMENT_GRID_COLUMNS - row.size) {
-                    Spacer(Modifier.weight(1f))
+                for (col in 0 until ATTACHMENT_GRID_COLUMNS) {
+                    if (col > 0) {
+                        if (col < row.size) {
+                            VerticalDivider(
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                thickness = CardGroupDividerThickness,
+                                color = dividerColor,
+                            )
+                        } else {
+                            Spacer(Modifier.width(CardGroupDividerThickness))
+                        }
+                    }
+                    val action = row.getOrNull(col)
+                    if (action != null) {
+                        AttachmentTile(
+                            action = action,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
                 }
             }
         }
@@ -691,11 +765,14 @@ private fun AttachmentTile(
 ) {
     val strong = LocalAmoledStrong.current
     val checked = action.checked == true
-    val shape = MaterialTheme.shapes.largeIncreased
     val colorScheme = MaterialTheme.colorScheme
-    // 强劲模式底色保持纯黑，用描边区分方块、用主色描边和主色图标文字表示「开着」
+    // 强劲模式底色保持纯黑，用主色图标文字和极轻底色表示「开着」
     val containerColor by animateColorAsState(
-        if (checked && !strong) colorScheme.primaryContainer else colorScheme.surfaceContainerHigh
+        when {
+            checked && strong -> colorScheme.primary.copy(alpha = 0.12f)
+            checked -> colorScheme.primaryContainer
+            else -> Color.Transparent
+        }
     )
     val contentColor by animateColorAsState(
         when {
@@ -704,17 +781,10 @@ private fun AttachmentTile(
             else -> colorScheme.onSurface
         }
     )
-    val border = when {
-        strong && checked -> BorderStroke(1.5.dp, colorScheme.primary)
-        strong -> BorderStroke(1.dp, colorScheme.outlineVariant)
-        else -> null
-    }
     val longClickLabel = action.longClickLabel?.let { stringResource(it) }
     Box(
         modifier = modifier
-            .heightIn(min = 88.dp)
-            .then(if (border != null) Modifier.border(border, shape) else Modifier)
-            .clip(shape)
+            .heightIn(min = 64.dp)
             .background(containerColor)
             .then(if (action.testTag != null) Modifier.testTag(action.testTag) else Modifier)
             .combinedClickable(
@@ -724,18 +794,18 @@ private fun AttachmentTile(
                 role = if (action.checked != null) Role.Switch else Role.Button,
             )
             .then(if (action.checked != null) Modifier.semantics { selected = checked } else Modifier)
-            .padding(horizontal = 6.dp, vertical = 16.dp),
+            .padding(horizontal = 4.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             if (action.progress == null) {
                 Icon(
                     imageVector = action.icon,
                     contentDescription = null,
-                    modifier = Modifier.size(28.dp),
+                    modifier = Modifier.size(22.dp),
                     tint = contentColor,
                 )
             } else {
@@ -744,7 +814,7 @@ private fun AttachmentTile(
                     Icon(
                         imageVector = action.icon,
                         contentDescription = null,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(14.dp),
                         tint = contentColor,
                     )
                 }
@@ -752,8 +822,9 @@ private fun AttachmentTile(
             Text(
                 text = stringResource(action.label),
                 color = contentColor,
-                // 四个并排时较长的译文放不下，自动缩小字号
-                autoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = 14.sp),
+                style = MaterialTheme.typography.labelMedium.copy(lineHeight = 15.sp),
+                // 五个并排时较长的译文放不下，自动缩小字号
+                autoSize = TextAutoSize.StepBased(minFontSize = 9.5.sp, maxFontSize = 12.sp),
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis,

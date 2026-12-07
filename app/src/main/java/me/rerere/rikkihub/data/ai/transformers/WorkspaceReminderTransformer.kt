@@ -58,7 +58,7 @@ class WorkspaceReminderTransformer internal constructor(
             instructionsEligible = caps.instructionsEligible
             instructionsCwd = caps.instructionsCwd
             effectiveFilesScope = caps.filesScope
-            includeRootAgents = !caps.remoteEnabled
+            includeRootAgents = !caps.remoteEnabled && caps.shellReady && caps.promptLanguage == null
             reminder = caps.reminderPrompt ?: workspaceReminderPrompt(
                 workspaceName = caps.workspaceName,
                 harnessMinimal = caps.harnessMinimal,
@@ -69,12 +69,11 @@ class WorkspaceReminderTransformer internal constructor(
                 texts = ctx.settings.promptTexts(ctx.assistant),
             )
         } else {
-            // 旧路径（未提供快照的调用方）：查 DB + READY 门 + 按模式固定清单。
+            // 旧路径（未提供快照的调用方）：查 DB + filesReady 门 + 按模式固定清单。
             val workspace = loadWorkspace(workspaceId) ?: return messages
-            // 与 ChatService.createWorkspaceToolsIfReady 保持一致: 仅在 shell 就绪时注入
-            if (!workspace.toolsReady) return messages
+            if (!workspace.filesReady) return messages
             instructionsCwd = ctx.workspaceCwd
-            includeRootAgents = !workspace.remoteEnabled
+            includeRootAgents = !workspace.remoteEnabled && workspace.shellReady && !workspace.bookMode
             if (workspace.remoteEnabled) {
                 val remotePath = readRemotePath(workspaceId)
                 val hideRemotePath: Boolean
@@ -130,8 +129,9 @@ class WorkspaceReminderTransformer internal constructor(
                     cwd = ctx.workspaceCwd,
                     overrides = ctx.settings.toolOverrides,
                     capabilities = null,
-                    rootfsEnvironment = rootfsEnvironment(workspace),
+                    rootfsEnvironment = if (workspace.shellReady) rootfsEnvironment(workspace) else "",
                     remoteEnabled = false,
+                    shellReady = workspace.shellReady,
                     texts = ctx.settings.promptTexts(ctx.assistant),
                 )
             }

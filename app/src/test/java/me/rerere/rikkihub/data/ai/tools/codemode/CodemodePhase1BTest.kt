@@ -353,10 +353,19 @@ class CodemodePhase1BTest {
 
     @Test
     fun admissibility_reconciler_prompts_andChatServiceGuards() {
-        // 1. CODEMODE allowed even when non-book local rootfs is DISABLED
+        // 1. CODEMODE allowed when local rootfs is DISABLED (light-ready), but refused when BROKEN
         val noRootfsWs = workspace(shellStatus = WorkspaceShellStatus.DISABLED.name, codemodeMode = CodemodeMode.HYBRID)
         val cmIdentity = WorkspaceToolIdentity(noRootfsWs.id, BuiltinToolIds.CODEMODE, BuiltinToolIds.CODEMODE, WorkspaceToolMode.NORMAL)
         requireWorkspaceToolAdmissible(cmIdentity, noRootfsWs, caller = WorkspaceToolCaller.PARENT)
+
+        val brokenWs = workspace(shellStatus = WorkspaceShellStatus.BROKEN.name, codemodeMode = CodemodeMode.HYBRID)
+        val brokenCmErr = runCatching {
+            requireWorkspaceToolAdmissible(cmIdentity, brokenWs, caller = WorkspaceToolCaller.PARENT)
+        }.exceptionOrNull() as? WorkspaceToolUnavailableException
+        assertEquals(WorkspaceToolUnavailableException.Reason.NOT_READY, brokenCmErr?.reason)
+        val brokenJudge = buildWorkspacePendingToolJudge(brokenWs, emptyMap())
+        val brokenRes = brokenJudge.resolve(UIMessagePart.Tool("t-broken", BuiltinToolIds.CODEMODE, "{}"), "m1")
+        assertEquals(WorkspacePendingToolStatus.UNAVAILABLE, brokenRes.status)
 
         // 2. ONLY mode blocks PARENT direct call to workspace_read_file, allows CODEMODE_NESTED & SUBAGENT_CHILD
         val onlyWs = workspace(codemodeMode = CodemodeMode.ONLY)

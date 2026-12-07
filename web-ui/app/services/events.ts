@@ -14,6 +14,15 @@ export const EVENT_SETTINGS = "settings";
 export const EVENT_CONVERSATION_LIST_INVALIDATE = "conversation_list_invalidate";
 export const EVENT_FOLDERS = "folders";
 export const EVENT_WORKSPACE_UPDATE = "workspace_update";
+export const EVENT_SHARED_RUNTIME_UPDATE = "shared_runtime_update";
+export interface SharedRuntimeUpdateEvent {
+  status: string;
+  ready: boolean;
+  installing: boolean;
+  runtimeGeneration?: string;
+  revision?: number;
+  timestamp: number;
+}
 export const EVENT_SUBAGENT_PRESETS_UPDATE = "subagent_presets_update";
 export interface SubagentPresetsUpdateEvent { timestamp: number; }
 export const EVENT_CREATOR_PROPOSALS = "creator_proposals";

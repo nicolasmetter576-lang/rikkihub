@@ -12,6 +12,9 @@ class WorkspaceManager(
     private val config: WorkspaceConfig = WorkspaceConfig(),
     private val shellRunner: WorkspaceShellRunner = HostShellRunner(),
     val bindMounts: List<WorkspaceBindMount> = emptyList(),
+    private val linuxDirResolver: ((root: String) -> File)? = null,
+    private val isSharedRuntimeResolver: (root: String) -> Boolean = { false },
+    private val sharedLinuxDirProvider: (() -> File?)? = null,
 ) {
     private val fileSystem = WorkspaceFileSystem(config)
     private val treeImporter = WorkspaceTreeImporter(fileSystem)
@@ -47,7 +50,9 @@ class WorkspaceManager(
     fun ensureWorkspace(root: String): File {
         val dir = workspaceDir(root)
         filesDir(root).mkdirs()
-        linuxDir(root).mkdirs()
+        if (!isSharedRuntime(root)) {
+            File(dir, LINUX_DIR).mkdirs()
+        }
         tempDir(root).mkdirs()
         return dir
     }
@@ -59,9 +64,15 @@ class WorkspaceManager(
 
     fun filesDir(root: String): File = File(workspaceDir(root), FILES_DIR)
 
-    fun linuxDir(root: String): File = File(workspaceDir(root), LINUX_DIR)
+    fun linuxDir(root: String): File = linuxDirResolver?.invoke(root) ?: File(workspaceDir(root), LINUX_DIR)
+
+    fun privateLinuxDir(root: String): File = File(workspaceDir(root), LINUX_DIR)
+
+    fun isSharedRuntime(root: String): Boolean = isSharedRuntimeResolver(root)
 
     fun tempDir(root: String): File = File(workspaceDir(root), TEMP_DIR)
+
+    fun shellStateDir(root: String): File = File(workspaceDir(root), SHELL_STATE_DIR)
 
     fun hasRootfs(root: String): Boolean = isUsableRootfs(linuxDir(root))
 
@@ -72,9 +83,24 @@ class WorkspaceManager(
     fun rootfsEnvironment(root: String): RootfsEnvironment? =
         linuxDir(root).takeIf(::isUsableRootfs)?.let(::readRootfsEnvironment)
 
+    /** Single source of truth for PRoot runtime bind mounts across executeCommand, openShell, and openSubprocess. */
+    fun buildRuntimeBindMounts(
+        root: String,
+        exposedTargets: Set<String> = OPTIONAL_AGENT_MOUNT_TARGETS,
+        deviceMounts: List<WorkspaceDeviceMount> = emptyList(),
+        extraBinds: List<WorkspaceBindMount> = emptyList(),
+    ): List<WorkspaceBindMount> = buildList {
+        addAll(agentBindMounts(exposedTargets))
+        addAll(deviceMounts.map { it.toBindMount() })
+        if (isSharedRuntime(root)) {
+            addAll(perWorkspaceIsolationBinds(tempDir(root), shellStateDir(root)))
+        }
+        addAll(extraBinds)
+    }.distinct()
+
     fun deleteWorkspace(root: String): Boolean = WorkspaceFileMutations.withLocks(
-        listOf(filesDir(root), linuxDir(root), tempDir(root)),
-    ) { workspaceDir(root).deleteRecursively() }
+        listOf(filesDir(root), privateLinuxDir(root), tempDir(root)),
+    ) { WorkspaceSafeDelete.deleteTreeNoFollow(workspaceDir(root)) }
 
     fun listFiles(
         root: String,
@@ -231,10 +257,19 @@ class WorkspaceManager(
         deviceMounts: List<WorkspaceDeviceMount> = emptyList(),
         /** [WorkspaceFilesScope]: only `/workspace/<scope>` resolves under `/workspace`. */
         filesScope: String? = null,
+        /** When false (lightweight no-Linux workspace), paths outside /workspace, exposed mounts & /device are rejected. */
+        allowSystemRootfs: Boolean = true,
     ): RootfsLocation {
-        require('\u0000' !in path && path.trim().startsWith("/")) { "Invalid rootfs path" }
-        require(path.split('/').none { it == ".." }) { "Path escapes workspace root: parent traversal is not allowed" }
-        val trimmed = "/" + path.trim().split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/")
+        val normalizedRaw = path.replace('\\', '/')
+        require('\u0000' !in normalizedRaw && normalizedRaw.trim().startsWith("/")) { "Invalid rootfs path" }
+        require(normalizedRaw.split('/').none { it == ".." }) { "Path escapes workspace root: parent traversal is not allowed" }
+        val trimmed = "/" + normalizedRaw.trim().split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/")
+
+        // Internal runtime/handoff directories are strictly for PRoot guest programs (xdg-open / bash HISTFILE),
+        // never accessible via host file tools.
+        if (isReservedFileToolPath(trimmed)) {
+            throw IllegalArgumentException("Access to internal runtime path is not allowed: $path")
+        }
 
         // /device 是保留命名空间: 未配置 / 未知 alias / source 失效都明确报错,
         // 绝不回落到 linuxDir 里的某个物理路径
@@ -262,13 +297,15 @@ class WorkspaceManager(
             return RootfsLocation(source, rel)
         }
 
-        sortedBindMounts(mounts).forEach { mount ->
-            val target = mount.target.trimEnd('/')
-            if (trimmed == target) return RootfsLocation(mount.source, "")
-            if (trimmed.startsWith("$target/")) {
-                return RootfsLocation(mount.source, trimmed.removePrefix("$target/"))
+        sortedBindMounts(mounts)
+            .filterNot { isReservedFileToolPath(it.target.trimEnd('/')) }
+            .forEach { mount ->
+                val target = mount.target.trimEnd('/')
+                if (trimmed == target) return RootfsLocation(mount.source, "")
+                if (trimmed.startsWith("$target/")) {
+                    return RootfsLocation(mount.source, trimmed.removePrefix("$target/"))
+                }
             }
-        }
 
         if (trimmed == ROOTFS_WORKSPACE_DIR || trimmed.startsWith("$ROOTFS_WORKSPACE_DIR/")) {
             if (filesScope != null) {
@@ -286,6 +323,24 @@ class WorkspaceManager(
             )
         }
 
+        // 无 Linux 轻量工作区硬防线：拦截一切系统路径（放在 KERNEL_FS_MOUNTS 与 /tmp 隔离绑定之前，
+        // 且用 require 抛 IllegalArgumentException，保证 Web rootfs-file 准确映射 404 而非 500）。
+        require(allowSystemRootfs) {
+            "Linux environment is not installed for this workspace; only /workspace and mounted directories are accessible: $path"
+        }
+
+        // 共享模式下 /tmp 与 /var/tmp 按工作区严格隔离，宿主机侧与 PRoot 容器侧同源。
+        if (isSharedRuntime(root)) {
+            if (trimmed == "/tmp" || trimmed.startsWith("/tmp/")) {
+                val guestTmp = ensureGuestTempDir(File(tempDir(root), GUEST_TMP_SUBDIR))
+                return RootfsLocation(guestTmp, trimmed.removePrefix("/tmp").trimStart('/'))
+            }
+            if (trimmed == "/var/tmp" || trimmed.startsWith("/var/tmp/")) {
+                val guestVarTmp = ensureGuestTempDir(File(tempDir(root), GUEST_VAR_TMP_SUBDIR))
+                return RootfsLocation(guestVarTmp, trimmed.removePrefix("/var/tmp").trimStart('/'))
+            }
+        }
+
         // 内核伪文件系统: 显式拒绝, 而不是回落到一个必然读不到的物理路径
         KERNEL_FS_MOUNTS.firstOrNull { trimmed == it || trimmed.startsWith("$it/") }?.let {
             error("$it is a kernel filesystem and cannot be read as a file, use workspace_shell instead")
@@ -299,7 +354,8 @@ class WorkspaceManager(
         path: String,
         mounts: List<WorkspaceBindMount> = bindMounts,
         filesScope: String? = null,
-    ): Long = resolveRootfsFile(root, path, mounts, filesScope).also { it.requireReadableFile(path) }.length()
+        allowSystemRootfs: Boolean = true,
+    ): Long = resolveRootfsFile(root, path, mounts, filesScope, allowSystemRootfs).also { it.requireReadableFile(path) }.length()
 
     fun exportRootfsFile(
         root: String,
@@ -307,8 +363,9 @@ class WorkspaceManager(
         outputStream: OutputStream,
         mounts: List<WorkspaceBindMount> = bindMounts,
         filesScope: String? = null,
+        allowSystemRootfs: Boolean = true,
     ) {
-        val file = resolveRootfsFile(root, path, mounts, filesScope)
+        val file = resolveRootfsFile(root, path, mounts, filesScope, allowSystemRootfs)
         file.requireReadableFile(path)
         outputStream.use { out -> file.inputStream().use { it.copyTo(out) } }
     }
@@ -319,8 +376,9 @@ class WorkspaceManager(
         maxBytes: Long,
         mounts: List<WorkspaceBindMount> = bindMounts,
         filesScope: String? = null,
+        allowSystemRootfs: Boolean = true,
     ): InputStream {
-        val file = resolveRootfsFile(root, path, mounts, filesScope)
+        val file = resolveRootfsFile(root, path, mounts, filesScope, allowSystemRootfs)
         file.requireReadableFile(path)
         return BoundedRootfsInputStream(file.inputStream(), maxBytes)
     }
@@ -330,8 +388,9 @@ class WorkspaceManager(
         path: String,
         mounts: List<WorkspaceBindMount> = bindMounts,
         filesScope: String? = null,
+        allowSystemRootfs: Boolean = true,
     ): WorkspacePathInfo {
-        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope)
+        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs)
         val file = fileSystem.resolve(location.rootDir, location.relativePath)
         return WorkspacePathInfo(
             path = path,
@@ -348,8 +407,9 @@ class WorkspaceManager(
         path: String,
         mounts: List<WorkspaceBindMount> = bindMounts,
         filesScope: String? = null,
+        allowSystemRootfs: Boolean = true,
     ): List<WorkspaceFileEntry> {
-        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope)
+        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs)
         val file = fileSystem.resolve(location.rootDir, location.relativePath)
         require(file.exists()) { "The path $path does not exist. Please provide a valid path." }
         require(file.isDirectory) { "Path is not a directory: $path" }
@@ -372,8 +432,10 @@ class WorkspaceManager(
         charset: Charset = StandardCharsets.UTF_8,
         mounts: List<WorkspaceBindMount> = bindMounts,
         filesScope: String? = null,
+        allowSystemRootfs: Boolean = true,
+        createMissingParents: Boolean = false,
     ): WorkspaceFileEntry {
-        if (!overwrite) {
+        if (!overwrite && !createMissingParents) {
             // The ordinary rootfs resolver trims and normalizes guest paths. Do
             // not let that rewrite an exclusive creation leaf or erase traversal.
             if (!path.startsWith('/')) {
@@ -384,12 +446,28 @@ class WorkspaceManager(
             }
             workspaceCreationSegments(path.removePrefix("/"))
         }
-        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope)
+        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs)
         val relative = location.relativePath.ifBlank {
             error("Refusing to write workspace root: $path")
         }
-        return fileSystem.writeText(location.rootDir, relative, text, overwrite, charset)
+        return fileSystem.writeText(location.rootDir, relative, text, overwrite, charset, createMissingParents)
             .copy(path = path, name = path.trimEnd('/').substringAfterLast('/').ifBlank { "/" })
+    }
+
+    /** Deletes a single file resolved via [resolveRootfsPath] (respects per-workspace /tmp isolation). */
+    fun deleteRootfsFile(
+        root: String,
+        path: String,
+        mounts: List<WorkspaceBindMount> = bindMounts,
+        filesScope: String? = null,
+        allowSystemRootfs: Boolean = true,
+    ): Boolean {
+        val file = resolveRootfsFile(root, path, mounts, filesScope, allowSystemRootfs)
+        if (!java.nio.file.Files.exists(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false
+        require(!java.nio.file.Files.isDirectory(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            "Refusing to delete directory via deleteRootfsFile: $path"
+        }
+        return java.nio.file.Files.deleteIfExists(file.toPath())
     }
 
     /**
@@ -401,8 +479,9 @@ class WorkspaceManager(
         path: String,
         mounts: List<WorkspaceBindMount> = bindMounts,
         filesScope: String? = null,
+        allowSystemRootfs: Boolean = true,
     ): File {
-        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope)
+        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs)
         return fileSystem.resolve(location.rootDir, location.relativePath)
     }
 
@@ -517,8 +596,11 @@ class WorkspaceManager(
                 workingDir = workingDir,
                 timeoutMillis = timeoutMillis,
                 stdin = stdin,
-                bindMounts = agentBindMounts(exposedTargets) +
-                    deviceMounts.map { it.toBindMount() },
+                bindMounts = buildRuntimeBindMounts(
+                    root = root,
+                    exposedTargets = exposedTargets,
+                    deviceMounts = deviceMounts,
+                ),
                 deviceMounts = deviceMounts,
                 shellCompatibilityMode = shellCompatibilityMode,
                 filesScope = filesScope,
@@ -538,19 +620,65 @@ class WorkspaceManager(
     }
 
     fun cleanupAllTempDirs() {
-        val roots = baseDir.listFiles()?.filter { it.isDirectory } ?: return
+        val roots = baseDir.listFiles()?.filter { it.isDirectory } ?: emptyList()
         for (dir in roots) {
             val root = dir.name
             if (!root.matches(ROOT_NAME_REGEX) || root == "." || root == "..") continue
-            // PRoot temp files
-            tempDir(root).let { if (it.exists()) it.deleteRecursively() }
-            // Rootfs /tmp and /var/tmp
-            File(linuxDir(root), "tmp").let { if (it.exists()) it.deleteRecursively() }
-            File(linuxDir(root), "var/tmp").let { if (it.exists()) it.deleteRecursively() }
+            // PRoot & per-workspace guest temp files (shell_state/.bash_history is outside tmp/ and preserved)
+            WorkspaceSafeDelete.deleteTreeNoFollow(tempDir(root))
+            // Private rootfs /tmp and /var/tmp contents (keep mountpoint dirs & permissions intact)
+            val privateLinux = privateLinuxDir(root)
+            if (privateLinux.isDirectory) {
+                cleanRootfsTempContents(privateLinux)
+            }
+        }
+        // Clean shared runtime /tmp and /var/tmp contents once under patch lock, preserving mountpoint dirs
+        sharedLinuxDirProvider?.invoke()?.takeIf { it.isDirectory }?.let(::cleanRootfsTempContents)
+    }
+
+    private fun cleanRootfsTempContents(rootfsDir: File) {
+        RootfsPatcher.withPatchLock(rootfsDir) {
+            listOf(File(rootfsDir, "tmp"), File(rootfsDir, "var/tmp")).forEach { dir ->
+                if (dir.isDirectory) {
+                    WorkspaceSafeDelete.cleanDirectoryContentsNoFollow(dir)
+                    dir.setReadable(true, false)
+                    dir.setWritable(true, false)
+                    dir.setExecutable(true, false)
+                }
+            }
         }
     }
 
     companion object {
+        /** Creates & canonicalizes a guest-writable tmp directory (`0777` + canonical path for Android `/data/data` symlink). */
+        fun ensureGuestTempDir(dir: File): File {
+            dir.mkdirs()
+            dir.setReadable(true, false)
+            dir.setWritable(true, false)
+            dir.setExecutable(true, false)
+            return dir.canonicalFile
+        }
+
+        /** Per-workspace isolation mounts for shared Linux runtimes (`/tmp`, `/var/tmp`, `/run/rikkihub/ws_state`). */
+        fun perWorkspaceIsolationBinds(tempDir: File, shellStateDir: File): List<WorkspaceBindMount> {
+            val guestTmp = ensureGuestTempDir(File(tempDir, GUEST_TMP_SUBDIR))
+            val guestVarTmp = ensureGuestTempDir(File(tempDir, GUEST_VAR_TMP_SUBDIR))
+            val stateDir = shellStateDir.apply { mkdirs() }.canonicalFile
+            return listOf(
+                WorkspaceBindMount(source = guestTmp, target = "/tmp", required = true),
+                WorkspaceBindMount(source = guestVarTmp, target = "/var/tmp", required = true),
+                WorkspaceBindMount(source = stateDir, target = GUEST_WS_STATE_DIR, required = true),
+            )
+        }
+
+        /** True when [normalizedGuestPath] targets an internal runtime path forbidden to file tools. */
+        fun isReservedFileToolPath(normalizedGuestPath: String): Boolean {
+            val clean = normalizedGuestPath.trimEnd('/').ifEmpty { "/" }
+            return FILE_TOOL_RESERVED_PATHS.any { reserved ->
+                clean == reserved || clean.startsWith("$reserved/")
+            }
+        }
+
         /** Rootfs 是否可用，以 /bin/sh 存在为准 */
         fun isUsableRootfs(linuxDir: File): Boolean =
             linuxDir.isDirectory && linuxDir.hasRootfsEntry("bin/sh")
@@ -569,6 +697,12 @@ class WorkspaceManager(
         private const val FILES_DIR = "files"
         private const val LINUX_DIR = "linux"
         private const val TEMP_DIR = "tmp"
+        private const val SHELL_STATE_DIR = "shell_state"
+        const val PROOT_TEMP_SUBDIR = "proot"
+        const val GUEST_TMP_SUBDIR = "guest-tmp"
+        const val GUEST_VAR_TMP_SUBDIR = "guest-var-tmp"
+        const val GUEST_WS_STATE_DIR = "/run/rikkihub/ws_state"
+        const val SHARED_HISTFILE = "$GUEST_WS_STATE_DIR/.bash_history"
         const val DEFAULT_COMMAND_TIMEOUT_MS = 30_000L
 
         /** Rootfs 内工作区文件区的挂载点 */
@@ -576,6 +710,13 @@ class WorkspaceManager(
 
         /** 由宿主机透传的内核伪文件系统, 只能通过 shell 访问 */
         val KERNEL_FS_MOUNTS = listOf("/dev", "/proc", "/sys")
+
+        /** Internal PRoot/handoff mount points never exposed to host or guest file tools. */
+        val FILE_TOOL_RESERVED_PATHS = setOf(
+            WorkspaceUrlHandoff.GUEST_DIR,
+            GUEST_WS_STATE_DIR,
+            "/.rikkihub-agy",
+        )
 
         /** 可由工作区开关单独暴露给 agent 的全局目录 */
         val OPTIONAL_AGENT_MOUNT_TARGETS = setOf("/skills", "/builtin_skills", "/upload", "/tool_outputs", "/subagent_runs")

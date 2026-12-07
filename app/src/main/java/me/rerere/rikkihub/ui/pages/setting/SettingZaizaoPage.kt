@@ -79,16 +79,8 @@ fun SettingZaizaoPage(vm: SettingVM = koinViewModel()) {
             state = rememberSettingSearchListState(),
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding + PaddingValues(8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item("intro") {
-                Text(
-                    stringResource(R.string.zaizao_intro),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                )
-            }
             item("model") {
                 CardGroup(
                     modifier = Modifier.padding(horizontal = AppSpacing.xxs),

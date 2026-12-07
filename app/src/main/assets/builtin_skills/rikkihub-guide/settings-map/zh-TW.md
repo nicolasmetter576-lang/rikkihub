@@ -92,7 +92,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 常駐監控程式
   - 使用 Root 權限的功能
 - 編輯器
-  - 工作區檔案編輯器與預覽的字型、字號和間距。Web 端編輯器另有一套設定。
+  - 本機編輯器與預覽的字型和間距（與 Web 端獨立）。
   - 自動補全成對符號 [switch]
   - 翻頁方式
   - 音量鍵翻頁 [switch]
@@ -125,6 +125,12 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - MCP
 - CC偽裝配置
 - 快取保活
+- 工作區 CLI
+  - 預設審批方式
+  - 共享 CLI 執行環境（未綁工作區純聊用）
+  - 預設模型與選項
+  - 內建
+  - 自訂
 
 ## 對話與助手
 

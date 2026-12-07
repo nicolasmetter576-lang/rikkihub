@@ -66,6 +66,29 @@ export interface UpdateConversationCliRequest {
   replaceWorkspaceAgentBody?: boolean;
 }
 
+export interface AgyContextSectionDto {
+  key: string;
+  label: string;
+  layer: string;
+  delivery: string;
+  chars: number;
+  content?: string;
+  note?: string;
+}
+
+export interface AgyRuntimeAlignmentDto {
+  acpSessionId?: string | null;
+  processAlive?: boolean;
+  processBusy?: boolean;
+  activeSessionId?: string | null;
+  diskProfileStatus?: string;
+  configSyncStatus?: string;
+  rebuildReasons?: string[];
+  workspaceAgentBodyUnverified?: boolean;
+  worldInfoDedupCandidateCount?: number;
+  worldInfoDedupSkippedCount?: number;
+}
+
 export interface AgyContextPreviewDto {
   effectiveMode: AgyProfileMode;
   resolvedAgentName?: string | null;
@@ -84,6 +107,42 @@ export interface AgyContextPreviewDto {
   workspaceSubagents: string[];
   projectedSubagentPresets?: string[];
   agentProfileHash: string;
+  generatedAgentFrontmatter?: string;
+  stableSections?: AgyContextSectionDto[];
+  dynamicSections?: AgyContextSectionDto[];
+  runtimeAlignment?: AgyRuntimeAlignmentDto;
+}
+
+export interface AgyTokenSnapshotDto {
+  inputTokens?: number | null;
+  cacheReadTokens?: number | null;
+  outputTokens?: number | null;
+  accountingMode?: string;
+  cacheHitPercent?: number | null;
+}
+
+export interface AgyTranscriptToolCallDto {
+  name: string;
+  argsSummary?: string;
+}
+
+export interface AgyTranscriptEntryDto {
+  index: number;
+  sourceStepIndex?: number | null;
+  type: string;
+  source?: string | null;
+  status?: string | null;
+  timestamp?: string | null;
+  model?: string | null;
+  contentPreview?: string;
+  thinkingPreview?: string;
+  toolCalls?: AgyTranscriptToolCallDto[];
+  inputTokens?: number | null;
+  cacheReadTokens?: number | null;
+  outputTokens?: number | null;
+  hasTruncatedFields?: boolean;
+  isRikkihubSessionStart?: boolean;
+  isError?: boolean;
 }
 
 export interface AgyTranscriptStepDto {
@@ -108,6 +167,13 @@ export interface AgyTranscriptTraceDto {
   latestOutputTokens?: number | null;
   cacheHitPercent?: number | null;
   steps: AgyTranscriptStepDto[];
+  diagnosticCode?: string;
+  rawLineCount?: number;
+  scannedBytes?: number;
+  partialScan?: boolean;
+  skippedOversizedLines?: number;
+  latestStepTokens?: AgyTokenSnapshotDto | null;
+  timeline?: AgyTranscriptEntryDto[];
 }
 
 export interface ConversationCliPreviewResponse {
@@ -195,33 +261,41 @@ export async function fetchConversationCliPreview(
   return api.get<ConversationCliPreviewResponse>(`conversations/${conversationId}/cli/preview`);
 }
 
+export const SHARED_CLI_HOST_ID = "__shared_runtime__";
+
+function agyGuardBasePath(workspaceId: string): string {
+  return workspaceId === SHARED_CLI_HOST_ID
+    ? "workspace-runtimes/shared/agy-guard"
+    : `workspaces/${workspaceId}/agy-guard`;
+}
+
 export async function fetchWorkspaceAgyGuard(
   workspaceId: string,
 ): Promise<WorkspaceAgyGuardResponse> {
-  return api.get<WorkspaceAgyGuardResponse>(`workspaces/${workspaceId}/agy-guard`);
+  return api.get<WorkspaceAgyGuardResponse>(agyGuardBasePath(workspaceId));
 }
 
 export async function updateWorkspaceAgyGuard(
   workspaceId: string,
   config: AgyGuardConfigDto,
 ): Promise<WorkspaceAgyGuardResponse> {
-  return api.put<WorkspaceAgyGuardResponse>(`workspaces/${workspaceId}/agy-guard`, config);
+  return api.put<WorkspaceAgyGuardResponse>(agyGuardBasePath(workspaceId), config);
 }
 
 export async function runWorkspaceAgyGuardSelfTest(
   workspaceId: string,
 ): Promise<AgySelfTestReportDto> {
-  return api.post<AgySelfTestReportDto>(`workspaces/${workspaceId}/agy-guard/selftest`);
+  return api.post<AgySelfTestReportDto>(`${agyGuardBasePath(workspaceId)}/selftest`);
 }
 
 export async function fetchWorkspaceAgyGuardLogs(
   workspaceId: string,
 ): Promise<AgyGuardLogEntryDto[]> {
-  return api.get<AgyGuardLogEntryDto[]>(`workspaces/${workspaceId}/agy-guard/logs`);
+  return api.get<AgyGuardLogEntryDto[]>(`${agyGuardBasePath(workspaceId)}/logs`);
 }
 
 export async function clearWorkspaceAgyGuardLogs(workspaceId: string): Promise<void> {
-  await api.delete(`workspaces/${workspaceId}/agy-guard/logs`);
+  await api.delete(`${agyGuardBasePath(workspaceId)}/logs`);
 }
 
 export async function restartConversationCli(conversationId: string): Promise<void> {

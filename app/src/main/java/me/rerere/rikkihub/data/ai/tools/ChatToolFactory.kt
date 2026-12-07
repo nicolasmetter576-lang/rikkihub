@@ -354,7 +354,7 @@ class ChatToolFactory(
 
         val wsEntity = workspaceSlice?.workspaceEntity
         val codemodeMode = wsEntity?.resolvedCodemodeMode ?: CodemodeMode.OFF
-        if (wsEntity == null || codemodeMode == CodemodeMode.OFF) {
+        if (wsEntity == null || !wsEntity.filesReady || codemodeMode == CodemodeMode.OFF) {
             // OFF 模式保持与旧版逐字节一致（零额外工具、零提示变更）。
             val ordinaryTools = headTools + workspaceTools + skillTools + mcpToolList
             val finalWorkspaceToolNames = ordinaryTools.mapNotNull { tool ->
@@ -508,7 +508,7 @@ class ChatToolFactory(
         val deferredMcpCount = callableEntries.count { it.deferred }
         val deferredNamespaces = callableEntries.filter { it.deferred }.map { it.namespace }.distinct().sorted()
 
-        val codemodeTool: Tool? = if (callableEntries.isNotEmpty()) {
+        val codemodeTool: Tool? = if (wsEntity.filesReady && callableEntries.isNotEmpty()) {
             val codemodeIdentity = workspaceToolIdentity(wsEntity, BuiltinToolIds.CODEMODE, workspaceToolRunner)
             val runner = CodemodeToolRunner(
                 workspace = wsEntity,

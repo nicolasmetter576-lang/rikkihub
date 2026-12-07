@@ -171,10 +171,10 @@
     "manage": "Manage workspaces",
     "open_settings": "Workspace settings",
     "status": {
-      "DISABLED": "Not installed",
+      "DISABLED": "Files ready",
       "INSTALLING": "Installing",
       "READY": "Ready",
-      "BROKEN": "Broken"
+      "BROKEN": "Missing"
     }
   }
 }

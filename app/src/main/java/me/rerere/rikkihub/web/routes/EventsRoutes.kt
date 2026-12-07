@@ -171,13 +171,48 @@ fun Route.eventsRoutes(
                     }
                 }
             }
-            ?.distinctUntilChanged()
+        val sharedRuntimeEvents = workspaceRepository.sharedRuntimeManager()?.sharedRuntimeState
+            ?.map { snap ->
+                EventPayload(
+                    event = "shared_runtime_update",
+                    json = JsonInstant.encodeToString(
+                        SharedRuntimeSseEvent(
+                            status = snap.status,
+                            ready = snap.ready,
+                            installing = snap.installing,
+                            runtimeGeneration = snap.runtimeGeneration,
+                            revision = snap.revision,
+                            timestamp = System.currentTimeMillis(),
+                        )
+                    )
+                )
+            }
+            ?.distinctUntilChanged { a, b -> a.json.substringBefore(",\"timestamp\"") == b.json.substringBefore(",\"timestamp\"") }
             ?: emptyFlow()
-        merge(settingsEvents, conversationListEvents, folderEvents, workspaceEvents, presetEvents, creatorEvents, cliRuntimeEvents).collect { payload ->
+        merge(
+            settingsEvents,
+            conversationListEvents,
+            folderEvents,
+            workspaceEvents,
+            presetEvents,
+            creatorEvents,
+            cliRuntimeEvents ?: emptyFlow(),
+            sharedRuntimeEvents,
+        ).collect { payload ->
             send(data = payload.json, event = payload.event)
         }
     }
 }
+
+@Serializable
+private data class SharedRuntimeSseEvent(
+    val status: String,
+    val ready: Boolean,
+    val installing: Boolean,
+    val runtimeGeneration: String = "",
+    val revision: Long = 0L,
+    val timestamp: Long = 0L,
+)
 
 @Serializable
 private data class CliRuntimeSseEvent(

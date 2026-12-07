@@ -7,16 +7,22 @@ import { useTranslation } from "react-i18next";
 
 import { Button } from "~/components/ui/button";
 import { reportSettingsError } from "@overlay/components/settings/settings-ui";
-import { openWorkspaceTerminalSocket, workspaceApi } from "@overlay/lib/workspace";
+import {
+  openSharedRuntimeTerminalSocket,
+  openWorkspaceTerminalSocket,
+  workspaceApi,
+} from "@overlay/lib/workspace";
 
 const encoder = new TextEncoder();
 
 export function WorkspaceTerminal({
-  workspaceId,
+  workspaceId = "",
+  mode = "workspace",
   ready,
   notReadyAction,
 }: {
-  workspaceId: string;
+  workspaceId?: string;
+  mode?: "workspace" | "shared";
   ready: boolean;
   /** Shown under the "no rootfs yet" notice (the Web install button). */
   notReadyAction?: React.ReactNode;
@@ -58,14 +64,18 @@ export function WorkspaceTerminal({
       setStatus("connecting");
       try {
         const dims = fit.proposeDimensions() ?? { cols: 80, rows: 24 };
-        const session = await workspaceApi.createTerminal(
-          workspaceId,
-          Math.max(dims.cols, 40),
-          Math.max(dims.rows, 12),
-        );
+        const cols = Math.max(dims.cols, 40);
+        const rows = Math.max(dims.rows, 12);
+        const session =
+          mode === "shared"
+            ? await workspaceApi.createSharedTerminal(cols, rows)
+            : await workspaceApi.createTerminal(workspaceId, cols, rows);
         if (cancelled) return;
         // Single-use ?ticket= minted just-in-time — the only URL credential left.
-        const opened = await openWorkspaceTerminalSocket(workspaceId, session.id);
+        const opened =
+          mode === "shared"
+            ? await openSharedRuntimeTerminalSocket(session.id)
+            : await openWorkspaceTerminalSocket(workspaceId, session.id);
         if (cancelled) {
           opened.close();
           return;
@@ -118,7 +128,7 @@ export function WorkspaceTerminal({
       socket?.close();
       terminal.dispose();
     };
-  }, [nonce, ready, workspaceId]);
+  }, [mode, nonce, ready, workspaceId]);
 
   if (!ready) {
     return (

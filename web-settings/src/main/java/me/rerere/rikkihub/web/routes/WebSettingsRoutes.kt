@@ -40,6 +40,8 @@ fun Route.installWebSettingsRoutes(
     fileManager: me.rerere.rikkihub.data.files.FileManagerService? = null,
     book: me.rerere.rikkihub.web.routes.WebBookServices? = null,
     remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
+    envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
+    authConfigProvider: (() -> me.rerere.rikkihub.web.WebAuthConfig)? = null,
 ) {
     assistantRoutes(
         settingsStore, conversationRepo, memoryRepo, filesManager,
@@ -100,6 +102,8 @@ fun Route.installWebSettingsRoutes(
             rootfsInstallService = rootfsInstallService,
             remoteService = remoteService,
             bookHistory = book?.history,
+            envSetupService = envSetupService,
+            authConfigProvider = authConfigProvider,
         )
     }
 }

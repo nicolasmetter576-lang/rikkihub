@@ -148,17 +148,15 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         // 只把进程被杀前仍是 running 的日志收尾为 interrupted
         markStaleSubagentLogs()
 
-        // cleanup workspace temp dirs (proot + rootfs /tmp)
-        cleanupWorkspaceTempDirs()
+        // Sequentially clean workspace temp dirs -> recover runtime transactions & check integrity -> start WebServer
+        // so cleanupAllTempDirs never races against early PRoot launches or Web endpoints.
+        startWorkspaceBootstrapAndWebServer()
 
         // version history of book-mode workspaces watches workspace writes from here on
         startBookHistory()
 
         // xdg-open inside workspaces (e.g. agy sign-in) opens links in the browser through this
         get<me.rerere.rikkihub.data.workspace.WorkspaceUrlOpener>().start()
-
-        // check workspace integrity (mark workspaces with missing files as broken after backup restore)
-        checkWorkspaceIntegrity()
 
         // sync upload files to DB
         syncManagedFiles()
@@ -179,9 +177,6 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
 
         // 酒馆引擎的分词器首次计数要加载编码表（约 1 秒），启动时在后台预热，免得第一次发消息时卡一下
         get<AppScope>().launch(Dispatchers.Default) { runCatching { get<me.rerere.rikkihub.data.ai.tavern.TavernRuntime>().warmUp() } }
-
-        // Start WebServer if enabled in settings
-        startWebServerIfEnabled()
 
         // 接管上次进程被杀时还没跑完的媒体生成
         resumeMediaCreations()
@@ -210,13 +205,20 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         // Composer.setDiagnosticStackTraceMode(ComposeStackTraceMode.Auto)
     }
 
-    private fun cleanupWorkspaceTempDirs() {
+    private fun startWorkspaceBootstrapAndWebServer() {
         get<AppScope>().launch(Dispatchers.IO) {
             runCatching {
                 get<WorkspaceManager>().cleanupAllTempDirs()
+                get<me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager>().cleanupSharedCliTempOnStartup()
             }.onFailure {
                 Log.e(TAG, "cleanupWorkspaceTempDirs failed", it)
             }
+            runCatching {
+                get<WorkspaceRepository>().checkIntegrity()
+            }.onFailure {
+                Log.e(TAG, "checkWorkspaceIntegrity failed", it)
+            }
+            startWebServerIfEnabled()
         }
     }
 

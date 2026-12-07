@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Edit01
 import me.rerere.hugeicons.stroke.File02
@@ -55,6 +56,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import me.rerere.rikkihub.utils.fileSizeToString
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
@@ -75,12 +77,41 @@ import me.rerere.rikkihub.ui.components.ui.cardGroupItemShape
 @Composable
 fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
     val navController = LocalNavController.current
+    val toaster = me.rerere.rikkihub.ui.context.LocalToaster.current
+    val context = androidx.compose.ui.platform.LocalContext.current
     val workspaces by vm.workspaces.collectAsStateWithLifecycle()
     val remoteConfigs by vm.remoteConfigs.collectAsStateWithLifecycle()
+    val sharedRuntime by vm.sharedRuntime.collectAsStateWithLifecycle()
+    val storageStats by vm.storageStats.collectAsStateWithLifecycle()
+    val sharedInstallProgress by vm.sharedInstallProgress.collectAsStateWithLifecycle()
+    val sharedInstallError by vm.sharedInstallError.collectAsStateWithLifecycle()
+    val sharedEnvSetup by vm.sharedEnvSetup.collectAsStateWithLifecycle()
+    val sharedEnvStatus by vm.sharedEnvStatus.collectAsStateWithLifecycle()
+    val runtimeBusy by vm.runtimeBusy.collectAsStateWithLifecycle()
+    val cleanedFreedBytes by vm.cleanedFreedBytes.collectAsStateWithLifecycle()
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var showSharedManageSheet by rememberSaveable { mutableStateOf(false) }
+    var showSharedInstallDialog by rememberSaveable { mutableStateOf(false) }
+    var showSharedEnvSheet by rememberSaveable { mutableStateOf(false) }
+    var confirmSharedReinstall by rememberSaveable { mutableStateOf(false) }
+    var confirmSharedUninstall by rememberSaveable { mutableStateOf(false) }
     var pendingRemoteCreate by remember { mutableStateOf<Triple<String, WorkspaceMode, CodemodeMode>?>(null) }
     var editTarget by remember { mutableStateOf<WorkspaceEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<WorkspaceEntity?>(null) }
+
+    androidx.compose.runtime.LaunchedEffect(cleanedFreedBytes) {
+        val bytes = cleanedFreedBytes ?: return@LaunchedEffect
+        toaster.show(
+            context.getString(R.string.workspace_cache_cleaned_toast, bytes.fileSizeToString()),
+            type = me.rerere.rikkihub.ui.components.ui.toast.ToastType.Success,
+        )
+        vm.consumeCleanedFreedBytes()
+    }
+
+    val promoteCandidate = remember(sharedRuntime.ready, sharedRuntime.installing, workspaces) {
+        if (sharedRuntime.ready || sharedRuntime.installing) null
+        else workspaces.firstOrNull { !it.remoteEnabled && !it.isSharedRuntime && it.shellReady }
+    }
 
     Scaffold(
         topBar = {
@@ -101,7 +132,60 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = innerPadding + PaddingValues(AppSpacing.sm),
+            verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
         ) {
+            item(key = "shared_runtime_card") {
+                SharedRuntimeBannerCard(
+                    snapshot = sharedRuntime,
+                    storageStats = storageStats,
+                    installProgress = sharedInstallProgress,
+                    promoteCandidate = promoteCandidate,
+                    busy = runtimeBusy,
+                    onInstall = { showSharedInstallDialog = true },
+                    onCancelInstall = vm::cancelSharedInstall,
+                    onPromote = { ws -> vm.promoteToShared(ws.id) },
+                    onOpenTerminal = {
+                        navController.navigate(
+                            Screen.WorkspaceTerminal(me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID),
+                        )
+                    },
+                    onManage = { showSharedManageSheet = true },
+                )
+            }
+
+            val orphanWsIds = storageStats?.orphanIsolatedWorkspaceIds.orEmpty()
+            if (orphanWsIds.isNotEmpty()) {
+                item(key = "orphan_cleanup_banner") {
+                    val firstId = orphanWsIds.first()
+                    val firstName = workspaces.firstOrNull { it.id == firstId }?.name ?: firstId
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CustomColors.cardColorsOnSurfaceContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = AppSpacing.sm, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.workspace_runtime_orphan_banner, firstName),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = { vm.cleanOrphanIsolatedDir(firstId) },
+                                enabled = !runtimeBusy,
+                            ) {
+                                Text(stringResource(R.string.workspace_runtime_orphan_clean))
+                            }
+                        }
+                    }
+                }
+            }
+
             if (workspaces.isEmpty()) {
                 item {
                     EmptyWorkspaceState()
@@ -123,6 +207,101 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
         }
     }
 
+    if (showSharedManageSheet) {
+        SharedRuntimeManageSheet(
+            snapshot = sharedRuntime,
+            storageStats = storageStats,
+            busy = runtimeBusy,
+            onDismiss = { showSharedManageSheet = false },
+            onOpenTerminal = {
+                showSharedManageSheet = false
+                navController.navigate(
+                    Screen.WorkspaceTerminal(me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID),
+                )
+            },
+            onOpenEnvSetup = {
+                showSharedManageSheet = false
+                if (sharedEnvSetup == null) vm.refreshSharedEnvStatus()
+                showSharedEnvSheet = true
+            },
+            onToggleCompatMode = { enabled -> vm.updateSharedSettings(shellCompatibilityMode = enabled) },
+            onMirrorChange = { mirror -> vm.updateSharedSettings(mirror = mirror) },
+            onCleanCache = { scope -> vm.cleanSharedCache(scope) },
+            onReinstall = {
+                showSharedManageSheet = false
+                confirmSharedReinstall = true
+            },
+            onUninstall = {
+                showSharedManageSheet = false
+                confirmSharedUninstall = true
+            },
+        )
+    }
+
+    if (showSharedInstallDialog) {
+        SharedRuntimeInstallDialog(
+            initialMirror = sharedRuntime.mirror,
+            onDismiss = { showSharedInstallDialog = false },
+            onConfirm = { mirror, customUrl, setupEnv ->
+                vm.installShared(mirror = mirror, customUrl = customUrl, setupEnv = setupEnv)
+                showSharedInstallDialog = false
+            },
+        )
+    }
+
+    if (showSharedEnvSheet) {
+        WorkspaceEnvSetupSheet(
+            setup = sharedEnvSetup,
+            status = sharedEnvStatus,
+            initialMirror = sharedRuntime.mirror,
+            onStart = vm::startSharedEnvSetup,
+            onCancel = vm::cancelSharedEnvSetup,
+            onDismissResult = vm::dismissSharedEnvSetup,
+            onDismiss = { showSharedEnvSheet = false },
+        )
+    }
+
+    RikkaConfirmDialog(
+        show = confirmSharedReinstall,
+        title = stringResource(R.string.workspace_shared_runtime_reinstall),
+        confirmText = stringResource(R.string.common_confirm),
+        dismissText = stringResource(R.string.common_cancel),
+        onConfirm = {
+            confirmSharedReinstall = false
+            showSharedInstallDialog = true
+        },
+        onDismiss = { confirmSharedReinstall = false },
+    ) {
+        Text(stringResource(R.string.workspace_shared_runtime_reinstall_confirm, sharedRuntime.sharedWorkspaceIds.size))
+    }
+
+    RikkaConfirmDialog(
+        show = confirmSharedUninstall,
+        title = stringResource(R.string.workspace_shared_runtime_uninstall),
+        confirmText = stringResource(R.string.common_delete),
+        dismissText = stringResource(R.string.common_cancel),
+        onConfirm = {
+            confirmSharedUninstall = false
+            vm.uninstallShared()
+        },
+        onDismiss = { confirmSharedUninstall = false },
+    ) {
+        Text(stringResource(R.string.workspace_shared_runtime_uninstall_confirm, sharedRuntime.sharedWorkspaceIds.size))
+    }
+
+    sharedInstallError?.let { message ->
+        AlertDialog(
+            onDismissRequest = vm::dismissSharedError,
+            title = { Text(stringResource(R.string.workspace_detail_rootfs_install_failed)) },
+            text = { Text(message) },
+            confirmButton = {
+                TextButton(onClick = vm::dismissSharedError) {
+                    Text(stringResource(R.string.common_confirm))
+                }
+            },
+        )
+    }
+
     if (showAddDialog) {
         EditWorkspaceDialog(
             title = stringResource(R.string.workspace_page_create),
@@ -130,6 +309,7 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
             existingNames = workspaces.map { it.name.trim() }.toSet(),
             showModeOption = true,
             initialEnvMirror = vm.lastEnvMirror,
+            sharedRuntimeReady = sharedRuntime.ready,
             onDismiss = { showAddDialog = false },
             onConfigureRemote = { name, mode, codemodeMode ->
                 showAddDialog = false
@@ -290,12 +470,24 @@ private fun WorkspaceCard(
                         CodemodeMode.ONLY -> R.string.workspace_codemode_badge_only
                         CodemodeMode.OFF -> null
                     }
-                    if (modeBadgeRes != null || cmBadgeRes != null) {
+                    val runtimeBadgeRes = when {
+                        workspace.remoteEnabled -> null
+                        workspace.isSharedRuntime && workspace.shellReady -> R.string.workspace_runtime_badge_shared
+                        !workspace.isSharedRuntime && workspace.shellReady -> R.string.workspace_runtime_badge_isolated
+                        else -> null
+                    }
+                    if (modeBadgeRes != null || cmBadgeRes != null || runtimeBadgeRes != null) {
                         @OptIn(ExperimentalLayoutApi::class)
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
+                            runtimeBadgeRes?.let { res ->
+                                WorkspaceCompactBadge(
+                                    text = stringResource(res),
+                                    highlight = workspace.isSharedRuntime,
+                                )
+                            }
                             modeBadgeRes?.let { res ->
                                 WorkspaceCompactBadge(
                                     text = stringResource(res),
@@ -373,6 +565,7 @@ private fun EditWorkspaceDialog(
     showModeOption: Boolean = false,
     /** Non-null on the create dialog: offers "install the system and set up the environment". */
     initialEnvMirror: WorkspaceEnvMirror? = null,
+    sharedRuntimeReady: Boolean = false,
     onDismiss: () -> Unit,
     onConfigureRemote: ((String, WorkspaceMode, CodemodeMode) -> Unit)? = null,
     /** name, mode, mirror of the environment setup to run (null = none), codemodeMode. */
@@ -387,6 +580,10 @@ private fun EditWorkspaceDialog(
     val trimmedName = name.trim()
     val isDuplicate = trimmedName.isNotEmpty() && trimmedName in existingNames
     val selectedCodemode = if (enableCodemode) CodemodeMode.HYBRID else CodemodeMode.OFF
+    val canSetupLocalLinux = initialEnvMirror != null && !useRemote && mode != WorkspaceMode.BOOK
+    androidx.compose.runtime.LaunchedEffect(canSetupLocalLinux) {
+        if (!canSetupLocalLinux) setupEnvironment = false
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -461,15 +658,23 @@ private fun EditWorkspaceDialog(
                         )
                     }
                 }
-                if (initialEnvMirror != null && !useRemote) {
-                    WorkspaceEnvSetupOption(
-                        title = stringResource(R.string.workspace_env_setup_on_create),
-                        description = stringResource(R.string.workspace_env_setup_on_create_desc),
-                        checked = setupEnvironment,
-                        onCheckedChange = { setupEnvironment = it },
-                        mirror = envMirror,
-                        onMirrorChange = { envMirror = it },
-                    )
+                if (canSetupLocalLinux) {
+                    if (sharedRuntimeReady) {
+                        Text(
+                            text = stringResource(R.string.workspace_create_auto_shared_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    } else {
+                        WorkspaceEnvSetupOption(
+                            title = stringResource(R.string.workspace_env_setup_on_create),
+                            description = stringResource(R.string.workspace_env_setup_on_create_desc),
+                            checked = setupEnvironment,
+                            onCheckedChange = { setupEnvironment = it },
+                            mirror = envMirror,
+                            onMirrorChange = { envMirror = it },
+                        )
+                    }
                 }
             }
         },
@@ -479,7 +684,7 @@ private fun EditWorkspaceDialog(
                     if (useRemote && onConfigureRemote != null) {
                         onConfigureRemote(trimmedName, mode, selectedCodemode)
                     } else {
-                        onConfirm(trimmedName, mode, envMirror.takeIf { setupEnvironment }, selectedCodemode)
+                        onConfirm(trimmedName, mode, envMirror.takeIf { canSetupLocalLinux && !sharedRuntimeReady && setupEnvironment }, selectedCodemode)
                     }
                 },
                 enabled = name.isNotBlank() && !isDuplicate,
@@ -528,4 +733,306 @@ internal fun WorkspaceMode.badge(): Int? = when (this) {
     WorkspaceMode.NORMAL -> null
     WorkspaceMode.BOOK -> R.string.workspace_mode_book
     WorkspaceMode.HARNESS_MINIMAL -> R.string.workspace_page_harness_minimal_badge
+}
+
+@Composable
+private fun SharedRuntimeBannerCard(
+    snapshot: me.rerere.rikkihub.data.workspace.SharedRuntimeSnapshot,
+    storageStats: me.rerere.rikkihub.data.workspace.RuntimeStorageStats?,
+    installProgress: me.rerere.workspace.RootfsInstallProgress?,
+    promoteCandidate: WorkspaceEntity?,
+    busy: Boolean,
+    onInstall: () -> Unit,
+    onCancelInstall: () -> Unit,
+    onPromote: (WorkspaceEntity) -> Unit,
+    onOpenTerminal: () -> Unit,
+    onManage: () -> Unit,
+) {
+    val installing = installProgress != null || snapshot.installing
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CustomColors.cardColorsOnSurfaceContainer,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AppSpacing.sm, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = HugeIcons.ComputerTerminal01,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                    tint = if (snapshot.ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.workspace_shared_runtime_title),
+                        style = MaterialTheme.typography.titleSmallEmphasized,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val subtitle = when {
+                        installing -> stringResource(R.string.workspace_shared_runtime_installing)
+                        snapshot.ready -> buildString {
+                            if (snapshot.sharedWorkspaceIds.isEmpty()) {
+                                append(stringResource(R.string.workspace_shared_runtime_ready_zero))
+                            } else {
+                                append(stringResource(R.string.workspace_shared_runtime_ready_summary, snapshot.sharedWorkspaceIds.size))
+                            }
+                            storageStats?.sharedSizeBytes?.takeIf { it > 0L }?.let { bytes ->
+                                append(" · ")
+                                append(bytes.fileSizeToString())
+                            }
+                        }
+                        else -> stringResource(R.string.workspace_shared_runtime_not_installed)
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (installing) {
+                    androidx.compose.material3.OutlinedButton(
+                        onClick = onCancelInstall,
+                        contentPadding = androidx.compose.material3.ButtonDefaults.SmallContentPadding,
+                    ) {
+                        Text(stringResource(R.string.common_cancel))
+                    }
+                } else if (snapshot.ready) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        IconButton(onClick = onOpenTerminal, enabled = !busy) {
+                            Icon(
+                                imageVector = HugeIcons.ComputerTerminal01,
+                                contentDescription = stringResource(R.string.workspace_shared_runtime_open_terminal),
+                            )
+                        }
+                        androidx.compose.material3.FilledTonalButton(
+                            onClick = onManage,
+                            enabled = !busy,
+                            contentPadding = androidx.compose.material3.ButtonDefaults.SmallContentPadding,
+                        ) {
+                            Text(stringResource(R.string.workspace_shared_runtime_manage))
+                        }
+                    }
+                } else {
+                    androidx.compose.material3.FilledTonalButton(
+                        onClick = onInstall,
+                        enabled = !busy,
+                        contentPadding = androidx.compose.material3.ButtonDefaults.SmallContentPadding,
+                    ) {
+                        Text(stringResource(R.string.common_install))
+                    }
+                }
+            }
+            installProgress?.let { RootfsProgress(it) }
+            if (!installing && !snapshot.ready && promoteCandidate != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.workspace_shared_runtime_promote_banner, promoteCandidate.name),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = { onPromote(promoteCandidate) }, enabled = !busy) {
+                        Text(stringResource(R.string.workspace_shared_runtime_promote_action))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SharedRuntimeInstallDialog(
+    initialMirror: WorkspaceEnvMirror,
+    onDismiss: () -> Unit,
+    onConfirm: (WorkspaceEnvMirror, String?, Boolean) -> Unit,
+) {
+    var mirror by rememberSaveable { mutableStateOf(initialMirror) }
+    var customUrl by rememberSaveable { mutableStateOf("") }
+    var setupEnv by rememberSaveable { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.workspace_shared_runtime_title)) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.workspace_shared_mirror_label),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    androidx.compose.material3.FilterChip(
+                        selected = mirror == WorkspaceEnvMirror.CHINA,
+                        onClick = { mirror = WorkspaceEnvMirror.CHINA },
+                        label = { Text(stringResource(R.string.workspace_shared_mirror_china)) },
+                    )
+                    androidx.compose.material3.FilterChip(
+                        selected = mirror == WorkspaceEnvMirror.OFFICIAL,
+                        onClick = { mirror = WorkspaceEnvMirror.OFFICIAL },
+                        label = { Text(stringResource(R.string.workspace_shared_mirror_official)) },
+                    )
+                }
+                OutlinedTextField(
+                    value = customUrl,
+                    onValueChange = { customUrl = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Custom rootfs URL (optional)") },
+                    singleLine = true,
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { setupEnv = !setupEnv }
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.workspace_env_setup_on_create), style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            stringResource(R.string.workspace_env_setup_on_create_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = setupEnv, onCheckedChange = { setupEnv = it })
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(mirror, customUrl.trim().ifEmpty { null }, setupEnv) }) {
+                Text(stringResource(R.string.common_install))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.common_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+private fun SharedRuntimeManageSheet(
+    snapshot: me.rerere.rikkihub.data.workspace.SharedRuntimeSnapshot,
+    storageStats: me.rerere.rikkihub.data.workspace.RuntimeStorageStats?,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onOpenTerminal: () -> Unit,
+    onOpenEnvSetup: () -> Unit,
+    onToggleCompatMode: (Boolean) -> Unit,
+    onMirrorChange: (WorkspaceEnvMirror) -> Unit,
+    onCleanCache: (me.rerere.rikkihub.data.workspace.CacheCleanScope) -> Unit,
+    onReinstall: () -> Unit,
+    onUninstall: () -> Unit,
+) {
+    me.rerere.rikkihub.ui.components.ui.ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = androidx.compose.material3.rememberBottomSheetState(
+            initialValue = androidx.compose.material3.SheetValue.Hidden,
+            enabledValues = setOf(androidx.compose.material3.SheetValue.Hidden, androidx.compose.material3.SheetValue.Expanded),
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(stringResource(R.string.workspace_shared_runtime_title), style = MaterialTheme.typography.titleLarge)
+            me.rerere.rikkihub.ui.components.ui.CompactListItem(
+                headlineContent = { Text(stringResource(R.string.workspace_shared_runtime_open_terminal)) },
+                supportingContent = { Text(stringResource(R.string.workspace_shared_runtime_open_terminal_desc)) },
+                modifier = Modifier.clickable(enabled = !busy, onClick = onOpenTerminal),
+            )
+            me.rerere.rikkihub.ui.components.ui.CompactListItem(
+                headlineContent = { Text(stringResource(R.string.workspace_env_title)) },
+                supportingContent = { Text(stringResource(R.string.workspace_env_configure)) },
+                modifier = Modifier.clickable(enabled = !busy, onClick = onOpenEnvSetup),
+            )
+            me.rerere.rikkihub.ui.components.ui.CompactListItem(
+                headlineContent = { Text(stringResource(R.string.workspace_detail_compatibility_mode)) },
+                trailingContent = {
+                    Switch(
+                        checked = snapshot.shellCompatibilityMode,
+                        onCheckedChange = onToggleCompatMode,
+                        enabled = !busy,
+                    )
+                },
+            )
+            Text(
+                text = stringResource(R.string.workspace_shared_mirror_label),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            @OptIn(ExperimentalLayoutApi::class)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                androidx.compose.material3.FilterChip(
+                    selected = snapshot.mirror == WorkspaceEnvMirror.CHINA,
+                    onClick = { onMirrorChange(WorkspaceEnvMirror.CHINA) },
+                    label = { Text(stringResource(R.string.workspace_shared_mirror_china)) },
+                )
+                androidx.compose.material3.FilterChip(
+                    selected = snapshot.mirror == WorkspaceEnvMirror.OFFICIAL,
+                    onClick = { onMirrorChange(WorkspaceEnvMirror.OFFICIAL) },
+                    label = { Text(stringResource(R.string.workspace_shared_mirror_official)) },
+                )
+            }
+            androidx.compose.material3.HorizontalDivider()
+            val dlBytes = storageStats?.rootfsCacheBytes ?: 0L
+            val sysBytes = storageStats?.systemCacheBytes ?: 0L
+            me.rerere.rikkihub.ui.components.ui.CompactListItem(
+                headlineContent = { Text(stringResource(R.string.workspace_shared_runtime_clean_download_cache)) },
+                supportingContent = { Text(dlBytes.fileSizeToString()) },
+                modifier = Modifier.clickable(enabled = !busy) {
+                    onCleanCache(me.rerere.rikkihub.data.workspace.CacheCleanScope.DOWNLOAD_CACHE)
+                },
+            )
+            me.rerere.rikkihub.ui.components.ui.CompactListItem(
+                headlineContent = { Text(stringResource(R.string.workspace_shared_runtime_clean_all_cache)) },
+                supportingContent = { Text((dlBytes + sysBytes).fileSizeToString()) },
+                modifier = Modifier.clickable(enabled = !busy) {
+                    onCleanCache(me.rerere.rikkihub.data.workspace.CacheCleanScope.ALL)
+                },
+            )
+            androidx.compose.material3.HorizontalDivider()
+            me.rerere.rikkihub.ui.components.ui.CompactListItem(
+                headlineContent = { Text(stringResource(R.string.workspace_shared_runtime_reinstall)) },
+                modifier = Modifier.clickable(enabled = !busy, onClick = onReinstall),
+            )
+            me.rerere.rikkihub.ui.components.ui.CompactListItem(
+                headlineContent = {
+                    Text(
+                        stringResource(R.string.workspace_shared_runtime_uninstall),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                },
+                modifier = Modifier.clickable(enabled = !busy, onClick = onUninstall),
+            )
+        }
+    }
 }

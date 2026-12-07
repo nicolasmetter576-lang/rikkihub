@@ -71,7 +71,7 @@ class WorkspaceAgentsRepositoryTest {
         val repo = repository()
         row = null
         assertTrue(runCatching { repo.readAgentsInstructions("w", "/workspace/AGENTS.md") }.exceptionOrNull() is WorkspaceUnavailableException)
-        row = WorkspaceEntity("w", "test", "root", WorkspaceShellStatus.DISABLED.name, 0, 0)
+        row = WorkspaceEntity("w", "test", "root", WorkspaceShellStatus.BROKEN.name, 0, 0)
         assertTrue(runCatching { repo.readAgentsInstructions("w", "/workspace/AGENTS.md") }.exceptionOrNull() is WorkspaceUnavailableException)
         gate.closeWorkspace("w")
         assertTrue(runCatching { repo.readAgentsInstructions("w", "/workspace/AGENTS.md") }.exceptionOrNull() is WorkspaceUnavailableException)

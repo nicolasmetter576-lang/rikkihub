@@ -79,6 +79,10 @@ class WorkspaceRepository(
     private val syncedBookBackend: SyncedBookSshBackend? = null,
     private val onBackendTopologyChanged: (WorkspaceEntity) -> Unit = {},
     private val remoteConfigDao: WorkspaceRemoteConfigDAO? = null,
+    val runtimeCoordinator: me.rerere.rikkihub.data.workspace.WorkspaceRuntimeCoordinator? = null,
+    private val runtimeManagerProvider: (() -> me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager)? = null,
+    private val localWorkspaceManager: WorkspaceManager? = null,
+    private val onTopologyDeleted: (root: String) -> Unit = {},
 ) {
     fun listFlow(): Flow<List<WorkspaceEntity>> = dao.listFlow()
 
@@ -88,28 +92,96 @@ class WorkspaceRepository(
     suspend fun list(): List<WorkspaceEntity> = dao.getAll()
 
     suspend fun checkIntegrity() = withContext(Dispatchers.IO) {
-        val workspaces = dao.getAll()
-        for (workspace in workspaces) {
-            if (workspace.remoteEnabled) {
-                continue
-            }
+        val rtManager = runtimeManagerProvider?.invoke()
+        // 1. Crash recovery MUST happen BEFORE any stale cleanup or integrity checks.
+        rtManager?.recoverTransactionsOnStartup()
+
+        val initialWorkspaces = dao.getAll()
+        initialWorkspaces.forEach { onBackendTopologyChanged(it) }
+
+        val sharedReady = rtManager?.isSharedReady() == true
+        val sharedInstalling = rtManager?.isSharedInstalling() == true
+        val sharedIdsToSync = mutableListOf<String>()
+
+        for (workspace in initialWorkspaces) {
+            if (workspace.remoteEnabled) continue
+
+            // Real files/ directory check (not just empty outer workspace dir).
             if (!manager.workspaceExists(workspace.root)) {
-                // 目录缺失时不删除记录(例如恢复备份后工作区文件未随数据库一起恢复),
-                // 仅标记为 BROKEN 以保留记录与助手绑定, 避免误删用户工作区
-                Log.w(TAG, "Workspace directory missing, marking as broken: id=${workspace.id}, root=${workspace.root}")
+                Log.w(TAG, "Workspace files directory missing, marking as broken: id=${workspace.id}, root=${workspace.root}")
                 if (workspace.shellStatus != WorkspaceShellStatus.BROKEN.name) {
                     updateShellState(workspace.id, WorkspaceShellStatus.BROKEN.name)
                 }
                 continue
             }
-            val statusName = workspace.shellStatus
-            if ((statusName == WorkspaceShellStatus.READY.name || statusName == WorkspaceShellStatus.INSTALLING.name)
-                && !manager.hasRootfs(workspace.root)
-            ) {
-                Log.w(TAG, "Rootfs missing, resetting shell status: id=${workspace.id}")
-                updateShellState(workspace.id, WorkspaceShellStatus.DISABLED.name)
+
+            // 2. One-shot DB51 -> DB52 migration for legacy rows carrying LEGACY_UNMIGRATED sentinel.
+            var effectiveRuntimeId = workspace.linuxRuntimeId
+            if (effectiveRuntimeId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.LEGACY_UNMIGRATED) {
+                val privLinux = localWorkspaceManager?.privateLinuxDir(workspace.root)
+                val privHasContent = privLinux != null && (
+                    WorkspaceManager.isUsableRootfs(privLinux) ||
+                        (privLinux.isDirectory && !privLinux.list().isNullOrEmpty())
+                    )
+                val migratedRuntimeId = if (!workspace.bookMode && !privHasContent && rtManager != null) {
+                    me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED
+                } else {
+                    null
+                }
+                val now = System.currentTimeMillis()
+                dao.updateLinuxRuntimeId(workspace.id, migratedRuntimeId, now)
+                effectiveRuntimeId = migratedRuntimeId
+                dao.getById(workspace.id)?.let(onBackendTopologyChanged)
+            }
+
+            // 3. Reconcile shell status cleanly (also heals legacy DB51 failed-download BROKEN rows!).
+            if (effectiveRuntimeId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED) {
+                sharedIdsToSync += workspace.id
+            } else {
+                val hasPrivateRootfs = manager.hasRootfs(workspace.root)
+                val expectedStatus = if (hasPrivateRootfs) {
+                    WorkspaceShellStatus.READY.name
+                } else {
+                    WorkspaceShellStatus.DISABLED.name
+                }
+                if (workspace.shellStatus == WorkspaceShellStatus.BROKEN.name ||
+                    workspace.shellStatus == WorkspaceShellStatus.INSTALLING.name ||
+                    (workspace.shellStatus == WorkspaceShellStatus.READY.name && !hasPrivateRootfs)
+                ) {
+                    Log.w(TAG, "Reconciling isolated workspace shell status: id=${workspace.id}, ${workspace.shellStatus} -> $expectedStatus")
+                    updateShellState(workspace.id, expectedStatus)
+                }
             }
         }
+
+        // 4. Single-source-of-truth batch sync for all non-BROKEN shared workspaces via publishPreparedMany.
+        if (sharedIdsToSync.isNotEmpty()) {
+            val expectedSharedStatus = when {
+                sharedInstalling -> WorkspaceShellStatus.INSTALLING.name
+                sharedReady -> WorkspaceShellStatus.READY.name
+                else -> WorkspaceShellStatus.DISABLED.name
+            }
+            val currentById = dao.getAll().associateBy { it.id }
+            val needsUpdate = sharedIdsToSync.filter { id ->
+                val cur = currentById[id]
+                cur != null && !cur.remoteEnabled && cur.shellStatus != expectedSharedStatus
+            }
+            if (needsUpdate.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                runtimeGate.publishPreparedMany(
+                    workspaceIds = needsUpdate,
+                    prepare = { needsUpdate.associateWith { WorkspaceChangeSpec.structural() } },
+                    publish = {
+                        // Also clear legacy BROKEN on intact shared rows before updating eligible IDs.
+                        for (id in needsUpdate) {
+                            dao.updateShellStatus(id, expectedSharedStatus, now)
+                        }
+                    },
+                )
+            }
+        }
+        rtManager?.refreshSharedSnapshot()
+        rtManager?.refreshStorageStatsAsync()
     }
 
     suspend fun getById(id: String): WorkspaceEntity? = dao.getById(id)
@@ -272,6 +344,7 @@ class WorkspaceRepository(
         remoteEnabled: Boolean = false,
         codemodeMode: CodemodeMode = CodemodeMode.OFF,
         codemodeApproval: CodemodeApprovalPolicy = CodemodeApprovalPolicy.FOLLOW_TOOLS,
+        linuxRuntimeIdOverride: String? = UNSPECIFIED_RUNTIME_OVERRIDE,
     ): WorkspaceEntity {
         val harnessMinimal = mode == WorkspaceMode.HARNESS_MINIMAL
         val id = Uuid.random().toString()
@@ -280,31 +353,65 @@ class WorkspaceRepository(
         require(!isNameTaken(finalName, excludeId = null)) {
             "Workspace name already exists: $finalName"
         }
-        val workspace = WorkspaceEntity(
-            id = id,
-            name = finalName,
-            root = id,
-            createdAt = now,
-            updatedAt = now,
-            lastAccessAt = null,
-            harnessMinimal = harnessMinimal,
-            exposeUpload = !harnessMinimal,
-            exposeSkills = !harnessMinimal,
-            exposeToolOutputs = true,
-            // 新工作区默认关闭子代理工具（可在「工具启用」里打开）；已有工作区不受影响
-            toolEnablement = WorkspaceToolEnablement.validatedJson(mapOf(BuiltinToolIds.SUBAGENT to false)),
-            bookMode = mode == WorkspaceMode.BOOK,
-            bookPromptLanguage = bookPromptLanguage.id,
-            remoteEnabled = remoteEnabled,
-            codemodeMode = codemodeMode.id,
-            codemodeApproval = codemodeApproval.id,
-        )
-        onBackendTopologyChanged(workspace)
-        if (!remoteEnabled) {
-            manager.ensureWorkspace(workspace.root)
+        val rtManager = runtimeManagerProvider?.invoke()
+        val buildAndInsert: suspend () -> WorkspaceEntity = {
+            val resolvedRuntimeId: String? = when {
+                remoteEnabled || mode == WorkspaceMode.BOOK -> null
+                linuxRuntimeIdOverride != UNSPECIFIED_RUNTIME_OVERRIDE -> linuxRuntimeIdOverride
+                rtManager != null -> me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED
+                else -> null
+            }
+            val initialShellStatus = when {
+                remoteEnabled -> WorkspaceShellStatus.DISABLED.name
+                resolvedRuntimeId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED && rtManager != null -> {
+                    val maint = runtimeCoordinator?.maintenanceMode(
+                        me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED,
+                    )
+                    when {
+                        maint == me.rerere.rikkihub.data.workspace.RuntimeMaintenanceMode.INSTALLING ||
+                            maint == me.rerere.rikkihub.data.workspace.RuntimeMaintenanceMode.UNINSTALLING ->
+                            WorkspaceShellStatus.INSTALLING.name
+                        rtManager.isSharedReady() -> WorkspaceShellStatus.READY.name
+                        else -> WorkspaceShellStatus.DISABLED.name
+                    }
+                }
+                else -> WorkspaceShellStatus.DISABLED.name
+            }
+            val workspace = WorkspaceEntity(
+                id = id,
+                name = finalName,
+                root = id,
+                shellStatus = initialShellStatus,
+                createdAt = now,
+                updatedAt = now,
+                lastAccessAt = null,
+                harnessMinimal = harnessMinimal,
+                exposeUpload = !harnessMinimal,
+                exposeSkills = !harnessMinimal,
+                exposeToolOutputs = true,
+                // 新工作区默认关闭子代理工具（可在「工具启用」里打开）；已有工作区不受影响
+                toolEnablement = WorkspaceToolEnablement.validatedJson(mapOf(BuiltinToolIds.SUBAGENT to false)),
+                bookMode = mode == WorkspaceMode.BOOK,
+                bookPromptLanguage = bookPromptLanguage.id,
+                remoteEnabled = remoteEnabled,
+                codemodeMode = codemodeMode.id,
+                codemodeApproval = codemodeApproval.id,
+                linuxRuntimeId = resolvedRuntimeId,
+            )
+            onBackendTopologyChanged(workspace)
+            if (!remoteEnabled) {
+                manager.ensureWorkspace(workspace.root)
+            }
+            dao.insert(workspace)
+            workspace
         }
-        dao.insert(workspace)
-        return workspace
+        val created = if (runtimeCoordinator != null) {
+            runtimeCoordinator.withMembershipLock(buildAndInsert)
+        } else {
+            buildAndInsert()
+        }
+        rtManager?.refreshSharedSnapshot()
+        return created
     }
 
     suspend fun rename(id: String, name: String): Boolean = applyConfigPatch(id) { workspace ->
@@ -346,7 +453,10 @@ class WorkspaceRepository(
         applyConfigPatch(id) { it.copy(codemodeApproval = policy.id) } != null
 
     suspend fun setRemoteEnabled(id: String, enabled: Boolean): Boolean =
-        applyConfigPatch(id) { it.copy(remoteEnabled = enabled) }?.also { ws ->
+        applyConfigPatch(id) { ws ->
+            val nextShellStatus = if (enabled) ws.shellStatus else projectLocalShellStatus(ws)
+            ws.copy(remoteEnabled = enabled, shellStatus = nextShellStatus)
+        }?.also { ws ->
             if (!enabled) withContext(Dispatchers.IO) { syncedBookBackend?.clearSyncState(ws.root) }
             if (enabled) clearSharedCliWorkspaceIfMatches(id)
         } != null
@@ -354,7 +464,8 @@ class WorkspaceRepository(
     /**
      * Publishes a remote SSH endpoint/enablement change inside the workspace structural publication gate:
      * seals & drains in-flight operations first, then runs [applyRemoteChange], clears remote sync state,
-     * updates [WorkspaceEntity.remoteEnabled], and notifies backend topology listeners before unsealing.
+     * updates [WorkspaceEntity.remoteEnabled] (and re-projects local shellStatus when unbinding remote),
+     * and notifies backend topology listeners before unsealing.
      */
     suspend fun publishRemoteConfigChange(
         id: String,
@@ -376,9 +487,12 @@ class WorkspaceRepository(
                     applyRemoteChange(current)
                     syncedBookBackend?.clearSyncState(current.root)
                 }
+                val reprojectedShell = if (enabled) current.shellStatus else withContext(Dispatchers.IO) {
+                    projectLocalShellStatus(current)
+                }
                 dao.updateInTransaction(id) { latest ->
                     check(latest == current) { "Workspace changed outside the configuration publication gate" }
-                    latest.copy(remoteEnabled = enabled)
+                    latest.copy(remoteEnabled = enabled, shellStatus = reprojectedShell)
                 }?.also { updated ->
                     runCatching { onBackendTopologyChanged(updated) }
                 }
@@ -388,6 +502,23 @@ class WorkspaceRepository(
             clearSharedCliWorkspaceIfMatches(id)
         }
         return saved != null
+    }
+
+    private fun projectLocalShellStatus(ws: WorkspaceEntity): String {
+        val localMgr = localWorkspaceManager
+        if (localMgr != null && !localMgr.filesDir(ws.root).isDirectory) {
+            return WorkspaceShellStatus.BROKEN.name
+        }
+        val rtManager = runtimeManagerProvider?.invoke()
+        return when {
+            ws.linuxRuntimeId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED && rtManager != null -> {
+                if (rtManager.isSharedInstalling()) WorkspaceShellStatus.INSTALLING.name
+                else if (rtManager.isSharedReady()) WorkspaceShellStatus.READY.name
+                else WorkspaceShellStatus.DISABLED.name
+            }
+            localMgr != null -> if (localMgr.hasRootfs(ws.root)) WorkspaceShellStatus.READY.name else WorkspaceShellStatus.DISABLED.name
+            else -> if (manager.hasRootfs(ws.root)) WorkspaceShellStatus.READY.name else WorkspaceShellStatus.DISABLED.name
+        }
     }
 
     suspend fun setBookPromptLanguage(id: String, language: BookPromptLanguage): Boolean =
@@ -567,7 +698,7 @@ class WorkspaceRepository(
                 handleClass = WorkspaceHandleClass.FILE_OPERATION,
                 validate = {
                     val ws = dao.getById(id)
-                    if (ws == null || !ws.firstMessageFileSnapshot || !ws.toolsReady) {
+                    if (ws == null || !ws.firstMessageFileSnapshot || !ws.filesReady) {
                         false
                     } else {
                         captured = ws
@@ -579,17 +710,17 @@ class WorkspaceRepository(
                 val workspace = captured ?: return@withOperation null
                 val rawRemotePath = capturedRemotePath
                 val guestPath = if (relative.isEmpty()) "/workspace" else "/workspace/$relative"
-                val mounts = agentMounts(workspace, filesScope)
                 val useScopedRootfsList = workspace.remoteEnabled && filesScope != null
+                val mounts = if (useScopedRootfsList) agentMounts(workspace, filesScope) else null
 
                 suspend fun listDir(dirPath: String, isGuest: Boolean): List<WorkspaceFileEntry>? {
                     currentCoroutineContext().ensureActive()
                     return try {
                         runInterruptible(Dispatchers.IO) {
-                            manager.ensureWorkspace(workspace.root)
+                            requireFilesAvailable(workspace)
                             if (useScopedRootfsList) {
                                 val targetGuest = if (isGuest) dirPath else "/workspace/$dirPath"
-                                manager.listRootfs(workspace.root, targetGuest, mounts)
+                                manager.listRootfs(workspace.root, targetGuest, mounts!!)
                             } else {
                                 val targetRel = if (isGuest) {
                                     me.rerere.workspace.ssh.SshRemotePaths.stripVirtualWorkspacePrefix(dirPath)
@@ -673,6 +804,12 @@ class WorkspaceRepository(
         if (workspace.remoteEnabled) {
             throw IllegalStateException("Rootfs installation is not supported for remote SSH workspaces")
         }
+        val wsKey = me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.runtimeKeyFor(workspace.id, workspace.linuxRuntimeId, false)
+        val token = runtimeCoordinator?.beginMaintenance(
+            listOf(wsKey),
+            me.rerere.rikkihub.data.workspace.RuntimeMaintenanceMode.INSTALLING,
+            allowRecoverFromQuarantine = true,
+        )
         updateShellState(workspace, WorkspaceShellStatus.INSTALLING.name)
         try {
             // runInterruptible 让协程取消转成线程中断, 打断 install 内阻塞的下载/解压循环
@@ -687,20 +824,61 @@ class WorkspaceRepository(
             return true
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
-                restoreShellState(workspace)
+                restoreShellStateFromDisk(workspace)
             }
             throw e
         } catch (e: InterruptedException) {
             withContext(NonCancellable) {
-                restoreShellState(workspace)
+                restoreShellStateFromDisk(workspace)
             }
             throw CancellationException("Rootfs install cancelled").also { it.initCause(e) }
         } catch (e: Throwable) {
             Log.e(TAG, "installRootfs failed: workspace=${workspace.id}, root=${workspace.root}, url=$url", e)
-            if (dao.getById(id)?.remoteEnabled != true) {
-                updateShellState(workspace, WorkspaceShellStatus.BROKEN.name)
+            withContext(NonCancellable) {
+                if (dao.getById(id)?.remoteEnabled != true) {
+                    // Never mark an intact workspace BROKEN on download/extract failure; restore real disk state!
+                    restoreShellStateFromDisk(workspace)
+                }
             }
             throw e
+        } finally {
+            token?.release(keepQuarantined = false)
+            runtimeManagerProvider?.invoke()?.refreshStorageStatsAsync()
+        }
+    }
+
+    private suspend fun restoreShellStateFromDisk(workspace: WorkspaceEntity) {
+        val next = withContext(Dispatchers.IO) {
+            if (!manager.workspaceExists(workspace.root)) WorkspaceShellStatus.BROKEN.name
+            else if (manager.hasRootfs(workspace.root)) WorkspaceShellStatus.READY.name
+            else WorkspaceShellStatus.DISABLED.name
+        }
+        updateShellState(workspace.id, next)
+    }
+
+    private fun requireFilesAvailable(workspace: WorkspaceEntity) {
+        if (!workspace.remoteEnabled && workspace.shellStatus == WorkspaceShellStatus.BROKEN.name) {
+            throw IllegalStateException("Workspace directory is missing or broken: ${workspace.id}")
+        }
+    }
+
+    private suspend fun <T> withLinuxAreaGuard(
+        workspace: WorkspaceEntity,
+        area: WorkspaceStorageArea,
+        requireReady: Boolean,
+        block: suspend () -> T,
+    ): T {
+        if (workspace.remoteEnabled || area != WorkspaceStorageArea.LINUX) {
+            return block()
+        }
+        if (requireReady && !workspace.shellReady) {
+            throw IllegalStateException("Linux environment is not ready for workspace ${workspace.id}")
+        }
+        val lease = runtimeCoordinator?.acquireLease(runtimeKeyOf(workspace))
+        return try {
+            block()
+        } finally {
+            lease?.close()
         }
     }
 
@@ -710,8 +888,13 @@ class WorkspaceRepository(
         path: String,
     ): List<WorkspaceFileEntry> = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: return@withContext emptyList()
-        manager.ensureWorkspace(workspace.root)
-        manager.listFiles(workspace.root, path, area)
+        requireFilesAvailable(workspace)
+        if (!workspace.remoteEnabled && area == WorkspaceStorageArea.LINUX && !workspace.shellReady) {
+            return@withContext emptyList()
+        }
+        withLinuxAreaGuard(workspace, area, requireReady = false) {
+            manager.listFiles(workspace.root, path, area)
+        }
     }
 
     suspend fun readText(
@@ -719,7 +902,7 @@ class WorkspaceRepository(
         path: String,
     ): String = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-        manager.ensureWorkspace(workspace.root)
+        requireFilesAvailable(workspace)
         manager.readText(workspace.root, path)
     }
 
@@ -730,6 +913,7 @@ class WorkspaceRepository(
         overwrite: Boolean,
     ): WorkspaceFileEntry = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+        requireFilesAvailable(workspace)
         manager.ensureWorkspace(workspace.root)
         manager.writeText(workspace.root, path, text, overwrite)
     }
@@ -748,7 +932,10 @@ class WorkspaceRepository(
     ) {
         withContext(Dispatchers.IO) {
             val workspace = requireWorkspace(id)
-            manager.readTextSnapshot(workspace.root, path, area)
+            requireFilesAvailable(workspace)
+            withLinuxAreaGuard(workspace, area, requireReady = false) {
+                manager.readTextSnapshot(workspace.root, path, area)
+            }
         }
     }
 
@@ -767,7 +954,10 @@ class WorkspaceRepository(
     ) {
         withContext(Dispatchers.IO) {
             val workspace = requireWorkspace(id)
-            manager.checkFileChanged(workspace.root, path, expectedRevision, area)
+            requireFilesAvailable(workspace)
+            withLinuxAreaGuard(workspace, area, requireReady = false) {
+                manager.checkFileChanged(workspace.root, path, expectedRevision, area)
+            }
         }
     }
 
@@ -879,8 +1069,11 @@ class WorkspaceRepository(
         path: String,
     ): WorkspaceFileEntry = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-        manager.ensureWorkspace(workspace.root)
-        manager.mkdir(workspace.root, path, area)
+        requireFilesAvailable(workspace)
+        withLinuxAreaGuard(workspace, area, requireReady = true) {
+            if (area == WorkspaceStorageArea.FILES) manager.ensureWorkspace(workspace.root)
+            manager.mkdir(workspace.root, path, area)
+        }
     }
 
     /**
@@ -894,17 +1087,19 @@ class WorkspaceRepository(
         path: String,
     ): String = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-        manager.ensureWorkspace(workspace.root)
-        when (area) {
-            WorkspaceStorageArea.FILES -> manager.readText(workspace.root, path)
-            WorkspaceStorageArea.LINUX -> {
-                val size = manager.fileSize(workspace.root, path, area)
-                require(size <= MAX_PREVIEW_BYTES) {
-                    "文件过大, 无法预览 (${size} bytes)"
-                }
-                ByteArrayOutputStream().use { out ->
-                    manager.exportFile(workspace.root, path, area, out)
-                    out.toString(Charsets.UTF_8.name())
+        requireFilesAvailable(workspace)
+        withLinuxAreaGuard(workspace, area, requireReady = false) {
+            when (area) {
+                WorkspaceStorageArea.FILES -> manager.readText(workspace.root, path)
+                WorkspaceStorageArea.LINUX -> {
+                    val size = manager.fileSize(workspace.root, path, area)
+                    require(size <= MAX_PREVIEW_BYTES) {
+                        "文件过大, 无法预览 (${size} bytes)"
+                    }
+                    ByteArrayOutputStream().use { out ->
+                        manager.exportFile(workspace.root, path, area, out)
+                        out.toString(Charsets.UTF_8.name())
+                    }
                 }
             }
         }
@@ -918,8 +1113,11 @@ class WorkspaceRepository(
         inputStream: InputStream,
     ): WorkspaceFileEntry = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-        manager.ensureWorkspace(workspace.root)
-        manager.importFile(workspace.root, destinationPath, area, fileName, inputStream)
+        requireFilesAvailable(workspace)
+        withLinuxAreaGuard(workspace, area, requireReady = true) {
+            if (area == WorkspaceStorageArea.FILES) manager.ensureWorkspace(workspace.root)
+            manager.importFile(workspace.root, destinationPath, area, fileName, inputStream)
+        }
     }
 
     /**
@@ -934,8 +1132,11 @@ class WorkspaceRepository(
         treeRoot: WorkspaceImportNode,
     ): WorkspaceImportResult = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-        manager.ensureWorkspace(workspace.root)
-        manager.importFolder(workspace.root, destinationPath, area, treeRoot)
+        requireFilesAvailable(workspace)
+        withLinuxAreaGuard(workspace, area, requireReady = true) {
+            if (area == WorkspaceStorageArea.FILES) manager.ensureWorkspace(workspace.root)
+            manager.importFolder(workspace.root, destinationPath, area, treeRoot)
+        }
     }
 
     /**
@@ -949,8 +1150,10 @@ class WorkspaceRepository(
         outputStream: OutputStream,
     ): WorkspaceArchiveResult = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-        manager.ensureWorkspace(workspace.root)
-        manager.exportArchive(workspace.root, paths, area, outputStream)
+        requireFilesAvailable(workspace)
+        withLinuxAreaGuard(workspace, area, requireReady = false) {
+            manager.exportArchive(workspace.root, paths, area, outputStream)
+        }
     }
 
     /** 解压 FILES 区里的压缩包 (App 与 Web 共用), 细节见 [me.rerere.workspace.WorkspaceArchiveExtractor]. */
@@ -962,6 +1165,7 @@ class WorkspaceRepository(
         onProgress: (me.rerere.workspace.WorkspaceExtractProgress) -> Unit = {},
     ): me.rerere.workspace.WorkspaceExtractResult = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+        requireFilesAvailable(workspace)
         manager.ensureWorkspace(workspace.root)
         manager.extractArchive(workspace.root, path, WorkspaceStorageArea.FILES, password, nameEncoding, onProgress)
     }
@@ -972,7 +1176,10 @@ class WorkspaceRepository(
         path: String,
     ): Long = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-        manager.fileSize(workspace.root, path, area)
+        requireFilesAvailable(workspace)
+        withLinuxAreaGuard(workspace, area, requireReady = false) {
+            manager.fileSize(workspace.root, path, area)
+        }
     }
 
     suspend fun exportFile(
@@ -982,7 +1189,10 @@ class WorkspaceRepository(
         outputStream: OutputStream,
     ) = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-        manager.exportFile(workspace.root, path, area, outputStream)
+        requireFilesAvailable(workspace)
+        withLinuxAreaGuard(workspace, area, requireReady = false) {
+            manager.exportFile(workspace.root, path, area, outputStream)
+        }
     }
 
     /** Automatic AGENTS IO, not a model tool invocation. Structural changes revoke this read.
@@ -993,11 +1203,11 @@ class WorkspaceRepository(
             workspaceId = id,
             kind = WorkspaceOperationKind.FILE_OPERATION,
             handleClass = WorkspaceHandleClass.FILE_OPERATION,
-            validate = { dao.getById(id)?.toolsReady == true },
+            validate = { dao.getById(id)?.filesReady == true },
         ) {
             withContext(Dispatchers.IO) {
                 val workspace = requireWorkspace(id)
-                require(workspace.toolsReady) { "Workspace is not ready" }
+                require(workspace.filesReady) { "Workspace is not ready" }
                 val mounts = agentMounts(workspace, filesScope)
                 readBoundedAgentsText(
                     manager.rootfsFileSize(workspace.root, path, mounts),
@@ -1081,6 +1291,9 @@ class WorkspaceRepository(
      * [filesScope]). Null when the path is refused, missing or not a regular file.
      */
     suspend fun resolveRootfsFile(id: String, path: String, filesScope: String? = null): File? = withContext(Dispatchers.IO) {
+        if (id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            return@withContext runtimeManagerProvider?.invoke()?.resolveSharedTempFile(path)?.takeIf { it.isFile }
+        }
         val workspace = dao.getById(id) ?: return@withContext null
         val mounts = try {
             agentMounts(workspace, filesScope)
@@ -1137,7 +1350,19 @@ class WorkspaceRepository(
         text: String,
         overwrite: Boolean,
         filesScope: String? = null,
+        createMissingParents: Boolean = false,
     ): WorkspaceFileEntry = withContext(Dispatchers.IO) {
+        if (id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            val rt = runtimeManagerProvider?.invoke() ?: error("Shared runtime manager is not configured")
+            val written = rt.writeSharedTempText(path, text)
+            return@withContext WorkspaceFileEntry(
+                name = written.name,
+                path = path,
+                isDirectory = false,
+                sizeBytes = written.length(),
+                updatedAt = written.lastModified(),
+            )
+        }
         val workspace = requireWorkspace(id)
         manager.writeRootfsText(
             root = workspace.root,
@@ -1145,7 +1370,21 @@ class WorkspaceRepository(
             text = text,
             overwrite = overwrite,
             mounts = agentMounts(workspace, filesScope),
+            createMissingParents = createMissingParents,
         )
+    }
+
+    /** Deletes a single file via guest-path resolution (honoring per-workspace `/tmp` isolation). */
+    suspend fun deleteRootfsFile(
+        id: String,
+        path: String,
+        filesScope: String? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            return@withContext runtimeManagerProvider?.invoke()?.deleteSharedTempFile(path) == true
+        }
+        val workspace = dao.getById(id) ?: return@withContext false
+        manager.deleteRootfsFile(workspace.root, path, agentMounts(workspace, filesScope))
     }
 
     suspend fun deleteFile(
@@ -1156,7 +1395,10 @@ class WorkspaceRepository(
     ): Boolean {
         val deleted = withContext(Dispatchers.IO) {
             val workspace = dao.getById(id) ?: return@withContext false
-            manager.deleteFile(workspace.root, path, recursive, area)
+            requireFilesAvailable(workspace)
+            withLinuxAreaGuard(workspace, area, requireReady = true) {
+                manager.deleteFile(workspace.root, path, recursive, area)
+            }
         }
         return deleted
     }
@@ -1168,7 +1410,10 @@ class WorkspaceRepository(
         paths: List<String>,
     ): WorkspaceDeleteResult = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-        manager.deleteFiles(workspace.root, paths, area)
+        requireFilesAvailable(workspace)
+        withLinuxAreaGuard(workspace, area, requireReady = true) {
+            manager.deleteFiles(workspace.root, paths, area)
+        }
     }
 
     suspend fun moveFile(
@@ -1178,6 +1423,7 @@ class WorkspaceRepository(
         overwrite: Boolean,
     ): WorkspaceFileEntry = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+        requireFilesAvailable(workspace)
         manager.ensureWorkspace(workspace.root)
         manager.moveFile(workspace.root, source, target, overwrite)
     }
@@ -1197,6 +1443,8 @@ class WorkspaceRepository(
         val source = dao.getById(sourceId) ?: throw WorkspaceTransferWorkspaceNotFoundException(sourceId)
         val target = if (targetId == sourceId) source else dao.getById(targetId)
             ?: throw WorkspaceTransferWorkspaceNotFoundException(targetId)
+        requireFilesAvailable(source)
+        requireFilesAvailable(target)
         manager.ensureWorkspace(source.root)
         manager.ensureWorkspace(target.root)
         manager.transferFiles(source.root, paths, target.root, targetDir, mode, onProgress)
@@ -1212,7 +1460,10 @@ class WorkspaceRepository(
         onProgress: (WorkspaceTransferProgress) -> Unit = {},
     ): WorkspaceTransferResult = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
-        manager.importFromHost(sourceRoot, paths, workspace.root, area, targetDir, onProgress)
+        requireFilesAvailable(workspace)
+        withLinuxAreaGuard(workspace, area, requireReady = true) {
+            manager.importFromHost(sourceRoot, paths, workspace.root, area, targetDir, onProgress)
+        }
     }
 
     /** Built-in file manager import of a whole folder (a workspace folder of the library) as [name]. */
@@ -1225,7 +1476,10 @@ class WorkspaceRepository(
         onProgress: (WorkspaceTransferProgress) -> Unit = {},
     ): WorkspaceTransferItemResult = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
-        manager.importFolderFromHost(sourceDir, name, workspace.root, area, targetDir, onProgress)
+        requireFilesAvailable(workspace)
+        withLinuxAreaGuard(workspace, area, requireReady = true) {
+            manager.importFolderFromHost(sourceDir, name, workspace.root, area, targetDir, onProgress)
+        }
     }
 
     suspend fun executeCommand(
@@ -1237,6 +1491,12 @@ class WorkspaceRepository(
         filesScope: String? = null,
         onBookLocks: (List<me.rerere.rikkihub.data.book.history.LockReport>) -> Unit = {},
     ): WorkspaceCommandResult {
+        if (id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            val rt = runtimeManagerProvider?.invoke() ?: error("Shared runtime manager is not configured")
+            return runInterruptible(Dispatchers.IO) {
+                rt.executeSharedCommand(command = command, cwd = cwd, timeoutMillis = timeoutMillis, stdin = stdin, usePureChatWorkspace = true)
+            }
+        }
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
         val mounts = agentMounts(workspace, filesScope)
         val preWalkValidate: ((me.rerere.workspace.ssh.SshTarget) -> Unit)? = if (workspace.remoteEnabled && workspace.bookMode) {
@@ -1250,19 +1510,26 @@ class WorkspaceRepository(
         } else {
             null
         }
+        val lease = if (!workspace.remoteEnabled) {
+            runtimeCoordinator?.acquireLease(runtimeKeyOf(workspace))
+        } else null
         // runInterruptible 让协程取消转化为线程中断，从而打断阻塞的 Process.waitFor 并杀掉进程
-        return watchingBook(id, onBookLocks, preWalkValidate = preWalkValidate) { runInterruptible(Dispatchers.IO) {
-            manager.ensureWorkspace(workspace.root)
-            manager.executeCommand(
-                root = workspace.root,
-                command = command,
-                cwd = cwd,
-                timeoutMillis = timeoutMillis,
-                stdin = stdin,
-                mounts = mounts,
-                shellCompatibilityMode = workspace.shellCompatibilityMode,
-            )
-        } }
+        return try {
+            watchingBook(id, onBookLocks, preWalkValidate = preWalkValidate) { runInterruptible(Dispatchers.IO) {
+                manager.ensureWorkspace(workspace.root)
+                manager.executeCommand(
+                    root = workspace.root,
+                    command = command,
+                    cwd = cwd,
+                    timeoutMillis = timeoutMillis,
+                    stdin = stdin,
+                    mounts = mounts,
+                    shellCompatibilityMode = workspace.shellCompatibilityMode,
+                )
+            } }
+        } finally {
+            lease?.close()
+        }
     }
 
     /**
@@ -1273,35 +1540,56 @@ class WorkspaceRepository(
         id: String,
         command: String,
         timeoutMillis: Long = 30_000L,
-    ): WorkspaceCommandResult = runtimeGate.withOperation(
-        workspaceId = id,
-        kind = WorkspaceOperationKind.FILE_OPERATION,
-        handleClass = WorkspaceHandleClass.FILE_OPERATION,
-        waitIfSealed = true,
-        validate = {
-            val ws = dao.getById(id) ?: throw NoSuchElementException("Workspace not found: $id")
-            if (ws.remoteEnabled) {
+    ): WorkspaceCommandResult {
+        if (id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            val rt = runtimeManagerProvider?.invoke() ?: error("Shared runtime manager is not configured")
+            return runtimeGate.withOperation(
+                workspaceId = me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_RUNTIME_GATE_ID,
+                kind = WorkspaceOperationKind.FILE_OPERATION,
+                handleClass = WorkspaceHandleClass.FILE_OPERATION,
+                waitIfSealed = true,
+                validate = { rt.isSharedReady() },
+            ) {
+                runInterruptible(Dispatchers.IO) {
+                    rt.executeSharedCommand(command = command, timeoutMillis = timeoutMillis, usePureChatWorkspace = true)
+                }
+            }
+        }
+        return runtimeGate.withOperation(
+            workspaceId = id,
+            kind = WorkspaceOperationKind.FILE_OPERATION,
+            handleClass = WorkspaceHandleClass.FILE_OPERATION,
+            waitIfSealed = true,
+            validate = {
+                val ws = dao.getById(id) ?: throw NoSuchElementException("Workspace not found: $id")
+                if (ws.remoteEnabled) {
+                    throw IllegalStateException("Local environment check is not supported for remote SSH workspaces")
+                }
+                true
+            },
+        ) {
+            val workspace = requireWorkspace(id)
+            if (workspace.remoteEnabled) {
                 throw IllegalStateException("Local environment check is not supported for remote SSH workspaces")
             }
-            true
-        },
-    ) {
-        val workspace = requireWorkspace(id)
-        if (workspace.remoteEnabled) {
-            throw IllegalStateException("Local environment check is not supported for remote SSH workspaces")
-        }
-        val mounts = agentMounts(workspace, null)
-        runInterruptible(Dispatchers.IO) {
-            manager.ensureWorkspace(workspace.root)
-            manager.executeCommand(
-                root = workspace.root,
-                command = command,
-                cwd = "",
-                timeoutMillis = timeoutMillis,
-                stdin = null,
-                mounts = mounts,
-                shellCompatibilityMode = workspace.shellCompatibilityMode,
-            )
+            val mounts = agentMounts(workspace, null)
+            val lease = runtimeCoordinator?.acquireLease(runtimeKeyOf(workspace))
+            try {
+                runInterruptible(Dispatchers.IO) {
+                    manager.ensureWorkspace(workspace.root)
+                    manager.executeCommand(
+                        root = workspace.root,
+                        command = command,
+                        cwd = "",
+                        timeoutMillis = timeoutMillis,
+                        stdin = null,
+                        mounts = mounts,
+                        shellCompatibilityMode = workspace.shellCompatibilityMode,
+                    )
+                }
+            } finally {
+                lease?.close()
+            }
         }
     }
 
@@ -1343,9 +1631,12 @@ class WorkspaceRepository(
         val cleanupErrors = mutableListOf<Throwable>()
         withContext(Dispatchers.IO) {
             runCatching { onDeleted(id) }.onFailure { cleanupErrors += it }
+            runCatching { onTopologyDeleted(workspace.root) }.onFailure { cleanupErrors += it }
             runCatching { manager.deleteWorkspace(workspace.root) }.onFailure { cleanupErrors += it }
         }
         runCatching { cleanupAssistantReferences(id) }.onFailure { cleanupErrors += it }
+        runCatching { runtimeManagerProvider?.invoke()?.refreshSharedSnapshot() }
+        runCatching { runtimeManagerProvider?.invoke()?.refreshStorageStatsAsync() }
         if (cleanupErrors.isNotEmpty()) {
             val primary = cleanupErrors.first()
             cleanupErrors.drop(1).forEach { primary.addSuppressed(it) }
@@ -1366,10 +1657,12 @@ class WorkspaceRepository(
      * global mount and no device directory.
      */
     private suspend fun agentMounts(workspace: WorkspaceEntity, filesScope: String? = null): WorkspaceMountSelection {
+        val allowSystemRootfs = workspace.shellReady
         if (filesScope != null) {
             return WorkspaceMountSelection(
                 exposedTargets = workspace.exposedMountTargets() intersect SCOPED_MOUNT_TARGETS,
                 filesScope = filesScope,
+                allowSystemRootfs = allowSystemRootfs,
             )
         }
         val exposed = workspace.exposedMountTargets()
@@ -1383,6 +1676,7 @@ class WorkspaceRepository(
                 WorkspaceDeviceMountSpec(it.id, it.alias, it.source.absolutePath)
             },
             unavailableDeviceAliases = devices?.unavailableAliases.orEmpty(),
+            allowSystemRootfs = allowSystemRootfs,
         )
     }
 
@@ -1390,6 +1684,13 @@ class WorkspaceRepository(
     suspend fun executionMounts(workspaceId: String, filesScope: String? = null): WorkspaceMountSelection {
         val workspace = dao.getById(workspaceId) ?: error("Workspace not found: $workspaceId")
         return agentMounts(workspace, filesScope)
+    }
+
+    /** Read-only exposed target set for previews: never triggers builtin skill publication or device mount prep. */
+    suspend fun exposedTargetsReadOnly(workspaceId: String, filesScope: String? = null): Set<String> {
+        val workspace = dao.getById(workspaceId) ?: return emptySet()
+        val exposed = workspace.exposedMountTargets()
+        return if (filesScope != null) exposed intersect SCOPED_MOUNT_TARGETS else exposed
     }
 
     /** Opens an interactive bash inside the workspace rootfs ([filesScope]: model shells only). */
@@ -1400,16 +1701,36 @@ class WorkspaceRepository(
         onCreated: ((me.rerere.workspace.WorkspacePty) -> Unit)? = null,
     ): me.rerere.workspace.WorkspacePty =
         withContext(Dispatchers.IO) {
+            if (workspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+                val rt = runtimeManagerProvider?.invoke() ?: error("Shared runtime manager is not configured")
+                val pty = rt.openSharedShell(request)
+                try {
+                    onCreated?.invoke(pty)
+                    return@withContext pty
+                } catch (t: Throwable) {
+                    if (onCreated == null) {
+                        withContext(NonCancellable) { runCatching { pty.close() } }
+                    }
+                    throw t
+                }
+            }
             val workspace = requireWorkspace(workspaceId)
             val mounts = agentMounts(workspace, filesScope)
+            val lease = if (!workspace.remoteEnabled) runtimeCoordinator?.acquireLease(runtimeKeyOf(workspace)) else null
             bookHistory?.scan(workspaceId)
-            val pty = manager.openShell(
-                workspace.root,
-                request.copy(
-                    mounts = mounts,
-                    shellCompatibilityMode = workspace.shellCompatibilityMode,
-                ),
-            )
+            val rawPty = try {
+                manager.openShell(
+                    workspace.root,
+                    request.copy(
+                        mounts = mounts,
+                        shellCompatibilityMode = workspace.shellCompatibilityMode,
+                    ),
+                )
+            } catch (t: Throwable) {
+                lease?.close()
+                throw t
+            }
+            val pty = if (lease != null) LeasedWorkspacePty(rawPty, lease) else rawPty
             try {
                 onCreated?.invoke(pty)
                 bookHistory?.scanAfter(workspaceId) { pty.awaitExit() }
@@ -1429,6 +1750,10 @@ class WorkspaceRepository(
         filesScope: String? = null,
     ): me.rerere.workspace.WorkspaceSubprocess =
         withContext(Dispatchers.IO) {
+            if (workspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+                val rt = runtimeManagerProvider?.invoke() ?: error("Shared runtime manager is not configured")
+                return@withContext rt.openSharedSubprocess(request)
+            }
             val workspace = requireWorkspace(workspaceId)
             val resolvedMounts = if (request.isolatedEmptyWorkspace) {
                 // Layer 1 isolation: NEVER call agentMounts(workspace, ...) for shared pure-chat containers,
@@ -1437,17 +1762,27 @@ class WorkspaceRepository(
             } else {
                 agentMounts(workspace, filesScope)
             }
-            manager.openSubprocess(
-                workspace.root,
-                request.copy(
-                    mounts = resolvedMounts,
-                    shellCompatibilityMode = workspace.shellCompatibilityMode,
-                ),
-            )
+            val lease = if (!workspace.remoteEnabled) runtimeCoordinator?.acquireLease(runtimeKeyOf(workspace)) else null
+            val rawProc = try {
+                manager.openSubprocess(
+                    workspace.root,
+                    request.copy(
+                        mounts = resolvedMounts,
+                        shellCompatibilityMode = workspace.shellCompatibilityMode,
+                    ),
+                )
+            } catch (t: Throwable) {
+                lease?.close()
+                throw t
+            }
+            if (lease != null) LeasedWorkspaceSubprocess(rawProc, lease) else rawProc
         }
 
-    /** Fast host-side check whether built-in `agy` binary is installed in this local workspace rootfs. */
+    /** Fast host-side check whether built-in `agy` binary is installed in this local workspace/shared runtime rootfs. */
     suspend fun hasInstalledAgy(workspaceId: String): Boolean = withContext(Dispatchers.IO) {
+        if (workspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            return@withContext runtimeManagerProvider?.invoke()?.hasSharedAgy() == true
+        }
         val linuxDir = localLinuxDir(workspaceId) ?: return@withContext false
         if (!linuxDir.isDirectory) return@withContext false
         listOf(
@@ -1461,19 +1796,52 @@ class WorkspaceRepository(
     }
 
     /**
-     * Resolves the global shared CLI runtime setting (`null` = disabled, `"auto"` = first local READY
-     * workspace with `agy` installed, or explicit local READY workspace id). Returns null if unavailable.
+     * Resolves the pure-chat shared CLI runtime target (`null` = disabled, `"__shared_runtime__"` = global shared
+     * Linux runtime, `"auto"` = global shared runtime with `agy` first, then first local READY workspace with `agy`,
+     * or explicit local READY workspace id). Returns null if unavailable.
      */
-    suspend fun resolveSharedCliWorkspaceId(settingValue: String?): String? {
+    suspend fun resolveSharedCliTarget(settingValue: String?): me.rerere.rikkihub.data.workspace.CliHostTarget? {
         val raw = settingValue?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val rt = runtimeManagerProvider?.invoke()
+        if (raw == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            return if (rt?.isSharedReady() == true) me.rerere.rikkihub.data.workspace.CliHostTarget.SharedRuntime else null
+        }
         if (raw == me.rerere.rikkihub.data.datastore.Settings.SHARED_CLI_WORKSPACE_AUTO) {
+            if (rt?.isSharedReady() == true && rt.hasSharedAgy()) {
+                return me.rerere.rikkihub.data.workspace.CliHostTarget.SharedRuntime
+            }
             val locals = dao.getAll().filter { !it.remoteEnabled && it.shellStatus == WorkspaceShellStatus.READY.name }
-            return locals.firstOrNull { hasInstalledAgy(it.id) }?.id
+            return locals.firstOrNull { hasInstalledAgy(it.id) }?.id?.let {
+                me.rerere.rikkihub.data.workspace.CliHostTarget.Workspace(it)
+            }
         }
         val target = dao.getById(raw) ?: return null
         if (target.remoteEnabled || target.shellStatus != WorkspaceShellStatus.READY.name) return null
-        return target.id
+        return me.rerere.rikkihub.data.workspace.CliHostTarget.Workspace(target.id)
     }
+
+    /** Backwards-compatible ID view of [resolveSharedCliTarget] (returns `SHARED_CLI_HOST_ID` for standalone shared runtime). */
+    suspend fun resolveSharedCliWorkspaceId(settingValue: String?): String? =
+        resolveSharedCliTarget(settingValue)?.hostKey
+
+    fun cliHostGateId(hostId: String): String =
+        if (hostId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_RUNTIME_GATE_ID
+        } else {
+            hostId
+        }
+
+    suspend fun cliHostGeneration(hostId: String): String? {
+        val rt = runtimeManagerProvider?.invoke() ?: return null
+        if (hostId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            return rt.currentGeneration()
+        }
+        val ws = dao.getById(hostId)
+        return if (ws?.isSharedRuntime == true) rt.currentGeneration() else null
+    }
+
+    fun sharedRuntimeManager(): me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager? =
+        runtimeManagerProvider?.invoke()
 
     private suspend fun clearSharedCliWorkspaceIfMatches(workspaceId: String) {
         runCatching {
@@ -1538,33 +1906,62 @@ class WorkspaceRepository(
         if (!workspace.remoteEnabled && workspace.shellStatus != WorkspaceShellStatus.READY.name) null
         else runCatching { manager.rootfsEnvironment(workspace.root) }.getOrNull()
 
-    /** Rootfs presence for the workspace. */
+    /** Rootfs presence for the workspace (or standalone shared runtime host). */
     suspend fun rootfsReady(workspaceId: String): Boolean = withContext(Dispatchers.IO) {
+        if (workspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            return@withContext runtimeManagerProvider?.invoke()?.isSharedReady() == true
+        }
         val workspace = dao.getById(workspaceId) ?: return@withContext false
         manager.hasRootfs(workspace.root)
     }
 
-    /** Host private workspace directory (`<base>/<root>`, sibling of `files/` and `linux/`); null for remote workspaces. */
-    suspend fun localWorkspaceDir(id: String): File? = withContext(Dispatchers.IO) {
+    /** Host private workspace directory (`<base>/<root>`, or `shared-cli/` for standalone shared host); null for remote or broken workspaces. */
+    suspend fun localWorkspaceDir(id: String, createIfMissing: Boolean = true): File? = withContext(Dispatchers.IO) {
+        if (id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            val rt = runtimeManagerProvider?.invoke() ?: return@withContext null
+            if (createIfMissing) {
+                rt.ensureSharedCliDirs()
+                return@withContext rt.sharedCliDir
+            }
+            return@withContext rt.sharedCliDir.takeIf { it.isDirectory }
+        }
         val workspace = dao.getById(id) ?: return@withContext null
-        if (workspace.remoteEnabled) return@withContext null
-        manager.ensureWorkspace(workspace.root)
+        if (workspace.remoteEnabled || !workspace.filesReady) return@withContext null
         manager.filesDir(workspace.root).parentFile
     }
 
-    /** Host `files/` directory of a local workspace; null for remote workspaces. */
+    /** Host `files/` directory of a local workspace; null for remote, broken, or standalone shared runtime host. */
     suspend fun localFilesDir(id: String): File? = withContext(Dispatchers.IO) {
+        if (id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) return@withContext null
         val workspace = dao.getById(id) ?: return@withContext null
-        if (workspace.remoteEnabled) return@withContext null
-        manager.ensureWorkspace(workspace.root)
+        if (workspace.remoteEnabled || !workspace.filesReady) return@withContext null
         manager.filesDir(workspace.root)
     }
 
-    /** Host `linux/` rootfs directory of a local workspace; null for remote workspaces. */
+    /** Host `linux/` rootfs directory of a local workspace (shared or isolated) or standalone shared host; null for remote workspaces. */
     suspend fun localLinuxDir(id: String): File? = withContext(Dispatchers.IO) {
-        val wsDir = localWorkspaceDir(id) ?: return@withContext null
-        File(wsDir, "linux")
+        if (id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            return@withContext runtimeManagerProvider?.invoke()?.let { rt ->
+                rt.sharedLinuxDir.takeIf { rt.isSharedReady() }
+            }
+        }
+        val workspace = dao.getById(id) ?: return@withContext null
+        if (workspace.remoteEnabled) return@withContext null
+        if (workspace.isSharedRuntime) {
+            return@withContext runtimeManagerProvider?.invoke()?.let { rt ->
+                rt.sharedLinuxDir.takeIf { rt.isSharedReady() }
+            }
+        }
+        localWorkspaceManager?.privateLinuxDir(workspace.root)
+            ?: File(manager.filesDir(workspace.root).parentFile ?: return@withContext null, "linux")
     }
+
+    fun runtimeKeyOf(workspace: WorkspaceEntity): String =
+        me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.runtimeKeyFor(
+            workspace.id,
+            workspace.linuxRuntimeId,
+            workspace.remoteEnabled,
+        )
 
     /** Fast host-first check for `curl` inside a local workspace rootfs, falling back to a quick container probe. */
     suspend fun hasRootfsCurl(id: String): Boolean {
@@ -1641,9 +2038,72 @@ class WorkspaceRepository(
     companion object {
         private const val TAG = "WorkspaceRepository"
         private const val MAX_PREVIEW_BYTES = 512L * 1024
+        private const val UNSPECIFIED_RUNTIME_OVERRIDE = "__unspecified__"
 
         /** Global mounts still visible when confined to a working directory. */
         val SCOPED_MOUNT_TARGETS = setOf(me.rerere.rikkihub.data.workspace.WorkspaceRequestCapabilities.TOOL_OUTPUTS_GUEST_PATH)
+    }
+}
+
+private class LeasedWorkspacePty(
+    private val delegate: me.rerere.workspace.WorkspacePty,
+    private val lease: me.rerere.rikkihub.data.workspace.WorkspaceRuntimeCoordinator.RuntimeLease,
+) : me.rerere.workspace.WorkspacePty by delegate {
+    private val closeWatcherStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    override suspend fun awaitExit(): Int = try {
+        delegate.awaitExit()
+    } finally {
+        lease.close()
+    }
+
+    override suspend fun awaitClosed(timeoutMillis: Long): Boolean {
+        val closed = delegate.awaitClosed(timeoutMillis)
+        if (closed) lease.close()
+        return closed
+    }
+
+    override fun close() {
+        delegate.close()
+        if (delegate.exitCode != null) {
+            lease.close()
+        } else if (closeWatcherStarted.compareAndSet(false, true)) {
+            kotlin.concurrent.thread(name = "workspace-pty-lease-release", isDaemon = true) {
+                runCatching { kotlinx.coroutines.runBlocking { delegate.awaitClosed(10_000L) } }
+                lease.close()
+            }
+        }
+    }
+}
+
+private class LeasedWorkspaceSubprocess(
+    private val delegate: me.rerere.workspace.WorkspaceSubprocess,
+    private val lease: me.rerere.rikkihub.data.workspace.WorkspaceRuntimeCoordinator.RuntimeLease,
+) : me.rerere.workspace.WorkspaceSubprocess by delegate {
+    private val closeWatcherStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    override suspend fun awaitExit(): Int = try {
+        delegate.awaitExit()
+    } finally {
+        lease.close()
+    }
+
+    override suspend fun awaitClosed(timeoutMillis: Long): Boolean {
+        val closed = delegate.awaitClosed(timeoutMillis)
+        if (closed) lease.close()
+        return closed
+    }
+
+    override fun close() {
+        delegate.close()
+        if (!delegate.isAlive) {
+            lease.close()
+        } else if (closeWatcherStarted.compareAndSet(false, true)) {
+            kotlin.concurrent.thread(name = "workspace-proc-lease-release", isDaemon = true) {
+                runCatching { kotlinx.coroutines.runBlocking { delegate.awaitClosed(10_000L) } }
+                lease.close()
+            }
+        }
     }
 }
 

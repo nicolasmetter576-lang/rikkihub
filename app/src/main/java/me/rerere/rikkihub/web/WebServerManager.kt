@@ -310,6 +310,7 @@ class WebServerManager(
     private val book: me.rerere.rikkihub.web.routes.WebBookServices? = null,
     private val remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
     private val acpSessionManager: me.rerere.rikkihub.data.cli.AcpSessionManager? = null,
+    private val envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
 ) {
     companion object {
         @Volatile
@@ -381,6 +382,7 @@ class WebServerManager(
                                 book = book,
                                 remoteService = remoteService,
                                 acpSessionManager = acpSessionManager,
+                                envSetupService = envSetupService,
                                 localhostOnly = localhostOnly,
                             )
                         }.start(wait = false)

@@ -18,7 +18,9 @@ import {
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
 import { WorkspaceRemoteDialog } from "@overlay/components/workspace/workspace-remote-dialog";
+import { SharedRuntimeBanner } from "@overlay/components/workspace/workspace-shared-runtime";
 import {
+  isWorkspaceSharedRuntime,
   remoteHostBadgeText,
   workspaceApi,
   workspaceCodemodeMode,
@@ -40,6 +42,7 @@ export default function WorkspacesIndexPage() {
   const [mode, setMode] = React.useState<WorkspaceMode>("normal");
   const [storageSource, setStorageSource] = React.useState<WorkspaceStorageSource>("local");
   const [codemodeEnabled, setCodemodeEnabled] = React.useState(false);
+  const [setupSharedEnv, setSetupSharedEnv] = React.useState(false);
   const [pendingRemoteCreate, setPendingRemoteCreate] = React.useState<{
     name?: string;
     mode: WorkspaceMode;
@@ -68,6 +71,13 @@ export default function WorkspacesIndexPage() {
   const workspaces = listQuery.data ?? [];
   const loading = listQuery.isPending;
 
+  const sharedRuntimeQuery = useQuery({
+    queryKey: workspaceQueryKeys.sharedRuntime,
+    queryFn: () => workspaceApi.getSharedRuntime(),
+    staleTime: 10_000,
+  });
+  const sharedReady = sharedRuntimeQuery.data?.ready === true;
+
   React.useEffect(() => {
     if (listQuery.isError) {
       reportSettingsError(listQuery.error, t("files.load_failed"));
@@ -90,6 +100,8 @@ export default function WorkspacesIndexPage() {
           </Button>
         }
       />
+
+      <SharedRuntimeBanner workspaces={workspaces} />
 
       {loading ? (
         <p className="text-sm text-muted-foreground">{t("list.loading")}</p>
@@ -118,6 +130,13 @@ export default function WorkspacesIndexPage() {
                     <Badge variant={sshBadge || workspace.shellStatus === "READY" ? "default" : "secondary"}>
                       {statusText}
                     </Badge>
+                    {!sshBadge ? (
+                      <Badge variant="outline">
+                        {isWorkspaceSharedRuntime(workspace)
+                          ? t("shared_runtime.badge_shared")
+                          : t("shared_runtime.badge_isolated")}
+                      </Badge>
+                    ) : null}
                     {workspaceMode(workspace) === "normal" ? null : (
                       <Badge variant="outline">{t(`list.mode_badge.${workspaceMode(workspace)}`)}</Badge>
                     )}
@@ -167,6 +186,7 @@ export default function WorkspacesIndexPage() {
             setMode("normal");
             setStorageSource("local");
             setCodemodeEnabled(false);
+            setSetupSharedEnv(false);
           }
         }}
         title={t("list.new")}
@@ -216,12 +236,29 @@ export default function WorkspacesIndexPage() {
           </div>
         }
         afterName={
-          <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
-            <div className="min-w-0 space-y-0.5">
-              <p className="text-sm font-medium">{t("codemode.create_switch_title")}</p>
-              <p className="text-xs text-muted-foreground">{t("codemode.create_switch_desc")}</p>
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-sm font-medium">{t("codemode.create_switch_title")}</p>
+                <p className="text-xs text-muted-foreground">{t("codemode.create_switch_desc")}</p>
+              </div>
+              <Switch checked={codemodeEnabled} onCheckedChange={setCodemodeEnabled} />
             </div>
-            <Switch checked={codemodeEnabled} onCheckedChange={setCodemodeEnabled} />
+            {storageSource === "local" && mode !== "book" ? (
+              sharedReady ? (
+                <p className="rounded-lg border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                  {t("shared_runtime.create_auto_shared_hint")}
+                </p>
+              ) : (
+                <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="text-sm font-medium">{t("shared_runtime.create_install_shared_title")}</p>
+                    <p className="text-xs text-muted-foreground">{t("shared_runtime.create_install_shared_desc")}</p>
+                  </div>
+                  <Switch checked={setupSharedEnv} onCheckedChange={setSetupSharedEnv} />
+                </div>
+              )
+            ) : null}
           </div>
         }
         loading={creating}
@@ -247,12 +284,16 @@ export default function WorkspacesIndexPage() {
               i18n.language.startsWith("zh") ? "zh" : "en",
               undefined,
               targetCodemode,
+              mode !== "book" && !sharedReady && setupSharedEnv
+                ? { setupSharedEnv: true, mirror: sharedRuntimeQuery.data?.mirror }
+                : undefined,
             );
             toast.success(t("list.created"));
             setCreateOpen(false);
             setMode("normal");
             setStorageSource("local");
             setCodemodeEnabled(false);
+            setSetupSharedEnv(false);
             void navigate(`/workspaces/${workspace.id}`);
           } catch (error) {
             reportSettingsError(error, t("list.create_failed"));

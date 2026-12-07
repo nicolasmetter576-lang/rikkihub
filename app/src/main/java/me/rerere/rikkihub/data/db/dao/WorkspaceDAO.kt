@@ -100,6 +100,13 @@ interface WorkspaceDAO {
     @Query("UPDATE workspaces SET codemode_approval = :approval, updated_at = :updatedAt WHERE id = :id")
     suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long): Int
 
+    @Query("UPDATE workspaces SET linux_runtime_id = :runtimeId, updated_at = :updatedAt WHERE id = :id")
+    suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long): Int
+
+    /** Only for use inside WorkspaceRuntimeGate.publishPreparedMany publish callback on explicitly vetted IDs. */
+    @Query("UPDATE workspaces SET shell_status = :shellStatus, updated_at = :updatedAt WHERE id IN (:ids) AND remote_enabled = 0 AND shell_status != 'BROKEN'")
+    suspend fun updateShellStatusForIds(ids: List<String>, shellStatus: String, updatedAt: Long): Int
+
     /**
      * 事务内读最新行 → [transform] → 按差分列逐条定向 UPDATE.
      * App/Web 配置更新统一入口: 一次调用只写真实变化的列, 全部 UPDATE
@@ -162,6 +169,7 @@ interface WorkspaceDAO {
             patch.harnessMinimal?.let { setHarnessMinimal(id, it, now) }
             patch.codemodeMode?.let { setCodemodeMode(id, it, now) }
             patch.codemodeApproval?.let { setCodemodeApproval(id, it, now) }
+            if (patch.hasLinuxRuntimeId) updateLinuxRuntimeId(id, patch.linuxRuntimeId, now)
         }
         return next.copy(updatedAt = now)
     }

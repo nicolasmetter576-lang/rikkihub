@@ -116,6 +116,9 @@ data class WorkspaceEntity(
     // 脚本编排三档审批策略：follow_tools | always | never（DB50 -> DB51）
     @ColumnInfo("codemode_approval", defaultValue = "follow_tools")
     val codemodeApproval: String = CodemodeApprovalPolicy.FOLLOW_TOOLS.id,
+    // Linux 运行环境绑定：NULL = 独立环境，"shared" = 全局共享环境，"__legacy_unmigrated__" = DB51 一次性待迁移老行（DB51 -> DB52）
+    @ColumnInfo("linux_runtime_id", defaultValue = "'__legacy_unmigrated__'")
+    val linuxRuntimeId: String? = null,
 ) {
     val mode: WorkspaceMode
         get() = when {
@@ -130,9 +133,17 @@ data class WorkspaceEntity(
     val resolvedCodemodeApproval: CodemodeApprovalPolicy
         get() = CodemodeApprovalPolicy.fromStored(codemodeApproval)
 
-    /** 作品模式与远程电脑直连工作区不依赖本地 PRoot Rootfs。 */
-    val toolsReady: Boolean
-        get() = bookMode || remoteEnabled || shellStatus == WorkspaceShellStatus.READY.name
+    /** 本机工作区是否绑定全局共享 Linux 环境。 */
+    val isSharedRuntime: Boolean
+        get() = !remoteEnabled && linuxRuntimeId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED
+
+    /** 命令行工具、交互终端与本机 CLI 智能体是否就绪。 */
+    val shellReady: Boolean
+        get() = remoteEnabled || shellStatus == WorkspaceShellStatus.READY.name
+
+    /** 工作区文件区是否完好可用（不因 Linux Rootfs 未装或安装失败而阻断）。 */
+    val filesReady: Boolean
+        get() = remoteEnabled || shellStatus != WorkspaceShellStatus.BROKEN.name
 
 
     fun toolApprovalOverrides(): Map<String, Boolean> = runCatching {

@@ -63,7 +63,6 @@ import java.io.File
 import java.time.ZoneId
 import kotlin.uuid.Uuid
 import me.rerere.rikkihub.ui.components.ui.CardGroupCorner
-import me.rerere.rikkihub.ui.theme.AppSpacing
 
 /**
  * 媒体创作的入口：列出所有会话，点进去是这个会话的创作页（[MediaCreationPage]）。
@@ -210,7 +209,7 @@ private fun EmptySessionsState(modifier: Modifier = Modifier) {
 }
 
 private val SessionItemShape = RoundedCornerShape(CardGroupCorner)
-private val SessionLeadingSize = 48.dp
+private val SessionLeadingSize = 42.dp
 
 // 每个会话按 id 固定分到一个形状，列表看起来不那么整齐划一
 private val sessionShapes = listOf(
@@ -236,7 +235,7 @@ private fun SessionItem(
     ListItem(
         onClick = onOpen,
         shapes = ListItemDefaults.shapes(shape = SessionItemShape),
-        contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = 10.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
         // 点开时展开成创作页
         modifier = modifier.heroContainer(mediaCreationHeroKey(session.id.toString()), SessionItemShape),
         colors = CustomColors.listItemColors,

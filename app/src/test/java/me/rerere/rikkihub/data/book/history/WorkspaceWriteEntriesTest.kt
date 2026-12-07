@@ -26,16 +26,19 @@ class WorkspaceWriteEntriesTest {
         "app/src/main/java/me/rerere/rikkihub/data/book/transfer/BookImporter.kt" to 5, // 流式写 staging 临时目录；只新建，同名报错
         "app/src/main/java/me/rerere/rikkihub/data/files/FileManagerService.kt" to 4, // 导出 zip 到外部
         "workspace/src/main/java/me/rerere/workspace/LocalWorkspaceBackend.kt" to 1, // 设备目录占位说明
-        "workspace/src/main/java/me/rerere/workspace/RootfsInstaller.kt" to 10, // linux/
-        "workspace/src/main/java/me/rerere/workspace/RootfsPatcher.kt" to 1, // linux/
+        "workspace/src/main/java/me/rerere/workspace/RootfsInstaller.kt" to 19, // linux/ 与共享 rootfs 下载缓存/原子切换
+        "workspace/src/main/java/me/rerere/workspace/RootfsPatcher.kt" to 4, // linux/ 补丁与 xdg-open 包装
         "workspace/src/main/java/me/rerere/workspace/WorkspaceArchiveExtractor.kt" to 5, // 只新建
         "workspace/src/main/java/me/rerere/workspace/WorkspaceBatchDelete.kt" to 3, // 已通知
         "workspace/src/main/java/me/rerere/workspace/WorkspaceDeviceFileAccess.kt" to 1, // 设备目录
-        "workspace/src/main/java/me/rerere/workspace/WorkspaceFileSystem.kt" to 16, // 已通知；新建与导入不覆盖
-        "workspace/src/main/java/me/rerere/workspace/WorkspaceManager.kt" to 6, // 删整个工作区、临时目录
+        "workspace/src/main/java/me/rerere/workspace/WorkspaceFileSystem.kt" to 15, // 已通知；新建与导入不覆盖
+        "workspace/src/main/java/me/rerere/workspace/WorkspaceManager.kt" to 3, // 删整个工作区、临时目录（其余委托 WorkspaceSafeDelete）
+        "workspace/src/main/java/me/rerere/workspace/WorkspaceRuntimeTxn.kt" to 4, // 共享/独立 linux/ 原子目录切换与事务恢复
+        "workspace/src/main/java/me/rerere/workspace/WorkspaceSafeDelete.kt" to 5, // 符号链接安全递归删工具（FILES 调用方已通知）
         "workspace/src/main/java/me/rerere/workspace/WorkspaceTextSnapshot.kt" to 3, // 原子保存，调用方已通知
         "workspace/src/main/java/me/rerere/workspace/WorkspaceTransfer.kt" to 3, // 已通知；拷贝只新建
         "workspace/src/main/java/me/rerere/workspace/WorkspaceTreeImport.kt" to 3, // 只新建
+        "workspace/src/main/java/me/rerere/workspace/WorkspaceUrlHandoff.kt" to 3, // cacheDir 内 URL 移交令牌文件
         "workspace/src/main/java/me/rerere/workspace/ssh/RoutingWorkspaceBackend.kt" to 1, // 跨后端传输的暂存目录清理，落盘走目标 backend 的 importFromHost
         "workspace/src/main/java/me/rerere/workspace/ssh/SshWorkspaceBackend.kt" to 9, // 非作品直连 SFTP 临时文件与压缩/解压/复制 staging
         "workspace/src/main/java/me/rerere/workspace/ssh/SyncedBookSshBackend.kt" to 23, // 拉取/单文件轮询流式落外部临时文件再替换镜像：删除/覆盖前经 beforePullReplaces 让历史补存当前版，事后 onRemotePulled 扫描；外部临时文件、未推送拒写回滚备份与空目录恢复、同步状态文件失效与冲突符号链接清理

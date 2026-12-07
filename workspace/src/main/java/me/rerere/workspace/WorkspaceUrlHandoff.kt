@@ -47,10 +47,23 @@ object WorkspaceUrlHandoff {
             if (MARKER !in current) return
             if (current == XDG_OPEN_SCRIPT && target.canExecute()) return
         }
-        target.parentFile?.mkdirs()
-        target.writeText(XDG_OPEN_SCRIPT)
-        target.setReadable(true, false)
-        target.setExecutable(true, false)
+        val parent = target.parentFile?.apply { mkdirs() } ?: return
+        val temp = File(parent, ".xdg-open.tmp.${System.nanoTime()}.${java.util.UUID.randomUUID().toString().take(8)}")
+        try {
+            temp.writeText(XDG_OPEN_SCRIPT)
+            temp.setReadable(true, false)
+            temp.setWritable(true, true)
+            temp.setExecutable(true, false)
+            if (!temp.renameTo(target)) {
+                Files.move(
+                    temp.toPath(),
+                    target.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } finally {
+            if (temp.exists()) temp.delete()
+        }
     }
 
     /** The URL a request file asks for, or null unless it is a single http(s) link. */

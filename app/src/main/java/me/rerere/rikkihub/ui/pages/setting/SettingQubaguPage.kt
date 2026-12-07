@@ -211,16 +211,8 @@ fun SettingQubaguPage(vm: SettingVM = koinViewModel()) {
             state = rememberSettingSearchListState(),
             modifier = Modifier.fillMaxSize().imePadding(),
             contentPadding = contentPadding + PaddingValues(8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item("intro") {
-                Text(
-                    stringResource(R.string.qubagu_intro),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                )
-            }
             item("mode") {
                 CardGroup(modifier = Modifier.padding(horizontal = AppSpacing.xxs), title = { Text(stringResource(R.string.qubagu_section_mode)) }) {
                     item(

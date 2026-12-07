@@ -37,6 +37,7 @@ import me.rerere.ai.ui.toMetadata
 import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.ai.tools.hasToolBackend
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.rikkihub.data.ai.tools.markSubagentLogInterrupted
 import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
@@ -333,7 +334,7 @@ class CodemodeToolRunner(
         val parsed = WorkspaceToolEnablement.tryParse(entity.toolEnablement) ?: return emptyList()
         val overrides = entity.toolApprovalOverrides()
         return WorkspaceToolEnablement.idsFor(entity.mode)
-            .filter { it != BuiltinToolIds.SUBAGENT && parsed.toolEnabled(it) }
+            .filter { it != BuiltinToolIds.SUBAGENT && parsed.toolEnabled(it) && entity.hasToolBackend(it) }
             .filter { resolveWorkspaceToolApproval(it, overrides) }
             .sorted()
     }
@@ -572,6 +573,13 @@ class CodemodeToolRunner(
                             error = "Workspace ${workspace.id} no longer exists.",
                             code = "WORKSPACE_MISSING",
                         )
+                    if (!latestWs.filesReady) {
+                        return@execute CodemodeToolCallResult(
+                            ok = false,
+                            error = "Workspace ${workspace.id} is unavailable (status=${latestWs.shellStatus}).",
+                            code = "WORKSPACE_NOT_READY",
+                        )
+                    }
                     if (latestWs.resolvedCodemodeMode == CodemodeMode.OFF) {
                         return@execute CodemodeToolCallResult(
                             ok = false,
@@ -1066,7 +1074,7 @@ class CodemodeToolRunner(
         if (policy == CodemodeApprovalPolicy.NEVER) return null
         val parsed = WorkspaceToolEnablement.tryParse(latestWs.toolEnablement) ?: return emptySet()
         val enabledIds = WorkspaceToolEnablement.idsFor(latestWs.mode)
-            .filterTo(LinkedHashSet()) { it != BuiltinToolIds.SUBAGENT && parsed.toolEnabled(it) }
+            .filterTo(LinkedHashSet()) { it != BuiltinToolIds.SUBAGENT && parsed.toolEnabled(it) && latestWs.hasToolBackend(it) }
         val overrides = latestWs.toolApprovalOverrides()
         val ungated = enabledIds.filterTo(LinkedHashSet()) { !resolveWorkspaceToolApproval(it, overrides) }
         if (grant == null) {
@@ -1085,7 +1093,8 @@ class CodemodeToolRunner(
         grant: CodemodeApprovalGrant?,
     ): Boolean {
         val allowed = computeSubagentAllowedStableIds(latestWs, grant)
-            ?: WorkspaceToolEnablement.idsFor(latestWs.mode).toSet()
+            ?: WorkspaceToolEnablement.idsFor(latestWs.mode)
+                .filterTo(LinkedHashSet()) { it != BuiltinToolIds.SUBAGENT && latestWs.hasToolBackend(it) }
         return allowed.any { id ->
             id == BuiltinToolIds.WORKSPACE_WRITE_FILE ||
                 id == BuiltinToolIds.WORKSPACE_EDIT_FILE ||

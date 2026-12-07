@@ -10,6 +10,9 @@ internal const val STR_REPLACE_MAX_READ_BYTES = 8L * 1024 * 1024
 private const val TRUNCATED_MESSAGE =
     "<response clipped><NOTE>To save on context only part of this file has been shown to you. You should retry this tool after you have searched inside the file with grep -n in order to find the line numbers of what you are looking for.</NOTE>"
 
+private const val TRUNCATED_MESSAGE_NO_SHELL =
+    "<response clipped><NOTE>To save on context only part of this file has been shown to you. Retry this tool with a narrower `view_range` to inspect another section of the file.</NOTE>"
+
 internal val STR_REPLACE_EDITOR_HIDDEN_NAMES = setOf("node_modules", "__pycache__")
 
 internal enum class StrReplaceEditorCommand {
@@ -73,9 +76,13 @@ internal fun requireAbsoluteRootfsPath(path: String?, remoteEnabled: Boolean = f
     return trimmed
 }
 
-internal fun maybeTruncateEditor(content: String, maxOutputChars: Int): String {
+internal fun maybeTruncateEditor(
+    content: String,
+    maxOutputChars: Int,
+    shellReady: Boolean = true,
+): String {
     if (content.length <= maxOutputChars) return content
-    return content.take(maxOutputChars) + TRUNCATED_MESSAGE
+    return content.take(maxOutputChars) + if (shellReady) TRUNCATED_MESSAGE else TRUNCATED_MESSAGE_NO_SHELL
 }
 
 internal fun formatFileView(
@@ -83,6 +90,7 @@ internal fun formatFileView(
     content: String,
     maxOutputChars: Int,
     viewRange: List<Int>?,
+    shellReady: Boolean = true,
 ): String {
     val allLines = content.split("\n")
     var lines = allLines
@@ -118,7 +126,7 @@ internal fun formatFileView(
     val numbered = lines.mapIndexed { index, line ->
         "${(initialLine + index).toString().padStart(6, ' ')}  $line"
     }.joinToString("\n")
-    return maybeTruncateEditor("$prompt:\n$numbered\n", maxOutputChars)
+    return maybeTruncateEditor("$prompt:\n$numbered\n", maxOutputChars, shellReady)
 }
 
 internal fun matchOffsets(content: String, search: String): List<Int> {
@@ -168,8 +176,13 @@ internal fun applyInsert(content: String, insertLine: Int, newStr: String): Stri
 internal fun shouldHideDirectoryEntry(name: String): Boolean =
     name.startsWith(".") || name in STR_REPLACE_EDITOR_HIDDEN_NAMES
 
-internal fun formatDirectoryListing(path: String, rows: List<String>, maxOutputChars: Int): String {
-    val listing = maybeTruncateEditor(rows.joinToString("\n") + "\n", maxOutputChars)
+internal fun formatDirectoryListing(
+    path: String,
+    rows: List<String>,
+    maxOutputChars: Int,
+    shellReady: Boolean = true,
+): String {
+    val listing = maybeTruncateEditor(rows.joinToString("\n") + "\n", maxOutputChars, shellReady)
     return "Here're the files and directories up to 2 levels deep in $path, excluding hidden items, node_modules, and Python cache directories:\n$listing\n"
 }
 
@@ -181,10 +194,16 @@ internal suspend fun executeStrReplaceEditor(
     /** Working-directory confinement of this request; null = whole workspace. */
     filesScope: String? = null,
     remoteEnabled: Boolean = false,
+    shellReady: Boolean = true,
 ): String {
     val path = requireAbsoluteRootfsPath(args.path, remoteEnabled = remoteEnabled)
+    if (!remoteEnabled) {
+        require(!me.rerere.workspace.WorkspaceManager.isReservedFileToolPath(path)) {
+            "Path is reserved and cannot be accessed by file tools: $path"
+        }
+    }
     return when (args.command) {
-        StrReplaceEditorCommand.VIEW -> viewPath(workspaceId, path, args.viewRange, workspaceRepository, filesScope, maxOutputChars)
+        StrReplaceEditorCommand.VIEW -> viewPath(workspaceId, path, args.viewRange, workspaceRepository, filesScope, maxOutputChars, shellReady)
         StrReplaceEditorCommand.CREATE -> createFile(workspaceId, path, args.fileText, workspaceRepository, filesScope)
         StrReplaceEditorCommand.STR_REPLACE -> replaceInFile(
             workspaceId,
@@ -212,6 +231,7 @@ private suspend fun viewPath(
     workspaceRepository: WorkspaceRepository,
     filesScope: String?,
     maxOutputChars: Int,
+    shellReady: Boolean,
 ): String {
     val info = workspaceRepository.statRootfs(workspaceId, path, filesScope = filesScope)
     if (!info.exists) {
@@ -221,11 +241,11 @@ private suspend fun viewPath(
         require(viewRange == null) {
             "The `view_range` parameter is not allowed when `path` points to a directory."
         }
-        return listDirectory(workspaceId, path, workspaceRepository, filesScope, maxOutputChars)
+        return listDirectory(workspaceId, path, workspaceRepository, filesScope, maxOutputChars, shellReady)
     }
     require(info.isFile) { "cannot view \"$path\": not a regular file or directory" }
     val content = workspaceRepository.readRootfsText(workspaceId, path, STR_REPLACE_MAX_READ_BYTES, filesScope = filesScope)
-    return formatFileView(path, content, maxOutputChars, viewRange)
+    return formatFileView(path, content, maxOutputChars, viewRange, shellReady)
 }
 
 private suspend fun listDirectory(
@@ -234,6 +254,7 @@ private suspend fun listDirectory(
     workspaceRepository: WorkspaceRepository,
     filesScope: String?,
     maxOutputChars: Int,
+    shellReady: Boolean,
 ): String {
     val rows = mutableListOf("d\t$path")
     suspend fun visit(dir: String, depth: Int) {
@@ -250,7 +271,7 @@ private suspend fun listDirectory(
     }
     visit(path, 1)
     rows.sortBy { it.substringAfter('\t') }
-    return formatDirectoryListing(path, rows, maxOutputChars)
+    return formatDirectoryListing(path, rows, maxOutputChars, shellReady)
 }
 
 private suspend fun createFile(
@@ -265,7 +286,7 @@ private suspend fun createFile(
     if (info.exists) {
         error("File already exists at: $path. Cannot overwrite files using command `create`.")
     }
-    workspaceRepository.writeRootfsText(workspaceId, path, content, overwrite = false, filesScope = filesScope)
+    workspaceRepository.writeRootfsText(workspaceId, path, content, overwrite = false, filesScope = filesScope, createMissingParents = true)
     return "New file created successfully at: $path"
 }
 

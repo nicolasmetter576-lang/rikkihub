@@ -88,6 +88,7 @@ fun Application.configureWebApi(
     // under filesDir/web-auth (fail-closed default, no external wiring needed).
     webAuthSecurity: WebAuthSecurity? = null,
     acpSessionManager: me.rerere.rikkihub.data.cli.AcpSessionManager? = null,
+    envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
     localhostOnly: Boolean = false,
 ) {
     install(ContentNegotiation) {
@@ -188,6 +189,7 @@ fun Application.configureWebApi(
                     book = book,
                     remoteService = remoteService,
                     acpSessionManager = acpSessionManager,
+                    envSetupService = envSetupService,
                     authConfigProvider = currentAuthConfig,
                 )
             }
@@ -238,6 +240,7 @@ private fun Route.installApiRoutes(
     book: me.rerere.rikkihub.web.routes.WebBookServices? = null,
     remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
     acpSessionManager: me.rerere.rikkihub.data.cli.AcpSessionManager? = null,
+    envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
     authConfigProvider: (() -> WebAuthConfig)? = null,
 ) {
     conversationRoutes(
@@ -287,6 +290,8 @@ private fun Route.installApiRoutes(
         fileManager = fileManager,
         book = book,
         remoteService = remoteService,
+        envSetupService = envSetupService,
+        authConfigProvider = authConfigProvider,
     )
     filesRoutes(filesManager, context)
     assetsRoutes(context)

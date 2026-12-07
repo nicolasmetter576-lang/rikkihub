@@ -21,6 +21,7 @@ internal fun workspaceConfigChangeSpec(
     if (current.root != next.root || current.mode != next.mode ||
         current.remoteEnabled != next.remoteEnabled ||
         current.shellStatus != next.shellStatus ||
+        current.linuxRuntimeId != next.linuxRuntimeId ||
         current.exposedMountTargets() != next.exposedMountTargets() ||
         current.shellCompatibilityMode != next.shellCompatibilityMode
     ) return WorkspaceChangeSpec.structural()

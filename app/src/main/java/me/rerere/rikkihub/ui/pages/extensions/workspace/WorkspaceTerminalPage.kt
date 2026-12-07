@@ -68,10 +68,13 @@ import org.koin.core.parameter.parametersOf
 
 @Composable
 fun WorkspaceTerminalPage(id: String, command: String? = null) {
-    val vm: WorkspaceDetailVM = koinViewModel(parameters = { parametersOf(id) })
-    val state by vm.state.collectAsStateWithLifecycle()
+    val isStandaloneShared = id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID
+    val runtimeManager: me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager = koinInject()
+    val sharedState by runtimeManager.sharedRuntimeState.collectAsStateWithLifecycle()
+    val vm: WorkspaceDetailVM? = if (isStandaloneShared) null else koinViewModel(parameters = { parametersOf(id) })
+    val state = vm?.state?.collectAsStateWithLifecycle()?.value
     val sessionManager: WorkspaceTerminalSessionManager = koinInject()
-    val root = state.workspace?.root
+    val root = if (isStandaloneShared) id else state?.workspace?.root
     val terminalStateFlow = remember(root, sessionManager) {
         root?.let(sessionManager::observeWorkspace) ?: flowOf(WorkspaceTerminalTabsState())
     }
@@ -80,7 +83,11 @@ fun WorkspaceTerminalPage(id: String, command: String? = null) {
     )
     var pendingCloseTabId by remember(root) { mutableStateOf<Long?>(null) }
 
-    val shellCompatibilityMode = state.workspace?.shellCompatibilityMode ?: false
+    val shellCompatibilityMode = if (isStandaloneShared) {
+        sharedState.shellCompatibilityMode
+    } else {
+        state?.workspace?.shellCompatibilityMode ?: false
+    }
     // A command opens its own tab once; otherwise make sure there is a shell.
     var commandStarted by rememberSaveable(id, command) { mutableStateOf(false) }
     LaunchedEffect(root, shellCompatibilityMode) {

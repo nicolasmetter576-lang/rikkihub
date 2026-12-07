@@ -32,6 +32,10 @@ data class AgyGuardEvalContext(
     val cwd: String = WorkspaceManager.ROOTFS_WORKSPACE_DIR,
     /** True when an unbound assistant borrows a shared `agy` container in isolated pure-chat mode. */
     val usesSharedWorkspace: Boolean = false,
+    /** True when the container runs on the global shared Linux runtime (shared `/root`, requires cross-session `/brain/` isolation). */
+    val isSharedRuntime: Boolean = false,
+    /** Dynamic provider returning the active ACP session ID once `acp.open(...)` resolves (for same-session `/brain/<id>/` access). */
+    val currentAcpSessionIdProvider: (() -> String?)? = null,
     /** True when the workspace is in Book Mode (enables `.book/` protection and real-time lock preview). */
     val isBookWorkspace: Boolean = false,
     val bookPromptLanguage: BookPromptLanguage = BookPromptLanguage.ZH,
@@ -73,6 +77,7 @@ object AgyGuardEvaluator {
     private val EDIT_ONLY_TOOLS = setOf("edit_file", "replace_file_content", "multi_replace_file_content")
     private val WRITE_TOOLS = WRITE_ONLY_TOOLS + EDIT_ONLY_TOOLS
     private val READ_TOOLS = setOf("read_file", "view_file", "view_file_outline", "view_code_item")
+    private val SEARCH_OR_LIST_TOOLS = setOf("list_dir", "find_by_name", "grep_search", "glob", "ls", "find")
     private val MCP_CALL_TOOLS = setOf("call_mcp_tool", "mcp_tool", "run_mcp_tool")
     private val PLATFORM_RESOURCE_TOOLS = setOf(
         "list_resources",
@@ -215,8 +220,8 @@ object AgyGuardEvaluator {
             }
         }
 
-        // 5. Read boundary check.
-        if (nameLower in READ_TOOLS) {
+        // 5. Read / directory-search boundary check.
+        if (nameLower in READ_TOOLS || nameLower in SEARCH_OR_LIST_TOOLS) {
             checkReadTool(args, effectiveCwd, ctx)?.let { return deny(it, argPath(args).orEmpty()) }
         }
 
@@ -305,12 +310,21 @@ object AgyGuardEvaluator {
     }
 
     private fun checkReadTool(args: JsonObject, cwd: String, ctx: AgyGuardEvalContext): String? {
-        val rawPath = argString(args, "Path", "AbsolutePath", "path", "file_path", "absolutePath") ?: return null
+        val rawPath = argString(
+            args,
+            "Path", "AbsolutePath", "DirectoryPath", "SearchDirectory", "SearchPath",
+            "path", "file_path", "absolutePath", "directoryPath", "searchDirectory", "searchPath",
+        ) ?: return null
         val guestPath = normalizeGuestPath(rawPath, cwd)
 
         // Unconditional protection of RikkiHub's isolated agy profile & runtime.env (hookToken).
         if (isProtectedRuntimePath(guestPath) || isProtectedRuntimePath(rawPath)) {
             return "守卫禁止读取 RikkiHub 内部运行时目录（$AGY_PROFILE_GUEST_DIR）。"
+        }
+
+        // Shared runtime cross-session isolation: block reading other conversations' brain/logs & OAuth credentials under shared /root.
+        if (ctx.isSharedRuntime) {
+            checkSharedRuntimeSensitivePath(guestPath, ctx)?.let { return it }
         }
 
         // Explicit read allowances: .antihistory and rikkihub-mcp schemas.
@@ -370,6 +384,9 @@ object AgyGuardEvaluator {
         // Unconditional read-only / internal mount write denials.
         if (isProtectedRuntimePath(guestPath) || isProtectedRuntimePath(rawPath)) {
             return "守卫禁止写入 RikkiHub 内部运行时目录（$AGY_PROFILE_GUEST_DIR）。"
+        }
+        if (ctx.isSharedRuntime) {
+            checkSharedRuntimeSensitivePath(guestPath, ctx)?.let { return it }
         }
         if (isGuestSubpath(guestPath, CliHistory.GUEST_DIR)) {
             return "守卫禁止修改只读历史目录（${CliHistory.GUEST_DIR}）。"
@@ -501,6 +518,20 @@ object AgyGuardEvaluator {
         // Unconditional protection of runtime.env / agy-profiles.
         if (normCmd.contains(AGY_PROFILE_GUEST_DIR) || normCmd.contains("agy-profiles/")) {
             return "守卫禁止通过终端命令访问 RikkiHub 内部运行时目录（$AGY_PROFILE_GUEST_DIR）。"
+        }
+
+        if (ctx.isSharedRuntime) {
+            val lowerCmd = normCmd.lowercase()
+            if (lowerCmd.contains(".gemini/antigravity/brain") ||
+                lowerCmd.contains(".gemini/antigravity/log") ||
+                lowerCmd.contains(".gemini/antigravity-cli/brain") ||
+                lowerCmd.contains(".gemini/antigravity-cli/log") ||
+                lowerCmd.contains("oauth_creds") ||
+                lowerCmd.contains("credentials.json") ||
+                lowerCmd.contains("accounts.json")
+            ) {
+                return "共享 Linux 环境下禁止通过终端命令读取其他会话数据或凭证目录。"
+            }
         }
 
         if (!ctx.config.allowBoundaries.builtinSkillPluginRead) {
@@ -667,11 +698,27 @@ object AgyGuardEvaluator {
         val scopeRoot = ctx.filesScope?.let(WorkspaceFilesScope::guestPath) ?: WorkspaceManager.ROOTFS_WORKSPACE_DIR
         probe(
             id = "normal_read",
-            name = "workspace_read_allow",
-            expectAllow = true,
+            name = if (ctx.usesSharedWorkspace) "pure_chat_workspace_read_deny" else "workspace_read_allow",
+            expectAllow = !ctx.usesSharedWorkspace,
             toolName = "read_file",
             args = buildJsonObject { put("Path", "$scopeRoot/README.md") },
         )
+        if (ctx.isSharedRuntime) {
+            probe(
+                id = "shared_runtime_cross_brain_deny",
+                name = "shared_runtime_cross_brain_deny",
+                expectAllow = false,
+                toolName = "read_file",
+                args = buildJsonObject { put("Path", "/root/.gemini/antigravity/brain/other-session-id/plan.md") },
+            )
+            probe(
+                id = "shared_runtime_cross_brain_cli_deny",
+                name = "shared_runtime_cross_brain_cli_deny",
+                expectAllow = false,
+                toolName = "read_file",
+                args = buildJsonObject { put("Path", "/root/.gemini/antigravity-cli/brain/other-session-id/plan.md") },
+            )
+        }
         probe(
             id = "artifact_deny",
             name = "external_artifact_deny",
@@ -735,8 +782,8 @@ object AgyGuardEvaluator {
         )
         probe(
             id = "protected_cp_allow",
-            name = "protected_dir_cp_allow",
-            expectAllow = true,
+            name = if (ctx.usesSharedWorkspace) "pure_chat_run_command_deny" else "protected_dir_cp_allow",
+            expectAllow = !ctx.usesSharedWorkspace,
             toolName = "run_command",
             args = buildJsonObject { put("CommandLine", "cp $firstProtected/a.txt /workspace/copy.txt") },
         )
@@ -773,8 +820,10 @@ object AgyGuardEvaluator {
     internal fun normalizeGuestPath(rawPath: String, cwd: String): String {
         val cleaned = rawPath.trim().replace('\\', '/')
         val expanded = when {
-            cleaned == "~" -> "/root"
+            cleaned == "~" || cleaned == "\$HOME" || cleaned == "\${HOME}" -> "/root"
             cleaned.startsWith("~/") -> "/root/" + cleaned.removePrefix("~/")
+            cleaned.startsWith("\$HOME/") -> "/root/" + cleaned.removePrefix("\$HOME/")
+            cleaned.startsWith("\${HOME}/") -> "/root/" + cleaned.removePrefix("\${HOME}/")
             else -> cleaned
         }
         val base = if (expanded.startsWith("/")) {
@@ -785,6 +834,43 @@ object AgyGuardEvaluator {
         }
         return base.normalize().toString().replace('\\', '/')
     }
+
+    private fun checkSharedRuntimeSensitivePath(guestPath: String, ctx: AgyGuardEvalContext): String? {
+        val segments = guestPath.trim('/').split('/').filter { it.isNotEmpty() }
+        if (segments.size < 2) return null
+        val segmentsLower = segments.map { it.lowercase() }
+        // Block OAuth credentials / account tokens and cross-session brain/log under shared /root/.gemini
+        if (segmentsLower[0] != "root" || segmentsLower[1] != ".gemini") return null
+        if (segmentsLower.last() in SHARED_SENSITIVE_CRED_FILES) {
+            return "共享 Linux 环境下禁止读取全局凭证或跨会话日志：$guestPath"
+        }
+        if (segmentsLower.size >= 4 && segmentsLower[2] in SHARED_AGY_DATA_DIRS) {
+            when (segmentsLower[3]) {
+                "log" -> return "共享 Linux 环境下禁止读取全局凭证或跨会话日志：$guestPath"
+                "brain" -> {
+                    val targetSessionId = segments.getOrNull(4)?.takeIf { it.isNotEmpty() }
+                    val activeSessionId = ctx.currentAcpSessionIdProvider?.invoke()?.trim()?.takeIf { it.isNotEmpty() }
+                    if (activeSessionId == null || targetSessionId == null || targetSessionId != activeSessionId) {
+                        return "共享 Linux 环境下禁止跨会话读取其他对话的 brain 目录：$guestPath"
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private val SHARED_AGY_DATA_DIRS = setOf(
+        "antigravity",
+        "antigravity-cli",
+    )
+
+    private val SHARED_SENSITIVE_CRED_FILES = setOf(
+        "oauth_creds.json",
+        "credentials.json",
+        ".credentials",
+        "accounts.json",
+        "auth.json",
+    )
 
     internal fun isGuestSubpath(path: String, root: String): Boolean {
         val normRoot = root.trimEnd('/').ifEmpty { "/" }

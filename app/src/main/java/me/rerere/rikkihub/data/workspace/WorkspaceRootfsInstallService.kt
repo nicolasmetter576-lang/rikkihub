@@ -18,21 +18,10 @@ import me.rerere.workspace.RootfsInstallStage
 
 private const val TAG = "RootfsInstallService"
 
-private const val ROOTFS_URL_TEMPLATE =
-    "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-%s.tar.gz"
-
-/**
- * Ubuntu base image for the ABI Android installed this APK's native libraries for: the first
- * supported ABI the APK ships (arm64-v8a or x86_64). PRoot and the rootfs must share it, so
- * x86_64 devices (emulators, ChromeOS) need the amd64 image.
- */
-fun defaultRootfsUrl(supportedAbis: List<String> = Build.SUPPORTED_ABIS.toList()): String {
-    val arch = when (supportedAbis.firstOrNull { it == "arm64-v8a" || it == "x86_64" }) {
-        "x86_64" -> "amd64"
-        else -> "arm64"
-    }
-    return ROOTFS_URL_TEMPLATE.format(arch)
-}
+fun defaultRootfsUrl(
+    supportedAbis: List<String> = Build.SUPPORTED_ABIS?.toList().orEmpty(),
+    mirror: WorkspaceEnvMirror = WorkspaceEnvMirror.OFFICIAL,
+): String = BuiltinUbuntuBaseRootfs.specFor(supportedAbis).urlsFor(mirror).first
 
 /** One workspace's install, as both the App page and the Web page see it. */
 @Serializable
@@ -79,19 +68,96 @@ class WorkspaceRootfsInstallService(
     private val repository: WorkspaceRepository,
     private val scope: CoroutineScope,
     private val closeSessions: suspend (workspaceId: String, root: String) -> Unit,
+    private val runtimeManager: WorkspaceRuntimeManager? = null,
+    private val onRuntimeChanged: (runtimeKey: String) -> Unit = {},
 ) {
+    /**
+     * Keyed by `runtimeKey` (`"runtime:shared"` for global shared runtime; legacy `workspaceId` for isolated
+     * workspaces so existing observers indexing `states[workspaceId]` keep working seamlessly).
+     */
     private val _states = MutableStateFlow<Map<String, RootfsInstallState>>(emptyMap())
     val states: StateFlow<Map<String, RootfsInstallState>> = _states.asStateFlow()
 
     private val jobs = HashMap<String, Job>()
 
+    fun sharedState(): RootfsInstallState? = _states.value[WorkspaceRuntimeIds.RUNTIME_KEY_SHARED]
+
+    fun stateForKey(key: String): RootfsInstallState? = _states.value[key]
+
     fun state(workspaceId: String): RootfsInstallState? = _states.value[workspaceId]
 
-    /** Starts an install; throws [RootfsInstallAlreadyRunningException] when one is in flight. */
-    suspend fun start(workspaceId: String, url: String = defaultRootfsUrl()): RootfsInstallState {
+    fun stateForWorkspace(workspaceId: String, isSharedRuntime: Boolean): RootfsInstallState? {
+        val raw = if (isSharedRuntime) _states.value[WorkspaceRuntimeIds.RUNTIME_KEY_SHARED] else _states.value[workspaceId]
+        return raw?.copy(workspaceId = workspaceId)
+    }
+
+    /** Starts an install/reinstall of the global shared Linux runtime. */
+    suspend fun startShared(
+        url: String? = null,
+        mirror: WorkspaceEnvMirror = WorkspaceEnvMirror.OFFICIAL,
+    ): RootfsInstallState {
+        val rtManager = runtimeManager ?: error("Shared runtime manager is not configured")
+        val key = WorkspaceRuntimeIds.RUNTIME_KEY_SHARED
+        val resolvedUrl = url?.trim()?.takeIf { it.isNotEmpty() } ?: defaultRootfsUrl(mirror = mirror)
+        val initial = RootfsInstallState(
+            workspaceId = key,
+            status = RootfsInstallState.STATUS_INSTALLING,
+            url = resolvedUrl,
+            stage = RootfsInstallStage.DOWNLOADING,
+        )
+        synchronized(jobs) {
+            if (jobs[key]?.isActive == true) throw RootfsInstallAlreadyRunningException()
+            _states.update { it + (key to initial) }
+            jobs[key] = scope.launch(Dispatchers.IO) {
+                try {
+                    rtManager.installShared(url = url, mirror = mirror) { progress ->
+                        _states.update { states ->
+                            val current = states[key] ?: return@update states
+                            states + (key to current.copy(
+                                stage = progress.stage,
+                                bytesRead = progress.bytesRead,
+                                totalBytes = progress.totalBytes,
+                                entriesExtracted = progress.entriesExtracted,
+                                currentEntry = progress.currentEntry,
+                            ))
+                        }
+                    }
+                    _states.update { it - key }
+                    onRuntimeChanged(key)
+                } catch (cancelled: CancellationException) {
+                    _states.update { it - key }
+                    throw cancelled
+                } catch (error: Throwable) {
+                    Log.w(TAG, "shared rootfs install failed", error)
+                    _states.update { states ->
+                        states + (key to initial.copy(
+                            status = RootfsInstallState.STATUS_FAILED,
+                            stage = null,
+                            error = error.message ?: error::class.java.simpleName,
+                        ))
+                    }
+                } finally {
+                    synchronized(jobs) {
+                        if (jobs[key] == coroutineContext[Job]) jobs.remove(key)
+                    }
+                }
+            }
+        }
+        return initial
+    }
+
+    /** Starts an install; shared workspaces automatically route to `"runtime:shared"`. */
+    suspend fun start(
+        workspaceId: String,
+        url: String = defaultRootfsUrl(),
+        mirror: WorkspaceEnvMirror = WorkspaceEnvMirror.OFFICIAL,
+    ): RootfsInstallState {
         val workspace = repository.getById(workspaceId) ?: throw NoSuchElementException("Workspace not found: $workspaceId")
         if (workspace.remoteEnabled) {
             throw IllegalStateException("Rootfs installation is not supported for remote SSH workspaces")
+        }
+        if (workspace.isSharedRuntime && runtimeManager != null) {
+            return startShared(url = url, mirror = mirror).copy(workspaceId = workspaceId)
         }
         val initial = RootfsInstallState(
             workspaceId = workspaceId,
@@ -118,6 +184,7 @@ class WorkspaceRootfsInstallService(
                         }
                     }
                     _states.update { it - workspaceId }
+                    onRuntimeChanged("ws:$workspaceId")
                 } catch (cancelled: CancellationException) {
                     _states.update { it - workspaceId }
                     throw cancelled
@@ -140,17 +207,29 @@ class WorkspaceRootfsInstallService(
         return initial
     }
 
-    /** Cancels a running install (the workspace returns to its previous shell status). */
-    fun cancel(workspaceId: String): Boolean = synchronized(jobs) {
-        val job = jobs[workspaceId]?.takeIf { it.isActive } ?: return false
+    fun cancelShared(): Boolean = cancelByKey(WorkspaceRuntimeIds.RUNTIME_KEY_SHARED)
+
+    /** Cancels a running install (routes shared workspaces to `"runtime:shared"`). */
+    fun cancel(workspaceId: String): Boolean {
+        if (cancelByKey(workspaceId)) return true
+        return false
+    }
+
+    fun cancelForWorkspace(workspaceId: String, isSharedRuntime: Boolean): Boolean =
+        cancelByKey(if (isSharedRuntime) WorkspaceRuntimeIds.RUNTIME_KEY_SHARED else workspaceId)
+
+    private fun cancelByKey(key: String): Boolean = synchronized(jobs) {
+        val job = jobs[key]?.takeIf { it.isActive } ?: return false
         job.cancel(CancellationException("Rootfs install cancelled"))
         true
     }
 
+    fun dismissShared() = dismiss(WorkspaceRuntimeIds.RUNTIME_KEY_SHARED)
+
     /** Clears a failed state once the user has seen it. */
-    fun dismiss(workspaceId: String) {
+    fun dismiss(key: String) {
         _states.update { states ->
-            if (states[workspaceId]?.installing == true) states else states - workspaceId
+            if (states[key]?.installing == true) states else states - key
         }
     }
 }

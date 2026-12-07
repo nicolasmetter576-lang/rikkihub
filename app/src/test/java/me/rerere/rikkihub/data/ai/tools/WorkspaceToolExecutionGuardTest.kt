@@ -112,20 +112,36 @@ class WorkspaceToolExecutionGuardTest {
 
     @Test
     fun nonReadyWorkspaceIsRefused() {
+        // BROKEN 拒绝一切工具（含文件读取）
+        val brokenError = runCatching {
+            requireWorkspaceToolAdmissible(identity(), workspace(shellStatus = WorkspaceShellStatus.BROKEN.name))
+        }.exceptionOrNull()
+        assertEquals(
+            "BROKEN must refuse file tools",
+            WorkspaceToolUnavailableException.Reason.NOT_READY,
+            reasonOf(brokenError),
+        )
+        // DISABLED / INSTALLING / BROKEN 均拒绝命令行工具
         for (status in listOf(
             WorkspaceShellStatus.DISABLED,
             WorkspaceShellStatus.INSTALLING,
             WorkspaceShellStatus.BROKEN,
         )) {
             val error = runCatching {
-                requireWorkspaceToolAdmissible(identity(), workspace(shellStatus = status.name))
+                requireWorkspaceToolAdmissible(
+                    identity(stableId = BuiltinToolIds.WORKSPACE_SHELL),
+                    workspace(shellStatus = status.name),
+                )
             }.exceptionOrNull()
             assertEquals(
-                "$status must refuse",
+                "$status must refuse workspace_shell",
                 WorkspaceToolUnavailableException.Reason.NOT_READY,
                 reasonOf(error),
             )
         }
+        // 轻量无 Linux（DISABLED / INSTALLING）放行文件读取
+        requireWorkspaceToolAdmissible(identity(), workspace(shellStatus = WorkspaceShellStatus.DISABLED.name))
+        requireWorkspaceToolAdmissible(identity(), workspace(shellStatus = WorkspaceShellStatus.INSTALLING.name))
     }
 
     @Test
@@ -765,8 +781,11 @@ class WorkspaceToolExecutionGuardTest {
 
     @Test
     fun nonReadyWorkspaceYieldsEmptySchema() = runBlocking {
-        val tools = build(workspace(shellStatus = WorkspaceShellStatus.INSTALLING.name))
-        assertTrue(tools.isEmpty())
+        val brokenTools = build(workspace(shellStatus = WorkspaceShellStatus.BROKEN.name))
+        assertTrue(brokenTools.isEmpty())
+        val installingTools = build(workspace(shellStatus = WorkspaceShellStatus.INSTALLING.name))
+        assertFalse(installingTools.any { it.name == BuiltinToolIds.WORKSPACE_SHELL })
+        assertTrue(installingTools.any { it.name == BuiltinToolIds.WORKSPACE_READ_FILE })
         Unit
     }
 

@@ -65,7 +65,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -77,6 +76,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import me.rerere.rikkihub.ui.components.ui.CompactListItem
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Sparkles
@@ -115,6 +116,7 @@ import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.Navigator
 import me.rerere.rikkihub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
+import me.rerere.hugeicons.stroke.CommandLine
 import me.rerere.hugeicons.stroke.ImageToVideo
 import me.rerere.hugeicons.stroke.InformationCircle
 import me.rerere.hugeicons.stroke.Translate
@@ -147,7 +149,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = innerPadding + PaddingValues(8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item("search") {
                 OutlinedTextField(
@@ -249,6 +251,7 @@ internal val settingBlocks = listOf(
             SettingEntry(R.string.setting_page_mcp, HugeIcons.McpServer, Screen.SettingMcp),
             SettingEntry(R.string.setting_page_cc_disguise, HugeIcons.Mask, Screen.SettingCCDisguise),
             SettingEntry(R.string.setting_page_cache_keep_alive, HugeIcons.Fire, Screen.SettingCacheKeepAlive),
+            SettingEntry(R.string.cli_title, HugeIcons.CommandLine, Screen.SettingCli),
         )
     ),
     SettingBlock(
@@ -378,8 +381,8 @@ private fun SettingGrid(block: SettingBlock, onOpen: (Screen) -> Unit, modifier:
         CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
             Text(
                 text = stringResource(block.title),
-                style = MaterialTheme.typography.titleSmallEmphasized,
-                modifier = Modifier.padding(start = AppSpacing.xxs, top = AppSpacing.xs, bottom = AppSpacing.xs),
+                style = MaterialTheme.typography.titleSmallEmphasized.copy(fontSize = 13.sp, lineHeight = 17.sp),
+                modifier = Modifier.padding(start = AppSpacing.xxs, top = 2.dp, bottom = 4.dp),
             )
         }
         // 和 CardGroup 一样整块一张卡：格子紧贴，行间横线、两列之间竖线
@@ -398,7 +401,7 @@ private fun SettingGrid(block: SettingBlock, onOpen: (Screen) -> Unit, modifier:
                     SettingGridCell(row[0], onOpen, Modifier.weight(1f).fillMaxHeight())
                     if (row.size == 2) {
                         VerticalDivider(
-                            modifier = Modifier.padding(vertical = AppSpacing.sm),
+                            modifier = Modifier.padding(vertical = 8.dp),
                             thickness = CardGroupDividerThickness,
                             color = dividerColor,
                         )
@@ -420,15 +423,15 @@ private fun SettingGridCell(entry: SettingEntry, onOpen: (Screen) -> Unit, modif
                 onClick = { onOpen(entry.screen) },
                 onLongClick = entry.longPressScreen?.let { screen -> { onOpen(screen) } },
             )
-            .heightIn(min = 56.dp)
-            .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
+            .heightIn(min = 44.dp)
+            .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Icon(entry.icon, contentDescription = null, modifier = Modifier.size(22.dp))
+        Icon(entry.icon, contentDescription = null, modifier = Modifier.size(20.dp))
         Text(
             text = stringResource(entry.title),
-            style = MaterialTheme.typography.bodyLarge,
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp, lineHeight = 19.sp),
         )
     }
 }
@@ -445,7 +448,8 @@ internal fun SettingNavArrow() {
 @Composable
 private fun ProviderConfigWarningCard(navController: Navigator) {
     Card(
-        modifier = Modifier.padding(8.dp),
+        modifier = Modifier.padding(horizontal = AppSpacing.xxs),
+        shape = RoundedCornerShape(CardGroupCorner),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.errorContainer
         )
@@ -453,22 +457,23 @@ private fun ProviderConfigWarningCard(navController: Navigator) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(8.dp),
+                .padding(4.dp),
             horizontalAlignment = Alignment.End
         ) {
-            ListItem(
+            CompactListItem(
                 supportingContent = {
                     Text(stringResource(R.string.setting_page_config_api_desc))
                 },
                 leadingContent = {
-                    Icon(HugeIcons.Alert01, null)
+                    Icon(HugeIcons.Alert01, null, modifier = Modifier.size(20.dp))
                 },
                 colors = ListItemDefaults.colors(
                     containerColor = Color.Transparent
-                )
-            ) {
-                Text(stringResource(R.string.setting_page_config_api_title))
-            }
+                ),
+                headlineContent = {
+                    Text(stringResource(R.string.setting_page_config_api_title))
+                },
+            )
 
             TextButton(
                 onClick = {

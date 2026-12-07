@@ -55,6 +55,15 @@ class SkillManager internal constructor(
         (users + listCatalog(builtinRoot, true)).distinctBy { it.name }
     }
 
+    /** Strictly read-only snapshot of already-present skill directories; never creates dirs or publishes builtins. */
+    fun listSkillsReadOnly(): List<SkillMetadata> {
+        val userDir = filesRoot.resolve(FileFolders.SKILLS)
+        val users = if (userDir.isDirectory) listCatalog(userDir, false) else emptyList()
+        val builtinRoot = File(filesRoot, FileFolders.BUILTIN_SKILLS)
+        val builtins = if (builtinRoot.isDirectory) listCatalog(builtinRoot, true) else emptyList()
+        return (users + builtins).distinctBy { it.name }
+    }
+
     private fun listCatalog(root: File, builtin: Boolean): List<SkillMetadata> {
         if (root.canonicalFile != root.absoluteFile.normalize()) return emptyList()
         return listSkillDirs(root).sortedBy { it.name }.mapNotNull { dir ->

@@ -25,9 +25,13 @@ class WorkspaceAgentsSnapshotTest {
     }
 
     @Test fun notReadyAndUnavailableSlicesDisallowInstructions() {
-        val snapshot = createWorkspaceToolSnapshot(workspace.copy(shellStatus = WorkspaceShellStatus.DISABLED.name), null,
+        val broken = createWorkspaceToolSnapshot(workspace.copy(shellStatus = WorkspaceShellStatus.BROKEN.name), null,
             cwd = "/workspace/project", loadWorkspace = { workspace })
-        assertFalse(snapshot.capabilities.instructionsEligible)
+        assertFalse(broken.capabilities.instructionsEligible)
+        val light = createWorkspaceToolSnapshot(workspace.copy(shellStatus = WorkspaceShellStatus.DISABLED.name), null,
+            cwd = "/workspace/project", loadWorkspace = { workspace })
+        assertTrue(light.capabilities.instructionsEligible)
+        assertFalse(light.capabilities.shellReady)
         assertFalse(unavailableWorkspaceToolSlice("w", emptyMap(), null).capabilities.instructionsEligible)
     }
 

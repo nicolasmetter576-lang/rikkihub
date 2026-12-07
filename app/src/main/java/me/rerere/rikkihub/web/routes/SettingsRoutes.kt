@@ -222,7 +222,11 @@ fun Route.settingsRoutes(
             val raw = body["workspaceId"]?.let { elem ->
                 if (elem is JsonNull) null else elem.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             }
-            if (raw != null && raw != Settings.SHARED_CLI_WORKSPACE_AUTO && workspaceRepository != null) {
+            if (raw != null &&
+                raw != Settings.SHARED_CLI_WORKSPACE_AUTO &&
+                raw != me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID &&
+                workspaceRepository != null
+            ) {
                 val ws = workspaceRepository.getById(raw) ?: throw NotFoundException("Workspace not found")
                 if (ws.remoteEnabled) throw BadRequestException("Remote workspace cannot be used as shared CLI runtime")
             }

@@ -215,7 +215,8 @@ internal fun mergeAssistant(
         enableWebSearch = incoming.enableWebSearch,
         useAssistantAvatar = incoming.useAssistantAvatar,
         workspaceId = incoming.workspaceId,
-        defaultCliAgentId = if (incoming.workspaceId == null || incoming.workspaceId != existing.workspaceId) null else existing.defaultCliAgentId,
+        defaultCliAgentId = if (incoming.workspaceId != existing.workspaceId) null else existing.defaultCliAgentId,
+        defaultCliPermissionMode = if (incoming.workspaceId != existing.workspaceId) null else existing.defaultCliPermissionMode,
         enableMemory = incoming.enableMemory,
         useGlobalMemory = incoming.useGlobalMemory,
         // 旧版网页不带这个键，不能拿默认值覆盖用户关掉的设置

@@ -27,7 +27,7 @@ class LocalWorkspaceBackend(
     override fun filesDir(root: String): File = manager.filesDir(root)
     override fun hasRootfs(root: String): Boolean = manager.hasRootfs(root)
     override fun rootfsEnvironment(root: String): RootfsEnvironment? = manager.rootfsEnvironment(root)
-    override fun workspaceExists(root: String): Boolean = manager.workspaceDir(root).isDirectory
+    override fun workspaceExists(root: String): Boolean = manager.filesDir(root).isDirectory
     override fun deleteWorkspace(root: String): Boolean = manager.deleteWorkspace(root)
     override fun cleanupAllTempDirs() = manager.cleanupAllTempDirs()
 
@@ -100,19 +100,36 @@ class LocalWorkspaceBackend(
     }
 
     override fun rootfsFileSize(root: String, path: String, mounts: WorkspaceMountSelection) =
-        manager.rootfsFileSize(root, path, bindMounts(mounts), mounts.filesScope)
+        manager.rootfsFileSize(root, path, bindMounts(mounts), mounts.filesScope, mounts.allowSystemRootfs)
     override fun exportRootfsFile(root: String, path: String, outputStream: OutputStream, mounts: WorkspaceMountSelection) =
-        manager.exportRootfsFile(root, path, outputStream, bindMounts(mounts), mounts.filesScope)
+        manager.exportRootfsFile(root, path, outputStream, bindMounts(mounts), mounts.filesScope, mounts.allowSystemRootfs)
     override fun openRootfsFileBounded(root: String, path: String, maxBytes: Long, mounts: WorkspaceMountSelection) =
-        manager.openRootfsFileBounded(root, path, maxBytes, bindMounts(mounts), mounts.filesScope)
+        manager.openRootfsFileBounded(root, path, maxBytes, bindMounts(mounts), mounts.filesScope, mounts.allowSystemRootfs)
     override fun rootfsStat(root: String, path: String, mounts: WorkspaceMountSelection) =
-        manager.rootfsStat(root, path, bindMounts(mounts), mounts.filesScope)
+        manager.rootfsStat(root, path, bindMounts(mounts), mounts.filesScope, mounts.allowSystemRootfs)
     override fun resolveRootfsFile(root: String, path: String, mounts: WorkspaceMountSelection) =
-        manager.resolveRootfsFile(root, path, bindMounts(mounts), mounts.filesScope)
+        manager.resolveRootfsFile(root, path, bindMounts(mounts), mounts.filesScope, mounts.allowSystemRootfs)
     override fun listRootfs(root: String, path: String, mounts: WorkspaceMountSelection) =
-        manager.listRootfs(root, path, bindMounts(mounts), mounts.filesScope)
-    override fun writeRootfsText(root: String, path: String, text: String, overwrite: Boolean, mounts: WorkspaceMountSelection) =
-        manager.writeRootfsText(root, path, text, overwrite, mounts = bindMounts(mounts), filesScope = mounts.filesScope)
+        manager.listRootfs(root, path, bindMounts(mounts), mounts.filesScope, mounts.allowSystemRootfs)
+    override fun writeRootfsText(
+        root: String,
+        path: String,
+        text: String,
+        overwrite: Boolean,
+        mounts: WorkspaceMountSelection,
+        createMissingParents: Boolean,
+    ) = manager.writeRootfsText(
+        root = root,
+        path = path,
+        text = text,
+        overwrite = overwrite,
+        mounts = bindMounts(mounts),
+        filesScope = mounts.filesScope,
+        allowSystemRootfs = mounts.allowSystemRootfs,
+        createMissingParents = createMissingParents,
+    )
+    override fun deleteRootfsFile(root: String, path: String, mounts: WorkspaceMountSelection): Boolean =
+        manager.deleteRootfsFile(root, path, bindMounts(mounts), mounts.filesScope, mounts.allowSystemRootfs)
 
     override fun deleteFile(root: String, path: String, recursive: Boolean, area: WorkspaceStorageArea) =
         manager.deleteFile(root, path, recursive, area)
@@ -163,12 +180,22 @@ class LocalWorkspaceBackend(
 
     override fun openShell(root: String, request: WorkspaceShellRequest): WorkspacePty {
         manager.ensureWorkspace(root)
+        val runtimeMounts = manager.buildRuntimeBindMounts(
+            root = root,
+            exposedTargets = request.mounts.exposedTargets,
+            deviceMounts = deviceMounts(request.mounts),
+        )
+        val histFile = when {
+            request.disableHistory -> "/dev/null"
+            manager.isSharedRuntime(root) -> WorkspaceManager.SHARED_HISTFILE
+            else -> null
+        }
         return WorkspaceInteractiveShell.start(
             nativeLibraryDir = nativeLibraryDir,
             filesDir = manager.filesDir(root),
             linuxDir = manager.linuxDir(root),
             tempDir = manager.tempDir(root),
-            bindMounts = bindMounts(request.mounts),
+            bindMounts = runtimeMounts,
             rows = request.rows.coerceIn(1, 500),
             columns = request.columns.coerceIn(1, 1000),
             extraEnv = request.extraEnv,
@@ -176,17 +203,25 @@ class LocalWorkspaceBackend(
             patchOptions = RootfsPatchOptions(nameservers = request.patchOptions.nameservers.take(8)),
             shellCompatibilityMode = request.shellCompatibilityMode,
             filesScope = request.mounts.filesScope,
+            histFile = histFile,
         )
     }
 
     override fun openSubprocess(root: String, request: WorkspaceSubprocessRequest): WorkspaceSubprocess {
-        manager.ensureWorkspace(root)
+        if (!request.isolatedEmptyWorkspace && request.explicitWorkspaceDir == null) {
+            manager.ensureWorkspace(root)
+        }
+        val runtimeMounts = manager.buildRuntimeBindMounts(
+            root = root,
+            exposedTargets = request.mounts.exposedTargets,
+            deviceMounts = deviceMounts(request.mounts),
+        )
         return WorkspaceSubprocess.start(
             nativeLibraryDir = nativeLibraryDir,
             filesDir = manager.filesDir(root),
             linuxDir = manager.linuxDir(root),
             tempDir = manager.tempDir(root),
-            bindMounts = bindMounts(request.mounts),
+            bindMounts = runtimeMounts,
             request = request,
             patcher = patcher,
         )

@@ -108,8 +108,11 @@ class BookToolPromptsTest {
         assertTrue(BuiltinToolIds.BOOK_READ in ids && BuiltinToolIds.WORKSPACE_WRITE_FILE in ids)
         assertFalse(BuiltinToolIds.WORKSPACE_SHELL in ids)
         assertTrue(BuiltinToolIds.WORKSPACE_SHELL in declaredWorkspaceToolIds(workspace(book = true, ready = true)))
-        // 标准模式没装好 Rootfs 仍然什么都不声明
-        assertTrue(declaredWorkspaceToolIds(workspace(book = false)).isEmpty())
+        // 标准模式未装 Linux（DISABLED）走轻量就绪：声明文件/子代理工具，不声明 workspace_shell；BROKEN 才为空
+        val lightIds = declaredWorkspaceToolIds(workspace(book = false))
+        assertTrue(BuiltinToolIds.WORKSPACE_READ_FILE in lightIds && BuiltinToolIds.WORKSPACE_WRITE_FILE in lightIds)
+        assertFalse(BuiltinToolIds.WORKSPACE_SHELL in lightIds)
+        assertTrue(declaredWorkspaceToolIds(workspace(book = false).copy(shellStatus = WorkspaceShellStatus.BROKEN.name)).isEmpty())
         // 逐个关掉的工具照样不声明
         assertFalse(BuiltinToolIds.BOOK_UPDATE in declaredWorkspaceToolIds(workspace(book = true, enablement = """{"book_update":false}""")))
     }

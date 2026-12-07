@@ -628,6 +628,7 @@ class WorkspacePersistentBashSessionManager(
                     columns = 80,
                     patchOptions = me.rerere.workspace.RootfsPatchOptionsSpec(nameservers = appContext.activeDnsServers()),
                     requireInitialCwd = workspace.remoteEnabled,
+                    disableHistory = true,
                 ), filesScope = filesScope)
                 LiveSession(workspaceId = workspaceId, key = key, pty = pty)
             },

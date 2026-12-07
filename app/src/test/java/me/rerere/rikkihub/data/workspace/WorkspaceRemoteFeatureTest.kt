@@ -245,6 +245,12 @@ class WorkspaceRemoteFeatureTest {
                 wsMap[id]?.let { wsMap[id] = it.copy(codemodeApproval = approval, updatedAt = updatedAt) }
                 return 1
             }
+            override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long): Int {
+                wsMap[id]?.let { wsMap[id] = it.copy(linuxRuntimeId = runtimeId, updatedAt = updatedAt) }
+                return 1
+            }
+            override suspend fun updateShellStatusForIds(ids: List<String>, shellStatus: String, updatedAt: Long): Int =
+                ids.count { id -> wsMap[id]?.let { wsMap[id] = it.copy(shellStatus = shellStatus, updatedAt = updatedAt); true } == true }
             override suspend fun deleteById(id: String) = if (wsMap.remove(id) != null) 1 else 0
         }
         val remoteMap = java.util.concurrent.ConcurrentHashMap<String, me.rerere.rikkihub.data.db.entity.WorkspaceRemoteConfigEntity>()
@@ -356,8 +362,10 @@ class WorkspaceRemoteFeatureTest {
         )
         val remoteHarnessWs = remoteNormalWs.copy(harnessMinimal = true, exposeUpload = true, exposeSkills = true, exposeToolOutputs = true)
 
-        assertTrue(remoteNormalWs.toolsReady)
-        assertTrue(remoteHarnessWs.toolsReady)
+        assertTrue(remoteNormalWs.filesReady)
+        assertTrue(remoteNormalWs.shellReady)
+        assertTrue(remoteHarnessWs.filesReady)
+        assertTrue(remoteHarnessWs.shellReady)
         assertEquals(setOf("/tool_outputs", "/subagent_runs"), remoteHarnessWs.exposedMountTargets())
 
         assertFalse(resolveWorkspaceToolApproval(BuiltinToolIds.WORKSPACE_SHELL, emptyMap(), remoteEnabled = false))
@@ -417,6 +425,8 @@ class WorkspaceRemoteFeatureTest {
             override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0
             override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = 0
+            override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long) = 0
+            override suspend fun updateShellStatusForIds(ids: List<String>, shellStatus: String, updatedAt: Long) = 0
             override suspend fun deleteById(id: String) = 0
         }
         val wrotePrompt = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -625,6 +635,12 @@ class WorkspaceRemoteFeatureTest {
                 wsMap[id]?.let { wsMap[id] = it.copy(codemodeApproval = approval, updatedAt = updatedAt) }
                 return 1
             }
+            override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long): Int {
+                wsMap[id]?.let { wsMap[id] = it.copy(linuxRuntimeId = runtimeId, updatedAt = updatedAt) }
+                return 1
+            }
+            override suspend fun updateShellStatusForIds(ids: List<String>, shellStatus: String, updatedAt: Long): Int =
+                ids.count { id -> wsMap[id]?.let { wsMap[id] = it.copy(shellStatus = shellStatus, updatedAt = updatedAt); true } == true }
             override suspend fun deleteById(id: String) = if (wsMap.remove(id) != null) 1 else 0
         }
         val remoteDao = Proxy.newProxyInstance(

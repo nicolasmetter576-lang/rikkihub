@@ -144,8 +144,8 @@ internal fun buildWorkspaceTools(
     /** Raw configured remote directory path (when workspace.remoteEnabled == true). */
     remotePath: String? = null,
 ): List<Tool> {
-    // schema 过滤口径与守卫一致：非 READY 一个工具都不声明（作品模式的文件类工具除外）
-    if (!workspace.toolsReady) return emptyList()
+    // schema 过滤口径与守卫一致：目录损坏（!filesReady）一个工具都不声明；未装 Linux 时文件/子代理/作品/codemode 工具正常声明，命令行工具由 hasToolBackend 过滤
+    if (!workspace.filesReady) return emptyList()
     val approvalOverrides = workspace.toolApprovalOverrides()
     fun needsApproval(name: String) = resolveWorkspaceToolApproval(name, approvalOverrides, workspace.remoteEnabled)
     val remoteContext = if (workspace.remoteEnabled) {
@@ -335,6 +335,11 @@ private fun createReadFileTool(
         val repo = requireWorkspaceRepo(workspaceRepository)
         val params = it.jsonObject
         val path = params.absolutePath("path", remoteEnabled = workspace.remoteEnabled)
+        if (!workspace.remoteEnabled) {
+            require(!me.rerere.workspace.WorkspaceManager.isReservedFileToolPath(path)) {
+                "Path is reserved and cannot be accessed by file tools: $path"
+            }
+        }
         val offset = params.readFileInteger("offset", minimum = 0)
         val requestedMaxChars = params.readFileInteger("max_chars", minimum = 1)
         val paginated = offset != null || requestedMaxChars != null
@@ -531,6 +536,11 @@ private fun createEditFileTool(
         val repo = requireWorkspaceRepo(workspaceRepository)
         val params = it.jsonObject
         val path = params.absolutePath("path", remoteEnabled = workspace.remoteEnabled)
+        if (!workspace.remoteEnabled) {
+            require(!me.rerere.workspace.WorkspaceManager.isReservedFileToolPath(path)) {
+                "Path is reserved and cannot be accessed by file tools: $path"
+            }
+        }
         val oldText = params.string("old_text") ?: error("old_text is required")
         val newText = params.string("new_text") ?: error("new_text is required")
         val replaceAll = params["replace_all"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
@@ -712,6 +722,7 @@ private fun createStrReplaceEditorTool(
             workspaceRepository = repo,
             filesScope = filesScope,
             remoteEnabled = workspace.remoteEnabled,
+            shellReady = workspace.shellReady,
         )
         listOf(UIMessagePart.Text(output))
     },
@@ -965,11 +976,11 @@ internal fun oversizedFileReadMessage(
     val shellTool = when {
         phoneLocalOnRemote -> null // 远程 shell 运行在电脑端，无法访问手机本地 /tool_outputs 与 /subagent_runs
         parsed == null -> null // 配置损坏 fail-closed：不推荐任何工具
-        minimal -> BuiltinToolIds.BASH.takeIf { parsed.toolEnabled(it) }
-        else -> BuiltinToolIds.WORKSPACE_SHELL.takeIf { parsed.toolEnabled(it) }
+        minimal -> BuiltinToolIds.BASH.takeIf { parsed.toolEnabled(it) && workspace.hasToolBackend(it) }
+        else -> BuiltinToolIds.WORKSPACE_SHELL.takeIf { parsed.toolEnabled(it) && workspace.hasToolBackend(it) }
     }
     val editorTool = if (minimal) BuiltinToolIds.STR_REPLACE_EDITOR else null
-    val editorEnabled = editorTool != null && parsed?.toolEnabled(editorTool) == true
+    val editorEnabled = editorTool != null && parsed?.toolEnabled(editorTool) == true && workspace.hasToolBackend(editorTool)
     val remoteNonPosix = workspace.remoteEnabled &&
         me.rerere.rikkihub.data.workspace.inferRemotePathStyle(remotePath) != me.rerere.rikkihub.data.workspace.RemotePathStyle.POSIX
     val onlyMode = workspace.resolvedCodemodeMode == CodemodeMode.ONLY
@@ -1048,20 +1059,28 @@ private suspend fun WorkspaceRepository.writeToolText(
     text: String,
     overwrite: Boolean,
     filesScope: String?,
-): WorkspaceFileEntry =
-    if (workspace.remoteEnabled) {
+): WorkspaceFileEntry {
+    val latest = getById(workspace.id) ?: workspace
+    if (latest.remoteEnabled) {
         // Remote workspaces (both direct SSH and synced book) enforce path bounds, filesScope,
         // symlink guards, and case-insensitive `.book` protection inside writeRootfsText.
-        writeRootfsText(workspace.id, path, text, overwrite, filesScope)
-    } else if (workspace.bookMode) {
-        val relative = filesRelativePath(workspace.id, path, filesScope)
+        return writeRootfsText(latest.id, path, text, overwrite, filesScope)
+    }
+    require(!me.rerere.workspace.WorkspaceManager.isReservedFileToolPath(path)) {
+        "Path is reserved and cannot be accessed by file tools: $path"
+    }
+    if (latest.bookMode) {
+        val relative = filesRelativePath(latest.id, path, filesScope)
         require(relative == null || !me.rerere.workspace.ssh.SshRemotePaths.isProtectedBookStructureRelative(relative)) {
             "$path is maintained by the app and cannot be modified directly with file tools."
         }
-        writeRootfsText(workspace.id, path, text, overwrite, filesScope)
-    } else {
-        writeTextInRootfs(workspace.id, path, text, overwrite, filesScope)
+        return writeRootfsText(latest.id, path, text, overwrite, filesScope, createMissingParents = true)
     }
+    if (!latest.shellReady) {
+        return writeRootfsText(latest.id, path, text, overwrite, filesScope, createMissingParents = true)
+    }
+    return writeTextInRootfs(latest.id, path, text, overwrite, filesScope)
+}
 
 private suspend fun WorkspaceRepository.writeTextInRootfs(
     workspaceId: String,

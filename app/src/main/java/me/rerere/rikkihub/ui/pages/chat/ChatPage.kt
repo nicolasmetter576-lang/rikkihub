@@ -487,23 +487,34 @@ private fun ChatPageContent(
     }
     val cliProcess by vm.cliProcessState.collectAsStateWithLifecycle()
     val cliRuntime = cliProcess?.takeIf { it.conversationId == conversation.id }?.runtime?.collectAsStateWithLifecycle()?.value
+    val cliCatalogStore: me.rerere.rikkihub.data.cli.CliCatalogStore = koinInject()
+    LaunchedEffect(cliCatalogStore) { cliCatalogStore.ensureLoaded() }
+    val cliCatalogs by cliCatalogStore.catalogs.collectAsStateWithLifecycle()
     var showCliSheet by remember { mutableStateOf(false) }
     val conversationAssistant = remember(setting.assistants, conversation.assistantId, setting.assistantId) {
         setting.getAssistantById(conversation.assistantId) ?: setting.getCurrentAssistant()
     }
     val assistant = conversationAssistant
+    val runtimeManager: me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager = koinInject()
+    val sharedRuntimeSnapshot by runtimeManager.sharedRuntimeState.collectAsStateWithLifecycle()
+    val allWorkspaces by workspaceRepository.listFlow().collectAsStateWithLifecycle(initialValue = emptyList())
     val sharedCliWorkspaceId by androidx.compose.runtime.produceState<String?>(
         initialValue = null,
         setting.sharedCliWorkspaceId,
         workspaceRepository,
+        sharedRuntimeSnapshot,
+        allWorkspaces,
     ) {
         value = workspaceRepository.resolveSharedCliWorkspaceId(setting.sharedCliWorkspaceId)
     }
     val cliWorkspaceId = conversationAssistant.workspaceId?.toString() ?: sharedCliWorkspaceId
     val cliUsesSharedWorkspace = conversationAssistant.workspaceId == null && sharedCliWorkspaceId != null
     val cliWorkspace by remember(cliWorkspaceId, workspaceRepository) {
-        if (cliWorkspaceId == null) kotlinx.coroutines.flow.flowOf(null)
-        else workspaceRepository.getByIdFlow(cliWorkspaceId)
+        if (cliWorkspaceId == null || cliWorkspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            kotlinx.coroutines.flow.flowOf(null)
+        } else {
+            workspaceRepository.getByIdFlow(cliWorkspaceId)
+        }
     }.collectAsStateWithLifecycle(initialValue = null)
     if (showCliSheet) {
         CliSessionSheet(
@@ -540,17 +551,25 @@ private fun ChatPageContent(
             onUpdateSettings = { vm.updateSettings(it) },
             stderrTail = vm::cliStderrTail,
             remoteWorkspace = !cliUsesSharedWorkspace && cliWorkspace?.remoteEnabled == true,
-            workspaceResolved = cliWorkspaceId == null || cliWorkspace != null,
+            workspaceResolved = cliWorkspaceId == null ||
+                cliWorkspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID ||
+                cliWorkspace != null,
             workspace = cliWorkspace,
             usesSharedWorkspace = cliUsesSharedWorkspace,
             onProfileMode = vm::setCliProfileMode,
             onWorkspaceAgent = vm::setCliWorkspaceAgent,
             onReplaceWorkspaceAgentBody = vm::setCliReplaceWorkspaceAgentBody,
             onBuildAgyPreview = vm::buildAgyContextPreview,
+            onLoadAgyTraceDetail = vm::readAgyTranscriptStepDetail,
             onRunAgySelfTest = {
                 val wsId = cliWorkspaceId ?: error("No workspace")
                 vm.runAgyGuardSelfTest(wsId)
             },
+            onOpenCliSettings = {
+                showCliSheet = false
+                navController.navigate(Screen.SettingCli)
+            },
+            onProbeCatalog = { agentId -> vm.probeCliCatalog(agentId, cliWorkspaceId) },
         )
     }
     var previewMode by rememberSaveable { mutableStateOf(false) }
@@ -837,7 +856,9 @@ private fun ChatPageContent(
                         cliProcess?.let { it.conversationId == conversation.id && it.busy } == true -> CliBarState.RUNNING
                         else -> CliBarState.DORMANT
                     },
-                    cliModelName = cliRuntime?.currentModelName,
+                    cliModelName = conversation.cliSession?.let { cli ->
+                        cliCatalogs.resolveModelLabel(cli, cliRuntime, cliWorkspaceId)
+                    } ?: cliRuntime?.currentModelName,
                     onOpenCli = { showCliSheet = true },
                     canClearContext = canClear,
                     onOpenCompressDialog = { showCompressDialog = true },
@@ -905,6 +926,9 @@ private fun ChatPageContent(
                                 CliModelCapsule(
                                     agentName = CliAgent.find(setting, cli.agentId)?.name ?: cli.agentId,
                                     runtime = cliRuntime,
+                                    cliSession = cli,
+                                    catalogSnapshot = cliCatalogs,
+                                    hostKey = cliWorkspaceId,
                                     onClick = { showCliSheet = true },
                                 )
                             }

@@ -53,7 +53,7 @@ class WorkspaceFilesRoutesTest {
                 File(files, "chapter.md").writeText("chapter")
                 File(manager.linuxDir(id), ".book").mkdirs()
                 WorkspaceEntity(
-                    id = id, name = id, root = id, shellStatus = WorkspaceShellStatus.DISABLED.name,
+                    id = id, name = id, root = id, shellStatus = WorkspaceShellStatus.READY.name,
                     createdAt = 1, updatedAt = 1, bookMode = id == "book",
                 )
             }

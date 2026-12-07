@@ -92,7 +92,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 상시 실행 감시 프로세스
   - Root를 사용하는 기능
 - 편집기
-  - 작업 공간 파일 편집기와 미리보기의 글꼴, 크기, 간격입니다. 웹 편집기에는 별도 설정이 있습니다.
+  - 기기 편집기와 미리보기의 글꼴 및 간격(웹과 별도).
   - 짝 기호 자동 완성 [switch]
   - 페이지 넘기기 방식
   - 볼륨 키로 페이지 넘기기 [switch]
@@ -125,6 +125,12 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 - MCP
 - CC 위장 설정
 - 캐시 유지
+- 작업 공간 CLI
+  - 기본 승인 방식
+  - 공유 CLI 런타임 (순수 채팅용)
+  - 기본 모델 및 옵션
+  - 내장
+  - 사용자 지정
 
 ## 채팅 및 어시스턴트
 

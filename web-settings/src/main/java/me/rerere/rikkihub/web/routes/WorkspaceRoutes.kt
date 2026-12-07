@@ -140,14 +140,322 @@ fun Route.workspaceRoutes(
     rootfsInstallService: me.rerere.rikkihub.data.workspace.WorkspaceRootfsInstallService? = null,
     remoteService: WorkspaceRemoteService? = null,
     bookHistory: BookHistory? = null,
+    envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
+    authConfigProvider: (() -> me.rerere.rikkihub.web.WebAuthConfig)? = null,
 ) {
-    // (workspaceId, area) 粒度互斥: 序列化单删/批删/归档
+    // (workspaceId / runtimeKey, area) 粒度互斥: 序列化单删/批删/归档（共享 LINUX 区按 runtimeKey 串行）
     val fileOpLocks = WorkspaceFileOperationLocks()
     // 归档是重 IO, 全局并发许可, 超额立即 429 不排队
     val archivePermits = WorkspaceArchivePermits()
 
+    fun resolveAuthConfig(): me.rerere.rikkihub.web.WebAuthConfig = authConfigProvider?.invoke() ?: run {
+        val current = settingsStore.settingsFlow.value
+        me.rerere.rikkihub.web.WebAuthConfig(
+            jwtEnabled = current.webServerJwtEnabled,
+            accessPassword = current.webServerAccessPassword,
+            requireHttps = current.webServerHttpsEnabled,
+            localhostOnly = false,
+        )
+    }
+
+    fun requireCliControl() = me.rerere.rikkihub.web.requireCliControlAllowed(resolveAuthConfig())
+
+    fun sharedRuntimeManager() = workspaceRepository.sharedRuntimeManager()
+
+    fun buildSharedRuntimeDto(): me.rerere.rikkihub.web.dto.SharedRuntimeDto {
+        val rt = sharedRuntimeManager()
+        val snap = rt?.sharedRuntimeState?.value
+        val stats = rt?.storageStats?.value ?: snap?.stats
+        val spec = me.rerere.rikkihub.data.workspace.BuiltinUbuntuBaseRootfs.specFor()
+        val mirror = snap?.mirror ?: me.rerere.rikkihub.data.workspace.WorkspaceEnvMirror.OFFICIAL
+        return me.rerere.rikkihub.web.dto.SharedRuntimeDto(
+            status = snap?.status ?: "DISABLED",
+            ready = snap?.ready == true,
+            installing = snap?.installing == true,
+            runtimeGeneration = snap?.runtimeGeneration.orEmpty(),
+            distro = snap?.distro,
+            agyInstalled = snap?.agyInstalled == true,
+            curlAvailable = snap?.curlAvailable == true,
+            sharedWorkspaceIds = snap?.sharedWorkspaceIds.orEmpty(),
+            hasSharedCliState = snap?.hasSharedCliState == true,
+            shellCompatibilityMode = snap?.shellCompatibilityMode == true,
+            mirror = mirror.name,
+            sharedSizeBytes = stats?.sharedSizeBytes,
+            rootfsCacheBytes = stats?.rootfsCacheBytes,
+            systemCacheBytes = stats?.systemCacheBytes,
+            orphanIsolatedWorkspaceIds = stats?.orphanIsolatedWorkspaceIds?.toList().orEmpty(),
+            installState = rootfsInstallService?.sharedState(),
+            defaultRootfsUrl = defaultRootfsUrl(mirror = mirror),
+            builtinChinaUrl = spec.chinaPrimaryUrl,
+            builtinOfficialUrl = spec.officialUrl,
+            revision = snap?.revision ?: 0L,
+        )
+    }
+
+    fun buildEnvSetupDto(key: String, statusOverride: me.rerere.rikkihub.data.workspace.WorkspaceEnvStatus? = null): me.rerere.rikkihub.web.dto.EnvSetupStatusDto {
+        val runState = envSetupService?.states?.value?.get(key)
+        val envStatus = statusOverride ?: envSetupService?.envStatuses?.value?.get(key)
+        return me.rerere.rikkihub.web.dto.EnvSetupStatusDto(
+            active = runState?.active == true,
+            running = runState?.status == me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupState.Status.RUNNING,
+            stage = runState?.step ?: runState?.status?.name?.lowercase(),
+            error = runState?.error,
+            log = runState?.log?.joinToString("\n").orEmpty(),
+            selectedComponents = runState?.items?.map { it.id }.orEmpty(),
+            components = me.rerere.rikkihub.data.workspace.WorkspaceEnvItem.entries.map { item ->
+                me.rerere.rikkihub.web.dto.EnvComponentStatusDto(
+                    id = item.id,
+                    installed = envStatus?.installed?.contains(item) == true,
+                    version = null,
+                )
+            },
+        )
+    }
+
     suspend fun WorkspaceEntity.toFullDto() =
-        toDto(remoteStatus = remoteService?.getStatus(id))
+        toDto(
+            remoteStatus = remoteService?.getStatus(id),
+            storageStats = sharedRuntimeManager()?.storageStats?.value,
+        )
+
+    fun parseMirrorOrNull(raw: String?): me.rerere.rikkihub.data.workspace.WorkspaceEnvMirror? {
+        val clean = raw?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: return null
+        return me.rerere.rikkihub.data.workspace.WorkspaceEnvMirror.entries.firstOrNull { it.name == clean }
+            ?: throw BadRequestException("Unsupported mirror: $raw")
+    }
+
+    // ---- 全局共享 Linux 运行时路由 (/api/workspace-runtimes/shared/*) ----
+    route("/workspace-runtimes/shared") {
+        get {
+            val rt = sharedRuntimeManager()
+            if (rt != null) {
+                rt.refreshSharedSnapshot()
+                if (rt.storageStats.value == null) rt.refreshStorageStatsAsync()
+            }
+            call.respond(buildSharedRuntimeDto())
+        }
+
+        post("/install") {
+            requireCliControl()
+            val svc = rootfsInstallService ?: throw BadRequestException("Rootfs install service is unavailable")
+            val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
+            val bodyText = call.receiveText()
+            val req = if (bodyText.isBlank()) {
+                me.rerere.rikkihub.web.dto.SharedRuntimeInstallRequest()
+            } else {
+                try {
+                    JsonInstant.decodeFromString<me.rerere.rikkihub.web.dto.SharedRuntimeInstallRequest>(bodyText)
+                } catch (_: Exception) {
+                    throw BadRequestException("Invalid shared install payload")
+                }
+            }
+            val snap = rt.sharedRuntimeState.value
+            if (rt.isSharedReady() && !req.confirmReplace) {
+                call.respond(
+                    HttpStatusCode.Conflict,
+                    me.rerere.rikkihub.web.dto.SharedRuntimeReplaceConflictDto(
+                        error = "Replacing the global shared Linux runtime requires confirmation",
+                        sharedWorkspaceIds = snap.sharedWorkspaceIds,
+                        hasSharedCliState = snap.hasSharedCliState,
+                    ),
+                )
+                return@post
+            }
+            val mirror = parseMirrorOrNull(req.mirror) ?: snap.mirror
+            val url = req.url?.trim()?.takeIf { it.isNotEmpty() } ?: defaultRootfsUrl(mirror = mirror)
+            svc.dismissShared()
+            try {
+                svc.startShared(url = url, mirror = mirror)
+            } catch (_: RootfsInstallAlreadyRunningException) {
+                throw CodedApiException(HttpStatusCode.Conflict, "ROOTFS_INSTALLING", "Shared rootfs install already running")
+            } catch (e: IllegalStateException) {
+                throw BadRequestException(e.message ?: "Unable to start shared rootfs installation")
+            }
+            call.respond(HttpStatusCode.Accepted, buildSharedRuntimeDto())
+        }
+
+        delete("/install") {
+            requireCliControl()
+            val svc = rootfsInstallService ?: throw BadRequestException("Rootfs install service is unavailable")
+            svc.cancelShared()
+            svc.dismissShared()
+            call.respond(HttpStatusCode.OK, buildSharedRuntimeDto())
+        }
+
+        delete {
+            requireCliControl()
+            val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
+            rootfsInstallService?.cancelShared()
+            try {
+                rt.uninstallShared()
+            } catch (e: IllegalStateException) {
+                throw BadRequestException(e.message ?: "Unable to uninstall shared runtime")
+            }
+            call.respond(HttpStatusCode.OK, buildSharedRuntimeDto())
+        }
+
+        post("/promote") {
+            requireCliControl()
+            val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
+            val req = call.receive<me.rerere.rikkihub.web.dto.SharedRuntimePromoteRequest>()
+            try {
+                rt.promoteWorkspaceToShared(req.workspaceId)
+            } catch (e: NoSuchElementException) {
+                throw NotFoundException(e.message ?: "Workspace not found")
+            } catch (e: IllegalArgumentException) {
+                throw BadRequestException(e.message ?: "Unable to promote workspace")
+            } catch (e: IllegalStateException) {
+                throw BadRequestException(e.message ?: "Unable to promote workspace")
+            }
+            call.respond(HttpStatusCode.OK, buildSharedRuntimeDto())
+        }
+
+        put("/settings") {
+            requireCliControl()
+            val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
+            val req = call.receive<me.rerere.rikkihub.web.dto.SharedRuntimeSettingsRequest>()
+            val mirror = parseMirrorOrNull(req.mirror)
+            rt.updateSharedSettings(
+                shellCompatibilityMode = req.shellCompatibilityMode,
+                mirror = mirror,
+            )
+            rt.refreshSharedSnapshot()
+            call.respond(HttpStatusCode.OK, buildSharedRuntimeDto())
+        }
+
+        post("/clean-cache") {
+            requireCliControl()
+            val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
+            val req = runCatching { call.receive<me.rerere.rikkihub.web.dto.SharedRuntimeCleanCacheRequest>() }
+                .getOrDefault(me.rerere.rikkihub.web.dto.SharedRuntimeCleanCacheRequest())
+            val scope = when (req.scope.trim().lowercase()) {
+                "download_cache", "download" -> me.rerere.rikkihub.data.workspace.CacheCleanScope.DOWNLOAD_CACHE
+                "all", "system", "download_and_system_cache" -> me.rerere.rikkihub.data.workspace.CacheCleanScope.ALL
+                else -> throw BadRequestException("Invalid cache clean scope: ${req.scope}")
+            }
+            val freed = try {
+                rt.cleanCache(scope)
+            } catch (e: IllegalStateException) {
+                throw BadRequestException(e.message ?: "Unable to clean cache")
+            }
+            call.respond(HttpStatusCode.OK, mapOf("freedBytes" to freed))
+        }
+
+        get("/env-setup") {
+            val svc = envSetupService ?: throw BadRequestException("Env setup service is unavailable")
+            val runCheck = call.request.queryParameters["check"]?.toBooleanStrictOrNull() == true
+            val checked = if (runCheck && sharedRuntimeManager()?.isSharedReady() == true) {
+                runCatching { svc.checkShared() }.getOrNull()
+            } else null
+            call.respond(buildEnvSetupDto(me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED, checked))
+        }
+
+        post("/env-setup") {
+            requireCliControl()
+            val svc = envSetupService ?: throw BadRequestException("Env setup service is unavailable")
+            val req = call.receive<me.rerere.rikkihub.web.dto.EnvSetupStartRequest>()
+            val items = req.components.mapNotNull { id ->
+                me.rerere.rikkihub.data.workspace.WorkspaceEnvItem.entries.firstOrNull { it.id == id || it.name.equals(id, ignoreCase = true) }
+            }.toSet()
+            if (items.isEmpty()) throw BadRequestException("No valid environment components selected")
+            val mirror = parseMirrorOrNull(req.mirror) ?: svc.lastMirror
+            try {
+                if (req.installSharedIfNeeded && sharedRuntimeManager()?.isSharedReady() != true) {
+                    svc.installSharedThenSetup(items = items, mirror = mirror)
+                } else {
+                    svc.startShared(items, mirror)
+                }
+            } catch (_: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupAlreadyRunningException) {
+                throw CodedApiException(HttpStatusCode.Conflict, "ENV_SETUP_RUNNING", "Environment setup already running")
+            } catch (e: IllegalStateException) {
+                throw BadRequestException(e.message ?: "Unable to start environment setup")
+            }
+            call.respond(HttpStatusCode.Accepted, buildEnvSetupDto(me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED))
+        }
+
+        delete("/env-setup") {
+            requireCliControl()
+            val svc = envSetupService ?: throw BadRequestException("Env setup service is unavailable")
+            svc.cancel(me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED)
+            svc.dismissShared()
+            call.respond(HttpStatusCode.OK, buildEnvSetupDto(me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED))
+        }
+
+        post("/terminal/sessions") {
+            requireCliControl()
+            val cols = call.request.queryParameters["cols"]?.toIntOrNull() ?: 80
+            val rows = call.request.queryParameters["rows"]?.toIntOrNull() ?: 24
+            val session = try {
+                terminalManager.createSession(me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID, cols, rows)
+            } catch (error: IllegalArgumentException) {
+                throw BadRequestException(error.message ?: "Unable to start shared terminal")
+            } catch (error: IllegalStateException) {
+                throw BadRequestException(error.message ?: "Unable to start shared terminal")
+            }
+            call.respond(
+                HttpStatusCode.Created,
+                WorkspaceTerminalSessionDto(
+                    id = session.id,
+                    workspaceId = session.workspaceId,
+                    createdAt = session.createdAt,
+                    cols = session.cols,
+                    rows = session.rows,
+                ),
+            )
+        }
+
+        webSocket("/terminal/sessions/{sessionId}") {
+            val sessionId = call.parameters["sessionId"] ?: run {
+                close(CloseReason(CloseReason.Codes.CANNOT_ACCEPT, "Missing session id"))
+                return@webSocket
+            }
+            val live = try {
+                terminalManager.get(sessionId)
+            } catch (_: NotFoundException) {
+                close(CloseReason(CloseReason.Codes.CANNOT_ACCEPT, "Terminal session not found"))
+                return@webSocket
+            }
+            if (live.workspaceId != me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+                close(CloseReason(CloseReason.Codes.CANNOT_ACCEPT, "Workspace mismatch"))
+                return@webSocket
+            }
+            terminalManager.markAttached(sessionId)
+            try {
+                coroutineScope {
+                    val writer = launch {
+                        for (frame in incoming) {
+                            when (frame) {
+                                is Frame.Binary -> live.pty.write(frame.readBytes())
+                                is Frame.Text -> handleControlFrame(live, frame.readText())
+                                is Frame.Close -> break
+                                else -> Unit
+                            }
+                        }
+                    }
+                    val reader = launch(Dispatchers.IO) {
+                        val buffer = ByteArray(4096)
+                        while (isActive) {
+                            val read = live.pty.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            send(Frame.Binary(true, buffer.copyOf(read)))
+                        }
+                        runCatching { close(CloseReason(CloseReason.Codes.NORMAL, "Shell exited")) }
+                        writer.cancel()
+                    }
+                    writer.join()
+                    runCatching { live.pty.close() }
+                    reader.cancel()
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                close(CloseReason(CloseReason.Codes.INTERNAL_ERROR, error.message ?: "Terminal error"))
+            } finally {
+                terminalManager.close(sessionId)
+            }
+        }
+    }
 
     route("/workspaces") {
         get {
@@ -187,6 +495,13 @@ fun Route.workspaceRoutes(
                 }
             } catch (error: IllegalArgumentException) {
                 throw BadRequestException(error.message ?: "Invalid workspace name")
+            }
+            if (request.setupSharedEnv && !workspace.remoteEnabled && workspace.isSharedRuntime) {
+                val rt = sharedRuntimeManager()
+                if (rt != null && !rt.isSharedReady() && rootfsInstallService != null) {
+                    val mirror = parseMirrorOrNull(request.mirror) ?: rt.sharedRuntimeState.value.mirror
+                    runCatching { rootfsInstallService.startShared(defaultRootfsUrl(mirror = mirror), mirror) }
+                }
             }
             call.respond(HttpStatusCode.Created, workspace.toFullDto())
         }
@@ -427,12 +742,103 @@ fun Route.workspaceRoutes(
             respondRemoteProbe(call, svc, workspaceId = id, request = request.copy(browsePath = target))
         }
 
+        post("/{id}/runtime-mode-preflight") {
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            requireWorkspace(workspaceRepository, id)
+            val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
+            val req = call.receive<me.rerere.rikkihub.web.dto.RuntimeModePreflightRequest>()
+            val res = rt.preflightRuntimeModeSwitch(id, req.mode)
+            call.respond(
+                me.rerere.rikkihub.web.dto.RuntimeModePreflightDto(
+                    allowed = res.allowed,
+                    activeModelExecution = res.activeModelExecution,
+                    activeCliGeneration = res.activeCliGeneration,
+                    requiredFreeBytes = res.requiredFreeBytes,
+                    availableFreeBytes = res.availableFreeBytes,
+                    insufficientStorage = res.insufficientStorage,
+                ),
+            )
+        }
+
+        post("/{id}/runtime-mode") {
+            requireCliControl()
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            requireWorkspace(workspaceRepository, id)
+            val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
+            val req = call.receive<me.rerere.rikkihub.web.dto.RuntimeModeSwitchRequest>()
+            try {
+                when (req.mode.trim().lowercase()) {
+                    "isolated_clone" -> rt.detachSharedToIsolatedClone(id)
+                    "isolated_fresh" -> rt.detachSharedToFreshIsolated(id)
+                    "merge_to_shared", "shared" -> rt.mergeIsolatedToShared(id)
+                    "promote_to_shared" -> rt.promoteWorkspaceToShared(id)
+                    "clean_orphan" -> rt.cleanOrphanIsolatedDir(id)
+                    else -> throw BadRequestException("Unsupported runtime mode action: ${req.mode}")
+                }
+            } catch (e: NoSuchElementException) {
+                throw NotFoundException(e.message ?: "Workspace not found")
+            } catch (e: IllegalArgumentException) {
+                throw BadRequestException(e.message ?: "Unable to switch runtime mode")
+            } catch (e: IllegalStateException) {
+                throw BadRequestException(e.message ?: "Unable to switch runtime mode")
+            }
+            val refreshed = requireWorkspace(workspaceRepository, id)
+            call.respond(HttpStatusCode.OK, refreshed.toFullDto())
+        }
+
+        if (envSetupService != null) {
+            get("/{id}/env-setup") {
+                val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+                val ws = requireWorkspace(workspaceRepository, id)
+                val key = if (ws.isSharedRuntime) me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED else id
+                val runCheck = call.request.queryParameters["check"]?.toBooleanStrictOrNull() == true
+                val checked = if (runCheck && !ws.remoteEnabled && ws.shellReady) {
+                    runCatching { envSetupService.check(id) }.getOrNull()
+                } else null
+                call.respond(buildEnvSetupDto(key, checked))
+            }
+            post("/{id}/env-setup") {
+                requireCliControl()
+                val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+                val ws = requireWorkspace(workspaceRepository, id)
+                if (ws.remoteEnabled) throw BadRequestException("Local environment setup is not supported for remote SSH workspaces")
+                val req = call.receive<me.rerere.rikkihub.web.dto.EnvSetupStartRequest>()
+                val items = req.components.mapNotNull { cid ->
+                    me.rerere.rikkihub.data.workspace.WorkspaceEnvItem.entries.firstOrNull { it.id == cid || it.name.equals(cid, ignoreCase = true) }
+                }.toSet()
+                if (items.isEmpty()) throw BadRequestException("No valid environment components selected")
+                val mirror = parseMirrorOrNull(req.mirror) ?: envSetupService.lastMirror
+                val key = if (ws.isSharedRuntime) me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED else id
+                try {
+                    if (ws.isSharedRuntime && req.installSharedIfNeeded && sharedRuntimeManager()?.isSharedReady() != true) {
+                        envSetupService.installSharedThenSetup(items = items, mirror = mirror)
+                    } else {
+                        envSetupService.start(id, items, mirror)
+                    }
+                } catch (_: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupAlreadyRunningException) {
+                    throw CodedApiException(HttpStatusCode.Conflict, "ENV_SETUP_RUNNING", "Environment setup already running")
+                } catch (e: IllegalStateException) {
+                    throw BadRequestException(e.message ?: "Unable to start environment setup")
+                }
+                call.respond(HttpStatusCode.Accepted, buildEnvSetupDto(key))
+            }
+            delete("/{id}/env-setup") {
+                requireCliControl()
+                val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+                val ws = requireWorkspace(workspaceRepository, id)
+                val key = if (ws.isSharedRuntime) me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED else id
+                envSetupService.cancel(key)
+                envSetupService.dismiss(key)
+                call.respond(HttpStatusCode.OK, buildEnvSetupDto(key))
+            }
+        }
+
         if (rootfsInstallService != null) {
-            // Web 也能装/重装 rootfs。状态与 App 工作区页共用同一个服务级任务。
+            // Web 也能装/重装 rootfs。状态与 App 工作区页共用同一个服务级任务（共享工作区自动映射至全局共享任务并要求替换确认）。
             get("/{id}/rootfs") {
                 val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-                requireWorkspace(workspaceRepository, id)
-                call.respond(RootfsInstallStatusDto(rootfsInstallService.state(id), defaultRootfsUrl()))
+                val ws = requireWorkspace(workspaceRepository, id)
+                call.respond(RootfsInstallStatusDto(rootfsInstallService.stateForWorkspace(id, ws.isSharedRuntime), defaultRootfsUrl()))
             }
             post("/{id}/rootfs") {
                 val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
@@ -440,8 +846,26 @@ fun Route.workspaceRoutes(
                 if (workspace.remoteEnabled) {
                     throw BadRequestException("Rootfs installation is not supported for remote SSH workspaces")
                 }
-                val url = parseRootfsInstallUrl(call.receiveText()) ?: defaultRootfsUrl()
-                rootfsInstallService.dismiss(id)
+                val rawBody = call.receiveText()
+                val confirmReplace = runCatching {
+                    val obj = JsonInstant.parseToJsonElement(rawBody).jsonObject
+                    obj["confirmReplace"]?.jsonPrimitive?.booleanOrNull == true
+                }.getOrDefault(false)
+                val rt = sharedRuntimeManager()
+                if (workspace.isSharedRuntime && rt?.isSharedReady() == true && !confirmReplace) {
+                    val snap = rt.refreshSharedSnapshot()
+                    call.respond(
+                        HttpStatusCode.Conflict,
+                        me.rerere.rikkihub.web.dto.SharedRuntimeReplaceConflictDto(
+                            error = "Replacing the global shared Linux runtime requires confirmation",
+                            sharedWorkspaceIds = snap.sharedWorkspaceIds,
+                            hasSharedCliState = snap.hasSharedCliState,
+                        ),
+                    )
+                    return@post
+                }
+                val url = parseRootfsInstallUrl(rawBody) ?: defaultRootfsUrl()
+                if (workspace.isSharedRuntime) rootfsInstallService.dismissShared() else rootfsInstallService.dismiss(id)
                 val state = try {
                     rootfsInstallService.start(id, url)
                 } catch (_: RootfsInstallAlreadyRunningException) {
@@ -449,14 +873,19 @@ fun Route.workspaceRoutes(
                 } catch (e: IllegalStateException) {
                     throw BadRequestException(e.message ?: "Rootfs installation is not allowed")
                 }
-                call.respond(HttpStatusCode.Accepted, RootfsInstallStatusDto(state, defaultRootfsUrl()))
+                call.respond(HttpStatusCode.Accepted, RootfsInstallStatusDto(state.copy(workspaceId = id), defaultRootfsUrl()))
             }
             delete("/{id}/rootfs") {
                 val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-                requireWorkspace(workspaceRepository, id)
-                rootfsInstallService.cancel(id)
-                rootfsInstallService.dismiss(id)
-                call.respond(RootfsInstallStatusDto(rootfsInstallService.state(id), defaultRootfsUrl()))
+                val ws = requireWorkspace(workspaceRepository, id)
+                if (ws.isSharedRuntime) {
+                    rootfsInstallService.cancelShared()
+                    rootfsInstallService.dismissShared()
+                } else {
+                    rootfsInstallService.cancel(id)
+                    rootfsInstallService.dismiss(id)
+                }
+                call.respond(RootfsInstallStatusDto(rootfsInstallService.stateForWorkspace(id, ws.isSharedRuntime), defaultRootfsUrl()))
             }
         }
 
@@ -482,8 +911,11 @@ fun Route.workspaceRoutes(
 
         post("/{id}/files/mkdir") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-            requireWorkspace(workspaceRepository, id)
+            val workspace = requireWorkspace(workspaceRepository, id)
             val area = parseArea(call.request.queryParameters["area"])
+            if (area == WorkspaceStorageArea.LINUX && !workspace.shellReady) {
+                throw BadRequestException("Linux environment is not installed")
+            }
             val request = readWorkspaceDirectoryRequest(call)
             if (request.exclusive && area != WorkspaceStorageArea.FILES) {
                 throw BadRequestException("Linux files are read-only")
@@ -565,48 +997,60 @@ fun Route.workspaceRoutes(
             }
         }
 
-        // 聊天里模型写的 Markdown 图片（/workspace/out.png、/tmp/plot.png）：按模型看到的路径与「仅此目录」取图
+        // 聊天里模型写的 Markdown 图片（/workspace/out.png、/tmp/plot.png）：按模型看到的路径与「仅此目录」取图；全程持共享运行时租约
         get("/{id}/rootfs-file") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-            requireWorkspace(workspaceRepository, id)
+            val workspace = requireWorkspace(workspaceRepository, id)
             val request = parseRootfsImageRequest(
                 path = call.request.queryParameters["path"],
                 scope = call.request.queryParameters["scope"],
             )
-            // 范围外、越界、不存在一律同一个 404，不泄露路径是否存在
-            val info = try {
-                workspaceRepository.statRootfs(id, request.path, request.filesScope)
-            } catch (_: IllegalArgumentException) {
-                throw NotFoundException("File not found")
-            }
-            if (!info.isFile) throw NotFoundException("File not found")
-            if (info.sizeBytes > MAX_ROOTFS_IMAGE_BYTES) throw BadRequestException("Image is too large to show")
-
-            val etag = rootfsImageEtag(info.sizeBytes, info.updatedAt)
-            call.response.header(HttpHeaders.ETag, etag)
-            call.response.header(HttpHeaders.CacheControl, "private, no-cache")
-            // 仅供 <img> 使用：即使直接打开也不执行任何内容
-            call.response.header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
-            if (request.forceAttachment) {
-                call.response.header(HttpHeaders.ContentDisposition, ContentDisposition.Attachment.toString())
-            }
-            if (rootfsImageEtagMatches(call.request.headers[HttpHeaders.IfNoneMatch], etag)) {
-                call.respond(HttpStatusCode.NotModified)
-                return@get
-            }
-            call.respondOutputStream(ContentType.parse(request.contentType)) {
-                val sink = object : java.io.FilterOutputStream(this) {
-                    override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
-                    override fun close() = flush()
+            val lease = if (!workspace.remoteEnabled) {
+                sharedRuntimeManager()?.coordinator?.acquireLease(workspaceRepository.runtimeKeyOf(workspace))
+            } else null
+            try {
+                // 范围外、越界、未装 Linux 或不存在一律同一个 404，不泄露路径是否存在
+                val info = try {
+                    workspaceRepository.statRootfs(id, request.path, request.filesScope)
+                } catch (_: IllegalArgumentException) {
+                    throw NotFoundException("File not found")
+                } catch (_: IllegalStateException) {
+                    throw NotFoundException("File not found")
                 }
-                workspaceRepository.exportRootfsFile(id = id, path = request.path, outputStream = sink, filesScope = request.filesScope)
+                if (!info.isFile) throw NotFoundException("File not found")
+                if (info.sizeBytes > MAX_ROOTFS_IMAGE_BYTES) throw BadRequestException("Image is too large to show")
+
+                val etag = rootfsImageEtag(info.sizeBytes, info.updatedAt)
+                call.response.header(HttpHeaders.ETag, etag)
+                call.response.header(HttpHeaders.CacheControl, "private, no-cache")
+                // 仅供 <img> 使用：即使直接打开也不执行任何内容
+                call.response.header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+                if (request.forceAttachment) {
+                    call.response.header(HttpHeaders.ContentDisposition, ContentDisposition.Attachment.toString())
+                }
+                if (rootfsImageEtagMatches(call.request.headers[HttpHeaders.IfNoneMatch], etag)) {
+                    call.respond(HttpStatusCode.NotModified)
+                    return@get
+                }
+                call.respondOutputStream(ContentType.parse(request.contentType)) {
+                    val sink = object : java.io.FilterOutputStream(this) {
+                        override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
+                        override fun close() = flush()
+                    }
+                    workspaceRepository.exportRootfsFile(id = id, path = request.path, outputStream = sink, filesScope = request.filesScope)
+                }
+            } finally {
+                lease?.close()
             }
         }
 
         post("/{id}/files/upload") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-            requireWorkspace(workspaceRepository, id)
+            val workspace = requireWorkspace(workspaceRepository, id)
             val area = parseArea(call.request.queryParameters["area"])
+            if (area == WorkspaceStorageArea.LINUX && !workspace.shellReady) {
+                throw BadRequestException("Linux environment is not installed")
+            }
             val destination = call.request.queryParameters["path"].orEmpty()
             val multipart = call.receiveMultipart()
             var uploaded: me.rerere.workspace.WorkspaceFileEntry? = null
@@ -751,10 +1195,14 @@ fun Route.workspaceRoutes(
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
             val workspace = requireWorkspace(workspaceRepository, id)
             val area = parseArea(call.request.queryParameters["area"])
+            if (area == WorkspaceStorageArea.LINUX && !workspace.shellReady) {
+                throw BadRequestException("Linux environment is not installed")
+            }
             val path = call.request.queryParameters["path"]?.trim().orEmpty()
             if (path.isBlank()) throw BadRequestException("Missing file path")
             val recursive = call.request.queryParameters["recursive"]?.toBooleanStrictOrNull() ?: false
-            val deleted = fileOpLocks.withLock(id, area.name) {
+            val lockKey = if (area == WorkspaceStorageArea.LINUX) workspaceRepository.runtimeKeyOf(workspace) else id
+            val deleted = fileOpLocks.withLock(lockKey, area.name) {
                 try {
                     // 网页端删了锁定的章节：连锁进回收站，并在 App 里留一条提醒
                     withContext(foreignDelete) { workspaceRepository.deleteFile(id, area, path, recursive) }
@@ -782,8 +1230,12 @@ fun Route.workspaceRoutes(
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
             val workspace = requireWorkspace(workspaceRepository, id)
             val area = parseArea(call.request.queryParameters["area"])
+            if (area == WorkspaceStorageArea.LINUX && !workspace.shellReady) {
+                throw BadRequestException("Linux environment is not installed")
+            }
             val paths = parseWorkspaceSelectionOrRespond(call) ?: return@post
-            val result = fileOpLocks.withLock(id, area.name) {
+            val lockKey = if (area == WorkspaceStorageArea.LINUX) workspaceRepository.runtimeKeyOf(workspace) else id
+            val result = fileOpLocks.withLock(lockKey, area.name) {
                 try {
                     // 模块层先把全部选中项验完 (存在/越界/根/符号链接) 再动手,
                     // 任一无效则一项都不删, 直接 400
@@ -834,7 +1286,8 @@ fun Route.workspaceRoutes(
                 throw TooManyRequestsException("Too many concurrent archive exports")
             }
             try {
-                fileOpLocks.withLock(id, area.name) {
+                val lockKey = if (area == WorkspaceStorageArea.LINUX) workspaceRepository.runtimeKeyOf(workspace) else id
+                fileOpLocks.withLock(lockKey, area.name) {
                     // 预检: 选中项存在性/条目数/源总大小, 在动盘前先拒绝
                     measureWorkspaceSelection(
                         relPaths = paths,
@@ -1232,6 +1685,9 @@ internal fun parseWorkspaceUpdate(body: JsonObject): WorkspaceUpdatePatch {
     // Collection writes must go through the per-preset repository CAS API, never workspace PUT.
     if ("subagentPresets" in body || "subagent_presets" in body) {
         throw BadRequestException("Use the subagent-presets API to edit preset configuration")
+    }
+    if ("linuxRuntimeId" in body || "linux_runtime_id" in body) {
+        throw BadRequestException("Use /runtime-mode to change workspace Linux runtime mode")
     }
     if ("name" !in body && "subagentModelId" !in body && "subagentAllowContext" !in body &&
         "shellCompatibilityMode" !in body && "firstMessageFileSnapshot" !in body && "firstMessageFileSnapshotDepth" !in body && "toolApprovals" !in body &&

@@ -92,7 +92,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 保活看门狗
   - Root 能力使用者清单
 - 编辑器
-  - 工作区文件编辑器与预览的字体、字号和间距。Web 端编辑器另有一套设置。
+  - 本机编辑器与预览的字体和间距（与 Web 端独立）。
   - 自动补全成对符号 [switch]
   - 翻页方式
   - 音量键翻页 [switch]
@@ -125,6 +125,12 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 - MCP
 - CC伪装配置
 - 缓存保活
+- 工作区 CLI
+  - 默认审批方式
+  - 共享 CLI 运行环境（未绑工作区纯聊用）
+  - 默认模型与选项
+  - 内置
+  - 自定义
 
 ## 对话与助手
 

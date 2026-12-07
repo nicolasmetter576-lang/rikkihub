@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -39,9 +40,11 @@ data class AcpAgentInfo(
     val mcpHttp: Boolean = false,
 )
 
+@Serializable
 data class AcpChoice(val id: String, val name: String, val description: String? = null)
 
 /** An ACP `select` session config option (model, thinking level, mode, …). */
+@Serializable
 data class AcpConfigOption(
     val id: String,
     val name: String,
@@ -67,6 +70,9 @@ data class AcpRuntimeInfo(
     val contextTokens: Long? = null,
     val title: String? = null,
 ) {
+    val hasCatalogChoices: Boolean
+        get() = configOptions.isNotEmpty() || models.isNotEmpty() || modes.isNotEmpty()
+
     val currentModelName: String? get() = currentName("model", models, currentModelId)
     val currentModeName: String? get() = currentName("mode", modes, currentModeId)
 

@@ -834,10 +834,18 @@ export function CliSessionBadge({
                           {previewData.trace.available ? (
                             <div className="text-muted-foreground">
                               Trace {previewData.trace.totalSteps} steps · In{" "}
-                              {previewData.trace.latestInputTokens ?? 0} · Cache{" "}
-                              {previewData.trace.cacheHitPercent != null
-                                ? `${previewData.trace.cacheHitPercent}%`
+                              {previewData.trace.latestStepTokens?.inputTokens ??
+                                previewData.trace.latestInputTokens ??
+                                0}{" "}
+                              · Cache{" "}
+                              {(previewData.trace.latestStepTokens?.cacheHitPercent ??
+                                previewData.trace.cacheHitPercent) != null
+                                ? `${previewData.trace.latestStepTokens?.cacheHitPercent ?? previewData.trace.cacheHitPercent}%`
                                 : "--"}
+                            </div>
+                          ) : previewData.trace.diagnosticCode ? (
+                            <div className="text-muted-foreground">
+                              Trace: {previewData.trace.diagnosticCode}
                             </div>
                           ) : null}
                         </>

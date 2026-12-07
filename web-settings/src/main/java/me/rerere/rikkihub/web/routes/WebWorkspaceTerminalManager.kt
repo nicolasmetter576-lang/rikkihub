@@ -105,22 +105,27 @@ class WebWorkspaceTerminalManager(
         }
     }
 
-    suspend fun createSession(workspaceId: String, cols: Int, rows: Int): LiveSession =
-        workspaceRepository.runtimeGate.withOperation(
-            workspaceId = workspaceId,
+    suspend fun createSession(workspaceId: String, cols: Int, rows: Int): LiveSession {
+        val gateId = workspaceRepository.cliHostGateId(workspaceId)
+        return workspaceRepository.runtimeGate.withOperation(
+            workspaceId = gateId,
             kind = me.rerere.rikkihub.data.workspace.WorkspaceOperationKind.HANDLE_CREATION,
             handleClass = me.rerere.rikkihub.data.workspace.WorkspaceHandleClass.USER_TERMINAL,
-            expectedViewEpoch = workspaceRepository.runtimeGate.currentViewEpoch(workspaceId),
-        ) { createSessionInternal(workspaceId, cols, rows) }
+            expectedViewEpoch = workspaceRepository.runtimeGate.currentViewEpoch(gateId),
+        ) { createSessionInternal(workspaceId, gateId, cols, rows) }
+    }
 
-    private suspend fun createSessionInternal(workspaceId: String, cols: Int, rows: Int): LiveSession {
-        val workspace = workspaceRepository.getById(workspaceId)
-            ?: throw NotFoundException("Workspace not found")
-        if (!workspace.remoteEnabled && workspace.shellStatus != WorkspaceShellStatus.READY.name) {
-            throw BadRequestException("Workspace shell is not ready")
+    private suspend fun createSessionInternal(workspaceId: String, gateId: String, cols: Int, rows: Int): LiveSession {
+        val isStandaloneShared = workspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID
+        if (!isStandaloneShared) {
+            val workspace = workspaceRepository.getById(workspaceId)
+                ?: throw NotFoundException("Workspace not found")
+            if (!workspace.remoteEnabled && workspace.shellStatus != WorkspaceShellStatus.READY.name) {
+                throw BadRequestException("Workspace shell is not ready")
+            }
         }
-        val viewEpoch = workspaceRepository.runtimeGate.currentViewEpoch(workspaceId)
-        if (workspaceRepository.runtimeGate.snapshot(workspaceId).let { it.sealed || it.closed }) {
+        val viewEpoch = workspaceRepository.runtimeGate.currentViewEpoch(gateId)
+        if (workspaceRepository.runtimeGate.snapshot(gateId).let { it.sealed || it.closed }) {
             throw BadRequestException("Workspace configuration is changing or unavailable")
         }
         if (!workspaceRepository.rootfsReady(workspaceId)) {
@@ -173,8 +178,8 @@ class WebWorkspaceTerminalManager(
             synchronized(stateLock) {
                 if (globalCloseGeneration != closeGen ||
                     (lifecycleRevisions[workspaceId] ?: 0L) != revision ||
-                    workspaceRepository.runtimeGate.currentViewEpoch(workspaceId) != viewEpoch ||
-                    workspaceRepository.runtimeGate.snapshot(workspaceId).let { it.sealed || it.closed }
+                    workspaceRepository.runtimeGate.currentViewEpoch(gateId) != viewEpoch ||
+                    workspaceRepository.runtimeGate.snapshot(gateId).let { it.sealed || it.closed }
                 ) {
                     pendingReservations.remove(sessionId)
                     pendingCloses.record(live)

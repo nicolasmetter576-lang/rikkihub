@@ -172,7 +172,11 @@ class RoutingWorkspaceBackend(
         text: String,
         overwrite: Boolean,
         mounts: WorkspaceMountSelection,
-    ): WorkspaceFileEntry = backendFor(root).writeRootfsText(root, path, text, overwrite, mounts)
+        createMissingParents: Boolean,
+    ): WorkspaceFileEntry = backendFor(root).writeRootfsText(root, path, text, overwrite, mounts, createMissingParents)
+
+    override fun deleteRootfsFile(root: String, path: String, mounts: WorkspaceMountSelection): Boolean =
+        backendFor(root).deleteRootfsFile(root, path, mounts)
 
     override fun deleteFile(root: String, path: String, recursive: Boolean, area: WorkspaceStorageArea): Boolean =
         backendFor(root).deleteFile(root, path, recursive, area)

@@ -69,6 +69,13 @@ export interface CliEnvOverride {
   envVars?: Array<{ name: string; value: string | null; valueConfigured?: boolean }>;
 }
 
+export interface CliAgentDefaultConfig {
+  id: string;
+  modelId?: string | null;
+  modeId?: string | null;
+  configValues?: Record<string, string>;
+}
+
 export interface AssistantProfile extends OverlayAssistantProfile {
   defaultCliAgentId?: string | null;
   defaultCliPermissionMode?: CliPermissionMode | null;
@@ -79,4 +86,6 @@ export interface Settings extends OverlaySettings {
   customCliAgents?: CustomCliAgentConfig[];
   builtInCliEnvOverrides?: CliEnvOverride[];
   sharedCliWorkspaceId?: string | null;
+  defaultCliPermissionMode?: CliPermissionMode | null;
+  cliAgentDefaults?: CliAgentDefaultConfig[];
 }

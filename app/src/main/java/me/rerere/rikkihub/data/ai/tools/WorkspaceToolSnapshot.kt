@@ -270,12 +270,12 @@ internal fun WorkspaceMode.wireName(): String = when (this) {
     WorkspaceMode.BOOK -> WorkspaceToolMode.BOOK
 }
 
-/** 工具的运行条件：都要 Rootfs READY；作品模式里只有命令行要；codemode 本身不强制本地 Rootfs。 */
-internal fun WorkspaceEntity.hasToolBackend(stableId: String): Boolean =
-    stableId == BuiltinToolIds.CODEMODE ||
-        remoteEnabled ||
-        shellStatus == WorkspaceShellStatus.READY.name ||
-        (bookMode && stableId != BuiltinToolIds.WORKSPACE_SHELL)
+/** 工具的运行条件：命令行工具需要 [WorkspaceEntity.shellReady]；文件/作品/子代理/codemode 工具需要 [WorkspaceEntity.filesReady]（BROKEN 全闭锁）。 */
+internal fun WorkspaceEntity.hasToolBackend(stableId: String): Boolean = when (stableId) {
+    BuiltinToolIds.CODEMODE -> filesReady
+    BuiltinToolIds.WORKSPACE_SHELL, BuiltinToolIds.BASH -> shellReady
+    else -> filesReady
+}
 
 /** 当前真正声明给模型的稳定 ID：启用且具备运行条件。 */
 internal fun declaredWorkspaceToolIds(workspace: WorkspaceEntity): Set<String> =
@@ -382,6 +382,13 @@ internal fun requireWorkspaceToolAdmissible(
         )
     }
     if (identity.stableId == BuiltinToolIds.CODEMODE) {
+        if (!entity.hasToolBackend(BuiltinToolIds.CODEMODE)) {
+            throw WorkspaceToolUnavailableException(
+                identity,
+                WorkspaceToolUnavailableException.Reason.NOT_READY,
+                "Workspace ${identity.workspaceId} files area is unavailable (status=${entity.shellStatus})",
+            )
+        }
         if (entity.resolvedCodemodeMode == CodemodeMode.OFF) {
             throw WorkspaceToolUnavailableException(
                 identity,
@@ -708,7 +715,7 @@ internal fun createWorkspaceToolSnapshot(
         promptLanguage = promptLanguage,
         availableToolNames = tools.associate { it.workspaceIdentity!!.stableId to it.name },
         instructionsCwd = cwd,
-        instructionsEligible = workspace.toolsReady,
+        instructionsEligible = workspace.filesReady,
         exposedTargets = exposedTargets,
         policyEpoch = policyEpoch,
         viewFingerprint = viewFingerprint,
@@ -719,11 +726,12 @@ internal fun createWorkspaceToolSnapshot(
         }.getOrDefault(false),
         remoteEnabled = workspace.remoteEnabled,
         remotePath = remotePath,
+        shellReady = workspace.shellReady,
         useSkillWireName = useSkillWireName,
         effectiveReminderOverrides = overrides,
     )
     val forbidden = forbiddenWorkspaceToolNames(workspace, overrides)
-    val codemodeNestedTools = if (caller == WorkspaceToolCaller.PARENT && workspace.resolvedCodemodeMode != CodemodeMode.OFF) {
+    val codemodeNestedTools = if (caller == WorkspaceToolCaller.PARENT && workspace.filesReady && workspace.resolvedCodemodeMode != CodemodeMode.OFF) {
         buildWorkspaceTools(
             workspace = workspace,
             workspaceRepository = workspaceRepository,

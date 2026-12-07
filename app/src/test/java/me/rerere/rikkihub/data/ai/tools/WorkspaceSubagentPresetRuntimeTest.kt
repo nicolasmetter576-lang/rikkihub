@@ -126,7 +126,16 @@ class WorkspaceSubagentPresetRuntimeTest {
         assertThrows(IllegalStateException::class.java) { snapshot(active) }
         assertFalse(snapshot(active.copy(toolEnablement = """{"subagent":false}""")).tools.any {
             it.workspaceIdentity?.stableId == BuiltinToolIds.SUBAGENT })
-        assertTrue(snapshot(active.copy(shellStatus = WorkspaceShellStatus.DISABLED.name)).tools.isEmpty())
+        assertTrue(snapshot(active.copy(shellStatus = WorkspaceShellStatus.BROKEN.name)).tools.isEmpty())
+        assertThrows(IllegalStateException::class.java) { snapshot(active.copy(shellStatus = WorkspaceShellStatus.DISABLED.name)) }
+        val noLinux = createWorkspaceToolSnapshot(
+            workspace = active.copy(shellStatus = WorkspaceShellStatus.DISABLED.name),
+            workspaceRepository = null,
+            subagentHost = h.host,
+            loadWorkspace = { active.copy(shellStatus = WorkspaceShellStatus.DISABLED.name) },
+        )
+        assertFalse(noLinux.tools.any { it.workspaceIdentity?.stableId == BuiltinToolIds.WORKSPACE_SHELL })
+        assertTrue(noLinux.tools.any { it.workspaceIdentity?.stableId == BuiltinToolIds.WORKSPACE_READ_FILE })
         val disabled = snapshot(workspace(listOf(role().copy(enabled = false))))
             .tools.single { it.workspaceIdentity?.stableId == BuiltinToolIds.SUBAGENT }
         assertFalse(disabled.description.contains("Workspace subagent directory"))

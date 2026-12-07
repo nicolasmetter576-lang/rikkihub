@@ -73,14 +73,17 @@ import me.rerere.rikkihub.data.cli.AcpSession
 import me.rerere.rikkihub.data.cli.AcpSessionManager
 import me.rerere.rikkihub.data.cli.ActiveTurnContext
 import me.rerere.rikkihub.data.cli.AgyContextPreview
+import me.rerere.rikkihub.data.cli.AgyContextSection
 import me.rerere.rikkihub.data.cli.AgyGuardConfig
 import me.rerere.rikkihub.data.cli.AgyGuardConfigStore
 import me.rerere.rikkihub.data.cli.AgyGuardEvalContext
 import me.rerere.rikkihub.data.cli.AgyGuardEvaluator
 import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.AgyProfileStore
+import me.rerere.rikkihub.data.cli.AgyRuntimeAlignment
 import me.rerere.rikkihub.data.cli.AgySelfTestItem
 import me.rerere.rikkihub.data.cli.AgySelfTestReport
+import me.rerere.rikkihub.data.cli.AgyTranscriptStepDetail
 import me.rerere.rikkihub.data.cli.AgyTranscriptTrace
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliApprovalDecision
@@ -1110,6 +1113,8 @@ class ChatService(
                         assistant = assistant,
                         remoteWorkspace = remoteWorkspace,
                         sharedCliAvailable = sharedCliAvailable,
+                        defaultPermissionMode = settings.defaultCliPermissionMode,
+                        agentDefaults = settings.cliAgentDefaults,
                     ),
                 )
                 if (character == null) {
@@ -1658,15 +1663,10 @@ class ChatService(
                 val conversation = session.state.value
 
                 if (conversation.cliSession != null && (message.role == MessageRole.USER || regenerateAssistantMsg)) {
-                    // 截断历史落库前先校验本地工作区：避免远程工作区截断历史后再报错
+                    // 截断历史落库前先校验本地工作区/全局共享环境：避免远程工作区截断历史后再报错，同时修复纯聊 CLI 重生成
                     val settings = settingsStore.settingsFlow.first()
-                    val wsId = settings.getAssistantById(conversation.assistantId)?.workspaceId?.toString()
-                        ?: throw IllegalStateException(context.getString(R.string.cli_error_no_workspace))
-                    if (workspaceRepository.getById(wsId)?.remoteEnabled == true) {
-                        throw CliRemoteWorkspaceUnsupportedException(
-                            context.getString(R.string.cli_error_remote_workspace),
-                        )
-                    }
+                    val assistant = settings.getAssistantById(conversation.assistantId)
+                    resolveCliWorkspace(assistant, settings)
                     // CLI 对话不留分支：截回到那条用户消息再跑一轮；历史变了，下一轮自动换新会话并带上前文
                     val nodeIndex = conversation.messageNodes.indexOf(conversation.getMessageNodeByMessage(message))
                     val keep = if (message.role == MessageRole.USER) nodeIndex + 1 else nodeIndex
@@ -2717,10 +2717,10 @@ class ChatService(
     suspend fun setConversationCli(conversationId: Uuid, agentId: String?) = withConversationSession(conversationId) { session ->
         initializeSession(session)
         val currentConversation = session.state.value
+        val settings = settingsStore.settingsFlow.first()
+        val assistant = settings.getAssistantById(currentConversation.assistantId)
         var usesShared = false
         if (agentId != null) {
-            val settings = settingsStore.settingsFlow.first()
-            val assistant = settings.getAssistantById(currentConversation.assistantId)
             usesShared = resolveCliWorkspace(assistant, settings).second
         }
         val current = currentConversation.cliSession
@@ -2729,11 +2729,14 @@ class ChatService(
         session.updateMetadata(
             update = { conversation ->
                 conversation.copy(cliSession = agentId?.let {
-                    ConversationCliSession(
+                    CliAgent.initialSession(
                         agentId = it,
-                        permissionMode = current?.permissionMode ?: CliPermissionMode.ASK,
+                        defaultPermissionMode = settings.defaultCliPermissionMode,
+                        assistantPermissionMode = assistant?.defaultCliPermissionMode,
+                        currentPermissionMode = current?.permissionMode,
+                        agentDefaults = settings.cliAgentDefaults,
                         usesSharedWorkspace = usesShared,
-                        profileMode = if (usesShared) AgyProfileMode.NATIVE_ALIGNED else current?.profileMode,
+                        profileMode = current?.profileMode,
                     )
                 })
             },
@@ -2805,27 +2808,51 @@ class ChatService(
         }
         val effectiveBase = when {
             hasAgentId && agentId != null && current?.agentId != agentId ->
-                ConversationCliSession(
+                CliAgent.initialSession(
                     agentId = agentId,
-                    permissionMode = permissionMode ?: current?.permissionMode ?: CliPermissionMode.ASK,
+                    defaultPermissionMode = settings.defaultCliPermissionMode,
+                    assistantPermissionMode = assistant?.defaultCliPermissionMode,
+                    currentPermissionMode = current?.permissionMode,
+                    explicitPermissionMode = permissionMode,
+                    agentDefaults = settings.cliAgentDefaults,
                     usesSharedWorkspace = usesShared,
-                    profileMode = if (usesShared) AgyProfileMode.NATIVE_ALIGNED else null,
                 )
             else -> current
         }
         if (effectiveBase != null && !profileChanged) {
-            if (!modelId.isNullOrBlank()) liveCliSession(conversationId)?.setModel(modelId)
-            if (!modeId.isNullOrBlank()) liveCliSession(conversationId)?.setMode(modeId)
+            val live = liveCliSession(conversationId)
+            if (live != null) {
+                val liveConfigOptions = live.runtime.value.configOptions
+                if (!modelId.isNullOrBlank()) {
+                    val modelOpt = liveConfigOptions.firstOrNull { it.category == "model" }
+                    if (modelOpt != null && modelOpt.options.any { it.id == modelId }) {
+                        live.setConfigOption(modelOpt.id, modelId)
+                    } else {
+                        live.setModel(modelId)
+                    }
+                }
+                if (!modeId.isNullOrBlank()) {
+                    val modeOpt = liveConfigOptions.firstOrNull { it.category == "mode" }
+                    if (modeOpt != null && modeOpt.options.any { it.id == modeId }) {
+                        live.setConfigOption(modeOpt.id, modeId)
+                    } else {
+                        live.setMode(modeId)
+                    }
+                }
+            }
         }
         session.updateMetadata(
             update = { conv ->
                 val base = when {
                     hasAgentId && agentId != null && conv.cliSession?.agentId != agentId ->
-                        ConversationCliSession(
+                        CliAgent.initialSession(
                             agentId = agentId,
-                            permissionMode = conv.cliSession?.permissionMode ?: CliPermissionMode.ASK,
+                            defaultPermissionMode = settings.defaultCliPermissionMode,
+                            assistantPermissionMode = assistant?.defaultCliPermissionMode,
+                            currentPermissionMode = conv.cliSession?.permissionMode,
+                            explicitPermissionMode = permissionMode,
+                            agentDefaults = settings.cliAgentDefaults,
                             usesSharedWorkspace = usesShared,
-                            profileMode = if (usesShared) AgyProfileMode.NATIVE_ALIGNED else null,
                         )
                     else -> conv.cliSession
                 }
@@ -2904,20 +2931,53 @@ class ChatService(
         val settings = settingsStore.settingsFlow.first()
         val assistant = settings.getAssistantById(conversation.assistantId) ?: return null
         val (workspaceId, usesShared) = runCatching { resolveCliWorkspace(assistant, settings) }.getOrNull() ?: return null
-        val workspace = workspaceRepository.getById(workspaceId) ?: return null
-        if (workspace.remoteEnabled) return null
+        val isStandaloneShared = workspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID
+        val workspace = if (isStandaloneShared) null else (workspaceRepository.getById(workspaceId) ?: return null)
+        if (workspace?.remoteEnabled == true) return null
         val filesScope = if (!usesShared && conversation.workspaceCwdScoped) {
             me.rerere.workspace.WorkspaceFilesScope.normalize(conversation.workspaceCwd)
         } else null
-        val exposedTargets = if (usesShared) emptySet() else workspaceRepository.executionMounts(workspaceId, filesScope).exposedTargets
-        val rootfsEnv = if (usesShared) null else workspaceRepository.rootfsEnvironment(workspace)
-        val localWsDir = workspaceRepository.localWorkspaceDir(workspaceId)
+        val messages = conversation.currentMessages
+        val hasUploadAttachments = messages.any { msg ->
+            msg.parts.any { it is UIMessagePart.Image || it is UIMessagePart.Document || it is UIMessagePart.Audio || it is UIMessagePart.Video }
+        }
+        val exposedTargets = if (usesShared) {
+            buildSet { if (hasUploadAttachments) add("/upload") }
+        } else {
+            workspaceRepository.exposedTargetsReadOnly(workspaceId, filesScope)
+        }
+        val exposeUpload = "/upload" in exposedTargets
+        val rootfsEnv = if (usesShared) null else workspace?.let { workspaceRepository.rootfsEnvironment(it) }
+        val localWsDir = workspaceRepository.localWorkspaceDir(workspaceId, createIfMissing = false)
         val localFilesDir = if (usesShared) null else workspaceRepository.localFilesDir(workspaceId)
-        val localLinuxDir = workspaceRepository.localLinuxDir(workspaceId)
-        val guardConfig = localWsDir?.let { agyGuardConfigStore.load(it) } ?: AgyGuardConfig()
-        val nativeTools = AcpLocalBridge.nativeToolsToBridge(
-            chatToolFactory.buildCliNativeTools(settings, assistant, usesSharedWorkspace = usesShared),
-        )
+        val guardConfig = localWsDir?.let { withContext(Dispatchers.IO) { agyGuardConfigStore.load(it) } } ?: AgyGuardConfig()
+
+        val baseBuiltin = profileStore.resolveAllowedBuiltinTools(workspace, assistant, guardConfig, usesShared)
+        val projectedSubagents = if (usesShared) emptyList() else AgyProfileStore.projectWorkspaceSubagentPresets(workspace, baseBuiltin)
+        val effectiveMode = profileStore.resolveEffectiveMode(cli, guardConfig, usesShared)
+        val hasReadFileTool = effectiveMode == AgyProfileMode.RAW_AGY || "read_file" in baseBuiltin
+        val transcript = if (messages.isNotEmpty()) {
+            CliPrompts.transcript(messages, filesScope = filesScope, exposeUpload = exposeUpload)
+        } else {
+            emptyList()
+        }
+        val userNotes = if (messages.isNotEmpty()) {
+            withContext(Dispatchers.IO) { acpSessionManager?.history?.readUserNotes(conversationId) }
+        } else null
+        val inlineHistory = if (!hasReadFileTool && transcript.isNotEmpty()) {
+            CliHistory.buildInlineHistory(transcript, userNotes = userNotes)
+        } else null
+
+        val nativeTools = buildList {
+            addAll(
+                AcpLocalBridge.nativeToolsToBridge(
+                    chatToolFactory.buildCliNativeTools(settings, assistant, usesSharedWorkspace = usesShared),
+                ),
+            )
+            if (inlineHistory?.truncated == true) {
+                add(AcpLocalBridge.buildHistoryReadTool(transcript))
+            }
+        }
         val exposedTools = AcpLocalBridge.buildExposedTools(
             nativeTools = nativeTools,
             externalTools = AcpLocalBridge.externalToolsForAssistant(mcpManager, assistant),
@@ -2929,25 +2989,24 @@ class ChatService(
             conversation = conversation,
             assistant = assistant,
             model = cliModel,
-            messages = conversation.currentMessages,
+            messages = messages,
             generationType = GenerationType.NORMAL,
             dryRun = true,
         )
-        val appendix = CliPrompts.rikkihubAppendix(
+        val (appendix, appendixSections) = CliPrompts.rikkihubAppendixDetailed(
             assistant = assistant,
             settings = settings,
             exposedTargets = exposedTargets,
             filesScope = filesScope,
             rootfsEnvironment = rootfsEnv,
-            allSkills = skillManager?.listSkills().orEmpty(),
+            allSkills = skillManager?.listSkillsReadOnly().orEmpty(),
             usesSharedWorkspace = usesShared,
             memoryFiles = memoryFiles,
-            bookPromptLanguage = if (usesShared) null else workspace.promptLanguage(),
+            bookPromptLanguage = if (usesShared) null else workspace?.promptLanguage(),
             bridgedToolCheatSheet = cheatSheet,
         )
-        val prompt = CliTavernAdapter.buildStablePrompt(previewTurn, appendix)
-        val baseBuiltin = profileStore.resolveAllowedBuiltinTools(workspace, assistant, guardConfig, usesShared)
-        val projectedSubagents = if (usesShared) emptyList() else AgyProfileStore.projectWorkspaceSubagentPresets(workspace, baseBuiltin)
+        val (prompt, stablePromptSections) = CliTavernAdapter.buildStablePromptDetailed(previewTurn, appendix, appendixSections)
+        val promptHash = CliPrompts.hash(prompt)
         val prepared = withContext(Dispatchers.IO) {
             profileStore.prepareProfile(
                 conversationId = conversationId,
@@ -2962,12 +3021,292 @@ class ChatService(
                 projectedSubagents = projectedSubagents,
                 usesSharedWorkspace = usesShared,
                 writeToDisk = false,
+                stablePromptSections = stablePromptSections,
             )
         }
-        val trace = withContext(Dispatchers.IO) {
-            AgyProfileStore.readTranscriptTrace(localLinuxDir, cli.acpSessionId)
+
+        val isManagedAgy = prepared.effectiveMode != AgyProfileMode.RAW_AGY
+        val effectiveProfileHash = prepared.agentProfileHash
+        val effectiveRuntimeGeneration = workspaceRepository.cliHostGeneration(workspaceId)
+        val liveSnapshot = acpSessionManager?.livePreviewSnapshot(conversationId, cli.acpSessionId)
+        val hostKeyDiverged = cli.hostKey != null && cli.hostKey != workspaceId
+        val generationDiverged = cli.runtimeGeneration != null &&
+            effectiveRuntimeGeneration != null &&
+            cli.runtimeGeneration != effectiveRuntimeGeneration
+        val rebuildReasons = computeAgyRebuildReasons(
+            cli = cli,
+            promptHash = promptHash,
+            effectiveProfileHash = effectiveProfileHash,
+            isManagedAgy = isManagedAgy,
+            hostKeyDiverged = hostKeyDiverged,
+            generationDiverged = generationDiverged,
+            messages = messages,
+            hasExposedTools = exposedTools.isNotEmpty(),
+            activeSessionId = liveSnapshot?.activeSessionId,
+        )
+        val willRebuild = cli.acpSessionId == null || rebuildReasons.isNotEmpty()
+        val diskProfileStatus = when {
+            !isManagedAgy || prepared.usesWorkspaceAgentOwnBody -> "NOT_APPLICABLE"
+            withContext(Dispatchers.IO) { profileStore.hasDiskMainAgentFile(conversationId, prepared.resolvedAgentName) } -> "READY"
+            else -> "NOT_WRITTEN"
         }
-        return prepared.preview to trace
+        val workspaceAgentBodyUnverified = prepared.usesWorkspaceAgentOwnBody && cli.acpSessionId != null && rebuildReasons.isEmpty()
+        val configSyncStatus = when {
+            cli.acpSessionId == null -> "NO_SESSION"
+            rebuildReasons.isNotEmpty() -> "REBUILD_REQUIRED"
+            workspaceAgentBodyUnverified -> "BODY_UNVERIFIED"
+            else -> "SYNCED"
+        }
+        val (dynamicSections, dynamicTavern) = buildAgyPreviewDynamicSections(
+            conversationId = conversationId,
+            conversation = conversation,
+            assistant = assistant,
+            workspaceId = workspaceId,
+            workspace = workspace,
+            usesShared = usesShared,
+            cli = cli,
+            messages = messages,
+            transcript = transcript,
+            userNotes = userNotes,
+            inlineHistoryText = inlineHistory?.blockText?.takeIf { it.isNotBlank() },
+            previewTurn = previewTurn,
+            willRebuild = willRebuild,
+            liveInjectedWorldInfoHashes = liveSnapshot?.injectedWorldInfoHashes.orEmpty(),
+        )
+        val alignment = AgyRuntimeAlignment(
+            acpSessionId = cli.acpSessionId,
+            processAlive = liveSnapshot?.processAlive == true,
+            processBusy = liveSnapshot?.processBusy == true,
+            activeSessionId = liveSnapshot?.activeSessionId,
+            diskProfileStatus = diskProfileStatus,
+            configSyncStatus = configSyncStatus,
+            rebuildReasons = rebuildReasons,
+            workspaceAgentBodyUnverified = workspaceAgentBodyUnverified,
+            worldInfoDedupCandidateCount = dynamicTavern.candidateWorldInfoCount,
+            worldInfoDedupSkippedCount = dynamicTavern.skippedByDedupCount,
+        )
+        val enrichedPreview = prepared.preview.copy(
+            dynamicSections = dynamicSections,
+            runtimeAlignment = alignment,
+        )
+        val trace = readAgyTraceForSession(
+            cli = cli,
+            currentWorkspaceId = workspaceId,
+            hostKeyDiverged = hostKeyDiverged,
+            generationDiverged = generationDiverged,
+        )
+        return enrichedPreview to trace
+    }
+
+    private fun computeAgyRebuildReasons(
+        cli: ConversationCliSession,
+        promptHash: String,
+        effectiveProfileHash: String,
+        isManagedAgy: Boolean,
+        hostKeyDiverged: Boolean,
+        generationDiverged: Boolean,
+        messages: List<UIMessage>,
+        hasExposedTools: Boolean,
+        activeSessionId: String?,
+    ): List<String> {
+        val sid = cli.acpSessionId ?: return emptyList()
+        val reasons = mutableListOf<String>()
+        if (cli.needsHistorySeed) reasons += "NEEDS_HISTORY_SEED"
+        if (cli.systemPromptHash != promptHash) reasons += "SYSTEM_PROMPT_CHANGED"
+        val profileDiverged = when {
+            cli.agentProfileHash != null -> cli.agentProfileHash != effectiveProfileHash
+            isManagedAgy -> true
+            else -> false
+        }
+        if (profileDiverged) reasons += "AGENT_PROFILE_CHANGED"
+        if (hostKeyDiverged) reasons += "HOST_CHANGED"
+        if (generationDiverged) reasons += "RUNTIME_GENERATION_CHANGED"
+        if (cli.historyFingerprint != CliPrompts.fingerprint(messages)) reasons += "HISTORY_CHANGED"
+        if (isManagedAgy && hasExposedTools && activeSessionId != sid) reasons += "MANAGED_MCP_COLD_START"
+        return reasons
+    }
+
+    private suspend fun buildAgyPreviewDynamicSections(
+        conversationId: Uuid,
+        conversation: Conversation,
+        assistant: Assistant,
+        workspaceId: String,
+        workspace: me.rerere.rikkihub.data.db.entity.WorkspaceEntity?,
+        usesShared: Boolean,
+        cli: ConversationCliSession,
+        messages: List<UIMessage>,
+        transcript: List<CliPrompts.TranscriptEntry>,
+        userNotes: String?,
+        inlineHistoryText: String?,
+        previewTurn: me.rerere.rikkihub.data.ai.tavern.PreparedTurn,
+        willRebuild: Boolean,
+        liveInjectedWorldInfoHashes: Map<String, String>,
+    ): Pair<List<AgyContextSection>, me.rerere.rikkihub.data.cli.CliDynamicTavernInjection> {
+        val activeBookHistory = bookHistory ?: runCatching {
+            org.koin.java.KoinJavaComponent.getKoin().get<BookHistory>()
+        }.getOrNull()
+        val dynamicSections = mutableListOf<AgyContextSection>()
+        if (willRebuild && transcript.isNotEmpty()) {
+            val isShortSingle = transcript.size == 1 &&
+                (transcript.first().body.toByteArray(Charsets.UTF_8).size +
+                    (userNotes?.toByteArray(Charsets.UTF_8)?.size ?: 0)) <= CliHistory.SINGLE_MESSAGE_INLINE_MAX_BYTES
+            val historyGuide = when {
+                inlineHistoryText != null -> inlineHistoryText
+                isShortSingle -> CliHistory.buildInlineHistory(transcript, userNotes = userNotes).blockText.takeIf { it.isNotBlank() }
+                else -> CliHistory.GUIDE
+            }
+            if (historyGuide != null) {
+                val isInline = inlineHistoryText != null || isShortSingle
+                dynamicSections += AgyContextSection(
+                    key = "history_guide",
+                    label = if (isInline) "Earlier conversation (inline)" else "History guide (/.antihistory)",
+                    layer = "DYNAMIC_TURN",
+                    delivery = "USER_PROMPT_BLOCK",
+                    chars = historyGuide.length,
+                    content = historyGuide,
+                    note = if (cli.acpSessionId == null) "首轮新建会话时附带" else "下轮重建会话时附带",
+                )
+            }
+        }
+        val bookLocks = if (usesShared) null else runCatching {
+            val language = workspace?.promptLanguage() ?: return@runCatching null
+            activeBookHistory
+                ?.peekCliLockNews(workspaceId, conversationId.toString(), willRebuild)
+                ?.let { (locks, notices) ->
+                    BookLockPrompts.cliBlock(language, locks, notices) { "${me.rerere.workspace.WorkspaceManager.ROOTFS_WORKSPACE_DIR}/$it" }
+                }
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+        if (bookLocks != null) {
+            dynamicSections += AgyContextSection(
+                key = "book_locks",
+                label = "Book finalize locks",
+                layer = "DYNAMIC_TURN",
+                delivery = "USER_PROMPT_BLOCK",
+                chars = bookLocks.length,
+                content = bookLocks,
+            )
+        }
+        val firstFileSnapshotBlock = if (
+            !usesShared &&
+            messages.none { it.role == MessageRole.USER } &&
+            workspace?.firstMessageFileSnapshot == true
+        ) {
+            runCatching {
+                workspaceRepository.fileSnapshotForFirstMessage(
+                    workspaceId,
+                    conversation.workspaceCwd,
+                    conversation.workspaceCwdScoped,
+                )
+            }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+        } else null
+        if (firstFileSnapshotBlock != null) {
+            dynamicSections += AgyContextSection(
+                key = "first_file_snapshot",
+                label = "First-message file snapshot",
+                layer = "DYNAMIC_TURN",
+                delivery = "USER_PROMPT_BLOCK",
+                chars = firstFileSnapshotBlock.length,
+                content = firstFileSnapshotBlock,
+            )
+        }
+        val timeReminderBlock = if (assistant.enableTimeReminder) {
+            CliPrompts.buildTimeReminderBlock(
+                history = messages,
+                currentUserMessage = UIMessage(role = MessageRole.USER, parts = emptyList()),
+                intervalMinutes = assistant.timeReminderIntervalMinutes,
+            )
+        } else null
+        if (timeReminderBlock != null) {
+            dynamicSections += AgyContextSection(
+                key = "time_reminder",
+                label = "Time reminder",
+                layer = "DYNAMIC_TURN",
+                delivery = "USER_PROMPT_BLOCK",
+                chars = timeReminderBlock.length,
+                content = timeReminderBlock,
+            )
+        }
+        val alreadyInjectedHashes = if (willRebuild) emptyMap() else liveInjectedWorldInfoHashes
+        val dynamicTavern = CliTavernAdapter.buildDynamicLayer(
+            turn = previewTurn,
+            alreadyInjectedHashes = alreadyInjectedHashes,
+            userMessageCount = messages.count { it.role == MessageRole.USER && !it.isSynthetic } + 1,
+        )
+        dynamicTavern.sections.forEach { sec ->
+            dynamicSections += AgyContextSection(
+                key = sec.key,
+                label = sec.label,
+                layer = "DYNAMIC_TURN",
+                delivery = "USER_PROMPT_BLOCK",
+                chars = sec.content.length,
+                content = sec.content,
+            )
+        }
+        return dynamicSections to dynamicTavern
+    }
+
+    private suspend fun readAgyTraceForSession(
+        cli: ConversationCliSession,
+        currentWorkspaceId: String,
+        hostKeyDiverged: Boolean,
+        generationDiverged: Boolean,
+    ): AgyTranscriptTrace {
+        if (cli.acpSessionId.isNullOrBlank()) {
+            return AgyTranscriptTrace(available = false, diagnosticCode = "NO_SESSION")
+        }
+        if (generationDiverged) {
+            return AgyTranscriptTrace(sessionId = cli.acpSessionId, available = false, diagnosticCode = "HOST_MISMATCH")
+        }
+        val traceHostId = cli.hostKey ?: currentWorkspaceId
+        val traceHostRemote = traceHostId != me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID &&
+            workspaceRepository.getById(traceHostId)?.remoteEnabled == true
+        val traceLinuxDir = if (traceHostRemote) null else workspaceRepository.localLinuxDir(traceHostId)
+        if (traceLinuxDir == null) {
+            return AgyTranscriptTrace(
+                sessionId = cli.acpSessionId,
+                available = false,
+                diagnosticCode = if (hostKeyDiverged) "HOST_MISMATCH" else "HOST_UNAVAILABLE",
+            )
+        }
+        return withContext(Dispatchers.IO) {
+            val parsed = AgyProfileStore.readTranscriptTrace(traceLinuxDir, cli.acpSessionId)
+            if (!parsed.available && parsed.diagnosticCode == "FILE_MISSING" && hostKeyDiverged) {
+                parsed.copy(diagnosticCode = "HOST_MISMATCH")
+            } else {
+                parsed
+            }
+        }
+    }
+
+    /** Strictly read-only on-demand step detail bound to this conversation's active `acpSessionId`. */
+    suspend fun readAgyTranscriptStepDetail(
+        conversationId: Uuid,
+        expectedSessionId: String,
+        sourceStepIndex: Int,
+    ): AgyTranscriptStepDetail? {
+        if (expectedSessionId.isBlank() || sourceStepIndex < 0) return null
+        val conversation = sessions[conversationId]?.state?.value
+            ?: conversationRepo.getConversationById(conversationId)
+            ?: return null
+        val cli = conversation.cliSession ?: return null
+        if (cli.agentId != CliAgent.AGY) return null
+        val actualSessionId = cli.acpSessionId ?: return null
+        if (actualSessionId != expectedSessionId) return null
+        val settings = settingsStore.settingsFlow.first()
+        val assistant = settings.getAssistantById(conversation.assistantId) ?: return null
+        val (resolvedWorkspaceId, _) = runCatching { resolveCliWorkspace(assistant, settings) }.getOrNull() ?: return null
+        val traceHostId = cli.hostKey ?: resolvedWorkspaceId
+        val effectiveRuntimeGeneration = workspaceRepository.cliHostGeneration(traceHostId)
+        val generationDiverged = cli.runtimeGeneration != null &&
+            effectiveRuntimeGeneration != null &&
+            cli.runtimeGeneration != effectiveRuntimeGeneration
+        if (generationDiverged) return null
+        val isStandaloneShared = traceHostId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID
+        if (!isStandaloneShared && workspaceRepository.getById(traceHostId)?.remoteEnabled == true) return null
+        val traceLinuxDir = workspaceRepository.localLinuxDir(traceHostId) ?: return null
+        return withContext(Dispatchers.IO) {
+            AgyProfileStore.readTranscriptStepDetail(traceLinuxDir, actualSessionId, sourceStepIndex)
+        }
     }
 
     /**
@@ -2975,24 +3314,28 @@ class ChatService(
      * connectivity & dual-token isolation probe inside the workspace container.
      */
     suspend fun runAgyGuardSelfTest(workspaceId: String): AgySelfTestReport {
-        val workspace = workspaceRepository.getById(workspaceId)
-            ?: throw NoSuchElementException("Workspace not found: $workspaceId")
+        val isStandaloneShared = workspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID
+        val workspace = if (isStandaloneShared) null else (workspaceRepository.getById(workspaceId)
+            ?: throw NoSuchElementException("Workspace not found: $workspaceId"))
         val localWsDir = workspaceRepository.localWorkspaceDir(workspaceId)
-        val localFilesDir = workspaceRepository.localFilesDir(workspaceId)
+        val localFilesDir = if (isStandaloneShared) null else workspaceRepository.localFilesDir(workspaceId)
         val guardConfig = localWsDir?.let { agyGuardConfigStore.load(it) } ?: AgyGuardConfig()
         val allowedSubagents = (guardConfig.allowedWorkspaceSubagents + guardConfig.customAllowedSubagents)
             .map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        val isSharedRuntime = isStandaloneShared || (workspace?.isSharedRuntime == true)
         val evalCtx = AgyGuardEvalContext(
             workspaceId = workspaceId,
             hostFilesDir = localFilesDir,
-            isBookWorkspace = workspace.bookMode,
-            bookPromptLanguage = workspace.promptLanguage() ?: me.rerere.rikkihub.data.ai.tools.BookPromptLanguage.ZH,
+            usesSharedWorkspace = isStandaloneShared,
+            isSharedRuntime = isSharedRuntime,
+            isBookWorkspace = !isStandaloneShared && workspace?.bookMode == true,
+            bookPromptLanguage = workspace?.promptLanguage() ?: me.rerere.rikkihub.data.ai.tools.BookPromptLanguage.ZH,
             config = guardConfig,
-            allowedBuiltinTools = setOf("read_file", "write_file", "edit_file", "run_command", "invoke_subagent"),
+            allowedBuiltinTools = if (isStandaloneShared) emptySet() else setOf("read_file", "write_file", "edit_file", "run_command", "invoke_subagent"),
             allowedSubagents = allowedSubagents,
         )
         val liveProbe: suspend () -> AgySelfTestItem = {
-            if (workspace.remoteEnabled) {
+            if (workspace?.remoteEnabled == true) {
                 AgySelfTestItem(
                     id = "live_hook_probe",
                     name = "curl_hook_bridge",
@@ -3028,12 +3371,13 @@ class ChatService(
                     val res = workspaceRepository.executeLocalCommand(workspaceId, script, timeoutMillis = 15_000L)
                     val hookLine = res.stdout.lines().firstOrNull { it.startsWith("HOOK=") }?.removePrefix("HOOK=").orEmpty()
                     val mcpCode = res.stdout.lines().firstOrNull { it.startsWith("MCP=") }?.removePrefix("MCP=").orEmpty().trim()
-                    val ok = hookLine.contains("\"allow\"") && mcpCode == "401"
+                    val expectedDecision = if (isStandaloneShared) "deny" else "allow"
+                    val ok = hookLine.contains("\"$expectedDecision\"") && mcpCode == "401"
                     AgySelfTestItem(
                         id = "live_hook_probe",
                         name = "curl_hook_bridge",
                         passed = ok,
-                        expected = "hook=allow, mcp_with_hook_token=401",
+                        expected = "hook=$expectedDecision, mcp_with_hook_token=401",
                         actual = "hook=$hookLine, mcp=$mcpCode",
                         detail = if (ok) "curl --noproxy '*' loopback & dual-token isolation OK" else res.stderr.take(200),
                     )
@@ -3060,8 +3404,19 @@ class ChatService(
 
     /** A session config option (model, thinking level, mode); applied now when the agent runs, kept for new sessions. */
     suspend fun setCliConfigOption(conversationId: Uuid, configId: String, value: String) {
-        liveCliSession(conversationId)?.setConfigOption(configId, value)
-        updateCliSession(conversationId) { it.copy(configValues = it.configValues + (configId to value)) }
+        val live = liveCliSession(conversationId)
+        live?.setConfigOption(configId, value)
+        val liveCategory = live?.runtime?.value?.configOptions?.firstOrNull { it.id == configId }?.category
+        updateCliSession(conversationId) { cli ->
+            val category = liveCategory
+                ?: acpSessionManager?.catalogStore?.resolve(cli.agentId, cli.hostKey)
+                    ?.configOptions?.firstOrNull { it.id == configId }?.category
+            cli.copy(
+                configValues = cli.configValues + (configId to value),
+                modelId = if (category == "model" || configId == "model") null else cli.modelId,
+                modeId = if (category == "mode" || configId == "mode") null else cli.modeId,
+            )
+        }
     }
 
     suspend fun setCliModel(conversationId: Uuid, modelId: String) {
@@ -3072,6 +3427,36 @@ class ChatService(
     suspend fun setCliMode(conversationId: Uuid, modeId: String) {
         liveCliSession(conversationId)?.setMode(modeId)
         updateCliSession(conversationId) { it.copy(modeId = modeId) }
+    }
+
+    /**
+     * Probes available models/modes/configOptions for [agentId] without sending a chat message,
+     * caching the discovered catalog in [AcpSessionManager.catalogStore].
+     */
+    suspend fun probeCliCatalog(agentId: String, workspaceId: String? = null): me.rerere.rikkihub.data.cli.AcpRuntimeInfo {
+        val manager = acpSessionManager ?: error("CLI sessions are not configured")
+        val settings = settingsStore.settingsFlow.first()
+        val agent = CliAgent.find(settings, agentId)
+            ?: throw IllegalStateException(context.getString(R.string.cli_error_agent_missing))
+        val targetWorkspaceId = if (!workspaceId.isNullOrBlank()) {
+            if (workspaceId != me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID &&
+                workspaceRepository.getById(workspaceId)?.remoteEnabled == true
+            ) {
+                throw CliRemoteWorkspaceUnsupportedException(context.getString(R.string.cli_error_remote_workspace))
+            }
+            workspaceId
+        } else {
+            workspaceRepository.resolveSharedCliWorkspaceId(settings.sharedCliWorkspaceId)
+                ?: workspaceRepository.listFlow().first()
+                    .firstOrNull { !it.remoteEnabled && it.shellStatus == me.rerere.workspace.WorkspaceShellStatus.READY.name }
+                    ?.id
+                ?: throw IllegalStateException(context.getString(R.string.cli_probe_no_runtime))
+        }
+        return try {
+            manager.probeCatalog(targetWorkspaceId, agent)
+        } catch (error: Throwable) {
+            throw cliError(error, agent, targetWorkspaceId)
+        }
     }
 
     /** Ends the agent process; the next message starts a new agent session carrying the chat so far. */
@@ -3351,16 +3736,22 @@ class ChatService(
                     isManagedAgy && cli.acpSessionId != null -> true
                     else -> false
                 }
+                val effectiveRuntimeGeneration = workspaceRepository.cliHostGeneration(workspaceId)
+                val hostDiverged = (cli.hostKey != null && cli.hostKey != workspaceId) ||
+                    (cli.runtimeGeneration != null && effectiveRuntimeGeneration != null && cli.runtimeGeneration != effectiveRuntimeGeneration)
                 val diverged = cli.needsHistorySeed || cli.systemPromptHash != promptHash ||
-                    profileDiverged || cli.historyFingerprint != CliPrompts.fingerprint(history)
+                    profileDiverged || hostDiverged || cli.historyFingerprint != CliPrompts.fingerprint(history)
                 val saved = cli.acpSessionId.takeUnless { diverged }
                 if (diverged) cli.acpSessionId?.let { acp.closeSession(it) }
 
+                val activeAcpSessionRef = java.util.concurrent.atomic.AtomicReference<String?>(saved)
                 val appendText = if (isManagedAgy) preparedAgy.systemPromptAppend else prompt
                 val meta = if (acp.agent.agySystemPromptAppend && appendText.isNotBlank()) {
                     buildJsonObject { putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", appendText) } } }
                 } else null
 
+                val isSharedRuntime = workspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID ||
+                    workspace?.isSharedRuntime == true
                 val guardContext = if (isManagedAgy) {
                     val bookLang = workspace?.promptLanguage() ?: me.rerere.rikkihub.data.ai.tools.BookPromptLanguage.ZH
                     AgyGuardEvalContext(
@@ -3369,6 +3760,8 @@ class ChatService(
                         filesScope = filesScope,
                         cwd = cwd,
                         usesSharedWorkspace = usesSharedWorkspace,
+                        isSharedRuntime = isSharedRuntime,
+                        currentAcpSessionIdProvider = { activeAcpSessionRef.get() },
                         isBookWorkspace = !usesSharedWorkspace && workspace?.bookMode == true,
                         bookPromptLanguage = bookLang,
                         turnKey = "$conversationId:${reply.id}",
@@ -3393,9 +3786,12 @@ class ChatService(
                     ),
                 )
                 try {
+                    val openedViaRpc: Boolean
                     val opened = if (saved != null && acp.sessionId == saved) {
+                        openedViaRpc = false
                         AcpOpenResult.Resumed(saved)
                     } else {
+                        openedViaRpc = true
                         val mcpServers = if (
                             acp.agent.mcpHttp &&
                             exposedTools.isNotEmpty() &&
@@ -3413,7 +3809,11 @@ class ChatService(
                         }
                         acp.open(reopenId, cwd, meta, mcpServers)
                     }
+                    activeAcpSessionRef.set(opened.sessionId)
                     val fresh = opened is AcpOpenResult.Created
+                    if (openedViaRpc) {
+                        manager.recordRuntimeCatalog(agent.id, workspaceId, acp.runtime.value)
+                    }
                     // Dual-track adaptive history: always keep CliHistory folder synced for FileManager/notes.md;
                     // Track 2 (no read_file) or short 1-message Track 1 inlines `<earlier_conversation>` directly.
                     val historyGuide = if (fresh && transcript.isNotEmpty()) {
@@ -3435,10 +3835,12 @@ class ChatService(
                             systemPromptHash = promptHash,
                             agentProfileHash = effectiveProfileHash,
                             usesSharedWorkspace = usesSharedWorkspace,
+                            hostKey = workspaceId,
+                            runtimeGeneration = effectiveRuntimeGeneration,
                             needsHistorySeed = false,
                         )
                     }
-                    if (fresh) applyCliChoices(acp, cli)
+                    if (openedViaRpc) applyCliChoices(acp, cli)
                     if (opened is AcpOpenResult.Created && opened.previousLost && !diverged) {
                         addError(
                             IllegalStateException(context.getString(R.string.cli_session_rebuilt)),
@@ -3750,21 +4152,6 @@ class ChatService(
             }
         } finally {
             manager.dropApproval(conversationId, request.toolCallId)
-        }
-    }
-
-    private suspend fun applyCliChoices(acp: AcpSession, cli: ConversationCliSession) {
-        val runtime = acp.runtime.value
-        cli.configValues.forEach { (id, value) ->
-            if (runtime.configOptions.any { option -> option.id == id && option.currentValue != value && option.options.any { it.id == value } }) {
-                runCatching { acp.setConfigOption(id, value) }
-            }
-        }
-        if (runtime.configOptions.isEmpty()) {
-            cli.modelId?.takeIf { it != runtime.currentModelId && runtime.models.any { m -> m.id == it } }
-                ?.let { runCatching { acp.setModel(it) } }
-            cli.modeId?.takeIf { it != runtime.currentModeId && runtime.modes.any { m -> m.id == it } }
-                ?.let { runCatching { acp.setMode(it) } }
         }
     }
 
@@ -6583,12 +6970,82 @@ internal fun cliVirtualModel(cli: ConversationCliSession, contextTokens: Int = 2
         contextLength = contextTokens.coerceAtLeast(1),
     )
 
+internal suspend fun applyCliChoices(acp: AcpSession, cli: ConversationCliSession) {
+    if (acp.runtime.value.configOptions.isNotEmpty()) {
+        val explicitModelId = cli.modelId?.takeIf { it.isNotBlank() }
+        val explicitModeId = cli.modeId?.takeIf { it.isNotBlank() }
+        for ((id, value) in cli.configValues) {
+            val runtime = acp.runtime.value
+            val option = runtime.configOptions.firstOrNull { it.id == id } ?: continue
+            if (explicitModelId != null && option.category == "model") continue
+            if (explicitModeId != null && option.category == "mode") continue
+            if (option.currentValue != value && option.options.any { it.id == value }) {
+                try {
+                    acp.setConfigOption(id, value)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        if (explicitModelId != null) {
+            val runtime = acp.runtime.value
+            val modelOpt = runtime.configOptions.firstOrNull { it.category == "model" }
+            if (modelOpt != null && modelOpt.currentValue != explicitModelId && modelOpt.options.any { it.id == explicitModelId }) {
+                try {
+                    acp.setConfigOption(modelOpt.id, explicitModelId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        if (explicitModeId != null) {
+            val runtime = acp.runtime.value
+            val modeOpt = runtime.configOptions.firstOrNull { it.category == "mode" }
+            if (modeOpt != null && modeOpt.currentValue != explicitModeId && modeOpt.options.any { it.id == explicitModeId }) {
+                try {
+                    acp.setConfigOption(modeOpt.id, explicitModeId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return
+    }
+    cli.modelId?.takeIf { it.isNotBlank() }?.let { desired ->
+        val runtime = acp.runtime.value
+        if (desired != runtime.currentModelId && runtime.models.any { it.id == desired }) {
+            try {
+                acp.setModel(desired)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
+        }
+    }
+    cli.modeId?.takeIf { it.isNotBlank() }?.let { desired ->
+        val runtime = acp.runtime.value
+        if (desired != runtime.currentModeId && runtime.modes.any { it.id == desired }) {
+            try {
+                acp.setMode(desired)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
+        }
+    }
+}
+
 internal fun resolveInitialCliSession(
     hasCharacter: Boolean = false,
     override: PendingCliOverride?,
     assistant: Assistant,
     remoteWorkspace: Boolean = false,
     sharedCliAvailable: Boolean = false,
+    defaultPermissionMode: CliPermissionMode = CliPermissionMode.ASK,
+    agentDefaults: List<me.rerere.rikkihub.data.cli.CliAgentDefaultConfig> = emptyList(),
 ): ConversationCliSession? {
     if (remoteWorkspace) return null
     return when (override) {
@@ -6596,11 +7053,12 @@ internal fun resolveInitialCliSession(
         PendingCliOverride.Disabled -> null
         null -> assistant.defaultCliAgentId?.takeIf { assistant.workspaceId != null || sharedCliAvailable }?.let {
             val usesShared = assistant.workspaceId == null
-            ConversationCliSession(
+            CliAgent.initialSession(
                 agentId = it,
-                permissionMode = assistant.defaultCliPermissionMode,
+                defaultPermissionMode = defaultPermissionMode,
+                assistantPermissionMode = assistant.defaultCliPermissionMode,
+                agentDefaults = agentDefaults,
                 usesSharedWorkspace = usesShared,
-                profileMode = if (usesShared) AgyProfileMode.NATIVE_ALIGNED else null,
             )
         }
     }

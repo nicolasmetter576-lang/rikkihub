@@ -31,6 +31,11 @@ data class WorkspaceSubprocessRequest(
      * so the host workspace's real `filesDir` is never exposed to the container process.
      */
     val isolatedEmptyWorkspace: Boolean = false,
+    /**
+     * Explicit host directory mounted at `/workspace` (used by standalone shared runtime pure-chat /
+     * env setup so ACP, `!command`, and setup each own a distinct workspace tree).
+     */
+    val explicitWorkspaceDir: File? = null,
 ) {
     init {
         require(command.isNotEmpty()) { "Subprocess command is required" }
@@ -85,17 +90,24 @@ interface WorkspaceSubprocess : AutoCloseable {
             bindMounts: List<WorkspaceBindMount>,
             request: WorkspaceSubprocessRequest,
         ): Pair<List<String>, File> {
-            val scope = if (request.isolatedEmptyWorkspace) null else request.mounts.filesScope
-            val (workspaceBinds, processWorkingDir) = if (request.isolatedEmptyWorkspace) {
-                val emptyDir = File(tempDir, "cli-empty-workspace").apply { mkdirs() }.canonicalFile
-                listOf(WorkspaceBindMount(emptyDir, WorkspaceManager.ROOTFS_WORKSPACE_DIR, required = true)) to emptyDir
-            } else {
-                scope?.let { WorkspaceFilesScope.workspaceBinds(filesDir, tempDir, it) } to filesDir
+            val scope = if (request.isolatedEmptyWorkspace || request.explicitWorkspaceDir != null) null else request.mounts.filesScope
+            val (workspaceBinds, processWorkingDir) = when {
+                request.explicitWorkspaceDir != null -> {
+                    val explicitDir = request.explicitWorkspaceDir.apply { mkdirs() }.canonicalFile
+                    listOf(WorkspaceBindMount(explicitDir, WorkspaceManager.ROOTFS_WORKSPACE_DIR, required = true)) to explicitDir
+                }
+                request.isolatedEmptyWorkspace -> {
+                    val emptyDir = File(tempDir, "cli-empty-workspace").apply { mkdirs() }.canonicalFile
+                    listOf(WorkspaceBindMount(emptyDir, WorkspaceManager.ROOTFS_WORKSPACE_DIR, required = true)) to emptyDir
+                }
+                else -> {
+                    scope?.let { WorkspaceFilesScope.workspaceBinds(filesDir, tempDir, it) } to filesDir
+                }
             }
-            val effectiveCwd = if (request.isolatedEmptyWorkspace) {
-                WorkspaceManager.ROOTFS_WORKSPACE_DIR
-            } else {
-                request.cwd ?: scope?.let(WorkspaceFilesScope::guestPath) ?: WorkspaceManager.ROOTFS_WORKSPACE_DIR
+            val effectiveCwd = when {
+                request.isolatedEmptyWorkspace -> WorkspaceManager.ROOTFS_WORKSPACE_DIR
+                request.explicitWorkspaceDir != null -> request.cwd ?: WorkspaceManager.ROOTFS_WORKSPACE_DIR
+                else -> request.cwd ?: scope?.let(WorkspaceFilesScope::guestPath) ?: WorkspaceManager.ROOTFS_WORKSPACE_DIR
             }
             val args = ProotLauncher.buildCommand(
                 proot = proot,
@@ -111,14 +123,14 @@ interface WorkspaceSubprocess : AutoCloseable {
             return args to processWorkingDir
         }
 
-        internal fun start(
+        fun start(
             nativeLibraryDir: File,
             filesDir: File,
             linuxDir: File,
             tempDir: File,
             bindMounts: List<WorkspaceBindMount>,
             request: WorkspaceSubprocessRequest,
-            patcher: RootfsPatcher,
+            patcher: RootfsPatcher = RootfsPatcher(),
         ): WorkspaceSubprocess {
             require(WorkspaceManager.isUsableRootfs(linuxDir)) { "Rootfs is not installed" }
             val proot = ProotLauncher.prootExecutable(nativeLibraryDir)
@@ -126,8 +138,8 @@ interface WorkspaceSubprocess : AutoCloseable {
             require(proot.isFile) { "proot executable not found: ${proot.absolutePath}" }
             require(loader.isFile) { "proot loader not found: ${loader.absolutePath}" }
 
-            if (!request.isolatedEmptyWorkspace) filesDir.mkdirs()
-            tempDir.mkdirs()
+            if (!request.isolatedEmptyWorkspace && request.explicitWorkspaceDir == null) filesDir.mkdirs()
+            val prootTempDir = File(tempDir, WorkspaceManager.PROOT_TEMP_SUBDIR).apply { mkdirs() }
             patcher.patch(linuxDir, RootfsPatchOptions(nameservers = request.patchOptions.nameservers.take(8)))
             val shell = WorkspaceManager.rootfsShell(linuxDir)
             val (args, processWorkingDir) = buildStartCommand(
@@ -148,7 +160,7 @@ interface WorkspaceSubprocess : AutoCloseable {
                     } else {
                         environment().remove("PROOT_NO_SECCOMP")
                     }
-                    ProotLauncher.buildProcessEnv(loader, tempDir).forEach { entry ->
+                    ProotLauncher.buildProcessEnv(loader, prootTempDir).forEach { entry ->
                         val separator = entry.indexOf('=')
                         environment()[entry.substring(0, separator)] = entry.substring(separator + 1)
                     }

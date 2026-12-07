@@ -145,6 +145,8 @@ internal fun settingsObjects(settings: Settings): Map<String, Any?> = buildMap {
     put("setting:favoriteModels", settings.favoriteModels)
     put("setting:deletedAssistantIds", settings.deletedAssistantIds)
     put("setting:sharedCliWorkspaceId", settings.sharedCliWorkspaceId ?: "")
+    put("setting:defaultCliPermissionMode", settings.defaultCliPermissionMode.name)
+    put("setting:cliAgentDefaults", settings.cliAgentDefaults)
 }
 
 /** Predicate revisions also change when a binding changes without adding/removing an object. */

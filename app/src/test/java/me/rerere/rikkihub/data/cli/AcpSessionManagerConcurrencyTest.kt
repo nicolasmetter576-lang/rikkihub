@@ -89,15 +89,24 @@ class AcpSessionManagerConcurrencyTest {
                     val reader = BufferedReader(InputStreamReader(clientToAgentIn, Charsets.UTF_8))
                     while (!closedFlag.get()) {
                         val line = reader.readLine() ?: break
+                        val idMatch = Regex("\"id\"\\s*:\\s*(\\d+)").find(line)
+                        val id = idMatch?.groupValues?.get(1) ?: "1"
                         if (line.contains("\"initialize\"")) {
                             onInitRequest?.invoke()
                             if (initGate != null) {
                                 runBlocking { initGate.await() }
                             }
-                            val idMatch = Regex("\"id\"\\s*:\\s*(\\d+)").find(line)
-                            val id = idMatch?.groupValues?.get(1) ?: "1"
                             val resp =
-                                """{"jsonrpc":"2.0","id":$id,"result":{"agentInfo":{"name":"fake","version":"1.0"},"agentCapabilities":{},"authMethods":[]}}""" + "\n"
+                                """{"jsonrpc":"2.0","id":$id,"result":{"agentInfo":{"name":"fake","version":"1.0"},"agentCapabilities":{"sessionCapabilities":{"close":{}}},"authMethods":[]}}""" + "\n"
+                            agentToClientOut.write(resp.toByteArray(Charsets.UTF_8))
+                            agentToClientOut.flush()
+                        } else if (line.contains("\"session/new\"")) {
+                            val resp =
+                                """{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"probe-sess-1","configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"m1","options":[{"value":"m1","name":"Model One"},{"value":"m2","name":"Model Two"}]}]}}""" + "\n"
+                            agentToClientOut.write(resp.toByteArray(Charsets.UTF_8))
+                            agentToClientOut.flush()
+                        } else if (line.contains("\"session/close\"")) {
+                            val resp = """{"jsonrpc":"2.0","id":$id,"result":{}}""" + "\n"
                             agentToClientOut.write(resp.toByteArray(Charsets.UTF_8))
                             agentToClientOut.flush()
                         }
@@ -171,6 +180,8 @@ class AcpSessionManagerConcurrencyTest {
             override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0
             override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = 0
+            override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long) = 0
+            override suspend fun updateShellStatusForIds(ids: List<String>, shellStatus: String, updatedAt: Long) = 0
             override suspend fun deleteById(id: String) = 0
         }
         val spawned = CopyOnWriteArrayList<FakeAcpSubprocess>()
@@ -203,12 +214,20 @@ class AcpSessionManagerConcurrencyTest {
             settingsStore = settings,
             runtimeGate = WorkspaceRuntimeGate(joinTimeoutMillis = 2_000L),
         )
+        val cacheDir = File(base, "cache").apply { mkdirs() }
         val fakeContext = object : ContextWrapper(null) {
             override fun getApplicationContext(): Context = this
+            override fun getCacheDir(): File = cacheDir
             override fun registerComponentCallbacks(callback: ComponentCallbacks?) = Unit
             override fun getSystemService(name: String): Any? = null
         }
-        val acpManager = AcpSessionManager(fakeContext, repository, CliHistory(File(base, "antihistory")))
+        val catalogStore = CliCatalogStore(File(base, CliCatalogStore.FILE_NAME))
+        val acpManager = AcpSessionManager(
+            context = fakeContext,
+            workspaceRepository = repository,
+            history = CliHistory(File(base, "antihistory")),
+            catalogStore = catalogStore,
+        )
         return Triple(acpManager, repository, spawned)
     }
 
@@ -344,6 +363,8 @@ class AcpSessionManagerConcurrencyTest {
                 override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = 0
                 override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0
                 override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = 0
+                override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long) = 0
+                override suspend fun updateShellStatusForIds(ids: List<String>, shellStatus: String, updatedAt: Long) = 0
                 override suspend fun deleteById(id: String) = 0
             }
             val spawned = CopyOnWriteArrayList<FakeAcpSubprocess>()
@@ -407,5 +428,52 @@ class AcpSessionManagerConcurrencyTest {
             assertTrue("Process did not retire after foreground idle timeout", spawned.first().wasClosed)
             assertTrue("liveSession should be null after foreground idle retire", manager.liveSession(conv) == null)
         }
+    }
+
+    @Test
+    fun `probeCatalog isolates workspace, skips CliHistory, caches options, cleans up, and respects busy lock`(): Unit = runBlocking {
+        val requests = CopyOnWriteArrayList<WorkspaceSubprocessRequest>()
+        val (manager, _, spawned) = buildFixture(onRequest = { requests += it }) { FakeAcpSubprocess() }
+        val agent = testLaunch(Uuid.random()).agent
+
+        val runtime = manager.probeCatalog("ws-local", agent)
+        assertEquals(1, runtime.configOptions.size)
+        assertEquals(listOf("m1", "m2"), runtime.configOptions.single().options.map { it.id })
+        assertTrue("probe process must be closed after probing", spawned.single().wasClosed)
+        assertTrue("probe must not publish live conversation state", manager.state.value == null)
+
+        val req = requests.single()
+        assertTrue("probe must keep isolatedEmptyWorkspace=true for mount filtering", req.isolatedEmptyWorkspace)
+        assertTrue("probe must supply its own explicitWorkspaceDir", req.explicitWorkspaceDir != null)
+        assertFalse("probe temp workspace dir must be deleted after exit", req.explicitWorkspaceDir!!.exists())
+        assertTrue("probe must not bind CliHistory", req.extraBinds.none { it.target == CliHistory.GUEST_DIR })
+        assertTrue(
+            "agents with {system_prompt_file} must receive a real temp path, not empty arg",
+            req.command.any { it.startsWith("/tmp/rikki-cli-prompt-") },
+        )
+        assertTrue(
+            "CliCatalogStore must record discovered options for (agentId, hostKey)",
+            manager.catalogStore!!.resolve(agent.id, "ws-local")?.configOptions?.size == 1,
+        )
+
+        // While a real turn is active, probeCatalog must reject with CliBusyException without killing the turn.
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val turnJob = launch {
+            manager.withAgent(testLaunch(Uuid.random())) {
+                entered.complete(Unit)
+                release.await()
+            }
+        }
+        entered.await()
+        var busyThrown = false
+        try {
+            manager.probeCatalog("ws-local", agent)
+        } catch (_: CliBusyException) {
+            busyThrown = true
+        }
+        assertTrue("probeCatalog must fail with CliBusyException while a turn is busy", busyThrown)
+        release.complete(Unit)
+        turnJob.join()
     }
 }

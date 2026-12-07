@@ -128,6 +128,12 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.screenshot_translate_offline_title, Screen.SettingTranslate),
     SettingSearchItem(R.string.screenshot_translate_capture_status_title, Screen.SettingTranslate),
     SettingSearchItem(R.string.assistive_auto_screen_translate, Screen.SettingTranslate),
+    // SettingCliPage
+    SettingSearchItem(R.string.cli_default_permission_title, Screen.SettingCli),
+    SettingSearchItem(R.string.cli_shared_env_title, Screen.SettingCli),
+    SettingSearchItem(R.string.cli_default_options_title, Screen.SettingCli),
+    SettingSearchItem(R.string.cli_builtin, Screen.SettingCli),
+    SettingSearchItem(R.string.cli_custom, Screen.SettingCli),
     // SettingAboutPage
     SettingSearchItem(R.string.about_app_version, Screen.SettingAbout),
     SettingSearchItem(R.string.about_open_source_licenses, Screen.SettingAbout),

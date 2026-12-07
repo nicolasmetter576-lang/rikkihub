@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.ai.book.BookConfig
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.ui.components.ai.ModelSelector
@@ -29,17 +30,19 @@ import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
+import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 
-/** 作品设置：作品功能（找别称、反向大纲、节拍）用的模型和生成参数。 */
+/** 作品设置：作品功能（找别称、反向大纲、节拍）用的模型、生成参数与使用说明。 */
 @Composable
 fun SettingBookPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val config = settings.book
+    val navController = LocalNavController.current
     Scaffold(
         topBar = {
             TopAppBar(
@@ -55,16 +58,8 @@ fun SettingBookPage(vm: SettingVM = koinViewModel()) {
             state = rememberSettingSearchListState(),
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding + PaddingValues(8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item("intro") {
-                Text(
-                    stringResource(R.string.book_settings_intro),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                )
-            }
             item("model") {
                 CardGroup(
                     modifier = Modifier.padding(horizontal = AppSpacing.xxs),
@@ -123,6 +118,27 @@ fun SettingBookPage(vm: SettingVM = koinViewModel()) {
                             )
                         },
                     )
+                }
+            }
+            item("guide") {
+                CardGroup(
+                    modifier = Modifier.padding(horizontal = AppSpacing.xxs),
+                    title = { Text(stringResource(R.string.book_settings_guide_title)) },
+                ) {
+                    item(
+                        onClick = { navController.navigate(Screen.Workspaces) },
+                        supportingContent = { Text(stringResource(R.string.book_settings_guide_open_desc)) },
+                        trailingContent = { SettingNavArrow() },
+                    ) { Text(stringResource(R.string.book_settings_guide_open_title)) }
+                    item(
+                        supportingContent = { Text(stringResource(R.string.book_settings_guide_model_desc)) },
+                    ) { Text(stringResource(R.string.book_settings_guide_model_title)) }
+                    item(
+                        supportingContent = { Text(stringResource(R.string.book_settings_guide_features_desc)) },
+                    ) { Text(stringResource(R.string.book_settings_guide_features_title)) }
+                    item(
+                        supportingContent = { Text(stringResource(R.string.book_settings_guide_backup_desc)) },
+                    ) { Text(stringResource(R.string.book_settings_guide_backup_title)) }
                 }
             }
         }

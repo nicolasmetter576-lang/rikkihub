@@ -53,8 +53,16 @@ fun Route.workspaceAgyGuardRoutes(
     val configStore = acpSessionManager?.guardConfigStore ?: AgyGuardConfigStore()
     val profileStore = acpSessionManager?.profileStore
 
-    route("/workspaces/{id}/agy-guard") {
-        suspend fun requireLocalWorkspaceDir(id: String): java.io.File {
+    fun Route.installGuardHandlers(resolveHostId: (io.ktor.server.application.ApplicationCall) -> String) {
+        suspend fun requireHostDir(id: String): java.io.File {
+            val isStandaloneShared = id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID
+            if (isStandaloneShared) {
+                if (!workspaceRepository.rootfsReady(id)) {
+                    throw NotFoundException("Shared Linux runtime is not installed")
+                }
+                return workspaceRepository.localWorkspaceDir(id)
+                    ?: throw NotFoundException("Shared runtime directory unavailable")
+            }
             val workspace = workspaceRepository.getById(id)
                 ?: throw NotFoundException("Workspace not found")
             if (workspace.remoteEnabled) {
@@ -65,9 +73,8 @@ fun Route.workspaceAgyGuardRoutes(
         }
 
         get {
-            val id = call.parameters["id"]?.takeIf { it.isNotBlank() }
-                ?: throw BadRequestException("Missing workspace id")
-            val wsDir = requireLocalWorkspaceDir(id)
+            val id = resolveHostId(call)
+            val wsDir = requireHostDir(id)
             val filesDir = workspaceRepository.localFilesDir(id)
             val config = withContext(Dispatchers.IO) { configStore.load(wsDir) }
             val logs = withContext(Dispatchers.IO) { configStore.readLogs(wsDir) }
@@ -88,9 +95,8 @@ fun Route.workspaceAgyGuardRoutes(
 
         put {
             requireCliControlAllowed(resolveAuthConfig())
-            val id = call.parameters["id"]?.takeIf { it.isNotBlank() }
-                ?: throw BadRequestException("Missing workspace id")
-            val wsDir = requireLocalWorkspaceDir(id)
+            val id = resolveHostId(call)
+            val wsDir = requireHostDir(id)
             val body = call.receive<AgyGuardConfig>()
             val saved = withContext(Dispatchers.IO) { configStore.save(wsDir, body) }
             val filesDir = workspaceRepository.localFilesDir(id)
@@ -112,28 +118,36 @@ fun Route.workspaceAgyGuardRoutes(
 
         post("/selftest") {
             requireCliControlAllowed(resolveAuthConfig())
-            val id = call.parameters["id"]?.takeIf { it.isNotBlank() }
-                ?: throw BadRequestException("Missing workspace id")
-            requireLocalWorkspaceDir(id)
+            val id = resolveHostId(call)
+            requireHostDir(id)
             val report = chatService.runAgyGuardSelfTest(id)
             call.respond(HttpStatusCode.OK, report)
         }
 
         get("/logs") {
-            val id = call.parameters["id"]?.takeIf { it.isNotBlank() }
-                ?: throw BadRequestException("Missing workspace id")
-            val wsDir = requireLocalWorkspaceDir(id)
+            val id = resolveHostId(call)
+            val wsDir = requireHostDir(id)
             val logs = withContext(Dispatchers.IO) { configStore.readLogs(wsDir) }
             call.respond(HttpStatusCode.OK, logs)
         }
 
         delete("/logs") {
             requireCliControlAllowed(resolveAuthConfig())
-            val id = call.parameters["id"]?.takeIf { it.isNotBlank() }
-                ?: throw BadRequestException("Missing workspace id")
-            val wsDir = requireLocalWorkspaceDir(id)
+            val id = resolveHostId(call)
+            val wsDir = requireHostDir(id)
             withContext(Dispatchers.IO) { configStore.clearLogs(wsDir) }
             call.respond(HttpStatusCode.OK, mapOf("status" to "cleared"))
         }
+    }
+
+    route("/workspaces/{id}/agy-guard") {
+        installGuardHandlers { call ->
+            call.parameters["id"]?.takeIf { it.isNotBlank() }
+                ?: throw BadRequestException("Missing workspace id")
+        }
+    }
+
+    route("/workspace-runtimes/shared/agy-guard") {
+        installGuardHandlers { me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID }
     }
 }

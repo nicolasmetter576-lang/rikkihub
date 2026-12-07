@@ -53,7 +53,7 @@ class ProotShellRunner(
             )
         }
 
-        context.tempDir.mkdirs()
+        val prootTempDir = File(context.tempDir, WorkspaceManager.PROOT_TEMP_SUBDIR).apply { mkdirs() }
         patchOnce(context.linuxDir)
         val process = ProcessBuilder(buildCommand(context, proot))
             .directory(context.filesDir)
@@ -64,7 +64,7 @@ class ProotShellRunner(
                 } else {
                     environment().remove("PROOT_NO_SECCOMP")
                 }
-                ProotLauncher.buildProcessEnv(loader, context.tempDir).forEach { entry ->
+                ProotLauncher.buildProcessEnv(loader, prootTempDir).forEach { entry ->
                     val separator = entry.indexOf('=')
                     environment()[entry.substring(0, separator)] = entry.substring(separator + 1)
                 }
@@ -76,12 +76,17 @@ class ProotShellRunner(
 
     /**
      * patch 是对同一 rootfs 的幂等修正, 同一 linuxDir 只做一次,
-     * 避免每条 shell 命令都重扫一遍 etc/ 下的一组文件
+     * 避免每条 shell 命令都重扫一遍 etc/ 下的一组文件。
+     * 判重、修补与写标记全部在路径锁内完成，避免线程 B 跳过未完成的修补抢跑启动 PRoot。
      */
     private fun patchOnce(linuxDir: File) {
-        val key = runCatching { linuxDir.canonicalPath }.getOrDefault(linuxDir.absolutePath)
-        if (patchedLinuxDirs.add(key)) {
-            patcher.patch(linuxDir)
+        val key = canonicalKey(linuxDir)
+        if (key in patchedLinuxDirs) return
+        RootfsPatcher.withPatchLock(linuxDir) {
+            if (key !in patchedLinuxDirs) {
+                patcher.patch(linuxDir)
+                patchedLinuxDirs.add(key)
+            }
         }
     }
 
@@ -126,7 +131,15 @@ class ProotShellRunner(
         }
     }
 
-    private companion object {
+    companion object {
         private val patchedLinuxDirs: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        private fun canonicalKey(linuxDir: File): String =
+            runCatching { linuxDir.canonicalPath }.getOrDefault(linuxDir.absolutePath)
+
+        fun invalidatePatchedLinuxDir(linuxDir: File) {
+            patchedLinuxDirs.remove(canonicalKey(linuxDir))
+            patchedLinuxDirs.remove(linuxDir.absolutePath)
+        }
     }
 }

@@ -56,27 +56,27 @@ internal fun PickerHeader(
     Row(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
                 text = title,
                 // 各语言标题长短差别很大，放不下两行时自动缩小字号
-                autoSize = TextAutoSize.StepBased(minFontSize = 20.sp, maxFontSize = 28.sp),
+                autoSize = TextAutoSize.StepBased(minFontSize = 15.sp, maxFontSize = 18.sp),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.headlineMediumEmphasized.copy(
-                    fontWeight = FontWeight.Black,
-                    lineHeight = 1.2.em,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 1.25.em,
                     lineBreak = LineBreak.Heading,
                 ),
             )
             Text(
                 text = hint,
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -97,12 +97,12 @@ internal fun <T : Comparable<T>> PickerValueHeader(
     Row(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -110,8 +110,8 @@ internal fun <T : Comparable<T>> PickerValueHeader(
             PickerValueLabel(value = value, label = label)
             Text(
                 text = hint,
-                modifier = Modifier.padding(top = 4.dp),
-                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(top = 2.dp),
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -148,7 +148,7 @@ internal fun PickerHero(
 
     Box(
         modifier = modifier
-            .size(72.dp)
+            .size(56.dp)
             .drawBehind {
                 // 弹簧会过冲，position 可能略微越界
                 val segment = position.toInt().coerceIn(0, morphs.lastIndex)
@@ -176,7 +176,7 @@ internal fun PickerHero(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                modifier = Modifier.size(32.dp),
+                modifier = Modifier.size(26.dp),
                 tint = animatedContentColor,
             )
         }
@@ -206,12 +206,12 @@ private fun <T : Comparable<T>> PickerValueLabel(
         Text(
             text = label(it),
             // 个别语言的选项名很长，放不下两行时自动缩小字号
-            autoSize = TextAutoSize.StepBased(minFontSize = 18.sp, maxFontSize = 24.sp),
+            autoSize = TextAutoSize.StepBased(minFontSize = 15.sp, maxFontSize = 18.sp),
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.headlineSmallEmphasized.copy(
-                fontWeight = FontWeight.Black,
-                lineHeight = 1.2.em,
+            style = MaterialTheme.typography.titleMedium.copy(
+                fontWeight = FontWeight.SemiBold,
+                lineHeight = 1.25.em,
                 lineBreak = LineBreak.Heading,
             ),
         )
@@ -228,14 +228,18 @@ internal fun SheetHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 56.dp)
-            .padding(bottom = 8.dp),
+            .heightIn(min = 44.dp)
+            .padding(bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         navigationIcon?.invoke()
         Text(
             text = title,
-            style = MaterialTheme.typography.titleLarge,
+            style = MaterialTheme.typography.titleMedium.copy(
+                fontSize = 16.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+            ),
             modifier = Modifier
                 .weight(1f)
                 .padding(start = if (navigationIcon == null) 8.dp else 4.dp),

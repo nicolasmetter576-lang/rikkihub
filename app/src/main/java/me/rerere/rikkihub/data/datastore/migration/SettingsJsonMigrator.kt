@@ -103,6 +103,14 @@ object SettingsJsonMigrator {
             lorebooks?.let { root["lorebooks"] = TavernSettingsMigration.migrateLorebooks(it) }
             if ("tavern" !in root) root["tavern"] = TavernSettingsMigration.defaultTavernSettings(!lorebooks.isNullOrEmpty())
 
+            // V10: 旧版（2.84 前）备份里助手默认带 "defaultCliPermissionMode":"ask"，转为 null（跟随全局）；保留显式 "auto"
+            if ("defaultCliPermissionMode" !in root) {
+                (root["assistants"] as? JsonArray)?.let {
+                    root["assistants"] = migrateLegacyAssistantCliPermissionModes(it)
+                }
+                root["defaultCliPermissionMode"] = JsonPrimitive("ask")
+            }
+
             JsonInstant.encodeToString(JsonObject(root))
         }.onFailure {
             Log.e(TAG, "migrate: Failed to migrate settings JSON, using original", it)

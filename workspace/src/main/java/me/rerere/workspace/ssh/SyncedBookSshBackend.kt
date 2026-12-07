@@ -823,6 +823,7 @@ class SyncedBookSshBackend(
         text: String,
         overwrite: Boolean,
         mounts: WorkspaceMountSelection,
+        createMissingParents: Boolean,
     ): WorkspaceFileEntry {
         val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount)
         val cleanGuest = when (route) {

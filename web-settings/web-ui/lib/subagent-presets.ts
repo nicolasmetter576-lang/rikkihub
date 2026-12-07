@@ -73,7 +73,7 @@ export function subagentPresetModelConfigConflict(
   if (explicitReasoning) ["reasoning_effort", "reasoning", "thinking", "enable_thinking", "thinking_mode", "thinking_budget", "thinkingConfig", "thinking_config", "thinkingBudget", "thinkingLevel", "includeThoughts"].forEach((key) => configured.add(key));
   const roleFields = new Set(["messages", "system", "instructions", "input", "contents", "systemInstruction", "system_instruction"]);
   return (model?.customBodies ?? []).some((body) => {
-    const path = body.key.split(/[./\[\]]/).filter(Boolean);
+    const path = body.key.split(/[./[\]]/).filter(Boolean);
     if (roleFields.has(path[0] ?? "") || (body.key === "stream" && body.value !== true)) return true;
     const objectValue = typeof body.value === "object" && body.value !== null && !Array.isArray(body.value)
       ? body.value as Record<string, unknown> : null;

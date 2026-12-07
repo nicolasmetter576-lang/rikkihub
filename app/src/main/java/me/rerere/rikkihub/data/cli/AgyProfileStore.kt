@@ -70,6 +70,35 @@ data class PreparedAgyProfile(
     val preview: AgyContextPreview,
 )
 
+/** One ordered segment of the context spliced for a `builtin:agy` turn. */
+@Serializable
+data class AgyContextSection(
+    val key: String,
+    val label: String,
+    val layer: String,
+    val delivery: String,
+    val chars: Int,
+    val content: String = "",
+    val note: String = "",
+)
+
+/** Live process, disk profile, and session-hash alignment snapshot (strictly read-only). */
+@Serializable
+data class AgyRuntimeAlignment(
+    val acpSessionId: String? = null,
+    val processAlive: Boolean = false,
+    val processBusy: Boolean = false,
+    val activeSessionId: String? = null,
+    /** `"READY"`, `"NOT_WRITTEN"`, or `"NOT_APPLICABLE"`. */
+    val diskProfileStatus: String = "NOT_WRITTEN",
+    /** `"NO_SESSION"`, `"SYNCED"`, `"REBUILD_REQUIRED"`, or `"BODY_UNVERIFIED"`. */
+    val configSyncStatus: String = "NO_SESSION",
+    val rebuildReasons: List<String> = emptyList(),
+    val workspaceAgentBodyUnverified: Boolean = false,
+    val worldInfoDedupCandidateCount: Int = 0,
+    val worldInfoDedupSkippedCount: Int = 0,
+)
+
 /** Transparent pre-send composition breakdown displayed in `AgyGuardSheet` and Web preview API. */
 @Serializable
 data class AgyContextPreview(
@@ -90,6 +119,10 @@ data class AgyContextPreview(
     val workspaceSubagents: List<String> = emptyList(),
     val projectedSubagentPresets: List<String> = emptyList(),
     val agentProfileHash: String = "",
+    val generatedAgentFrontmatter: String = "",
+    val stableSections: List<AgyContextSection> = emptyList(),
+    val dynamicSections: List<AgyContextSection> = emptyList(),
+    val runtimeAlignment: AgyRuntimeAlignment = AgyRuntimeAlignment(),
 ) {
     companion object {
         /** Empirically measured `agy 1.5.24` residual instruction baseline under `--agent`. */
@@ -100,7 +133,62 @@ data class AgyContextPreview(
     }
 }
 
-/** One parsed step from `agy`'s `transcript.jsonl`. */
+/** Atomic token usage snapshot from a single `PLANNER_RESPONSE` step with explicit accounting semantics. */
+@Serializable
+data class AgyTokenSnapshot(
+    val inputTokens: Long? = null,
+    val cacheReadTokens: Long? = null,
+    val outputTokens: Long? = null,
+    /** `"UNCACHED_PLUS_CACHE"`, `"TOTAL_INCLUSIVE"`, or `"UNKNOWN"`. */
+    val accountingMode: String = "UNKNOWN",
+    val cacheHitPercent: Int? = null,
+)
+
+/** One tool call recorded inside a `PLANNER_RESPONSE` transcript step. */
+@Serializable
+data class AgyTranscriptToolCall(
+    val name: String,
+    val argsSummary: String = "",
+)
+
+/** Rich timeline entry from `agy`'s `transcript.jsonl` covering all observed step types. */
+@Serializable
+data class AgyTranscriptEntry(
+    val index: Int,
+    val sourceStepIndex: Int? = null,
+    val type: String,
+    val source: String? = null,
+    val status: String? = null,
+    val timestamp: String? = null,
+    val model: String? = null,
+    val contentPreview: String = "",
+    val thinkingPreview: String = "",
+    val toolCalls: List<AgyTranscriptToolCall> = emptyList(),
+    val inputTokens: Long? = null,
+    val cacheReadTokens: Long? = null,
+    val outputTokens: Long? = null,
+    val hasTruncatedFields: Boolean = false,
+    val isRikkihubSessionStart: Boolean = false,
+    val isError: Boolean = false,
+)
+
+/** On-demand bounded full detail of a single step loaded from `transcript_full.jsonl` (or `transcript.jsonl`). */
+@Serializable
+data class AgyTranscriptStepDetail(
+    val sessionId: String,
+    val sourceStepIndex: Int,
+    val type: String,
+    val timestamp: String? = null,
+    val model: String? = null,
+    val content: String = "",
+    val thinking: String = "",
+    val toolCalls: List<AgyTranscriptToolCall> = emptyList(),
+    val fromFullLog: Boolean = false,
+    val truncated: Boolean = false,
+    val note: String = "",
+)
+
+/** One parsed step from `agy`'s `transcript.jsonl` (legacy projection kept compatible with existing Web/E2E callers). */
 @Serializable
 data class AgyTranscriptStep(
     val index: Int,
@@ -126,6 +214,14 @@ data class AgyTranscriptTrace(
     val latestOutputTokens: Long? = null,
     val cacheHitPercent: Int? = null,
     val steps: List<AgyTranscriptStep> = emptyList(),
+    /** Diagnostic status: `"OK"`, `"NO_SESSION"`, `"HOST_UNAVAILABLE"`, `"HOST_MISMATCH"`, `"FILE_MISSING"`, `"UNSAFE_PATH"`, `"READ_ERROR"`, `"EMPTY_FILE"`, `"BUDGET_EXHAUSTED"`, `"NO_SUPPORTED_STEPS"`. */
+    val diagnosticCode: String = "",
+    val rawLineCount: Int = 0,
+    val scannedBytes: Long = 0L,
+    val partialScan: Boolean = false,
+    val skippedOversizedLines: Int = 0,
+    val latestStepTokens: AgyTokenSnapshot? = null,
+    val timeline: List<AgyTranscriptEntry> = emptyList(),
 )
 
 /** Projected subagent definition written into `/.rikkihub-agy/config/agents/<key>.md` (used in Batch 2+). */
@@ -155,6 +251,13 @@ class AgyProfileStore(private val root: File) {
         val dir = profileDir(conversationId.toString()).apply { mkdirs() }
         ensureAntigravityCliSymlink(dir.toPath())
         dir.canonicalFile
+    }
+
+    /** Strictly read-only check whether the generated main agent `.md` already exists on disk. */
+    fun hasDiskMainAgentFile(conversationId: Uuid, resolvedAgentName: String?): Boolean {
+        val name = resolvedAgentName?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val file = File(profileDir(conversationId.toString()), "config/agents/$name.md")
+        return Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
     }
 
     /**
@@ -295,6 +398,7 @@ class AgyProfileStore(private val root: File) {
         projectedSubagents: List<AgyProjectedSubagent> = emptyList(),
         usesSharedWorkspace: Boolean = false,
         writeToDisk: Boolean = true,
+        stablePromptSections: List<CliPrompts.PromptSection> = emptyList(),
     ): PreparedAgyProfile {
         val requestedMode = resolveEffectiveMode(cliSession, guardConfig, usesSharedWorkspace)
         val workspaceAgents = if (usesSharedWorkspace) emptyList() else scanWorkspaceAgents(hostFilesDir, filesScope)
@@ -327,6 +431,13 @@ class AgyProfileStore(private val root: File) {
 
         if (effectiveMode == AgyProfileMode.RAW_AGY) {
             val hash = sha256("RAW_AGY\n$stableSystemPrompt")
+            val rawStableSections = buildStableContextSections(
+                stableSystemPrompt = stableSystemPrompt,
+                stablePromptSections = stablePromptSections,
+                delivery = "SYSTEM_PROMPT_APPEND",
+                layer = "SYSTEM_PROMPT_APPEND",
+                usesDefaultNeutralFallback = false,
+            )
             val preview = AgyContextPreview(
                 effectiveMode = AgyProfileMode.RAW_AGY,
                 resolvedAgentName = null,
@@ -343,6 +454,7 @@ class AgyProfileStore(private val root: File) {
                 workspaceMainAgents = workspaceMainAgents.map { it.name },
                 workspaceSubagents = workspaceSubagents.map { it.name },
                 agentProfileHash = hash,
+                stableSections = rawStableSections,
             )
             return PreparedAgyProfile(
                 effectiveMode = AgyProfileMode.RAW_AGY,
@@ -475,10 +587,42 @@ class AgyProfileStore(private val root: File) {
         }
 
         val strippedTools = ALL_AGY_BUILTIN_TOOLS.filter { it !in effectiveBuiltinTools }
+        val ownAgentParsed = if (usesWorkspaceAgentOwnBody && chosenWsAgent != null) {
+            readWorkspaceAgentFileSafely(hostFilesDir, filesScope, chosenWsAgent)
+        } else {
+            null
+        }
+        val previewFrontmatter = when {
+            generatedMainAgentMarkdown != null -> extractFrontmatterBlock(generatedMainAgentMarkdown)
+            ownAgentParsed != null -> ownAgentParsed.first
+            else -> ""
+        }
         val previewPromptText = if (usesWorkspaceAgentOwnBody) {
-            "[使用工作区代理 `${chosenWsAgent?.name.orEmpty()}` 自带正文]"
+            ownAgentParsed?.second?.takeIf { it.isNotBlank() }
+                ?: "[工作区代理 `${chosenWsAgent?.name.orEmpty()}` 正文为空或无法读取]"
         } else {
             stableSystemPrompt
+        }
+        val stableContextSections = if (usesWorkspaceAgentOwnBody) {
+            listOf(
+                AgyContextSection(
+                    key = "workspace_agent_body",
+                    label = chosenWsAgent?.relativePath?.ifBlank { chosenWsAgent.name } ?: "workspace-agent",
+                    layer = "STABLE_PROMPT",
+                    delivery = "WORKSPACE_AGENT_FILE",
+                    chars = previewPromptText.length,
+                    content = previewPromptText,
+                    note = "来自工作区原文件（修改源文件正文不参与当前 profileHash 校验）",
+                ),
+            )
+        } else {
+            buildStableContextSections(
+                stableSystemPrompt = stableSystemPrompt,
+                stablePromptSections = stablePromptSections,
+                delivery = "AGENT_MD_BODY",
+                layer = "STABLE_PROMPT",
+                usesDefaultNeutralFallback = stableSystemPrompt.isBlank(),
+            )
         }
         val preview = AgyContextPreview(
             effectiveMode = effectiveMode,
@@ -497,6 +641,8 @@ class AgyProfileStore(private val root: File) {
             workspaceSubagents = workspaceSubagents.map { it.name },
             projectedSubagentPresets = projectedMarkdownByKey.keys.toList(),
             agentProfileHash = profileHash,
+            generatedAgentFrontmatter = previewFrontmatter,
+            stableSections = stableContextSections,
         )
 
         return PreparedAgyProfile(
@@ -612,11 +758,18 @@ class AgyProfileStore(private val root: File) {
         const val MAIN_AGENT_NAME = "rikkihub-assistant"
         const val RUNTIME_ENV_FILE = "runtime.env"
         private const val ANTIGRAVITY_CLI_LINK_NAME = "antigravity-cli"
-        private const val CONTAINER_ANTIGRAVITY_CLI_DIR = "/root/.gemini/antigravity-cli"
+        internal const val CONTAINER_ANTIGRAVITY_CLI_DIR = "/root/.gemini/antigravity-cli"
         private const val DEFAULT_NEUTRAL_PROMPT = "Follow the user's requests directly and helpfully."
         private const val MAX_AGENT_FILE_BYTES = 512L * 1024
-        private const val MAX_TRANSCRIPT_TAIL_BYTES = 256L * 1024
+        private const val MAX_TRANSCRIPT_SCAN_BYTES = 2L * 1024 * 1024
+        private const val MAX_TRANSCRIPT_LINE_BYTES = 256 * 1024
+        private const val MAX_TRANSCRIPT_CHUNK_BYTES = 64 * 1024
         private const val MAX_TRANSCRIPT_STEPS = 200
+        private const val MAX_TIMELINE_TOTAL_CHARS = 120_000
+        private const val MAX_DETAIL_SCAN_BYTES = 16L * 1024 * 1024
+        private const val MAX_DETAIL_LINE_BYTES = 512 * 1024
+        private const val MAX_DETAIL_CONTENT_CHARS = 48_000
+        private const val MAX_DETAIL_THINKING_CHARS = 16_000
 
         /**
          * Projects enabled [WorkspaceSubagentPresets] from [workspace] into [AgyProjectedSubagent] entries
@@ -870,115 +1023,664 @@ class AgyProfileStore(private val root: File) {
 
         /**
          * Directly reads and parses `agy`'s host-side `transcript.jsonl` without launching PRoot.
-         * Tolerates missing files and truncated final lines.
+         * Enforces strict symlink/traversal containment, bounded backwards chunk scanning,
+         * atomic per-step token stats, and rich timeline extraction while keeping legacy fields compatible.
          */
         fun readTranscriptTrace(hostLinuxDir: File?, acpSessionId: String?): AgyTranscriptTrace {
-            if (hostLinuxDir == null || acpSessionId.isNullOrBlank()) {
-                return AgyTranscriptTrace(sessionId = acpSessionId, available = false)
+            if (acpSessionId.isNullOrBlank()) {
+                return AgyTranscriptTrace(sessionId = acpSessionId, available = false, diagnosticCode = "NO_SESSION")
             }
-            if (!acpSessionId.matches(SAFE_SESSION_ID_RE)) {
-                return AgyTranscriptTrace(sessionId = acpSessionId, available = false)
+            if (hostLinuxDir == null) {
+                return AgyTranscriptTrace(sessionId = acpSessionId, available = false, diagnosticCode = "HOST_UNAVAILABLE")
             }
-            val file = File(
-                hostLinuxDir,
-                "root/.gemini/antigravity-cli/brain/$acpSessionId/.system_generated/logs/transcript.jsonl",
+            if (!isValidSessionId(acpSessionId)) {
+                return AgyTranscriptTrace(sessionId = acpSessionId, available = false, diagnosticCode = "UNSAFE_PATH")
+            }
+            val resolved = resolveSafeTranscriptFile(hostLinuxDir, acpSessionId, "transcript.jsonl")
+            if (resolved.file == null) {
+                return AgyTranscriptTrace(
+                    sessionId = acpSessionId,
+                    available = false,
+                    diagnosticCode = resolved.errorCode,
+                )
+            }
+            val scan = runCatching {
+                readTailLinesBounded(
+                    file = resolved.file,
+                    maxScanBytes = MAX_TRANSCRIPT_SCAN_BYTES,
+                    maxLineBytes = MAX_TRANSCRIPT_LINE_BYTES,
+                    maxLines = MAX_TRANSCRIPT_STEPS * 4,
+                )
+            }.getOrNull() ?: return AgyTranscriptTrace(
+                sessionId = acpSessionId,
+                available = false,
+                diagnosticCode = "READ_ERROR",
             )
-            if (!file.isFile) {
-                return AgyTranscriptTrace(sessionId = acpSessionId, available = false)
+            if (scan.emptyFile) {
+                return AgyTranscriptTrace(
+                    sessionId = acpSessionId,
+                    available = true,
+                    diagnosticCode = "EMPTY_FILE",
+                )
             }
-            val rawText = runCatching { readBoundedTailUtf8(file, MAX_TRANSCRIPT_TAIL_BYTES) }.getOrNull()
-                ?: return AgyTranscriptTrace(sessionId = acpSessionId, available = false)
 
-            val steps = mutableListOf<AgyTranscriptStep>()
+            val legacySteps = mutableListOf<AgyTranscriptStep>()
+            val timelineAll = mutableListOf<AgyTranscriptEntry>()
             var latestModel: String? = null
             var latestInput: Long? = null
             var latestCache: Long? = null
             var latestOutput: Long? = null
+            var latestTokenSnapshot: AgyTokenSnapshot? = null
 
-            for (line in rawText.lineSequence()) {
-                val trimmed = line.trim()
+            for (rawLine in scan.lines) {
+                val trimmed = rawLine.trim()
                 if (!trimmed.startsWith("{")) continue
                 val obj = runCatching { Json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull() ?: continue
-                val type = obj.str("type") ?: obj.str("stepType") ?: continue
-                val timestamp = obj.str("timestamp") ?: obj.str("createdAt")
-                when (type) {
-                    "USER_INPUT", "CORTEX_STEP_TYPE_USER_INPUT" -> {
-                        val text = extractTranscriptText(obj).take(500)
-                        steps += AgyTranscriptStep(
-                            index = steps.size + 1,
+                val rawType = obj.str("type") ?: obj.str("stepType") ?: continue
+                val normalizedType = normalizeTranscriptType(rawType)
+                val timestamp = obj.str("created_at") ?: obj.str("timestamp") ?: obj.str("createdAt")
+                val sourceStepIndex = obj.intVal("step_index", "stepIndex")
+                val source = obj.str("source")
+                val status = obj.str("status")
+                val hasTruncatedFields = (obj["truncated_fields"] as? JsonArray)?.isNotEmpty() == true
+
+                when (normalizedType) {
+                    "USER_INPUT" -> {
+                        val fullText = extractTranscriptText(obj)
+                        legacySteps += AgyTranscriptStep(
+                            index = legacySteps.size + 1,
                             type = "USER_INPUT",
                             timestamp = timestamp,
-                            textPreview = text,
+                            textPreview = fullText.take(500),
+                        )
+                        timelineAll += AgyTranscriptEntry(
+                            index = timelineAll.size + 1,
+                            sourceStepIndex = sourceStepIndex,
+                            type = "USER_INPUT",
+                            source = source,
+                            status = status,
+                            timestamp = timestamp,
+                            contentPreview = fullText.take(1_200),
+                            hasTruncatedFields = hasTruncatedFields || fullText.length > 1_200,
                         )
                     }
 
-                    "PLANNER_RESPONSE", "CORTEX_STEP_TYPE_PLANNER_RESPONSE" -> {
+                    "SYSTEM_MESSAGE" -> {
+                        val fullText = extractTranscriptText(obj)
+                        val isRikkiHook = fullText.contains("SessionStart", ignoreCase = true) ||
+                            fullText.contains("<SYSTEM_MESSAGE>") &&
+                            (fullText.contains("<artifacts>") || fullText.contains("<System Prompt>") || fullText.contains("RikkiHub"))
+                        timelineAll += AgyTranscriptEntry(
+                            index = timelineAll.size + 1,
+                            sourceStepIndex = sourceStepIndex,
+                            type = "SYSTEM_MESSAGE",
+                            source = source,
+                            status = status,
+                            timestamp = timestamp,
+                            contentPreview = fullText.take(1_200),
+                            hasTruncatedFields = hasTruncatedFields || fullText.length > 1_200,
+                            isRikkihubSessionStart = isRikkiHook,
+                        )
+                    }
+
+                    "PLANNER_RESPONSE" -> {
                         val model = obj.str("model")
                             ?: obj.obj("metadata")?.str("model")
                             ?: obj.obj("plannerResponse")?.str("model")
-                        val usage = obj.obj("usage")
+                        val nestedUsage = obj.obj("usage")
                             ?: obj.obj("tokenUsage")
                             ?: obj.obj("metadata")?.obj("usage")
                             ?: obj.obj("plannerResponse")?.obj("usage")
-                        val inputTok = usage?.longVal("input_tokens", "inputTokens", "prompt_tokens")
+                        val inputTok = nestedUsage?.longVal("input_tokens", "inputTokens", "prompt_tokens")
                             ?: obj.longVal("input_tokens", "inputTokens")
-                        val cacheTok = usage?.longVal("cache_read_tokens", "cacheReadTokens", "cached_read_tokens", "cachedReadTokens")
+                        val cacheTok = nestedUsage?.longVal("cache_read_tokens", "cacheReadTokens", "cached_read_tokens", "cachedReadTokens")
                             ?: obj.longVal("cache_read_tokens", "cacheReadTokens")
-                        val outputTok = usage?.longVal("output_tokens", "outputTokens", "completion_tokens")
+                        val outputTok = nestedUsage?.longVal("output_tokens", "outputTokens", "completion_tokens")
                             ?: obj.longVal("output_tokens", "outputTokens")
-                        val toolCalls = extractTranscriptToolCalls(obj)
-                        val text = extractTranscriptText(obj).take(300)
+                        val richTools = extractRichTranscriptToolCalls(obj)
+                        val toolNames = richTools.map { it.name }
+                        val responseText = extractTranscriptText(obj)
+                        val thinkingText = extractTranscriptThinking(obj)
+                        val legacyPreview = responseText.ifBlank { thinkingText }.take(300)
+
                         if (model != null) latestModel = model
-                        if (inputTok != null) latestInput = inputTok
-                        if (cacheTok != null) latestCache = cacheTok
-                        if (outputTok != null) latestOutput = outputTok
-                        steps += AgyTranscriptStep(
-                            index = steps.size + 1,
+                        if (inputTok != null || cacheTok != null || outputTok != null) {
+                            // Update token tuple atomically from the same step — never mix across steps.
+                            latestInput = inputTok
+                            latestCache = cacheTok
+                            latestOutput = outputTok
+                            latestTokenSnapshot = buildTokenSnapshot(
+                                inputTokens = inputTok,
+                                cacheReadTokens = cacheTok,
+                                outputTokens = outputTok,
+                                fromNestedUsage = nestedUsage != null,
+                                hasNativeTranscriptMarkers = obj["step_index"] != null || obj["created_at"] != null,
+                            )
+                        }
+                        legacySteps += AgyTranscriptStep(
+                            index = legacySteps.size + 1,
                             type = "PLANNER_RESPONSE",
                             timestamp = timestamp,
                             model = model,
-                            textPreview = text,
-                            toolCalls = toolCalls,
+                            textPreview = legacyPreview,
+                            toolCalls = toolNames,
                             inputTokens = inputTok,
                             cacheReadTokens = cacheTok,
                             outputTokens = outputTok,
+                        )
+                        timelineAll += AgyTranscriptEntry(
+                            index = timelineAll.size + 1,
+                            sourceStepIndex = sourceStepIndex,
+                            type = "PLANNER_RESPONSE",
+                            source = source,
+                            status = status,
+                            timestamp = timestamp,
+                            model = model,
+                            contentPreview = responseText.take(1_200),
+                            thinkingPreview = thinkingText.take(800),
+                            toolCalls = richTools,
+                            inputTokens = inputTok,
+                            cacheReadTokens = cacheTok,
+                            outputTokens = outputTok,
+                            hasTruncatedFields = hasTruncatedFields || responseText.length > 1_200 || thinkingText.length > 800,
+                        )
+                    }
+
+                    "GENERIC" -> {
+                        val fullText = extractTranscriptText(obj)
+                        val errorText = obj.str("error") ?: obj.obj("error")?.str("message")
+                        val display = errorText?.takeIf { it.isNotBlank() } ?: fullText
+                        timelineAll += AgyTranscriptEntry(
+                            index = timelineAll.size + 1,
+                            sourceStepIndex = sourceStepIndex,
+                            type = "GENERIC",
+                            source = source,
+                            status = status,
+                            timestamp = timestamp,
+                            contentPreview = display.take(600),
+                            hasTruncatedFields = hasTruncatedFields || display.length > 600,
+                            isError = !errorText.isNullOrBlank() || status.equals("ERROR", ignoreCase = true),
+                        )
+                    }
+
+                    "ERROR_MESSAGE" -> {
+                        val err = obj.str("error") ?: obj.str("message") ?: extractTranscriptText(obj)
+                        timelineAll += AgyTranscriptEntry(
+                            index = timelineAll.size + 1,
+                            sourceStepIndex = sourceStepIndex,
+                            type = "ERROR_MESSAGE",
+                            source = source,
+                            status = status,
+                            timestamp = timestamp,
+                            contentPreview = err.take(800),
+                            hasTruncatedFields = hasTruncatedFields || err.length > 800,
+                            isError = true,
                         )
                     }
                 }
             }
 
-            val hitPercent = if (latestInput != null && latestInput > 0L && latestCache != null && latestCache >= 0L) {
-                ((latestCache.coerceAtMost(latestInput) * 100L) / latestInput).toInt().coerceIn(0, 100)
+            // Cap returned timeline by count and total preview chars to keep IPC/Web responses bounded.
+            val boundedTimeline = trimTimelineToBudget(timelineAll.takeLast(MAX_TRANSCRIPT_STEPS), MAX_TIMELINE_TOTAL_CHARS)
+            val compatHitPercent = latestTokenSnapshot?.cacheHitPercent ?: if (
+                latestInput != null && latestInput > 0L && latestCache != null && latestCache >= 0L
+            ) {
+                ((latestCache.coerceAtMost(latestInput).toDouble() * 100.0) / latestInput.toDouble()).toInt().coerceIn(0, 100)
             } else {
                 null
+            }
+            val diagnostic = when {
+                boundedTimeline.isNotEmpty() -> "OK"
+                scan.partialScan || scan.skippedOversizedLines > 0 -> "BUDGET_EXHAUSTED"
+                else -> "NO_SUPPORTED_STEPS"
             }
 
             return AgyTranscriptTrace(
                 sessionId = acpSessionId,
                 available = true,
-                totalSteps = steps.size,
+                totalSteps = legacySteps.size,
                 latestModel = latestModel,
                 latestInputTokens = latestInput,
                 latestCacheReadTokens = latestCache,
                 latestOutputTokens = latestOutput,
-                cacheHitPercent = hitPercent,
-                steps = steps.takeLast(MAX_TRANSCRIPT_STEPS),
+                cacheHitPercent = compatHitPercent,
+                steps = legacySteps.takeLast(MAX_TRANSCRIPT_STEPS),
+                diagnosticCode = diagnostic,
+                rawLineCount = scan.lines.size,
+                scannedBytes = scan.scannedBytes,
+                partialScan = scan.partialScan,
+                skippedOversizedLines = scan.skippedOversizedLines,
+                latestStepTokens = latestTokenSnapshot,
+                timeline = boundedTimeline,
+            )
+        }
+
+        /**
+         * On-demand bounded reader for a single step's full content from `transcript_full.jsonl`
+         * (falling back to `transcript.jsonl`). Validates session ID and symlink containment.
+         */
+        fun readTranscriptStepDetail(
+            hostLinuxDir: File?,
+            acpSessionId: String?,
+            sourceStepIndex: Int,
+        ): AgyTranscriptStepDetail? {
+            if (hostLinuxDir == null || acpSessionId.isNullOrBlank() || sourceStepIndex < 0) return null
+            if (!isValidSessionId(acpSessionId)) return null
+            val fullCandidate = resolveSafeTranscriptFile(hostLinuxDir, acpSessionId, "transcript_full.jsonl").file
+            val compactCandidate = resolveSafeTranscriptFile(hostLinuxDir, acpSessionId, "transcript.jsonl").file
+            val target = fullCandidate ?: compactCandidate ?: return null
+            val fromFull = target == fullCandidate
+
+            val found = findStepLineBounded(
+                file = target,
+                targetStepIndex = sourceStepIndex,
+                maxScanBytes = MAX_DETAIL_SCAN_BYTES,
+                maxLineBytes = MAX_DETAIL_LINE_BYTES,
+            ) ?: return null
+
+            val obj = found.obj
+            val type = normalizeTranscriptType(obj.str("type") ?: obj.str("stepType") ?: "UNKNOWN")
+            val timestamp = obj.str("created_at") ?: obj.str("timestamp") ?: obj.str("createdAt")
+            val model = obj.str("model")
+                ?: obj.obj("metadata")?.str("model")
+                ?: obj.obj("plannerResponse")?.str("model")
+            val rawContent = extractTranscriptText(obj).ifBlank { obj.str("error").orEmpty() }
+            val rawThinking = extractTranscriptThinking(obj)
+            val contentTruncated = rawContent.length > MAX_DETAIL_CONTENT_CHARS
+            val thinkingTruncated = rawThinking.length > MAX_DETAIL_THINKING_CHARS
+            val tools = extractRichTranscriptToolCalls(obj, maxArgChars = 400)
+            val note = when {
+                found.lineWasOversized -> "该步骤单行超过 512 KB 上限，已仅展示摘要"
+                contentTruncated || thinkingTruncated -> "内容过长，已按上限截断展示"
+                !fromFull -> "未找到 transcript_full.jsonl，当前展示 compact 日志正文"
+                else -> ""
+            }
+            return AgyTranscriptStepDetail(
+                sessionId = acpSessionId,
+                sourceStepIndex = sourceStepIndex,
+                type = type,
+                timestamp = timestamp,
+                model = model,
+                content = rawContent.take(MAX_DETAIL_CONTENT_CHARS),
+                thinking = rawThinking.take(MAX_DETAIL_THINKING_CHARS),
+                toolCalls = tools,
+                fromFullLog = fromFull,
+                truncated = contentTruncated || thinkingTruncated || found.lineWasOversized,
+                note = note,
             )
         }
 
         private val SAFE_SESSION_ID_RE = Regex("[A-Za-z0-9._-]+")
 
-        private fun readBoundedTailUtf8(file: File, maxBytes: Long): String {
-            val len = file.length()
-            if (len <= maxBytes) return file.readText(Charsets.UTF_8)
-            RandomAccessFile(file, "r").use { raf ->
-                raf.seek(len - maxBytes)
-                val buf = ByteArray(maxBytes.toInt())
-                raf.readFully(buf)
-                val text = String(buf, Charsets.UTF_8)
-                val firstNewline = text.indexOf('\n')
-                return if (firstNewline >= 0) text.substring(firstNewline + 1) else text
+        private fun isValidSessionId(id: String): Boolean =
+            id.isNotBlank() && id != "." && id != ".." && !id.contains("..") && id.matches(SAFE_SESSION_ID_RE)
+
+        private data class SafeFileResult(val file: File?, val errorCode: String)
+
+        private fun resolveSafeTranscriptFile(hostLinuxDir: File, acpSessionId: String, fileName: String): SafeFileResult {
+            val logsBase = File(hostLinuxDir, "root/.gemini/antigravity-cli/brain")
+            val sessionDir = File(logsBase, acpSessionId)
+            val sysGenDir = File(sessionDir, ".system_generated")
+            val logsDir = File(sysGenDir, "logs")
+            val target = File(logsDir, fileName)
+            val checkedPaths = listOf(sessionDir.toPath(), sysGenDir.toPath(), logsDir.toPath(), target.toPath())
+            for (p in checkedPaths) {
+                if (Files.isSymbolicLink(p)) return SafeFileResult(null, "UNSAFE_PATH")
             }
+            if (!Files.isRegularFile(target.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                return SafeFileResult(null, "FILE_MISSING")
+            }
+            val canonicalLogs = runCatching { logsDir.canonicalFile }.getOrNull() ?: return SafeFileResult(null, "READ_ERROR")
+            val canonicalTarget = runCatching { target.canonicalFile }.getOrNull() ?: return SafeFileResult(null, "READ_ERROR")
+            if (!AgyGuardEvaluator.isFileSubpath(canonicalTarget, canonicalLogs)) {
+                return SafeFileResult(null, "UNSAFE_PATH")
+            }
+            return SafeFileResult(canonicalTarget, "OK")
+        }
+
+        private data class TailScanResult(
+            val lines: List<String>,
+            val scannedBytes: Long,
+            val partialScan: Boolean,
+            val skippedOversizedLines: Int,
+            val emptyFile: Boolean,
+        )
+
+        /**
+         * Reads lines from the end of [file] in raw byte chunks, freezing `raf.length()` once to prevent
+         * concurrent-growth OOM, splitting on `\n` before UTF-8 decoding (multi-byte safe), and skipping
+         * oversized lines so one huge tool output cannot wipe out earlier steps.
+         */
+        private fun readTailLinesBounded(
+            file: File,
+            maxScanBytes: Long,
+            maxLineBytes: Int,
+            maxLines: Int,
+        ): TailScanResult {
+            RandomAccessFile(file, "r").use { raf ->
+                val fileLen = raf.length()
+                if (fileLen <= 0L) {
+                    return TailScanResult(emptyList(), 0L, partialScan = false, skippedOversizedLines = 0, emptyFile = true)
+                }
+                val collectedReversed = ArrayList<String>()
+                var pos = fileLen
+                var scanned = 0L
+                var skippedOversized = 0
+                val currentLineChunks = ArrayList<ByteArray>()
+                var currentLineLen = 0
+                var currentLineOversized = false
+
+                fun flushCurrentLine() {
+                    if (currentLineOversized) {
+                        skippedOversized++
+                    } else if (currentLineLen > 0) {
+                        val merged = ByteArray(currentLineLen)
+                        var offset = 0
+                        for (idx in currentLineChunks.lastIndex downTo 0) {
+                            val c = currentLineChunks[idx]
+                            System.arraycopy(c, 0, merged, offset, c.size)
+                            offset += c.size
+                        }
+                        val decoded = String(merged, Charsets.UTF_8)
+                        if (decoded.isNotBlank()) {
+                            collectedReversed += decoded
+                        }
+                    }
+                    currentLineChunks.clear()
+                    currentLineLen = 0
+                    currentLineOversized = false
+                }
+
+                fun prependSegment(buf: ByteArray, start: Int, endExclusive: Int) {
+                    val segLen = endExclusive - start
+                    if (segLen <= 0) return
+                    if (currentLineOversized || currentLineLen + segLen > maxLineBytes) {
+                        currentLineOversized = true
+                        currentLineChunks.clear()
+                        currentLineLen = 0
+                        return
+                    }
+                    val copy = ByteArray(segLen)
+                    System.arraycopy(buf, start, copy, 0, segLen)
+                    currentLineChunks += copy
+                    currentLineLen += segLen
+                }
+
+                val chunkBuf = ByteArray(MAX_TRANSCRIPT_CHUNK_BYTES)
+                while (pos > 0L && scanned < maxScanBytes && collectedReversed.size < maxLines) {
+                    val remainingBudget = maxScanBytes - scanned
+                    val toRead = minOf(pos, MAX_TRANSCRIPT_CHUNK_BYTES.toLong(), remainingBudget).toInt()
+                    pos -= toRead
+                    raf.seek(pos)
+                    raf.readFully(chunkBuf, 0, toRead)
+                    scanned += toRead
+
+                    var segEnd = toRead
+                    for (i in toRead - 1 downTo 0) {
+                        if (chunkBuf[i] == '\n'.code.toByte()) {
+                            prependSegment(chunkBuf, i + 1, segEnd)
+                            flushCurrentLine()
+                            segEnd = i
+                            if (collectedReversed.size >= maxLines) break
+                        }
+                    }
+                    if (collectedReversed.size < maxLines) {
+                        prependSegment(chunkBuf, 0, segEnd)
+                    }
+                }
+                val partialScan = pos > 0L
+                if (!partialScan && collectedReversed.size < maxLines) {
+                    flushCurrentLine()
+                }
+                collectedReversed.reverse()
+                return TailScanResult(
+                    lines = collectedReversed,
+                    scannedBytes = scanned,
+                    partialScan = partialScan,
+                    skippedOversizedLines = skippedOversized,
+                    emptyFile = false,
+                )
+            }
+        }
+
+        private data class FoundStepLine(val obj: JsonObject, val lineWasOversized: Boolean = false)
+
+        private fun findStepLineBounded(
+            file: File,
+            targetStepIndex: Int,
+            maxScanBytes: Long,
+            maxLineBytes: Int,
+        ): FoundStepLine? {
+            file.inputStream().buffered(64 * 1024).use { input ->
+                val lineBuf = java.io.ByteArrayOutputStream(4096)
+                var totalRead = 0L
+                var oversized = false
+                val needle1 = "\"step_index\":$targetStepIndex"
+                val needle2 = "\"step_index\": $targetStepIndex"
+                val needle3 = "\"stepIndex\":$targetStepIndex"
+
+                fun processLine(): FoundStepLine? {
+                    if (oversized) {
+                        lineBuf.reset()
+                        oversized = false
+                        return null
+                    }
+                    val bytes = lineBuf.toByteArray()
+                    lineBuf.reset()
+                    if (bytes.isEmpty()) return null
+                    val str = String(bytes, Charsets.UTF_8).trim()
+                    if (!str.startsWith("{")) return null
+                    if (!str.contains(needle1) && !str.contains(needle2) && !str.contains(needle3)) return null
+                    val obj = runCatching { Json.parseToJsonElement(str) as? JsonObject }.getOrNull() ?: return null
+                    return if (obj.intVal("step_index", "stepIndex") == targetStepIndex) FoundStepLine(obj) else null
+                }
+
+                val buf = ByteArray(16 * 1024)
+                while (totalRead < maxScanBytes) {
+                    val maxNow = minOf(buf.size.toLong(), maxScanBytes - totalRead).toInt()
+                    val n = input.read(buf, 0, maxNow)
+                    if (n <= 0) break
+                    totalRead += n
+                    var start = 0
+                    for (i in 0 until n) {
+                        if (buf[i] == '\n'.code.toByte()) {
+                            if (!oversized) {
+                                val seg = i - start
+                                if (lineBuf.size() + seg > maxLineBytes) {
+                                    oversized = true
+                                    lineBuf.reset()
+                                } else if (seg > 0) {
+                                    lineBuf.write(buf, start, seg)
+                                }
+                            }
+                            processLine()?.let { return it }
+                            start = i + 1
+                        }
+                    }
+                    if (!oversized && start < n) {
+                        val seg = n - start
+                        if (lineBuf.size() + seg > maxLineBytes) {
+                            oversized = true
+                            lineBuf.reset()
+                        } else {
+                            lineBuf.write(buf, start, seg)
+                        }
+                    }
+                }
+                return processLine()
+            }
+        }
+
+        private fun readWorkspaceAgentFileSafely(
+            hostFilesDir: File?,
+            filesScope: String?,
+            descriptor: WorkspaceAgentDescriptor,
+        ): Pair<String, String>? {
+            if (hostFilesDir == null || descriptor.relativePath.isBlank()) return null
+            val canonicalRoot = runCatching { hostFilesDir.canonicalFile }.getOrNull() ?: return null
+            val scopeDir = filesScope?.let(WorkspaceFilesScope::normalize)?.let { File(canonicalRoot, it) } ?: canonicalRoot
+            val canonicalScope = runCatching { scopeDir.canonicalFile }.getOrNull() ?: return null
+            if (!AgyGuardEvaluator.isFileSubpath(canonicalScope, canonicalRoot)) return null
+            val rawTarget = File(canonicalRoot, descriptor.relativePath)
+            val canonicalTarget = runCatching { rawTarget.canonicalFile }.getOrNull() ?: return null
+            if (!AgyGuardEvaluator.isFileSubpath(canonicalTarget, canonicalScope)) return null
+            if (!Files.isRegularFile(canonicalTarget.toPath())) return null
+            val bytes = runCatching {
+                canonicalTarget.inputStream().use { stream ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var remaining = MAX_AGENT_FILE_BYTES.toInt()
+                    while (remaining > 0) {
+                        val r = stream.read(buf, 0, minOf(buf.size, remaining))
+                        if (r <= 0) break
+                        out.write(buf, 0, r)
+                        remaining -= r
+                    }
+                    out.toByteArray()
+                }
+            }.getOrNull() ?: return null
+            val raw = String(bytes, Charsets.UTF_8)
+            return extractFrontmatterAndBody(raw)
+        }
+
+        private fun extractFrontmatterBlock(markdown: String): String =
+            extractFrontmatterAndBody(markdown).first
+
+        private fun extractFrontmatterAndBody(raw: String): Pair<String, String> {
+            val normalized = raw.removePrefix("\uFEFF").replace("\r\n", "\n")
+            if (!normalized.startsWith("---\n")) return "" to normalized.trim()
+            val endIdx = normalized.indexOf("\n---", startIndex = 4)
+            if (endIdx < 0) return "" to normalized.trim()
+            val afterEnd = endIdx + 4
+            val fm = normalized.substring(0, afterEnd).trim()
+            val body = normalized.substring(afterEnd).trim()
+            return fm to body
+        }
+
+        private fun buildStableContextSections(
+            stableSystemPrompt: String,
+            stablePromptSections: List<CliPrompts.PromptSection>,
+            delivery: String,
+            layer: String,
+            usesDefaultNeutralFallback: Boolean,
+        ): List<AgyContextSection> {
+            if (stablePromptSections.isNotEmpty()) {
+                return stablePromptSections.map { sec ->
+                    AgyContextSection(
+                        key = sec.key,
+                        label = sec.label,
+                        layer = layer,
+                        delivery = delivery,
+                        chars = sec.content.length,
+                        content = sec.content,
+                    )
+                }
+            }
+            if (stableSystemPrompt.isNotBlank()) {
+                return listOf(
+                    AgyContextSection(
+                        key = "stable_system_prompt",
+                        label = "Assistant & stable prompt",
+                        layer = layer,
+                        delivery = delivery,
+                        chars = stableSystemPrompt.length,
+                        content = stableSystemPrompt,
+                    ),
+                )
+            }
+            return if (usesDefaultNeutralFallback) {
+                listOf(
+                    AgyContextSection(
+                        key = "default_neutral_prompt",
+                        label = "Default neutral placeholder",
+                        layer = layer,
+                        delivery = delivery,
+                        chars = DEFAULT_NEUTRAL_PROMPT.length,
+                        content = DEFAULT_NEUTRAL_PROMPT,
+                        note = "当前助手提示词为空，已自动填入中性占位正文",
+                    ),
+                )
+            } else {
+                emptyList()
+            }
+        }
+
+        private fun normalizeTranscriptType(raw: String): String = when (raw) {
+            "USER_INPUT", "CORTEX_STEP_TYPE_USER_INPUT" -> "USER_INPUT"
+            "PLANNER_RESPONSE", "CORTEX_STEP_TYPE_PLANNER_RESPONSE" -> "PLANNER_RESPONSE"
+            "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" -> "SYSTEM_MESSAGE"
+            "GENERIC", "CORTEX_STEP_TYPE_GENERIC" -> "GENERIC"
+            "ERROR_MESSAGE", "CORTEX_STEP_TYPE_ERROR_MESSAGE", "ERROR" -> "ERROR_MESSAGE"
+            else -> raw
+        }
+
+        private fun buildTokenSnapshot(
+            inputTokens: Long?,
+            cacheReadTokens: Long?,
+            outputTokens: Long?,
+            fromNestedUsage: Boolean,
+            hasNativeTranscriptMarkers: Boolean,
+        ): AgyTokenSnapshot {
+            if (inputTokens == null || cacheReadTokens == null || inputTokens < 0L || cacheReadTokens < 0L) {
+                return AgyTokenSnapshot(
+                    inputTokens = inputTokens,
+                    cacheReadTokens = cacheReadTokens,
+                    outputTokens = outputTokens,
+                    accountingMode = "UNKNOWN",
+                    cacheHitPercent = null,
+                )
+            }
+            return when {
+                fromNestedUsage && cacheReadTokens <= inputTokens -> {
+                    val pct = if (inputTokens > 0L) {
+                        ((cacheReadTokens.toDouble() * 100.0) / inputTokens.toDouble()).toInt().coerceIn(0, 100)
+                    } else null
+                    AgyTokenSnapshot(
+                        inputTokens = inputTokens,
+                        cacheReadTokens = cacheReadTokens,
+                        outputTokens = outputTokens,
+                        accountingMode = "TOTAL_INCLUSIVE",
+                        cacheHitPercent = pct,
+                    )
+                }
+
+                cacheReadTokens > inputTokens || (!fromNestedUsage && hasNativeTranscriptMarkers) -> {
+                    val total = inputTokens.toDouble() + cacheReadTokens.toDouble()
+                    val pct = if (total > 0.0) {
+                        ((cacheReadTokens.toDouble() * 100.0) / total).toInt().coerceIn(0, 100)
+                    } else null
+                    AgyTokenSnapshot(
+                        inputTokens = inputTokens,
+                        cacheReadTokens = cacheReadTokens,
+                        outputTokens = outputTokens,
+                        accountingMode = "UNCACHED_PLUS_CACHE",
+                        cacheHitPercent = pct,
+                    )
+                }
+
+                else -> AgyTokenSnapshot(
+                    inputTokens = inputTokens,
+                    cacheReadTokens = cacheReadTokens,
+                    outputTokens = outputTokens,
+                    accountingMode = "UNKNOWN",
+                    cacheHitPercent = null,
+                )
+            }
+        }
+
+        private fun trimTimelineToBudget(entries: List<AgyTranscriptEntry>, maxTotalChars: Int): List<AgyTranscriptEntry> {
+            if (entries.isEmpty()) return emptyList()
+            var used = 0
+            val keptReversed = ArrayList<AgyTranscriptEntry>(entries.size)
+            for (i in entries.lastIndex downTo 0) {
+                val e = entries[i]
+                val cost = e.contentPreview.length + e.thinkingPreview.length + e.toolCalls.sumOf { it.name.length + it.argsSummary.length }
+                if (keptReversed.isNotEmpty() && used + cost > maxTotalChars) break
+                keptReversed += e
+                used += cost
+            }
+            keptReversed.reverse()
+            return keptReversed
         }
 
         private fun extractTranscriptText(obj: JsonObject): String {
@@ -1002,7 +1704,13 @@ class AgyProfileStore(private val root: File) {
             return ""
         }
 
-        private fun extractTranscriptToolCalls(obj: JsonObject): List<String> {
+        private fun extractTranscriptThinking(obj: JsonObject): String {
+            obj.str("thinking")?.takeIf { it.isNotBlank() }?.let { return it }
+            obj.obj("plannerResponse")?.str("thinking")?.takeIf { it.isNotBlank() }?.let { return it }
+            return ""
+        }
+
+        private fun extractRichTranscriptToolCalls(obj: JsonObject, maxArgChars: Int = 140): List<AgyTranscriptToolCall> {
             val arr = (obj["tool_calls"]
                 ?: obj["toolCalls"]
                 ?: obj.obj("plannerResponse")?.get("toolCalls")
@@ -1010,11 +1718,32 @@ class AgyProfileStore(private val root: File) {
                 ?: return emptyList()
             return arr.mapNotNull { elem ->
                 when (elem) {
-                    is JsonPrimitive -> elem.contentOrNull
-                    is JsonObject -> elem.str("name") ?: elem.str("toolName") ?: elem.str("function")
+                    is JsonPrimitive -> elem.contentOrNull?.let { AgyTranscriptToolCall(name = it) }
+                    is JsonObject -> {
+                        val name = elem.str("name") ?: elem.str("toolName") ?: elem.str("function") ?: return@mapNotNull null
+                        val argsEl = elem["args"] ?: elem["arguments"] ?: elem["input"]
+                        val argsSummary = when (argsEl) {
+                            is JsonObject -> argsEl.entries.joinToString(", ") { (k, v) ->
+                                val vText = (v as? JsonPrimitive)?.contentOrNull ?: v.toString()
+                                "$k=${vText.replace('\n', ' ').take(60)}"
+                            }.take(maxArgChars)
+                            is JsonPrimitive -> argsEl.contentOrNull.orEmpty().replace('\n', ' ').take(maxArgChars)
+                            else -> ""
+                        }
+                        AgyTranscriptToolCall(name = name, argsSummary = argsSummary)
+                    }
                     else -> null
                 }
             }
+        }
+
+        private fun JsonObject.intVal(vararg keys: String): Int? {
+            for (k in keys) {
+                val prim = this[k] as? JsonPrimitive ?: continue
+                prim.intOrNull?.let { return it }
+                prim.longOrNull?.toInt()?.let { return it }
+            }
+            return null
         }
 
         private fun JsonObject.longVal(vararg keys: String): Long? {

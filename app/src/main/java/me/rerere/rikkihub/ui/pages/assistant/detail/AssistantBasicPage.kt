@@ -4,6 +4,8 @@ import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -43,7 +45,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.CliPermissionMode
 import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
+import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.ui.components.ai.AssistantCardConfigDialog
@@ -64,6 +68,7 @@ import kotlin.uuid.Uuid
 import me.rerere.rikkihub.data.model.Tag as DataTag
 import me.rerere.rikkihub.ui.theme.AppSpacing
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AssistantBasicPage(id: String) {
     val vm: AssistantDetailVM = koinViewModel(
@@ -195,7 +200,7 @@ internal fun AssistantBasicContent(
 
             val defaultCliId = assistant.defaultCliAgentId
             val settings = LocalSettings.current
-            if (defaultCliId != null && (assistant.workspaceId != null || !settings.sharedCliWorkspaceId.isNullOrBlank())) {
+            if (defaultCliId != null) {
                 val agentName = remember(defaultCliId, settings.customCliAgents) {
                     CliAgent.find(settings, defaultCliId)?.name ?: defaultCliId
                 }
@@ -206,12 +211,44 @@ internal fun AssistantBasicContent(
                     description = { Text(agentName) },
                     tail = {
                         TextButton(
-                            onClick = { onUpdate(assistant.copy(defaultCliAgentId = null)) },
+                            onClick = {
+                                onUpdate(
+                                    assistant.copy(
+                                        defaultCliAgentId = null,
+                                        defaultCliPermissionMode = null,
+                                    )
+                                )
+                            },
                         ) {
                             Text(stringResource(R.string.cli_assistant_default_clear))
                         }
                     },
                 )
+                FormItem(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    label = { Text(stringResource(R.string.cli_permission)) },
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CliChoiceChip(
+                            label = stringResource(R.string.cli_permission_follow_global),
+                            selected = assistant.defaultCliPermissionMode == null,
+                            onClick = { onUpdate(assistant.copy(defaultCliPermissionMode = null)) },
+                        )
+                        CliChoiceChip(
+                            label = stringResource(R.string.cli_permission_ask),
+                            selected = assistant.defaultCliPermissionMode == CliPermissionMode.ASK,
+                            onClick = { onUpdate(assistant.copy(defaultCliPermissionMode = CliPermissionMode.ASK)) },
+                        )
+                        CliChoiceChip(
+                            label = stringResource(R.string.cli_permission_auto),
+                            selected = assistant.defaultCliPermissionMode == CliPermissionMode.AUTO,
+                            onClick = { onUpdate(assistant.copy(defaultCliPermissionMode = CliPermissionMode.AUTO)) },
+                        )
+                    }
+                }
             }
 
             HorizontalDivider()

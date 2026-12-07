@@ -63,6 +63,7 @@ fun builtinToolPlaceholders(
     skillsXml: String = "",
     workspaceName: String = "",
     extraMounts: String = "",
+    shellReady: Boolean = true,
 ): Map<String, String> {
     val zone = ZoneId.systemDefault()
     val offset = OffsetDateTime.now().offset
@@ -70,8 +71,10 @@ fun builtinToolPlaceholders(
     val cwdClause = if (cwdValue.isNotBlank()) " Defaults to '$cwdValue'." else ""
     val cwdLine = if (cwd.isNullOrBlank()) {
         ""
-    } else {
+    } else if (shellReady) {
         "- Current working directory: `$cwd`. Use this as the default context for file operations and shell commands.\n"
+    } else {
+        "- Current working directory: `$cwd`. Use this as the default context for file operations.\n"
     }
     return mapOf(
         "today" to LocalDate.now().toLocalString(true),

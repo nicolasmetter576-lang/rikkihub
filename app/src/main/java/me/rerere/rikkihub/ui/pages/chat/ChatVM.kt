@@ -438,13 +438,17 @@ class ChatVM(
             return null
         }
         val newId = Uuid.random()
-        val usesShared = settings.value.assistants.firstOrNull { it.id == current.assistantId }?.workspaceId == null
+        val currentSettings = settings.value
+        val assistant = currentSettings.assistants.firstOrNull { it.id == current.assistantId }
+        val usesShared = assistant?.workspaceId == null
         chatService.prepareNewCliConversation(newId, agentId?.let {
-            me.rerere.rikkihub.data.cli.ConversationCliSession(
+            me.rerere.rikkihub.data.cli.CliAgent.initialSession(
                 agentId = it,
-                permissionMode = current.cliSession?.permissionMode ?: me.rerere.rikkihub.data.cli.CliPermissionMode.ASK,
+                defaultPermissionMode = currentSettings.defaultCliPermissionMode,
+                assistantPermissionMode = assistant?.defaultCliPermissionMode,
+                currentPermissionMode = current.cliSession?.permissionMode,
+                agentDefaults = currentSettings.cliAgentDefaults,
                 usesSharedWorkspace = usesShared,
-                profileMode = if (usesShared) me.rerere.rikkihub.data.cli.AgyProfileMode.NATIVE_ALIGNED else null,
             )
         })
         return newId
@@ -505,6 +509,9 @@ class ChatVM(
 
     suspend fun buildAgyContextPreview() = chatService.buildAgyContextPreview(_conversationId)
 
+    suspend fun readAgyTranscriptStepDetail(expectedSessionId: String, sourceStepIndex: Int) =
+        chatService.readAgyTranscriptStepDetail(_conversationId, expectedSessionId, sourceStepIndex)
+
     suspend fun runAgyGuardSelfTest(workspaceId: String) = chatService.runAgyGuardSelfTest(workspaceId)
 
     fun restartCliSession() {
@@ -526,6 +533,9 @@ class ChatVM(
         }
     }
 
+    suspend fun probeCliCatalog(agentId: String, workspaceId: String?) =
+        chatService.probeCliCatalog(agentId, workspaceId)
+
     /** Makes the conversation's CLI setting the default for new chats of its assistant (null agent = off). */
     fun setCliAssistantDefault(enabled: Boolean) {
         val cli = conversation.value.cliSession
@@ -534,9 +544,13 @@ class ChatVM(
             settingsStore.update { settings ->
                 settings.copy(assistants = settings.assistants.map { assistant ->
                     if (assistant.id != assistantId) assistant
+                    else if (!enabled) assistant.copy(
+                        defaultCliAgentId = null,
+                        defaultCliPermissionMode = null,
+                    )
                     else assistant.copy(
-                        defaultCliAgentId = if (enabled) cli?.agentId else null,
-                        defaultCliPermissionMode = cli?.permissionMode ?: assistant.defaultCliPermissionMode,
+                        defaultCliAgentId = cli?.agentId,
+                        defaultCliPermissionMode = cli?.permissionMode?.takeIf { it != settings.defaultCliPermissionMode },
                     )
                 })
             }

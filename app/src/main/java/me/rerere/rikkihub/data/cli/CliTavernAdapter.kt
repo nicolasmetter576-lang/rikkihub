@@ -11,6 +11,9 @@ import java.security.MessageDigest
 data class CliDynamicTavernInjection(
     val blockText: String?,
     val newlyInjectedWorldInfoHashes: Map<String, String>,
+    val candidateWorldInfoCount: Int = 0,
+    val skippedByDedupCount: Int = 0,
+    val sections: List<CliPrompts.PromptSection> = emptyList(),
 )
 
 /**
@@ -29,7 +32,14 @@ object CliTavernAdapter {
     fun buildStablePrompt(
         turn: PreparedTurn,
         rikkihubAppendix: String = "",
-    ): String {
+    ): String = buildStablePromptDetailed(turn, rikkihubAppendix).first
+
+    /** Byte-exact same output as [buildStablePrompt], returning ordered sections captured at the real splice points. */
+    fun buildStablePromptDetailed(
+        turn: PreparedTurn,
+        rikkihubAppendix: String = "",
+        appendixSections: List<CliPrompts.PromptSection> = emptyList(),
+    ): Pair<String, List<CliPrompts.PromptSection>> {
         val base = turn.base
         val constantActivations = turn.activations.filter {
             activationKey(it) in turn.constantWorldInfoKeys &&
@@ -44,6 +54,22 @@ object CliTavernAdapter {
             .sortedBy { it.entry.order }
 
         val parts = mutableListOf<String>()
+        val sections = mutableListOf<CliPrompts.PromptSection>()
+        fun emit(key: String, label: String, text: String) {
+            parts += text
+            sections += CliPrompts.PromptSection(key = key, label = label, content = text)
+        }
+        fun emitAppendix() {
+            val trimmed = rikkihubAppendix.trim()
+            if (trimmed.isEmpty()) return
+            parts += trimmed
+            if (appendixSections.isNotEmpty()) {
+                sections += appendixSections
+            } else {
+                sections += CliPrompts.PromptSection("rikkihub_appendix", "RikkiHub context", trimmed)
+            }
+        }
+
         var emittedBeforeWi = false
         var emittedAfterWi = false
         var emittedPersona = false
@@ -53,29 +79,39 @@ object CliTavernAdapter {
             if (!entry.enabled || entry.injectionPosition == InjectionPosition.ABSOLUTE) continue
             if (entry.marker == true) {
                 when (entry.identifier) {
-                    PromptMarkers.CHAR_DESCRIPTION -> base.description.trim().takeIf { it.isNotEmpty() }?.let(parts::add)
-                    PromptMarkers.CHAR_PERSONALITY -> base.personality.trim().takeIf { it.isNotEmpty() }?.let(parts::add)
-                    PromptMarkers.SCENARIO -> base.scenario.trim().takeIf { it.isNotEmpty() }?.let(parts::add)
+                    PromptMarkers.CHAR_DESCRIPTION -> base.description.trim().takeIf { it.isNotEmpty() }?.let {
+                        emit("char_description", "Character description", it)
+                    }
+                    PromptMarkers.CHAR_PERSONALITY -> base.personality.trim().takeIf { it.isNotEmpty() }?.let {
+                        emit("char_personality", "Character personality", it)
+                    }
+                    PromptMarkers.SCENARIO -> base.scenario.trim().takeIf { it.isNotEmpty() }?.let {
+                        emit("scenario", "Scenario", it)
+                    }
                     PromptMarkers.PERSONA_DESCRIPTION -> {
                         emittedPersona = true
-                        base.persona.trim().takeIf { it.isNotEmpty() }?.let(parts::add)
+                        base.persona.trim().takeIf { it.isNotEmpty() }?.let {
+                            emit("persona", "Persona", it)
+                        }
                     }
-                    PromptMarkers.DIALOGUE_EXAMPLES -> base.mesExamples.trim().takeIf { it.isNotEmpty() }?.let(parts::add)
+                    PromptMarkers.DIALOGUE_EXAMPLES -> base.mesExamples.trim().takeIf { it.isNotEmpty() }?.let {
+                        emit("dialogue_examples", "Dialogue examples", it)
+                    }
                     PromptMarkers.WORLD_INFO_BEFORE -> {
                         emittedBeforeWi = true
                         constantBefore.joinToString("\n\n") { it.entry.content.trim() }
                             .takeIf { it.isNotEmpty() }
-                            ?.let(parts::add)
+                            ?.let { emit("world_info_before", "Constant WorldInfo (before)", it) }
                     }
                     PromptMarkers.WORLD_INFO_AFTER -> {
                         emittedAfterWi = true
                         constantAfter.joinToString("\n\n") { it.entry.content.trim() }
                             .takeIf { it.isNotEmpty() }
-                            ?.let(parts::add)
+                            ?.let { emit("world_info_after", "Constant WorldInfo (after)", it) }
                     }
                     PromptMarkers.RIKKIHUB_CONTEXT -> {
                         emittedAppendix = true
-                        rikkihubAppendix.trim().takeIf { it.isNotEmpty() }?.let(parts::add)
+                        emitAppendix()
                     }
                     PromptMarkers.CHAT_HISTORY -> Unit
                     else -> Unit
@@ -93,27 +129,34 @@ object CliTavernAdapter {
                     raw
                 }
                 if (source.isNotBlank()) {
-                    turn.substituteFrozen(source).trim().takeIf { it.isNotEmpty() }?.let(parts::add)
+                    turn.substituteFrozen(source).trim().takeIf { it.isNotEmpty() }?.let {
+                        val label = entry.name?.trim().orEmpty().ifEmpty { entry.identifier.ifBlank { "Prompt entry" } }
+                        emit("preset:${entry.identifier}", label, it)
+                    }
                 }
             }
         }
 
         if (!emittedPersona) {
-            base.persona.trim().takeIf { it.isNotEmpty() }?.let(parts::add)
+            base.persona.trim().takeIf { it.isNotEmpty() }?.let { emit("persona", "Persona", it) }
         }
-        base.charDepthPrompt.trim().takeIf { it.isNotEmpty() }?.let(parts::add)
+        base.charDepthPrompt.trim().takeIf { it.isNotEmpty() }?.let { emit("char_depth_prompt", "Character depth prompt", it) }
 
         val remainingConstant = buildList {
             if (!emittedBeforeWi) addAll(constantBefore)
             if (!emittedAfterWi) addAll(constantAfter)
         }
         if (remainingConstant.isNotEmpty()) {
-            parts += remainingConstant.joinToString("\n\n") { it.entry.content.trim() }
+            emit(
+                "world_info_constant",
+                "Constant WorldInfo",
+                remainingConstant.joinToString("\n\n") { it.entry.content.trim() },
+            )
         }
         if (!emittedAppendix) {
-            rikkihubAppendix.trim().takeIf { it.isNotEmpty() }?.let(parts::add)
+            emitAppendix()
         }
-        return parts.joinToString("\n\n")
+        return parts.joinToString("\n\n") to sections
     }
 
     fun buildDynamicLayer(
@@ -123,6 +166,7 @@ object CliTavernAdapter {
     ): CliDynamicTavernInjection {
         val base = turn.base
         val sections = mutableListOf<String>()
+        val sectionMeta = mutableListOf<CliPrompts.PromptSection>()
         val newlyInjected = LinkedHashMap<String, String>()
 
         // 1. Non-constant triggered WorldInfo entries (deduplicated per live ACP session by bookId:uid -> sha256(content))
@@ -134,17 +178,23 @@ object CliTavernAdapter {
             }
             .sortedWith(compareBy<WorldInfoActivation> { it.entry.depth }.thenBy { it.entry.order })
         val freshWorldInfo = mutableListOf<String>()
+        var skippedByDedup = 0
         for (activation in triggeredEntries) {
             val key = activationKey(activation)
             val content = activation.entry.content.trim()
             val hash = sha256(content)
-            if (alreadyInjectedHashes[key] == hash) continue
+            if (alreadyInjectedHashes[key] == hash) {
+                skippedByDedup++
+                continue
+            }
             newlyInjected[key] = hash
             val header = activation.entry.comment.trim().takeIf { it.isNotEmpty() }
             freshWorldInfo += if (header != null) "[$header]\n$content" else content
         }
         if (freshWorldInfo.isNotEmpty()) {
-            sections += "<world_info>\n${freshWorldInfo.joinToString("\n\n")}\n</world_info>"
+            val block = "<world_info>\n${freshWorldInfo.joinToString("\n\n")}\n</world_info>"
+            sections += block
+            sectionMeta += CliPrompts.PromptSection("dynamic_world_info", "Triggered WorldInfo (${freshWorldInfo.size})", block)
         }
 
         // 2. Authors Note (when tavernMode == true and interval matches)
@@ -152,7 +202,9 @@ object CliTavernAdapter {
         if (resolvedNote != null && resolvedNote.text.isNotBlank()) {
             val evaluated = turn.substituteFrozen(resolvedNote.text).trim()
             if (evaluated.isNotEmpty()) {
-                sections += "<authors_note>\n$evaluated\n</authors_note>"
+                val block = "<authors_note>\n$evaluated\n</authors_note>"
+                sections += block
+                sectionMeta += CliPrompts.PromptSection("authors_note", "Author's Note", block)
             }
         }
 
@@ -169,7 +221,9 @@ object CliTavernAdapter {
                 turn.substituteFrozen(entry.content.orEmpty()).trim().takeIf { it.isNotEmpty() }
             }
         if (absoluteEntries.isNotEmpty()) {
-            sections += absoluteEntries.joinToString("\n\n")
+            val block = absoluteEntries.joinToString("\n\n")
+            sections += block
+            sectionMeta += CliPrompts.PromptSection("absolute_entries", "Depth / absolute prompts (${absoluteEntries.size})", block)
         }
 
         val blockText = if (sections.isEmpty()) {
@@ -180,6 +234,9 @@ object CliTavernAdapter {
         return CliDynamicTavernInjection(
             blockText = blockText,
             newlyInjectedWorldInfoHashes = newlyInjected,
+            candidateWorldInfoCount = triggeredEntries.size,
+            skippedByDedupCount = skippedByDedup,
+            sections = sectionMeta,
         )
     }
 

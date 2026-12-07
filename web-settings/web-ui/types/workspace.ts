@@ -72,6 +72,79 @@ export interface Workspace {
   remoteEnabled?: boolean;
   /** 远程连接摘要（永不含密码或私钥明文） */
   remote?: WorkspaceRemoteDto | null;
+  /** 绑定的 Linux 运行环境 ID："shared" 为全局共享，null 为独立目录 */
+  linuxRuntimeId?: string | null;
+  /** 文件区是否就绪（含轻量就绪的无 Linux 工作区） */
+  filesReady?: boolean;
+  /** 终端 / Shell 工具是否就绪 */
+  shellReady?: boolean;
+  /** 该工作区独立 Linux 目录占用字节数 */
+  isolatedLinuxBytes?: number | null;
+  /** 是否存在未清理的独立 Linux 残留目录 */
+  hasOrphanIsolatedDir?: boolean;
+}
+
+export interface SharedRuntimeDto {
+  status: string;
+  ready: boolean;
+  installing: boolean;
+  runtimeGeneration: string;
+  distro?: string | null;
+  agyInstalled: boolean;
+  curlAvailable: boolean;
+  sharedWorkspaceIds: string[];
+  hasSharedCliState: boolean;
+  shellCompatibilityMode: boolean;
+  mirror: string;
+  sharedSizeBytes?: number | null;
+  rootfsCacheBytes?: number | null;
+  systemCacheBytes?: number | null;
+  orphanIsolatedWorkspaceIds: string[];
+  installState?: RootfsInstallState | null;
+  defaultRootfsUrl: string;
+  builtinChinaUrl: string;
+  builtinOfficialUrl: string;
+  revision: number;
+}
+
+export interface SharedRuntimeReplaceConflict {
+  error: string;
+  code: number;
+  errorCode: "SHARED_RUNTIME_CONFIRM_REQUIRED";
+  sharedWorkspaceIds: string[];
+  hasSharedCliState: boolean;
+}
+
+export type RuntimeModeAction =
+  | "promote_to_shared"
+  | "isolated_clone"
+  | "isolated_fresh"
+  | "merge_to_shared"
+  | "clean_orphan";
+
+export interface RuntimeModePreflightResponse {
+  allowed: boolean;
+  activeModelExecution: boolean;
+  activeCliGeneration: boolean;
+  requiredFreeBytes?: number | null;
+  availableFreeBytes?: number | null;
+  insufficientStorage: boolean;
+}
+
+export interface EnvComponentStatusDto {
+  id: string;
+  installed: boolean;
+  version?: string | null;
+}
+
+export interface EnvSetupStatusDto {
+  active: boolean;
+  running: boolean;
+  stage?: string | null;
+  error?: string | null;
+  log: string;
+  selectedComponents: string[];
+  components: EnvComponentStatusDto[];
 }
 
 export type WorkspaceRemoteAuthType = "PASSWORD" | "PRIVATE_KEY";

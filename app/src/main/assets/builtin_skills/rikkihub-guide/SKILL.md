@@ -4,7 +4,7 @@ description: >-
   rikkihub 使用指南：解释这个 App 本身的功能和设置——在哪里、怎么用、有什么要注意、出了问题怎么排查。
   用户问“怎么…/在哪…/为什么不…/这个开关是干什么的/能不能…”这类关于 rikkihub 的问题时使用。
   How to use and configure the rikkihub app itself: where a setting is, what a feature does, troubleshooting.
-rikkihub-version: "2.82"
+rikkihub-version: "2.85"
 ---
 
 # rikkihub 使用指南

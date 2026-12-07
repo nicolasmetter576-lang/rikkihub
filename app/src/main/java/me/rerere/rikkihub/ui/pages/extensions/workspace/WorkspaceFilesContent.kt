@@ -701,6 +701,26 @@ internal fun WorkspaceFilesPage(
             }
         }
 
+        val isLinuxArea = state.area == WorkspaceStorageArea.LINUX
+        val linuxShellReady = state.workspace?.shellReady == true
+        val linuxWriteAllowed = !isLinuxArea || linuxShellReady
+
+        if (isLinuxArea && linuxShellReady && state.workspace.isSharedRuntime) {
+            workspaceBlock {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CustomColors.cardColorsOnSurfaceContainer,
+                ) {
+                    Text(
+                        text = stringResource(R.string.workspace_linux_shared_warning),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = 8.dp),
+                    )
+                }
+            }
+        }
+
         if (selectionMode) {
             workspaceBlock {
                 WorkspaceSelectionBar(
@@ -724,9 +744,9 @@ internal fun WorkspaceFilesPage(
                     canGoUp = state.path.isNotBlank(),
                     transferring = transferring,
                     onGoUp = onGoUp,
-                    onImport = onImport,
-                    onCreateFile = onCreateFile,
-                    canCreateFile = !creation.busy && creation.pendingOpen == null &&
+                    onImport = onImport.takeIf { linuxWriteAllowed },
+                    onCreateFile = onCreateFile.takeIf { linuxWriteAllowed },
+                    canCreateFile = linuxWriteAllowed && !creation.busy && creation.pendingOpen == null &&
                         !state.loading && state.error == null && state.workspace != null,
                 )
             }
@@ -785,7 +805,21 @@ internal fun WorkspaceFilesPage(
 
         if (!state.loading && state.entries.isEmpty() && state.error == null) {
             workspaceBlock {
-                EmptyDirectoryState()
+                if (isLinuxArea && !linuxShellReady) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CustomColors.cardColorsOnSurfaceContainer,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.workspace_linux_not_installed_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(AppSpacing.md),
+                        )
+                    }
+                } else {
+                    EmptyDirectoryState()
+                }
             }
         }
 

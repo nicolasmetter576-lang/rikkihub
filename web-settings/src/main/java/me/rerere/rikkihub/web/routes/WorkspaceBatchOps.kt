@@ -371,13 +371,23 @@ internal fun workspaceBatchError(
  * 绝对路径一律替换成 <workspace>/<area>/..., 避免把宿主绝对路径回给前端.
  */
 internal fun sanitizeWorkspaceHostPaths(message: String?, workspaceRootName: String): String {
-    if (message.isNullOrEmpty() || workspaceRootName.isBlank()) return message.orEmpty()
-    val regex = Regex(
-        "\\S*?/workspaces/" + Regex.escape(workspaceRootName) + "/(files|linux)(/\\S*)?"
-    )
-    return regex.replace(message) { match ->
+    if (message.isNullOrEmpty()) return ""
+    var out = message
+    if (workspaceRootName.isNotBlank()) {
+        val wsRegex = Regex(
+            "\\S*?/workspaces/" + Regex.escape(workspaceRootName) + "/(files|linux)(/\\S*)?"
+        )
+        out = wsRegex.replace(out) { match ->
+            val area = match.groupValues[1]
+            val tail = match.groupValues[2]
+            if (tail.isEmpty()) "<workspace>/$area" else "<workspace>/$area$tail"
+        }
+    }
+    val rtRegex = Regex("\\S*?/workspace_runtimes/(shared|shared-cli)(/\\S*)?")
+    out = rtRegex.replace(out) { match ->
         val area = match.groupValues[1]
         val tail = match.groupValues[2]
-        if (tail.isEmpty()) "<workspace>/$area" else "<workspace>/$area$tail"
+        if (tail.isEmpty()) "<runtime>/$area" else "<runtime>/$area$tail"
     }
+    return out
 }

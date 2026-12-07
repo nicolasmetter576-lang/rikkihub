@@ -541,6 +541,10 @@ class WorkspaceRemoteRoutesTest {
 
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) =
             mutate(id) { it.copy(codemodeApproval = approval, updatedAt = updatedAt) }
+        override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long) =
+            mutate(id) { it.copy(linuxRuntimeId = runtimeId, updatedAt = updatedAt) }
+        override suspend fun updateShellStatusForIds(ids: List<String>, shellStatus: String, updatedAt: Long) =
+            ids.sumOf { mutate(it) { ws -> ws.copy(shellStatus = shellStatus, updatedAt = updatedAt) } }
 
         override suspend fun deleteById(id: String): Int {
             val removed = map.remove(id) ?: return 0

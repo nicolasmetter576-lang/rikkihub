@@ -30,7 +30,62 @@ import type {
   WorkspaceRemoteProbeResponse,
   WorkspaceRemoteStatusResponse,
   WorkspaceRemoteUpsertPayload,
+  SharedRuntimeDto,
+  SharedRuntimeReplaceConflict,
+  RuntimeModeAction,
+  RuntimeModePreflightResponse,
+  EnvSetupStatusDto,
 } from "@overlay/types/workspace";
+
+export const WORKSPACE_SHARED_RUNTIME_ID = "shared";
+
+export function isWorkspaceFilesReady(
+  workspace: Pick<Workspace, "filesReady" | "remoteEnabled" | "shellStatus">,
+): boolean {
+  if (typeof workspace.filesReady === "boolean") return workspace.filesReady;
+  return workspace.remoteEnabled === true || workspace.shellStatus !== "BROKEN";
+}
+
+export function isWorkspaceShellReady(
+  workspace: Pick<Workspace, "shellReady" | "remoteEnabled" | "shellStatus">,
+): boolean {
+  if (typeof workspace.shellReady === "boolean") return workspace.shellReady;
+  return workspace.remoteEnabled === true || workspace.shellStatus === "READY";
+}
+
+export function isWorkspaceSharedRuntime(
+  workspace: Pick<Workspace, "remoteEnabled" | "linuxRuntimeId">,
+): boolean {
+  return !workspace.remoteEnabled && workspace.linuxRuntimeId === WORKSPACE_SHARED_RUNTIME_ID;
+}
+
+/** 仅在 LINUX 区域的拓扑指纹变化时重置 LINUX 目录，FILES 区域永不因切换共享/独立或装卸 Linux 而重置。 */
+export function workspaceLinuxBrowserKey(
+  workspace: Pick<Workspace, "id" | "remoteEnabled" | "linuxRuntimeId" | "shellReady" | "shellStatus">,
+): string {
+  return [
+    workspace.id,
+    workspace.remoteEnabled ? "remote" : "local",
+    workspace.linuxRuntimeId ?? "isolated",
+    isWorkspaceShellReady(workspace) ? "ready" : "not_ready",
+  ].join("|");
+}
+
+export function parseSharedRuntimeReplaceConflict(error: unknown): SharedRuntimeReplaceConflict | null {
+  if (!(error instanceof ApiError) || error.code !== 409) return null;
+  if (error.errorCode !== "SHARED_RUNTIME_CONFIRM_REQUIRED") return null;
+  const details = error.details;
+  const sharedWorkspaceIds = Array.isArray(details?.sharedWorkspaceIds)
+    ? details.sharedWorkspaceIds.filter((x): x is string => typeof x === "string")
+    : [];
+  return {
+    error: error.message,
+    code: error.code,
+    errorCode: "SHARED_RUNTIME_CONFIRM_REQUIRED",
+    sharedWorkspaceIds,
+    hasSharedCliState: Boolean(details?.hasSharedCliState),
+  };
+}
 
 /* ------------------------------------------------------------------ */
 /* 工具启用（tool_enablement）：双端配置                                 */
@@ -219,7 +274,18 @@ export const workspaceQueryKeys = {
   detail: (id: string) => ["workspaces", id] as const,
   // Shares detail prefix: existing workspace_update invalidation also refreshes the catalogue.
   presets: (id: string) => ["workspaces", id, "subagent-presets"] as const,
+  sharedRuntime: ["workspace-runtimes", "shared"] as const,
+  sharedEnvSetup: ["workspace-runtimes", "shared", "env-setup"] as const,
+  envSetup: (id: string) => ["workspaces", id, "env-setup"] as const,
 };
+
+export function invalidateSharedRuntimeQueriesEvent(
+  queryClient: WorkspaceQueryInvalidator,
+): void {
+  void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.sharedRuntime });
+  void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.sharedEnvSetup });
+  void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.all });
+}
 
 /** React Query `invalidateQueries` 的最小结构接口，便于纯函数测试/复用。 */
 export interface WorkspaceQueryInvalidator {
@@ -635,6 +701,14 @@ export async function openWorkspaceTerminalSocket(
   return new WebSocket(`${protocol}//${window.location.host}${target}${query}`);
 }
 
+export async function openSharedRuntimeTerminalSocket(sessionId: string): Promise<WebSocket> {
+  const target = `/api/workspace-runtimes/shared/terminal/sessions/${sessionId}`;
+  const { ticket } = await requestWebAuthTicket("ws", target);
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const query = ticket ? `?ticket=${encodeURIComponent(ticket)}` : "";
+  return new WebSocket(`${protocol}//${window.location.host}${target}${query}`);
+}
+
 export const workspaceApi = {
   list() {
     return api.get<Workspace[]>("workspaces");
@@ -648,6 +722,7 @@ export const workspaceApi = {
     bookPromptLanguage?: BookPromptLanguage,
     remote?: WorkspaceRemoteUpsertPayload,
     codemodeMode?: CodemodeMode,
+    options?: { setupSharedEnv?: boolean; mirror?: string },
   ) {
     return api.post<Workspace>("workspaces", {
       name,
@@ -657,6 +732,8 @@ export const workspaceApi = {
       ...(mode === "book" ? { bookPromptLanguage } : {}),
       ...(remote ? { remote } : {}),
       ...(codemodeMode && codemodeMode !== "off" ? { codemodeMode } : {}),
+      ...(options?.setupSharedEnv ? { setupSharedEnv: true } : {}),
+      ...(options?.mirror ? { mirror: options.mirror } : {}),
     });
   },
   modeChangePreflight(id: string, payload: WorkspaceModeChangePreflightRequest) {
@@ -792,11 +869,84 @@ export const workspaceApi = {
   rootfsStatus(id: string) {
     return api.get<RootfsInstallStatus>(`workspaces/${id}/rootfs`);
   },
-  installRootfs(id: string, url?: string | null) {
-    return api.post<RootfsInstallStatus>(`workspaces/${id}/rootfs`, url ? { url } : {}, { retry: 0 });
+  installRootfs(id: string, url?: string | null, confirmReplace?: boolean) {
+    return api.post<RootfsInstallStatus>(
+      `workspaces/${id}/rootfs`,
+      {
+        ...(url ? { url } : {}),
+        ...(confirmReplace ? { confirmReplace: true } : {}),
+      },
+      { retry: 0 },
+    );
   },
   cancelRootfs(id: string) {
     return api.delete<RootfsInstallStatus>(`workspaces/${id}/rootfs`);
+  },
+  getSharedRuntime() {
+    return api.get<SharedRuntimeDto>("workspace-runtimes/shared");
+  },
+  installSharedRuntime(payload: { url?: string | null; mirror?: string | null; confirmReplace?: boolean }) {
+    return api.post<SharedRuntimeDto>("workspace-runtimes/shared/install", payload, { retry: 0 });
+  },
+  cancelSharedRuntimeInstall() {
+    return api.delete<SharedRuntimeDto>("workspace-runtimes/shared/install");
+  },
+  uninstallSharedRuntime() {
+    return api.delete<SharedRuntimeDto>("workspace-runtimes/shared");
+  },
+  promoteWorkspaceToShared(workspaceId: string) {
+    return api.post<SharedRuntimeDto>("workspace-runtimes/shared/promote", { workspaceId }, { retry: 0, timeout: false });
+  },
+  updateSharedRuntimeSettings(payload: { shellCompatibilityMode?: boolean; mirror?: string }) {
+    return api.put<SharedRuntimeDto>("workspace-runtimes/shared/settings", payload);
+  },
+  cleanSharedCache(scope: "download_cache" | "download_and_system_cache") {
+    return api.post<{ freedBytes: number }>(
+      "workspace-runtimes/shared/clean-cache",
+      { scope },
+      { retry: 0, timeout: false },
+    );
+  },
+  getSharedEnvSetup(check = false) {
+    return api.get<EnvSetupStatusDto>(
+      `workspace-runtimes/shared/env-setup${check ? "?check=true" : ""}`,
+    );
+  },
+  startSharedEnvSetup(payload: { components: string[]; mirror?: string; installSharedIfNeeded?: boolean }) {
+    return api.post<EnvSetupStatusDto>("workspace-runtimes/shared/env-setup", payload, { retry: 0 });
+  },
+  cancelSharedEnvSetup() {
+    return api.delete<EnvSetupStatusDto>("workspace-runtimes/shared/env-setup");
+  },
+  createSharedTerminal(cols: number, rows: number) {
+    const params = new URLSearchParams({ cols: String(cols), rows: String(rows) });
+    return api.post<WorkspaceTerminalSession>(
+      `workspace-runtimes/shared/terminal/sessions?${params.toString()}`,
+      {},
+    );
+  },
+  runtimeModePreflight(id: string, mode: RuntimeModeAction) {
+    return api.post<RuntimeModePreflightResponse>(
+      `workspaces/${id}/runtime-mode-preflight`,
+      { mode },
+      { retry: 0 },
+    );
+  },
+  switchRuntimeMode(id: string, mode: RuntimeModeAction, confirm = false) {
+    return api.post<Workspace>(
+      `workspaces/${id}/runtime-mode`,
+      { mode, confirm },
+      { retry: 0, timeout: false },
+    );
+  },
+  getEnvSetup(id: string, check = false) {
+    return api.get<EnvSetupStatusDto>(`workspaces/${id}/env-setup${check ? "?check=true" : ""}`);
+  },
+  startEnvSetup(id: string, payload: { components: string[]; mirror?: string; installSharedIfNeeded?: boolean }) {
+    return api.post<EnvSetupStatusDto>(`workspaces/${id}/env-setup`, payload, { retry: 0 });
+  },
+  cancelEnvSetup(id: string) {
+    return api.delete<EnvSetupStatusDto>(`workspaces/${id}/env-setup`);
   },
   upload(id: string, area: WorkspaceStorageArea, path: string, file: File) {
     const params = new URLSearchParams({ area, path });
