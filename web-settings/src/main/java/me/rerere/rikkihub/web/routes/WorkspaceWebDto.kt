@@ -38,6 +38,10 @@ data class WorkspaceRemoteWebDto(
 data class WorkspaceRemoteStatusResponse(
     val enabled: Boolean,
     val remote: WorkspaceRemoteWebDto? = null,
+    /** Converted to local: sync back and reconnect are available. */
+    val converted: Boolean = false,
+    /** Not bound and the phone folder has files: binding hides them (they stay on the phone). */
+    val localFiles: Boolean = false,
 )
 
 @Serializable

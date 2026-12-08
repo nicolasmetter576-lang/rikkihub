@@ -6,6 +6,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -170,6 +172,8 @@ internal fun WorkspaceRemoteConfigDialog(
     ) -> SshProbeResult,
     onSave: suspend (draft: WorkspaceRemoteDraft, secret: SshSecret?) -> Unit,
     onUnbind: (suspend () -> Unit)? = null,
+    notice: String? = null,
+    extraActions: (@Composable () -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -710,16 +714,27 @@ internal fun WorkspaceRemoteConfigDialog(
                     )
                 }
 
-                if (allowUnbind && onUnbind != null) {
+                notice?.let {
+                    Text(text = it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+
+                val showUnbind = allowUnbind && onUnbind != null
+                if (showUnbind || extraActions != null) {
                     HorizontalDivider(modifier = Modifier.padding(top = 4.dp))
-                    TextButton(
-                        enabled = !busy,
-                        onClick = { confirmUnbind = true },
-                    ) {
-                        Text(
-                            text = stringResource(R.string.workspace_remote_action_unbind),
-                            color = MaterialTheme.colorScheme.error,
-                        )
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow {
+                        extraActions?.invoke()
+                        if (showUnbind) {
+                            TextButton(
+                                enabled = !busy,
+                                onClick = { confirmUnbind = true },
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.workspace_remote_action_unbind),
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
                     }
                 }
             }

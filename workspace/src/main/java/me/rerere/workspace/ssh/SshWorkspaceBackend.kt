@@ -1619,7 +1619,7 @@ class SshWorkspaceBackend(
         }
     }
 
-    private fun replaceFromTemp(sftp: ChannelSftp, tmpPath: String, targetPath: String) {
+    internal fun replaceFromTemp(sftp: ChannelSftp, tmpPath: String, targetPath: String) {
         try {
             sftp.rename(SshRemotePaths.sftpLiteral(tmpPath), SshRemotePaths.sftpLiteral(targetPath))
         } catch (firstError: SftpException) {
@@ -1947,6 +1947,78 @@ class SshWorkspaceBackend(
     }
 
     /** Copies [path] (a file, or a folder with everything in it; links skipped) of the PC folder to [localTarget]. */
+    /**
+     * Streams [sftpFile] into a fresh temp file in [tempDir], hashing on the way; returns the file and its SHA-256.
+     * [maxBytes] caps the download (book sync); `null` downloads any size.
+     */
+    internal fun downloadRemoteToTempFile(
+        sftp: ChannelSftp,
+        sftpFile: String,
+        expectedSize: Long,
+        tempDir: File?,
+        maxBytes: Long?,
+    ): Pair<File, String> {
+        val dir = tempDir?.apply { mkdirs() } ?: error("Missing temp directory for remote download")
+        val tmp = File.createTempFile(".sync-", ".tmp", dir)
+        try {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            var count = 0L
+            var localWriteError: Throwable? = null
+            BufferedOutputStream(tmp.outputStream(), 16 * 1024).use { buffered ->
+                val boundedOutput = object : OutputStream() {
+                    override fun write(b: Int) {
+                        write(byteArrayOf(b.toByte()), 0, 1)
+                    }
+
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        if (len <= 0) return
+                        count += len
+                        if (maxBytes != null && count > maxBytes) {
+                            val err = WorkspaceFileOperationException(
+                                WorkspaceFileOperationException.CONTENT_TOO_LARGE,
+                                "File exceeds remote sync limit: $sftpFile",
+                            )
+                            localWriteError = err
+                            throw err
+                        }
+                        digest.update(b, off, len)
+                        try {
+                            buffered.write(b, off, len)
+                        } catch (io: IOException) {
+                            localWriteError = io
+                            throw io
+                        }
+                    }
+
+                    override fun flush() {
+                        try {
+                            buffered.flush()
+                        } catch (io: IOException) {
+                            localWriteError = io
+                            throw io
+                        }
+                    }
+                }
+                try {
+                    // Use get(src, OutputStream) so server SFTP errors (e.g. SSH_FX_PERMISSION_DENIED)
+                    // escape as genuine SftpException(id) rather than JSch InputStream's generic IOException.
+                    sftp.get(SshRemotePaths.sftpLiteral(sftpFile), boundedOutput)
+                } catch (t: Throwable) {
+                    localWriteError?.let { throw it }
+                    throw t
+                }
+            }
+            if (expectedSize >= 0L && count != expectedSize) {
+                throw IOException("Incomplete remote download ($count/$expectedSize bytes): $sftpFile")
+            }
+            val sha = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+            return tmp to sha
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        }
+    }
+
     fun downloadToHost(root: String, path: String, localTarget: File) = pool.withSftp(root) { sftp, target ->
         val sftpSource = sftpPath(target, SshRemotePaths.normalizeRelative(path))
         val attrs = lstatOrNull(sftp, sftpSource)

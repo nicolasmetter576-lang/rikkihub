@@ -25,6 +25,7 @@ android {
 }
 
 dependencies {
+    api(project(":lansync"))
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.xz)

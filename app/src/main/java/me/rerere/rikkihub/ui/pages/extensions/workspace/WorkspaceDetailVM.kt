@@ -67,6 +67,7 @@ class WorkspaceDetailVM(
     private val context: Context,
     private val bookHistory: me.rerere.rikkihub.data.book.history.BookHistory,
     private val remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService,
+    private val localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion,
 ) : ViewModel() {
     /** 这些路径（含文件夹里的）有几个文件带定稿锁（作品工作区的 FILES 区；删除、移出前提示用）。 */
     suspend fun lockedCount(paths: List<String>, area: WorkspaceStorageArea = WorkspaceStorageArea.FILES): Int {
@@ -106,6 +107,53 @@ class WorkspaceDetailVM(
     suspend fun unbindRemote() {
         val disabled = remoteService.disableRemote(id, clearCredentials = false)
         check(disabled) { "Workspace not found: $id" }
+    }
+
+    /** This workspace's conversion or sync-back task (service-level: it keeps running when the page is left). */
+    val localTransfer = localConversion.states.map { it[id] }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** Converted to local and able to sync back: re-checked whenever the workspace row or the task changes. */
+    val hasConversionBaseline = combine(repository.getByIdFlow(id), localConversion.states.map { it[id]?.status }) { ws, _ -> ws }
+        .map { ws -> ws != null && withContext(Dispatchers.IO) { localConversion.hasBaseline(ws) } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /** Not bound and `files/` has content: binding would hide it, so the panel says the files stay on the phone. */
+    val unboundLocalFiles = repository.getByIdFlow(id)
+        .map { ws -> ws != null && withContext(Dispatchers.IO) { localConversion.hasUnboundLocalFiles(ws) } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    suspend fun conversionPreflight() = localConversion.preflight(id)
+
+    fun startConversion(excludeNodeModules: Boolean) = runTransferStart { localConversion.startConversion(id, excludeNodeModules) }
+
+    suspend fun hasLocalChangesSinceConversion() = localConversion.hasLocalChanges(id)
+
+    suspend fun previewPushback(mode: me.rerere.workspace.ssh.PushbackMode) = localConversion.previewPushback(id, mode)
+
+    fun startPushback(previewId: String, unchecked: Set<String>) =
+        runTransferStart { localConversion.startPushback(id, previewId, unchecked) }
+
+    suspend fun reconnectToPc(discardLocalCopy: Boolean) = localConversion.reconnect(id, discardLocalCopy)
+
+    fun cancelLocalTransfer() = localConversion.cancel(id)
+
+    fun abandonConversion() {
+        viewModelScope.launch { localConversion.abandonConversion(id) }
+    }
+
+    fun dismissLocalTransfer() = localConversion.clearFinished(id)
+
+    private fun runTransferStart(start: () -> Unit) {
+        try {
+            start()
+        } catch (e: IllegalStateException) {
+            _settingsError.value = if (e is me.rerere.rikkihub.data.workspace.WorkspaceTransferAlreadyRunningException) {
+                context.getString(R.string.workspace_transfer_already_running)
+            } else {
+                e.message.orEmpty()
+            }
+        }
     }
 
     private val _terminalState = MutableStateFlow(WorkspaceTerminalState())

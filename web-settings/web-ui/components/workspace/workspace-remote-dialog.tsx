@@ -77,6 +77,7 @@ export function WorkspaceRemoteDialog({
   submitLabel,
   onSubmit,
   onUnbind,
+  notice,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -87,6 +88,8 @@ export function WorkspaceRemoteDialog({
   submitLabel?: string;
   onSubmit: (payload: WorkspaceRemoteUpsertPayload) => Promise<void>;
   onUnbind?: () => Promise<void>;
+  /** A line above the error, e.g. that binding hides the phone's own files. */
+  notice?: string;
 }) {
   const { t } = useTranslation("workspace");
   const keyFileInputRef = React.useRef<HTMLInputElement>(null);
@@ -567,6 +570,7 @@ export function WorkspaceRemoteDialog({
               </p>
             ) : null}
 
+            {notice ? <p className="text-xs text-muted-foreground">{notice}</p> : null}
             {errorMessage ? (
               <p className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
                 {errorMessage}

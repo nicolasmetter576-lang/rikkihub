@@ -2,7 +2,7 @@ package me.rerere.workspace
 
 import java.io.File
 
-/** 交给 [WorkspaceChanges.observer] 的一次文件改动；路径都是绝对路径。 */
+/** 交给 [WorkspaceChanges.observers] 的一次文件改动；路径都是绝对路径。 */
 sealed interface WorkspaceChange {
     /** 已存在的 [file] 马上要被 [content] 整个换掉（[content] 按需才读）。 */
     class Overwrite(
@@ -40,27 +40,39 @@ sealed interface WorkspaceChange {
 open class WorkspaceLockedException(message: String) : WorkspaceFileOperationException(FILE_LOCKED, message)
 
 /**
- * 进程级的写入观察口（作品版本史与定稿锁用），App 启动时设置。
+ * 进程级的写入观察口（作品版本史与定稿锁、局域网同步用），App 启动时按顺序注册。
  *
  * 观察者在写入方持有的存储根锁里同步运行：不能再调会加锁的文件 API（[WorkspaceFileSystem] 等），
  * 调了立刻报错，而不是卡死在不可重入的锁上。写前的通知（[WorkspaceChange.Overwrite]、[WorkspaceChange.Delete]、
- * [WorkspaceChange.Moving]）里抛出的异常会让这次写入失败；写后的通知（[WorkspaceChange.Written]、
- * [WorkspaceChange.Created]、[WorkspaceChange.Moved]）里的异常被吞掉，因为写入已经成功了。
+ * [WorkspaceChange.Moving]）按注册顺序调用，抛出的异常会让这次写入失败，后面的观察者不再调用；写后的通知
+ * （[WorkspaceChange.Written]、[WorkspaceChange.Created]、[WorkspaceChange.Moved]）里的异常被吞掉，
+ * 因为写入已经成功了，每个观察者各自吞，不影响下一个。
  */
 object WorkspaceChanges {
     @Volatile
-    var observer: ((WorkspaceChange) -> Unit)? = null
+    var observers: List<(WorkspaceChange) -> Unit> = emptyList()
+
+    @Synchronized
+    fun addObserver(observer: (WorkspaceChange) -> Unit) {
+        observers = observers + observer
+    }
+
+    @Synchronized
+    fun removeObserver(observer: (WorkspaceChange) -> Unit) {
+        observers = observers - observer
+    }
 
     private val notifying = ThreadLocal<Boolean>()
 
     internal fun notify(change: WorkspaceChange) {
-        val observer = observer ?: return
-        guarding { observer(change) }
+        val observers = observers
+        if (observers.isEmpty()) return
+        guarding { observers.forEach { it(change) } }
     }
 
-    /** 写入已经成功之后的通知：观察者出错不影响这次写入。 */
+    /** 写入已经成功之后的通知：观察者出错不影响这次写入，也不影响别的观察者。 */
     internal fun notifyDone(change: WorkspaceChange) {
-        runCatching { notify(change) }
+        for (observer in observers) runCatching { guarding { observer(change) } }
     }
 
     /** 在 [block] 里调会加锁的文件 API 立刻报错（存储根锁不可重入）。 */

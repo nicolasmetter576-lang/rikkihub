@@ -44,12 +44,12 @@ class BookLockHookTest {
         files = File(tmp.newFolder("book"), "files").apply { mkdirs() }.canonicalFile
         other = File(tmp.newFolder("plain"), "files").apply { mkdirs() }.canonicalFile
         history.setBooks(mapOf("w" to files))
-        WorkspaceChanges.observer = history::onChange
+        WorkspaceChanges.observers = listOf(history::onChange)
     }
 
     @After
     fun tearDown() {
-        WorkspaceChanges.observer = null
+        WorkspaceChanges.observers = emptyList()
     }
 
     private fun seed(path: String, text: String) = File(files, path).apply { parentFile.mkdirs(); writeText(text) }
@@ -283,7 +283,7 @@ class BookLockHookTest {
         File(dir, "locks.json").writeText("{broken")
         File(dir, "locks.json.bak").writeText("{broken")
         val fresh = BookHistory(scope) { now }.apply { setBooks(mapOf("w" to files)) }
-        WorkspaceChanges.observer = fresh::onChange
+        WorkspaceChanges.observers = listOf(fresh::onChange)
         as_(ai) { fs.writeText(files, "第1章.md", "AI") }
         assertEquals("AI", read("第1章.md"))
         assertTrue(fresh.locksBroken("w"))

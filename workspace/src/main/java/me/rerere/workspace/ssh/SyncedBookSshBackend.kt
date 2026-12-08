@@ -391,7 +391,7 @@ class SyncedBookSshBackend(
                 val tempRoot = filesDir.parentFile?.let { File(it, "tmp") }?.apply { mkdirs() }
 
                 pool.withSftp(root) { sftp, target ->
-                    val endpointKey = endpointKeyOf(target.config)
+                    val endpointKey = sshEndpointKey(target.config)
                     val remoteBase = target.config.remotePath
                     val sftpTarget = sshBackend.sftpPath(target, rel)
                     val loaded = loadState(root)
@@ -438,7 +438,9 @@ class SyncedBookSshBackend(
                         return@withSftp null
                     }
 
-                    val (downloadedTmp, remoteSha) = downloadRemoteToTempFile(sftp, sftpTarget, rawAttrs.size, tempRoot ?: filesDir.parentFile)
+                    val (downloadedTmp, remoteSha) = sshBackend.downloadRemoteToTempFile(
+                        sftp, sftpTarget, rawAttrs.size, tempRoot ?: filesDir.parentFile, MAX_SYNC_FILE_BYTES,
+                    )
                     try {
                         recordObservedFile(root, rel, endpointKey, remoteBase, rawAttrs.size, rawAttrs.mTime, remoteSha)
 
@@ -787,7 +789,7 @@ class SyncedBookSshBackend(
             is SshRemotePaths.LocalMountClassification.ProceedRemote -> withSyncLock(root) {
                 val target = runCatching { pool.requireTarget(root) }.getOrNull() ?: return@withSyncLock null
                 val state = loadState(root)
-                val matchesEndpoint = state.endpointKey == endpointKeyOf(target.config) &&
+                val matchesEndpoint = state.endpointKey == sshEndpointKey(target.config) &&
                     state.remoteBase == target.config.remotePath
                 if (!matchesEndpoint) return@withSyncLock null
                 val rel = runCatching {
@@ -1187,7 +1189,7 @@ class SyncedBookSshBackend(
             )
             val state = loadState(root)
             val mirrorMatchesEndpoint = state.remoteBase == target.config.remotePath &&
-                state.endpointKey == endpointKeyOf(target.config) &&
+                state.endpointKey == sshEndpointKey(target.config) &&
                 !localBackend.filesDir(mirror(root)).list().isNullOrEmpty()
             if (!mirrorMatchesEndpoint) {
                 throw WorkspaceFileOperationException(
@@ -1200,9 +1202,6 @@ class SyncedBookSshBackend(
             PullBestEffortOutcome(changed = false, activeRemoteBase = target.config.remotePath)
         }
     }
-
-    private fun endpointKeyOf(config: SshEndpointConfig): String =
-        "${config.host.trim().lowercase()}:${config.port}:${config.username}:${config.trustedFingerprint.orEmpty()}"
 
     private fun syncPullUnlocked(
         root: String,
@@ -1248,7 +1247,7 @@ class SyncedBookSshBackend(
         val filesDir = localBackend.filesDir(mirror(root))
         filesDir.mkdirs()
         return pool.withSftp(root) { sftp, target ->
-            val endpointKey = endpointKeyOf(target.config)
+            val endpointKey = sshEndpointKey(target.config)
             val baseSftp = sshBackend.sftpPath(target, "")
             val baseAttrs = sshBackend.statOrNull(sftp, baseSftp)
                 ?: throw WorkspaceFileOperationException(
@@ -1398,11 +1397,12 @@ class SyncedBookSshBackend(
                     continue
                 }
 
-                val (downloadedTmp, remoteSha) = downloadRemoteToTempFile(
+                val (downloadedTmp, remoteSha) = sshBackend.downloadRemoteToTempFile(
                     sftp = sftp,
                     sftpFile = sshBackend.sftpPath(target, rel),
                     expectedSize = visited.attrs.size,
                     tempDir = tempRoot ?: filesDir.parentFile,
+                    maxBytes = MAX_SYNC_FILE_BYTES,
                 )
                 try {
                     if (Files.isSymbolicLink(localPath)) {
@@ -1473,7 +1473,7 @@ class SyncedBookSshBackend(
 
         try {
             pool.withSftp(root) { sftp, target ->
-                val endpointKey = endpointKeyOf(target.config)
+                val endpointKey = sshEndpointKey(target.config)
                 if ((expectedEndpointKey != null && endpointKey != expectedEndpointKey) ||
                     (expectedRemotePath != null && target.config.remotePath != expectedRemotePath)
                 ) {
@@ -2049,73 +2049,6 @@ class SyncedBookSshBackend(
 
     private fun beforeReplace(file: File) {
         runCatching { beforePullReplaces?.invoke(file) }
-    }
-
-    private fun downloadRemoteToTempFile(
-        sftp: ChannelSftp,
-        sftpFile: String,
-        expectedSize: Long,
-        tempDir: File?,
-    ): Pair<File, String> {
-        val dir = tempDir?.apply { mkdirs() } ?: error("Missing temp directory for remote download")
-        val tmp = File.createTempFile(".sync-", ".tmp", dir)
-        try {
-            val digest = MessageDigest.getInstance("SHA-256")
-            var count = 0L
-            var localWriteError: Throwable? = null
-            java.io.BufferedOutputStream(tmp.outputStream(), 16 * 1024).use { buffered ->
-                val boundedOutput = object : OutputStream() {
-                    override fun write(b: Int) {
-                        write(byteArrayOf(b.toByte()), 0, 1)
-                    }
-
-                    override fun write(b: ByteArray, off: Int, len: Int) {
-                        if (len <= 0) return
-                        count += len
-                        if (count > MAX_SYNC_FILE_BYTES) {
-                            val err = WorkspaceFileOperationException(
-                                WorkspaceFileOperationException.CONTENT_TOO_LARGE,
-                                "File exceeds remote sync limit: $sftpFile",
-                            )
-                            localWriteError = err
-                            throw err
-                        }
-                        digest.update(b, off, len)
-                        try {
-                            buffered.write(b, off, len)
-                        } catch (io: IOException) {
-                            localWriteError = io
-                            throw io
-                        }
-                    }
-
-                    override fun flush() {
-                        try {
-                            buffered.flush()
-                        } catch (io: IOException) {
-                            localWriteError = io
-                            throw io
-                        }
-                    }
-                }
-                try {
-                    // Use get(src, OutputStream) so server SFTP errors (e.g. SSH_FX_PERMISSION_DENIED)
-                    // escape as genuine SftpException(id) rather than JSch InputStream's generic IOException.
-                    sftp.get(SshRemotePaths.sftpLiteral(sftpFile), boundedOutput)
-                } catch (t: Throwable) {
-                    localWriteError?.let { throw it }
-                    throw t
-                }
-            }
-            if (expectedSize >= 0L && count != expectedSize) {
-                throw IOException("Incomplete remote download ($count/$expectedSize bytes): $sftpFile")
-            }
-            val sha = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-            return tmp to sha
-        } catch (t: Throwable) {
-            tmp.delete()
-            throw t
-        }
     }
 
     private fun moveTempFileIntoMirror(tmp: File, target: File) {

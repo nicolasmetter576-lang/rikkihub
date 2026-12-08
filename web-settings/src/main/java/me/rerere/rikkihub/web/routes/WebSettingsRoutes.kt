@@ -41,6 +41,8 @@ fun Route.installWebSettingsRoutes(
     book: me.rerere.rikkihub.web.routes.WebBookServices? = null,
     remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
     envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
+    localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
+    lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
     authConfigProvider: (() -> me.rerere.rikkihub.web.WebAuthConfig)? = null,
 ) {
     assistantRoutes(
@@ -104,7 +106,9 @@ fun Route.installWebSettingsRoutes(
             remoteService = remoteService,
             bookHistory = book?.history,
             envSetupService = envSetupService,
+            localConversion = localConversion,
             authConfigProvider = authConfigProvider,
         )
+        if (lanSync != null) lanSyncRoutes(lanSync, workspaceRepository)
     }
 }

@@ -4,12 +4,16 @@ import assert from "node:assert/strict";
 import api, { ApiError } from "../app/services/api";
 import { bookApi } from "../app/overlay/lib/book";
 import {
+  conversionSpaceNeeded,
+  groupPushbackItems,
   parseRemoteHostKeyConflict,
   remoteHostBadgeText,
+  transferProgressPercent,
   workspaceApi,
   workspaceFileBrowserKey,
   workspaceToolNeedsApproval,
 } from "../app/overlay/lib/workspace";
+import type { PushbackItem, WorkspaceTransferState } from "../app/overlay/types/workspace";
 import enWorkspace from "../app/overlay/locales/en-US/workspace.json";
 import zhWorkspace from "../app/overlay/locales/zh-CN/workspace.json";
 
@@ -200,4 +204,86 @@ test("workspace remote and book init locale keys exist in both zh-CN and en-US",
       .filter((key) => key in zhWorkspace.book && key in enWorkspace.book),
     ["uninitialized_title", "uninitialized_desc", "initialize_btn", "missing_files_banner", "initialize_missing_btn"],
   );
+});
+
+test("workspaceApi convert-local, pushback and reconnect call the expected routes and bodies", async () => {
+  const postCalls = await captureApi("post", async () => {
+    await workspaceApi.convertLocalPreflight("ws-1");
+    await workspaceApi.startConvertLocal("ws-1", false);
+    await workspaceApi.cancelConvertLocal("ws-1");
+    await workspaceApi.pushbackPreview("ws-1", "SYNC_AND_RECONNECT");
+    await workspaceApi.startPushback("ws-1", "p-1", ["UPLOAD_NEW:a.md"]);
+    await workspaceApi.cancelPushback("ws-1");
+    await workspaceApi.reconnectWorkspaceRemote("ws-1", true);
+  });
+  assert.deepEqual(
+    postCalls.map((call) => [call.url, call.body]),
+    [
+      ["workspaces/ws-1/convert-local/preflight", undefined],
+      ["workspaces/ws-1/convert-local/start", { excludeNodeModules: false }],
+      ["workspaces/ws-1/convert-local/cancel", undefined],
+      ["workspaces/ws-1/pushback/preview", { mode: "sync_and_reconnect" }],
+      ["workspaces/ws-1/pushback/start", { previewId: "p-1", unchecked: ["UPLOAD_NEW:a.md"] }],
+      ["workspaces/ws-1/pushback/cancel", undefined],
+      ["workspaces/ws-1/remote/reconnect", { skipPushback: true }],
+    ],
+  );
+  // Starting a task or a preview must never be retried behind the user's back.
+  for (const call of postCalls) assert.deepEqual(call.options, { retry: 0 });
+
+  const deleteCalls = await captureApi("delete", async () => {
+    await workspaceApi.abandonConvertLocal("ws-1");
+    await workspaceApi.dismissLocalTransfer("ws-1");
+  });
+  assert.deepEqual(deleteCalls.map((call) => call.url), ["workspaces/ws-1/convert-local", "workspaces/ws-1/pushback"]);
+});
+
+test("groupPushbackItems: fixed group order, empty groups dropped, items keep their order", () => {
+  const item = (action: PushbackItem["action"], path: string): PushbackItem => ({ id: `${action}:${path}`, path, action });
+  const grouped = groupPushbackItems([
+    item("PULL", "z.md"),
+    item("DELETE_REMOTE_DIR", "old"),
+    item("UPLOAD_NEW", "b.md"),
+    item("CREATE_REMOTE_DIR", "new"),
+    item("DELETE_LOCAL", "gone.md"),
+    item("UPLOAD_MODIFIED", "a.md"),
+  ]);
+  assert.deepEqual(
+    grouped.map(({ group, items }) => [group, items.map((entry) => entry.path)]),
+    [
+      ["upload", ["b.md", "new", "a.md"]],
+      ["delete", ["old"]],
+      ["pull", ["z.md", "gone.md"]],
+    ],
+  );
+  assert.deepEqual(groupPushbackItems([]), []);
+});
+
+test("conversionSpaceNeeded and transferProgressPercent match the server's rules", () => {
+  const mib = 1024 * 1024;
+  assert.equal(conversionSpaceNeeded(0), 200 * mib);
+  assert.equal(conversionSpaceNeeded(1000 * mib), 1000 * mib + 100 * mib + 200 * mib);
+  assert.equal(conversionSpaceNeeded(15), 15 + 1 + 200 * mib);
+
+  const running = (extra: Partial<WorkspaceTransferState>): WorkspaceTransferState => ({
+    workspaceId: "ws-1",
+    kind: "CONVERT",
+    status: "RUNNING",
+    ...extra,
+  });
+  assert.equal(transferProgressPercent(running({ phase: "SCANNING", doneFiles: 1, totalFiles: 2 })), null);
+  assert.equal(transferProgressPercent(running({ phase: "DOWNLOADING", doneFiles: 0, totalFiles: 0 })), null);
+  assert.equal(transferProgressPercent(running({ phase: "DOWNLOADING", doneFiles: 1, totalFiles: 3 })), 33);
+  assert.equal(transferProgressPercent(running({ phase: "APPLYING", doneFiles: 5, totalFiles: 3 })), 100);
+  assert.equal(transferProgressPercent(running({ status: "STOPPED", doneFiles: 1, totalFiles: 2 })), null);
+});
+
+test("local transfer locale keys match in zh-CN and en-US and cover every skip reason", () => {
+  assert.deepEqual(Object.keys(zhWorkspace.local_transfer).sort(), Object.keys(enWorkspace.local_transfer).sort());
+  for (const reason of ["SYMLINK", "SPECIAL_FILE", "NAME_TOO_LONG", "PERMISSION_DENIED"]) {
+    assert.ok((enWorkspace.local_transfer as Record<string, string>)[`skip_${reason}`], reason);
+  }
+  for (const error of ["cancelled", "connection_lost", "no_space", "remote_root_missing", "config_changed"]) {
+    assert.ok((enWorkspace.local_transfer as Record<string, string>)[`error_${error}`], error);
+  }
 });

@@ -104,6 +104,12 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 限流自动重试 [switch]
   - 配置
   - 测试连接
+- 局域网同步
+  - 启用局域网同步
+  - 后台保持同步
+  - 本机设备名
+  - 本机设备 ID
+  - 添加设备
 
 ## 模型与服务
 

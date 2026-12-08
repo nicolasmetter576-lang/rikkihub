@@ -34,6 +34,8 @@ import me.rerere.rikkihub.data.workspace.WorkspaceDeviceUsage
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService
 import me.rerere.rikkihub.data.workspace.WorkspaceRootfsInstallService
+import me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion
+import me.rerere.rikkihub.service.workspaceTransferKeepAlive
 import me.rerere.rikkihub.service.WebServerController
 import me.rerere.rikkihub.data.privilege.PrivilegeLocalStore
 import me.rerere.rikkihub.data.privilege.PrivilegeService
@@ -186,6 +188,23 @@ val appModule = module {
             onRuntimeChanged = { key ->
                 koin.get<WorkspaceEnvSetupService>().invalidateEnvStatus(key)
             },
+        )
+    }
+
+    // 远程工作区「转为本地」与「同步回电脑」（服务级任务，App 与 Web 共用）
+    single {
+        val context = get<Context>()
+        WorkspaceLocalConversion(
+            repository = get(),
+            storedTarget = get<me.rerere.rikkihub.data.workspace.WorkspaceRemoteTargetResolver>()::resolveStored,
+            pool = get(),
+            transfer = get(),
+            manager = get(),
+            syncedBook = get(),
+            bookHistory = get(),
+            scope = get<AppScope>(),
+            asideName = { name -> context.getString(me.rerere.rikkihub.R.string.workspace_convert_aside_name, name) },
+            keepAlive = workspaceTransferKeepAlive(context),
         )
     }
 
@@ -505,6 +524,8 @@ val appModule = module {
             remoteService = get(),
             acpSessionManager = get(),
             envSetupService = get(),
+            localConversion = get(),
+            lanSync = get(),
         )
     }
 }

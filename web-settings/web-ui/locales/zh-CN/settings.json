@@ -23,7 +23,8 @@
     "tavern": "酒馆",
     "global_memory": "全局记忆",
     "compression": "上下文压缩",
-    "book": "作品"
+    "book": "作品",
+    "lan_sync": "局域网同步"
   },
   "common": {
     "save": "保存",
@@ -950,5 +951,47 @@
   "book": {
     "title": "作品",
     "description": "作品功能（找别称、反向大纲、节拍）用的模型。不带助手提示词和工具。"
+  },
+  "lan_sync": {
+    "title": "局域网同步",
+    "description": "通过局域网，把本机工作区和电脑上的 Syncthing（或另一台 RikkiHub）保持同步。",
+    "enable": "启用局域网同步",
+    "keep_alive": "后台保持同步",
+    "keep_alive_desc": "只对「自动」方式的工作区起作用，开着时通知栏常驻。",
+    "device_name": "本机设备名",
+    "my_device_id": "本机设备 ID",
+    "my_device_id_desc": "在电脑的 Syncthing 里点「添加远程设备」，粘贴这个 ID。",
+    "copy": "复制",
+    "copied": "已复制",
+    "copy_failed": "复制失败，请手动选中复制",
+    "status_off": "未开启",
+    "status_running": "运行中 · 已连接 {{count}} 台设备",
+    "status_idle": "已开启 · 需要时才运行（Wi-Fi 下的自动工作区，或点「立即同步」）",
+    "status_missing_permission": "需要手机上的「本地网络」权限",
+    "port_busy": "22000 端口被占用（手机上还开着 Syncthing？），只能主动连出：{{error}}",
+    "pending": "待处理",
+    "pending_device": "{{name}} 请求连接",
+    "pending_folder": "{{device}} 共享了「{{folder}}」",
+    "accept": "接受",
+    "ignore": "忽略",
+    "choose_workspace": "同步到哪个工作区？",
+    "choose_workspace_desc": "只列出还没开同步的本机工作区。两边内容会合并，内容不同的文件会留冲突副本。",
+    "no_free_workspace": "没有可用的本机工作区，请先新建一个。",
+    "devices": "已配对设备",
+    "no_devices": "还没有配对的设备",
+    "add_device": "添加设备",
+    "edit_device": "编辑设备",
+    "device_id": "设备 ID",
+    "device_id_placeholder": "例如 XXXXXXX-XXXXXXX-...",
+    "invalid_device_id": "设备 ID 无效",
+    "addresses": "地址",
+    "addresses_desc": "dynamic 表示在局域网里自动发现；也可以填 tcp://192.168.1.10:22000。每行一个。",
+    "online": "在线",
+    "offline": "离线",
+    "paused": "已暂停",
+    "pause_device": "暂停这台设备",
+    "remove_device": "取消配对",
+    "remove_device_confirm": "取消和 {{name}} 的配对？所有工作区都不再和它同步，文件保留。",
+    "load_failed": "加载局域网同步状态失败"
   }
 }

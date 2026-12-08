@@ -11,6 +11,7 @@ import me.rerere.rikkihub.data.db.dao.ConversationDAO
 import me.rerere.rikkihub.data.db.dao.FavoriteDAO
 import me.rerere.rikkihub.data.db.dao.FolderDAO
 import me.rerere.rikkihub.data.db.dao.GenMediaDAO
+import me.rerere.rikkihub.data.db.dao.LanSyncDAO
 import me.rerere.rikkihub.data.db.dao.ManagedFileDAO
 import me.rerere.rikkihub.data.db.dao.MediaCreationDAO
 import me.rerere.rikkihub.data.db.dao.MemoryConsolidationDAO
@@ -30,6 +31,9 @@ import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.db.entity.FavoriteEntity
 import me.rerere.rikkihub.data.db.entity.FolderEntity
 import me.rerere.rikkihub.data.db.entity.GenMediaEntity
+import me.rerere.rikkihub.data.db.entity.LanSyncDeviceEntity
+import me.rerere.rikkihub.data.db.entity.LanSyncFolderEntity
+import me.rerere.rikkihub.data.db.entity.LanSyncMetaEntity
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.data.db.entity.MediaCreationNodeEntity
 import me.rerere.rikkihub.data.db.entity.MediaCreationRecordEntity
@@ -52,7 +56,7 @@ import me.rerere.rikkihub.data.db.migrations.Migration_22_23
 import me.rerere.rikkihub.data.db.migrations.Migration_8_9
 import me.rerere.rikkihub.utils.JsonInstant
 
-internal const val APP_DATABASE_VERSION = 53
+internal const val APP_DATABASE_VERSION = 54
 
 @Database(
     entities = [
@@ -78,6 +82,9 @@ internal const val APP_DATABASE_VERSION = 53
         UsageRecordEntity::class,
         QuotaSnapshotEntity::class,
         NoteEntity::class,
+        LanSyncDeviceEntity::class,
+        LanSyncFolderEntity::class,
+        LanSyncMetaEntity::class,
     ],
     version = APP_DATABASE_VERSION,
     autoMigrations = [
@@ -126,6 +133,7 @@ internal const val APP_DATABASE_VERSION = 53
         AutoMigration(from = 50, to = 51),
         AutoMigration(from = 51, to = 52),
         AutoMigration(from = 52, to = 53),
+        AutoMigration(from = 53, to = 54),
     ]
 )
 @TypeConverters(TokenUsageConverter::class)
@@ -167,6 +175,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun characterDao(): CharacterDAO
 
     abstract fun usageRecordDao(): UsageRecordDAO
+
+    abstract fun lanSyncDao(): LanSyncDAO
 
     companion object {
         const val VERSION = APP_DATABASE_VERSION

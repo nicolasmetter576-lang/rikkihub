@@ -78,3 +78,46 @@
 -keep class com.dokar.quickjs.binding.JsFunction { *; }
 -keep class com.dokar.quickjs.binding.JsObject { *; }
 -keep class com.dokar.quickjs.binding.JsProperty { *; }
+
+# LAN sync (bctls TLS 1.3 + Ed25519 / X25519 / PKCS12 / X.509):
+# BouncyCastleProvider loads $Mappings and SPI classes reflectively by name; keep only the
+# families needed for TLS 1.3, Ed25519/EC/RSA peer certs, and PKCS12 keystores.
+-keep class org.bouncycastle.jsse.provider.** { *; }
+-keep class org.bouncycastle.jcajce.provider.asymmetric.EdEC$Mappings { *; }
+-keep class org.bouncycastle.jcajce.provider.asymmetric.edec.** { *; }
+-keep class org.bouncycastle.jcajce.provider.asymmetric.EC$Mappings { *; }
+-keep class org.bouncycastle.jcajce.provider.asymmetric.ec.** { *; }
+-keep class org.bouncycastle.jcajce.provider.asymmetric.RSA$Mappings { *; }
+-keep class org.bouncycastle.jcajce.provider.asymmetric.rsa.** { *; }
+-keep class org.bouncycastle.jcajce.provider.asymmetric.DH$Mappings { *; }
+-keep class org.bouncycastle.jcajce.provider.asymmetric.dh.** { *; }
+-keep class org.bouncycastle.jcajce.provider.asymmetric.X509$Mappings { *; }
+-keep class org.bouncycastle.jcajce.provider.asymmetric.x509.** { *; }
+-keep class org.bouncycastle.jcajce.provider.keystore.PKCS12$Mappings { *; }
+-keep class org.bouncycastle.jcajce.provider.keystore.pkcs12.** { *; }
+-keep class org.bouncycastle.jcajce.provider.digest.SHA1 { *; }
+-keep class org.bouncycastle.jcajce.provider.digest.SHA1$** { *; }
+-keep class org.bouncycastle.jcajce.provider.digest.SHA256 { *; }
+-keep class org.bouncycastle.jcajce.provider.digest.SHA256$** { *; }
+-keep class org.bouncycastle.jcajce.provider.digest.SHA384 { *; }
+-keep class org.bouncycastle.jcajce.provider.digest.SHA384$** { *; }
+-keep class org.bouncycastle.jcajce.provider.digest.SHA512 { *; }
+-keep class org.bouncycastle.jcajce.provider.digest.SHA512$** { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.AES { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.AES$** { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.ChaCha { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.ChaCha$** { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.Poly1305 { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.Poly1305$** { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.DESede { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.DESede$** { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.PBEPBKDF1 { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.PBEPBKDF1$** { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.PBEPBKDF2 { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.PBEPBKDF2$** { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.PBEPKCS12 { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.PBEPKCS12$** { *; }
+-keep class org.bouncycastle.jcajce.provider.drbg.DRBG { *; }
+-keep class org.bouncycastle.jcajce.provider.drbg.DRBG$** { *; }
+-dontwarn org.bouncycastle.jsse.provider.ProvSSLParameters
+-dontwarn javax.naming.**

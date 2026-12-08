@@ -27,6 +27,12 @@ import {
 import { WorkspaceBook } from "@overlay/components/workspace/workspace-book";
 import { WorkspaceDevicePanel } from "@overlay/components/workspace/workspace-device-panel";
 import { WorkspaceRemoteDialog } from "@overlay/components/workspace/workspace-remote-dialog";
+import {
+  WorkspaceLocalTransfer,
+  useWorkspaceRemoteStatus,
+  workspaceRemoteStatusKey,
+} from "@overlay/components/workspace/workspace-local-transfer";
+import { WorkspaceLanSync } from "@overlay/components/workspace/workspace-lansync";
 import { WorkspaceSubagentPresets } from "@overlay/components/workspace/workspace-subagent-presets";
 import { WorkspaceSubagentLibrary } from "@overlay/components/workspace/workspace-subagent-library";
 import { WorkspaceFileBrowser } from "@overlay/components/workspace/workspace-file-browser";
@@ -98,6 +104,7 @@ export default function WorkspaceDetailPage() {
   const [remoteDialogOpen, setRemoteDialogOpen] = React.useState(false);
   const [unbindRemoteOpen, setUnbindRemoteOpen] = React.useState(false);
   const [unbindingRemote, setUnbindingRemote] = React.useState(false);
+  const remoteStatus = useWorkspaceRemoteStatus(id);
   const [codemodeApprovalOpen, setCodemodeApprovalOpen] = React.useState(false);
   const [pendingModeConfirm, setPendingModeConfirm] = React.useState<{
     patch: Parameters<typeof workspaceApi.update>[1];
@@ -199,6 +206,7 @@ export default function WorkspaceDetailPage() {
     await queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.detail(id) });
     await queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list });
     await queryClient.invalidateQueries({ queryKey: bookQueryKey(id) });
+    await queryClient.invalidateQueries({ queryKey: workspaceRemoteStatusKey(id) });
   };
 
   const handleUnbindRemote = async () => {
@@ -385,7 +393,16 @@ export default function WorkspaceDetailPage() {
             ) : null}
           </div>
         </div>
+        <WorkspaceLocalTransfer
+          workspaceId={workspace.id}
+          workspaceName={workspace.name}
+          remoteEnabled={remoteEnabled}
+          showLinuxHint={!workspace.bookMode && !isWorkspaceShellReady(workspace)}
+          onChanged={refreshAfterRemoteChange}
+        />
       </div>
+
+      {!remoteEnabled ? <WorkspaceLanSync workspaceId={workspace.id} /> : null}
 
       <div className="space-y-4 rounded-xl border p-3" data-testid="workspace-mode-card">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -753,6 +770,7 @@ export default function WorkspaceDetailPage() {
         workspaceId={workspace.id}
         initialRemote={workspace.remote}
         remoteEnabled={remoteEnabled}
+        notice={!remoteEnabled && remoteStatus.data?.localFiles ? t("local_transfer.local_files_notice") : undefined}
         onSubmit={async (payload) => {
           await workspaceApi.saveWorkspaceRemote(workspace.id, payload);
           toast.success(t("remote.saved"));

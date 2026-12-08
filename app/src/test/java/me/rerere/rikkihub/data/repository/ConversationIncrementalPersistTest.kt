@@ -1028,6 +1028,7 @@ class ConversationIncrementalPersistTest {
             override fun mediaCreationDao() = error("unused")
             override fun characterDao() = error("unused")
             override fun usageRecordDao() = error("unused")
+            override fun lanSyncDao() = error("unused")
         }
 
         val repo: ConversationRepository by lazy {

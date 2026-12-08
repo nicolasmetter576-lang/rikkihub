@@ -23,7 +23,8 @@
     "tavern": "Tavern",
     "global_memory": "Global Memory",
     "compression": "Compression",
-    "book": "Books"
+    "book": "Books",
+    "lan_sync": "LAN sync"
   },
   "common": {
     "save": "Save",
@@ -950,5 +951,47 @@
   "book": {
     "title": "Books",
     "description": "The model used by book features: finding nicknames, the outline and beats. It gets no assistant prompt and no tools."
+  },
+  "lan_sync": {
+    "title": "LAN sync",
+    "description": "Sync local workspaces with Syncthing on your computer, or with another RikkiHub, over the local network.",
+    "enable": "Enable LAN sync",
+    "keep_alive": "Keep syncing in the background",
+    "keep_alive_desc": "Only for workspaces set to Auto; shows a notification while on.",
+    "device_name": "Device name",
+    "my_device_id": "This device's ID",
+    "my_device_id_desc": "On your computer: Syncthing → Add Remote Device, then paste this ID.",
+    "copy": "Copy",
+    "copied": "Copied",
+    "copy_failed": "Could not copy; select and copy manually",
+    "status_off": "Off",
+    "status_running": "Running · {{count}} devices connected",
+    "status_idle": "On · starts when needed (Auto workspaces on Wi-Fi, or Sync now)",
+    "status_missing_permission": "Needs the local network permission on the phone",
+    "port_busy": "Port 22000 is in use (another Syncthing on the phone?); only connecting out: {{error}}",
+    "pending": "Waiting for you",
+    "pending_device": "{{name}} wants to connect",
+    "pending_folder": "{{device}} shares “{{folder}}”",
+    "accept": "Accept",
+    "ignore": "Ignore",
+    "choose_workspace": "Sync into which workspace?",
+    "choose_workspace_desc": "Local workspaces that don't sync yet. Both sides are merged; files that differ become conflict copies.",
+    "no_free_workspace": "No local workspace is free; create one first.",
+    "devices": "Paired devices",
+    "no_devices": "No paired devices yet",
+    "add_device": "Add device",
+    "edit_device": "Edit device",
+    "device_id": "Device ID",
+    "device_id_placeholder": "e.g. XXXXXXX-XXXXXXX-...",
+    "invalid_device_id": "Not a valid device ID",
+    "addresses": "Addresses",
+    "addresses_desc": "dynamic finds it on the local network; or tcp://192.168.1.10:22000. One per line.",
+    "online": "Online",
+    "offline": "Offline",
+    "paused": "Paused",
+    "pause_device": "Pause this device",
+    "remove_device": "Unpair",
+    "remove_device_confirm": "Unpair {{name}}? It stops syncing every workspace with it; files stay.",
+    "load_failed": "Failed to load LAN sync settings"
   }
 }

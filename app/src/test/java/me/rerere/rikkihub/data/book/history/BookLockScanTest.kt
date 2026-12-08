@@ -36,7 +36,7 @@ class BookLockScanTest {
     fun setUp() {
         files = File(tmp.newFolder("book"), "files").apply { mkdirs() }.canonicalFile
         history.setBooks(mapOf("w" to files))
-        WorkspaceChanges.observer = history::onChange
+        WorkspaceChanges.observers = listOf(history::onChange)
         history.writeBack = { _, path, compute ->
             val snapshot = fs.readTextSnapshot(files, path)
             val next = compute(snapshot.content)
@@ -52,7 +52,7 @@ class BookLockScanTest {
 
     @After
     fun tearDown() {
-        WorkspaceChanges.observer = null
+        WorkspaceChanges.observers = emptyList()
     }
 
     private fun seed(path: String, text: String) = File(files, path).apply { parentFile.mkdirs(); writeText(text) }

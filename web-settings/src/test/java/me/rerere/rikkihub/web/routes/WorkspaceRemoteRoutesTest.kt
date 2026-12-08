@@ -91,7 +91,7 @@ class WorkspaceRemoteRoutesTest {
     @Test
     fun `remote probe TOFU, remote book manual initialization, missing files repair, and safe unbind`() = testApplication {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val previousObserver = WorkspaceChanges.observer
+        val previousObserver = WorkspaceChanges.observers
         val base = tmp.root
         val remoteRoot = File(base, "pc-novel").apply { mkdirs() }
         val hostSubDir = File(remoteRoot, "chapters").apply { mkdirs() }
@@ -153,7 +153,7 @@ class WorkspaceRemoteRoutesTest {
             val cache = File(base, "cache").apply { mkdirs() }
             val store = BookStore(repository, cache)
             val history = BookHistory(scope, freeSpace = { Long.MAX_VALUE })
-            WorkspaceChanges.observer = history::onChange
+            WorkspaceChanges.observers = listOf(history::onChange)
             val replacer = BookReplacer(store, File(base, "undo"), history)
             val ai = BookAi(ProviderManager(OkHttpClient(), FakeContext(cache)))
             val bookServices = WebBookServices(
@@ -302,7 +302,7 @@ class WorkspaceRemoteRoutesTest {
             assertTrue(File(remoteRoot, "ch1.md").isFile)
             assertEquals("# Chapter 1\n\nOpening line on PC.", File(remoteRoot, "ch1.md").readText())
         } finally {
-            WorkspaceChanges.observer = previousObserver
+            WorkspaceChanges.observers = previousObserver
             pool.closeAll()
             runCatching { sshd.stop(true) }
             scope.cancel()

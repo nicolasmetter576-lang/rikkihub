@@ -318,6 +318,30 @@ class SshConnectionPool(
         }
     }
 
+    /**
+     * Runs [block] on a one-off session to [target], outside the pool: for whole-folder transfers of a workspace that is
+     * not (or no longer) bound to the PC, so [targetProvider] cannot resolve it. The pinned fingerprint must match.
+     */
+    internal fun <T> withDetachedSftp(target: SshTarget, block: (ChannelSftp, SshTarget) -> T): T {
+        val opened = connectSession(target.config, target.secret, acceptUntrusted = false)
+        try {
+            val sftp = try {
+                (opened.session.openChannel("sftp") as ChannelSftp).also { it.connect(connectTimeoutMs) }
+            } catch (e: JSchException) {
+                throw normalizeWithSftpError(e, opened.session, configChanged = false)
+            }
+            try {
+                return block(sftp, target)
+            } catch (t: Throwable) {
+                throw normalizeWithSftpError(t, opened.session, configChanged = false)
+            } finally {
+                runCatching { sftp.disconnect() }
+            }
+        } finally {
+            runCatching { opened.session.disconnect() }
+        }
+    }
+
     fun evict(root: String) {
         val claimed = synchronized(stateLock) {
             rootGenerations[root] = (rootGenerations[root] ?: 0L) + 1L

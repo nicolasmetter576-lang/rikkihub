@@ -117,6 +117,12 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.setting_page_preferences_network_rate_limit_retry, Screen.SettingPreferencesNetwork, SettingToggle({ it.networkSetting.enableRateLimitRetry }) { s, v -> s.copy(networkSetting = s.networkSetting.copy(enableRateLimitRetry = v)) }),
     SettingSearchItem(R.string.setting_page_config, Screen.SettingPreferencesNetwork),
     SettingSearchItem(R.string.setting_provider_page_test_connection, Screen.SettingPreferencesNetwork),
+    // SettingLanSyncPage
+    SettingSearchItem(R.string.lan_sync_enable, Screen.SettingLanSync),
+    SettingSearchItem(R.string.lan_sync_keep_alive, Screen.SettingLanSync),
+    SettingSearchItem(R.string.lan_sync_device_name, Screen.SettingLanSync),
+    SettingSearchItem(R.string.lan_sync_my_device_id, Screen.SettingLanSync),
+    SettingSearchItem(R.string.lan_sync_add_device, Screen.SettingLanSync),
     // SettingModelPage
     SettingSearchItem(R.string.setting_model_page_enable_auto_title, Screen.SettingModels, SettingToggle({ it.enableAutoTitle }) { s, v -> s.copy(enableAutoTitle = v) }),
     SettingSearchItem(R.string.setting_model_page_enable_deepseek_title, Screen.SettingModels, SettingToggle({ it.enableDeepSeekTitle }) { s, v -> s.copy(enableDeepSeekTitle = v) }),

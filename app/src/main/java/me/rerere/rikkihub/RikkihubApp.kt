@@ -96,6 +96,8 @@ const val MEDIA_CREATION_NOTIFICATION_CHANNEL_ID = "media_creation"
 const val ASSISTIVE_KEEP_ALIVE_NOTIFICATION_CHANNEL_ID = "assistive_keep_alive"
 const val AUTO_TRANSLATE_NOTIFICATION_CHANNEL_ID = "auto_screen_translate"
 const val MEMORY_DREAM_NOTIFICATION_CHANNEL_ID = "memory_dream"
+const val WORKSPACE_TRANSFER_NOTIFICATION_CHANNEL_ID = "workspace_transfer"
+const val LAN_SYNC_NOTIFICATION_CHANNEL_ID = "lan_sync"
 
 class RikkihubApp : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
@@ -154,6 +156,9 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
 
         // version history of book-mode workspaces watches workspace writes from here on
         startBookHistory()
+
+        // LAN sync registers its WorkspaceChanges observer after version history (a refused write never reaches it)
+        get<me.rerere.rikkihub.data.lansync.LanSyncManager>().start()
 
         // xdg-open inside workspaces (e.g. agy sign-in) opens links in the browser through this
         get<me.rerere.rikkihub.data.workspace.WorkspaceUrlOpener>().start()
@@ -431,7 +436,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
 
     private fun startBookHistory() {
         val history = get<me.rerere.rikkihub.data.book.history.BookHistory>()
-        me.rerere.workspace.WorkspaceChanges.observer = history::onChange
+        me.rerere.workspace.WorkspaceChanges.addObserver(history::onChange)
         // 定稿锁放回：带版本号写回，记成还原，带“系统放回”的放行
         val bookStore = get<me.rerere.rikkihub.data.book.BookStore>()
         history.writeBack = { workspaceId, path, compute ->
@@ -607,6 +612,22 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             .setShowBadge(false)
             .build()
         notificationManager.createNotificationChannel(memoryDreamChannel)
+
+        val workspaceTransferChannel = NotificationChannelCompat
+            .Builder(WORKSPACE_TRANSFER_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_LOW)
+            .setName(getString(R.string.notification_channel_workspace_transfer))
+            .setVibrationEnabled(false)
+            .setShowBadge(false)
+            .build()
+        notificationManager.createNotificationChannel(workspaceTransferChannel)
+
+        val lanSyncChannel = NotificationChannelCompat
+            .Builder(LAN_SYNC_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_LOW)
+            .setName(getString(R.string.notification_channel_lan_sync))
+            .setVibrationEnabled(false)
+            .setShowBadge(false)
+            .build()
+        notificationManager.createNotificationChannel(lanSyncChannel)
 
         val assistiveKeepAliveChannel = NotificationChannelCompat
             .Builder(ASSISTIVE_KEEP_ALIVE_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_LOW)

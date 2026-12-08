@@ -87,14 +87,14 @@ class BookBranchActionsTest {
         store = BookStore(repository, File(base, "cache"))
         history = BookHistory(scope, freeSpace = { freeSpace }) { now }
         history.setBooks(mapOf(ws to root))
-        WorkspaceChanges.observer = history::onChange
+        WorkspaceChanges.observers = listOf(history::onChange)
         replacer = BookReplacer(store, undoDir, history)
         actions = BookBranchActions(store, history, replacer)
     }
 
     @After
     fun tearDown() {
-        WorkspaceChanges.observer = null
+        WorkspaceChanges.observers = emptyList()
         scope.cancel()
     }
 

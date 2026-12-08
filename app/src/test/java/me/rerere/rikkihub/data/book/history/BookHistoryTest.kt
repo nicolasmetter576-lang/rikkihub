@@ -39,12 +39,12 @@ class BookHistoryTest {
         files = File(tmp.newFolder("book"), "files").apply { mkdirs() }.canonicalFile
         other = File(tmp.newFolder("plain"), "files").apply { mkdirs() }.canonicalFile
         history.setBooks(mapOf("w" to files))
-        WorkspaceChanges.observer = history::onChange
+        WorkspaceChanges.observers = listOf(history::onChange)
     }
 
     @After
     fun tearDown() {
-        WorkspaceChanges.observer = null
+        WorkspaceChanges.observers = emptyList()
     }
 
     /** 新开一个 store 读：只认盘上的，顺带验证都落盘了。 */
@@ -200,7 +200,7 @@ class BookHistoryTest {
         list.appendText("{\"type\":\"version\",\"at\":") // 写到一半被杀
         history.setBooks(emptyMap())
         val fresh = BookHistory(scope) { now }.apply { setBooks(mapOf("w" to files)) }
-        WorkspaceChanges.observer = fresh::onChange
+        WorkspaceChanges.observers = listOf(fresh::onChange)
         as_(turn2) { fs.writeText(files, "a.md", "v2") }
         assertEquals(listOf("v0", "v1"), versions("a.md").map { it.first })
     }
@@ -262,7 +262,7 @@ class BookHistoryTest {
 
         // 模拟未刷盘时进程被强杀重启，且重启后直接进入 AI 回合观察扫描：h3 必须认回为 Manual，绝不并入 AI 审阅
         val restarted = BookHistory(scope) { now }.apply { setBooks(mapOf("w" to files)) }
-        WorkspaceChanges.observer = restarted::onChange
+        WorkspaceChanges.observers = listOf(restarted::onChange)
         runBlocking {
             withContext(BookHistory.sourceElement(turn1)) {
                 restarted.watching("w") {}

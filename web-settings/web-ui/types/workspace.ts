@@ -163,6 +163,91 @@ export interface WorkspaceRemoteDto {
 export interface WorkspaceRemoteStatusResponse {
   enabled: boolean;
   remote?: WorkspaceRemoteDto | null;
+  /** Converted to local: sync back and reconnect are available. */
+  converted?: boolean;
+  /** Not bound and the phone folder has files: binding hides them (they stay on the phone). */
+  localFiles?: boolean;
+}
+
+/** Convert-to-local preflight (POST /workspaces/{id}/convert-local/preflight). Sizes leave out node_modules. */
+export interface ConversionPreflight {
+  fileCount: number;
+  totalBytes: number;
+  topLevelBytes: Record<string, number>;
+  skippedCount: number;
+  nodeModulesDirs: string[];
+  freeBytes: number;
+  existingLocalFiles: number;
+  bookMode: boolean;
+  resumable: boolean;
+}
+
+export type PushbackMode = "SYNC_ONLY" | "SYNC_AND_RECONNECT";
+
+export type PushbackAction =
+  | "UPLOAD_NEW"
+  | "UPLOAD_MODIFIED"
+  | "CREATE_REMOTE_DIR"
+  | "DELETE_REMOTE"
+  | "DELETE_REMOTE_DIR"
+  | "CONFLICT"
+  | "PULL"
+  | "DELETE_LOCAL"
+  | "CREATE_LOCAL_DIR"
+  | "DELETE_LOCAL_DIR";
+
+export interface PushbackItem {
+  id: string;
+  path: string;
+  action: PushbackAction;
+  localSize?: number | null;
+  localMtimeMs?: number | null;
+  remoteSize?: number | null;
+  remoteMtimeSec?: number | null;
+}
+
+export interface PushbackPreview {
+  previewId: string;
+  mode: PushbackMode;
+  items: PushbackItem[];
+}
+
+export interface PushbackOutcome {
+  path: string;
+  action: PushbackAction;
+  status: "DONE" | "CONFLICT_COPY" | "KEPT_REMOTE" | "LOCKED" | "FAILED" | "UNCHECKED";
+  reason?: string | null;
+  conflictCopy?: string | null;
+}
+
+export interface WorkspaceTransferState {
+  workspaceId: string;
+  kind: "CONVERT" | "PUSHBACK";
+  status: "RUNNING" | "STOPPED" | "DONE";
+  phase?: "SCANNING" | "DOWNLOADING" | "CATCHING_UP" | "APPLYING" | null;
+  doneFiles?: number;
+  totalFiles?: number;
+  doneBytes?: number;
+  totalBytes?: number;
+  currentPath?: string | null;
+  /** cancelled | connection_lost | no_space | remote_root_missing | config_changed, or a message. */
+  error?: string | null;
+  requiredBytes?: number;
+  conversion?: {
+    downloadedFiles: number;
+    skipped: Record<string, string>;
+    vanished: string[];
+    stillChanging: string[];
+    failed: Record<string, string>;
+    savedAsideName?: string | null;
+  } | null;
+  pushback?: {
+    mode: PushbackMode;
+    outcomes: PushbackOutcome[];
+    failedCount: number;
+    uncheckedCount: number;
+    reconnected: boolean;
+  } | null;
 }
 
 export interface WorkspaceRemoteUpsertPayload {

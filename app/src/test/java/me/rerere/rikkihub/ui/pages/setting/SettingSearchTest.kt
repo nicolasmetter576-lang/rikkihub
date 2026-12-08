@@ -17,6 +17,7 @@ class SettingSearchTest {
         Screen.SettingRootPrivilege to "SettingRootPrivilegePage",
         Screen.SettingPreferencesWorkspace to "SettingPreferencesWorkspacePage",
         Screen.SettingPreferencesNetwork to "SettingPreferencesNetworkPage",
+        Screen.SettingLanSync to "SettingLanSyncPage",
         Screen.SettingModels to "SettingModelPage",
         Screen.SettingTranslate to "SettingTranslatePage",
         Screen.SettingCli to "SettingCliPage",

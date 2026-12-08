@@ -170,6 +170,7 @@ val viewModelModule = module {
             context = get(),
             bookHistory = get(),
             remoteService = get(),
+            localConversion = get(),
         )
     }
     viewModelOf(::FavoriteVM)

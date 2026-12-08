@@ -141,6 +141,8 @@ fun Route.workspaceRoutes(
     remoteService: WorkspaceRemoteService? = null,
     bookHistory: BookHistory? = null,
     envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
+    // 转为本地 / 同步回电脑 / 重新连接（App/Web 共用的服务级任务）；null 时不挂这些路由
+    localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
     authConfigProvider: (() -> me.rerere.rikkihub.web.WebAuthConfig)? = null,
 ) {
     // (workspaceId / runtimeKey, area) 粒度互斥: 序列化单删/批删/归档（共享 LINUX 区按 runtimeKey 串行）
@@ -678,6 +680,8 @@ fun Route.workspaceRoutes(
                 WorkspaceRemoteStatusResponse(
                     enabled = workspace.remoteEnabled,
                     remote = remoteService?.getStatus(id)?.toRemoteDto(),
+                    converted = localConversion?.hasBaseline(workspace) == true,
+                    localFiles = withContext(Dispatchers.IO) { localConversion?.hasUnboundLocalFiles(workspace) == true },
                 )
             )
         }
@@ -741,6 +745,8 @@ fun Route.workspaceRoutes(
                 ?: request.remotePath.trim().ifEmpty { "~" }
             respondRemoteProbe(call, svc, workspaceId = id, request = request.copy(browsePath = target))
         }
+
+        if (localConversion != null) workspaceLocalTransferRoutes(workspaceRepository, localConversion)
 
         post("/{id}/runtime-mode-preflight") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")

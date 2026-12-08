@@ -23,7 +23,7 @@ class WorkspaceChangesTest {
     @Before
     fun setUp() {
         root = tmp.newFolder("files").canonicalFile
-        WorkspaceChanges.observer = { change ->
+        WorkspaceChanges.observers = listOf({ change ->
             seen += when (change) {
                 // 写之前：文件里还是旧内容
                 is WorkspaceChange.Overwrite -> "overwrite ${rel(change.file)} ${change.file.readText()} -> ${change.content().decodeToString()}"
@@ -34,12 +34,12 @@ class WorkspaceChangesTest {
                 is WorkspaceChange.Created -> "created ${rel(change.file)} ${change.file.readText()} = ${change.content().decodeToString()}"
                 is WorkspaceChange.Moving -> "moving ${rel(change.from)} -> ${rel(change.to)} source=${change.from.exists()}"
             }
-        }
+        })
     }
 
     @After
     fun tearDown() {
-        WorkspaceChanges.observer = null
+        WorkspaceChanges.observers = emptyList()
     }
 
     private fun rel(file: File) = file.relativeTo(root.parentFile).invariantSeparatorsPath
@@ -78,11 +78,11 @@ class WorkspaceChangesTest {
         write("a.md", "A")
         write("dir/b.md", "B")
         val trash = tmp.newFolder("trash")
-        WorkspaceChanges.observer = { change ->
+        WorkspaceChanges.observers = listOf({ change ->
             change as WorkspaceChange.Delete
             seen += "delete ${rel(change.file)}"
             if (change.file.isFile) change.file.renameTo(File(trash, change.file.name))
-        }
+        })
         assertTrue(fs.delete(root, "a.md"))
         assertTrue(fs.delete(root, "dir", recursive = true))
         assertEquals(listOf("delete files/a.md", "delete files/dir"), seen)
@@ -116,7 +116,7 @@ class WorkspaceChangesTest {
     fun `a refused move leaves both the source and the overwritten target alone`() {
         write("a.md", "A")
         write("b.md", "B")
-        WorkspaceChanges.observer = { if (it is WorkspaceChange.Moving) throw WorkspaceLockedException("locked") }
+        WorkspaceChanges.observers = listOf({ if (it is WorkspaceChange.Moving) throw WorkspaceLockedException("locked") })
         val error = runCatching { fs.move(root, "a.md", "b.md", overwrite = true) }.exceptionOrNull()
         assertEquals(WorkspaceFileOperationException.FILE_LOCKED, (error as WorkspaceFileOperationException).code)
         assertEquals("A", File(root, "a.md").readText())
@@ -136,11 +136,11 @@ class WorkspaceChangesTest {
         write("a.md", "A")
         write("dir/b.md", "B")
         val trash = tmp.newFolder("trash")
-        WorkspaceChanges.observer = { change ->
+        WorkspaceChanges.observers = listOf({ change ->
             change as WorkspaceChange.Delete
             seen += "delete ${rel(change.file)}"
             if (change.file.isFile) change.file.renameTo(File(trash, change.file.name))
-        }
+        })
         val result = WorkspaceBatchDeleter(fs).deleteBatch(root, listOf("a.md", "dir"))
         assertEquals(listOf("a.md", "dir"), result.deletedPaths)
         assertEquals(listOf("delete files/a.md", "delete files/dir"), seen)
@@ -171,7 +171,7 @@ class WorkspaceChangesTest {
     fun `a refused transfer move keeps the file and reports the lock code`() = runBlocking {
         write("a.md", "A")
         val other = tmp.newFolder("other").canonicalFile
-        WorkspaceChanges.observer = { if (it is WorkspaceChange.Moving) throw WorkspaceLockedException("locked") }
+        WorkspaceChanges.observers = listOf({ if (it is WorkspaceChange.Moving) throw WorkspaceLockedException("locked") })
         val result = WorkspaceFileTransfer(fs).transferBatch(root, listOf("a.md"), other, "", WorkspaceTransferMode.MOVE)
         assertEquals(WorkspaceFileOperationException.FILE_LOCKED, result.items.single().errorCode)
         assertEquals("A", File(root, "a.md").readText())
@@ -193,19 +193,19 @@ class WorkspaceChangesTest {
     fun `an observer calling a locking file API fails fast instead of deadlocking`() {
         write("a.md", "A")
         var nested: Throwable? = null
-        WorkspaceChanges.observer = { nested = runCatching { fs.readTextSnapshot(root, "a.md") }.exceptionOrNull() }
+        WorkspaceChanges.observers = listOf({ nested = runCatching { fs.readTextSnapshot(root, "a.md") }.exceptionOrNull() })
         fs.writeText(root, "a.md", "B")
         assertTrue(nested is IllegalStateException)
         assertEquals("B", File(root, "a.md").readText())
         // 观察者跑完就恢复：同一线程之后照常加锁
-        WorkspaceChanges.observer = null
+        WorkspaceChanges.observers = emptyList()
         assertEquals("B", fs.readTextSnapshot(root, "a.md").content)
     }
 
     @Test
     fun `an observer failure fails the write and leaves the file untouched`() {
         write("a.md", "A")
-        WorkspaceChanges.observer = { error("boom") }
+        WorkspaceChanges.observers = listOf({ error("boom") })
         assertTrue(runCatching { fs.writeText(root, "a.md", "B") }.isFailure)
         assertEquals("A", File(root, "a.md").readText())
     }
@@ -214,7 +214,7 @@ class WorkspaceChangesTest {
     fun `a refused replaceWith leaves no temporary file behind`() {
         write("out.md", "old")
         val staged = tmp.newFile("staged").apply { writeText("new") }
-        WorkspaceChanges.observer = { if (it is WorkspaceChange.Overwrite) throw WorkspaceLockedException("locked") }
+        WorkspaceChanges.observers = listOf({ if (it is WorkspaceChange.Overwrite) throw WorkspaceLockedException("locked") })
         assertTrue(runCatching { fs.replaceWith(root, "out.md", staged) }.isFailure)
         assertEquals(listOf("out.md"), root.list()!!.toList())
         assertEquals("old", File(root, "out.md").readText())
@@ -236,7 +236,7 @@ class WorkspaceChangesTest {
     @Test
     fun `an observer failing on written, created or moved does not fail the finished write`() {
         write("a.md", "A")
-        WorkspaceChanges.observer = { if (it is WorkspaceChange.Written || it is WorkspaceChange.Moved || it is WorkspaceChange.Created) error("boom") }
+        WorkspaceChanges.observers = listOf({ if (it is WorkspaceChange.Written || it is WorkspaceChange.Moved || it is WorkspaceChange.Created) error("boom") })
         fs.writeText(root, "new.md", "N")
         fs.createFile(root, "made.md", "M")
         assertEquals("N", File(root, "new.md").readText())
@@ -248,9 +248,30 @@ class WorkspaceChangesTest {
     }
 
     @Test
+    fun `observers run in order - a refusal stops the chain, a failure after the write stops nobody`() {
+        write("a.md", "A")
+        val calls = mutableListOf<String>()
+        WorkspaceChanges.observers = listOf(
+            { change -> calls += "first ${change.javaClass.simpleName}"; if (change is WorkspaceChange.Overwrite) throw WorkspaceLockedException("locked") },
+            { change -> calls += "second ${change.javaClass.simpleName}" },
+        )
+        assertTrue(runCatching { fs.writeText(root, "a.md", "B") }.exceptionOrNull() is WorkspaceLockedException)
+        assertEquals(listOf("first Overwrite"), calls)
+
+        calls.clear()
+        WorkspaceChanges.observers = listOf(
+            { change -> calls += "first ${change.javaClass.simpleName}"; if (change is WorkspaceChange.Written) error("boom") },
+            { change -> calls += "second ${change.javaClass.simpleName}" },
+        )
+        fs.writeText(root, "a.md", "B")
+        assertEquals(listOf("first Overwrite", "second Overwrite", "first Written", "second Written"), calls)
+        assertEquals("B", File(root, "a.md").readText())
+    }
+
+    @Test
     fun `a locked refusal passes through the text API with its own code`() {
         write("a.md", "A")
-        WorkspaceChanges.observer = { if (it is WorkspaceChange.Overwrite) throw WorkspaceLockedException("locked") }
+        WorkspaceChanges.observers = listOf({ if (it is WorkspaceChange.Overwrite) throw WorkspaceLockedException("locked") })
         val revision = fs.readTextSnapshot(root, "a.md").revision
         val error = runCatching { fs.writeTextWithRevision(root, "a.md", "B", revision) }.exceptionOrNull()
         assertTrue(error is WorkspaceLockedException)
@@ -261,9 +282,9 @@ class WorkspaceChangesTest {
     fun `a refused item in a batch delete carries the lock code`() = runBlocking {
         write("a.md", "A")
         write("b.md", "B")
-        WorkspaceChanges.observer = { change ->
+        WorkspaceChanges.observers = listOf({ change ->
             if (change is WorkspaceChange.Delete && change.file.name == "a.md") throw WorkspaceLockedException("locked")
-        }
+        })
         val result = WorkspaceBatchDeleter(fs).deleteBatch(root, listOf("a.md", "b.md"))
         assertEquals(listOf("b.md"), result.deletedPaths)
         assertEquals(WorkspaceFileOperationException.FILE_LOCKED, result.failures.single().errorCode)

@@ -86,8 +86,8 @@ android {
         applicationId = if (coexist) "me.rerere.rikkihub.subagent" else "me.rerere.rikkihub"
         minSdk = 26
         targetSdk = 37
-        versionCode = 303
-        versionName = "2.87.0"
+        versionCode = 306
+        versionName = "2.89.1"
 
         // 各变体应用名：共存包 RikkiTomo / 发布包 RikkiRana / debug RikkiUmi
         manifestPlaceholders["appName"] = "Rikkihub"
@@ -470,6 +470,7 @@ dependencies {
     implementation(project(":common"))
     implementation(project(":material3"))
     implementation(project(":workspace"))
+    implementation(project(":lansync"))
     implementation(project(":oauth"))
     implementation(project(":mediagen"))
     implementation(project(":tavern"))

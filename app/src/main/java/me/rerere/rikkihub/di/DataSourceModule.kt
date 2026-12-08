@@ -143,6 +143,10 @@ val dataSourceModule = module {
     }
 
     single {
+        get<AppDatabase>().lanSyncDao()
+    }
+
+    single {
         get<AppDatabase>().workspaceDeviceMountDao()
     }
 

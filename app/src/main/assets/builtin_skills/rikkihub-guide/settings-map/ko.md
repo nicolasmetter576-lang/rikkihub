@@ -104,6 +104,12 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 요청 제한 시 재시도 [switch]
   - 설정
   - 연결 테스트
+- LAN 동기화
+  - LAN 동기화 사용
+  - 백그라운드에서 계속 동기화
+  - 기기 이름
+  - 이 기기의 ID
+  - 기기 추가
 
 ## 모델 및 서비스
 

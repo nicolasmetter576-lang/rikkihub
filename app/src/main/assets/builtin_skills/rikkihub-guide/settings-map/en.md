@@ -104,6 +104,12 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Retry when rate limited [switch]
   - Configure
   - Test Connection
+- LAN sync
+  - Enable LAN sync
+  - Keep syncing in the background
+  - Device name
+  - This device's ID
+  - Add device
 
 ## Models & Services
 

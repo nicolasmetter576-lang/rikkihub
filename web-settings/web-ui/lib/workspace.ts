@@ -1,4 +1,4 @@
-import api, { ApiError, requestWebAuthTicket } from "~/services/api";
+import api, { ApiError, requestWebAuthTicket, sse } from "~/services/api";
 import type { ToolOverride } from "@overlay/types/settings";
 import type {
   Workspace,
@@ -30,6 +30,12 @@ import type {
   WorkspaceRemoteProbeResponse,
   WorkspaceRemoteStatusResponse,
   WorkspaceRemoteUpsertPayload,
+  ConversionPreflight,
+  PushbackAction,
+  PushbackItem,
+  PushbackMode,
+  PushbackPreview,
+  WorkspaceTransferState,
   SharedRuntimeDto,
   SharedRuntimeReplaceConflict,
   RuntimeModeAction,
@@ -446,6 +452,45 @@ export function detectWorkspaceFileKind(name: string): WorkspaceFileKind {
   return "other";
 }
 
+export type PushbackGroup = "upload" | "delete" | "conflict" | "pull";
+
+/** Preview groups in the order shown: upload to PC, delete on PC (cannot be undone), conflicts, bring over from PC. */
+export function groupPushbackItems(items: PushbackItem[]): Array<{ group: PushbackGroup; items: PushbackItem[] }> {
+  const groupOf = (action: PushbackAction): PushbackGroup => {
+    switch (action) {
+      case "UPLOAD_NEW":
+      case "UPLOAD_MODIFIED":
+      case "CREATE_REMOTE_DIR":
+        return "upload";
+      case "DELETE_REMOTE":
+      case "DELETE_REMOTE_DIR":
+        return "delete";
+      case "CONFLICT":
+        return "conflict";
+      case "PULL":
+      case "DELETE_LOCAL":
+      case "CREATE_LOCAL_DIR":
+      case "DELETE_LOCAL_DIR":
+        return "pull";
+    }
+  };
+  const order: PushbackGroup[] = ["upload", "delete", "conflict", "pull"];
+  return order
+    .map((group) => ({ group, items: items.filter((item) => groupOf(item.action) === group) }))
+    .filter((entry) => entry.items.length > 0);
+}
+
+/** Phone space a conversion needs, as the server checks it: the download plus 10% plus 200 MiB. */
+export function conversionSpaceNeeded(totalBytes: number): number {
+  return totalBytes + Math.floor(totalBytes / 10) + 200 * 1024 * 1024;
+}
+
+/** File progress 0..100 of a running conversion or sync, or null while it is still comparing folders. */
+export function transferProgressPercent(state: WorkspaceTransferState): number | null {
+  if (state.status !== "RUNNING" || state.phase === "SCANNING" || !state.totalFiles) return null;
+  return Math.max(0, Math.min(100, Math.round(((state.doneFiles ?? 0) / state.totalFiles) * 100)));
+}
+
 export function formatWorkspaceBytes(size: number): string {
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
@@ -764,6 +809,50 @@ export const workspaceApi = {
   browseWorkspaceRemote(id: string, payload: WorkspaceRemoteProbePayload) {
     return api.post<WorkspaceRemoteProbeResponse>(`workspaces/${id}/remote/browse`, payload, { retry: 0 });
   },
+  convertLocalPreflight(id: string) {
+    return api.post<ConversionPreflight>(`workspaces/${id}/convert-local/preflight`, undefined, { retry: 0 });
+  },
+  startConvertLocal(id: string, excludeNodeModules: boolean) {
+    return api.post<WorkspaceTransferState>(`workspaces/${id}/convert-local/start`, { excludeNodeModules }, { retry: 0 });
+  },
+  cancelConvertLocal(id: string) {
+    return api.post<void>(`workspaces/${id}/convert-local/cancel`, undefined, { retry: 0 });
+  },
+  /** Abandon a stopped conversion: its downloaded files are deleted and the workspace stays bound to the PC. */
+  abandonConvertLocal(id: string) {
+    return api.delete<void>(`workspaces/${id}/convert-local`);
+  },
+  pushbackPreview(id: string, mode: PushbackMode) {
+    return api.post<PushbackPreview>(`workspaces/${id}/pushback/preview`, { mode: mode.toLowerCase() }, { retry: 0 });
+  },
+  /** [unchecked] holds the preview items' ids the user left unticked. */
+  startPushback(id: string, previewId: string, unchecked: string[]) {
+    return api.post<WorkspaceTransferState>(`workspaces/${id}/pushback/start`, { previewId, unchecked }, { retry: 0 });
+  },
+  cancelPushback(id: string) {
+    return api.post<void>(`workspaces/${id}/pushback/cancel`, undefined, { retry: 0 });
+  },
+  /** Dismiss the finished conversion or sync-back result (shared with the App). */
+  dismissLocalTransfer(id: string) {
+    return api.delete<void>(`workspaces/${id}/pushback`);
+  },
+  /** 409 LOCAL_CHANGES when the phone has changes and [skipPushback] is false. */
+  reconnectWorkspaceRemote(id: string, skipPushback: boolean) {
+    return api.post<void>(`workspaces/${id}/remote/reconnect`, { skipPushback }, { retry: 0 });
+  },
+  /** Follows the workspace's conversion or sync-back task; `null` when there is none of that kind. */
+  localTransferEvents(
+    id: string,
+    kind: "convert-local" | "pushback",
+    onState: (state: WorkspaceTransferState | null) => void,
+    signal: AbortSignal,
+  ) {
+    return sse<WorkspaceTransferState | null>(
+      `workspaces/${id}/${kind}/events`,
+      { onMessage: (event) => onState(event.data) },
+      { signal },
+    );
+  },
   rename(id: string, name: string) {
     return api.put<Workspace>(`workspaces/${id}`, { name });
   },
@@ -847,11 +936,11 @@ export const workspaceApi = {
       { retry: 0, timeout: false },
     );
   },
-  moveFile(id: string, source: string, target: string) {
+  moveFile(id: string, source: string, target: string, overwrite = false) {
     const params = new URLSearchParams({ area: "FILES" });
     return api.post<{ source: string; target: string }>(
       `workspaces/${id}/files/move?${params.toString()}`,
-      { source, target, overwrite: false },
+      { source, target, overwrite },
     );
   },
   /** Extract an archive next to itself (FILES area). Big archives take minutes: no timeout, no automatic retry. */

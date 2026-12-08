@@ -21,6 +21,7 @@ const NAV_GROUPS: ReadonlyArray<{ title?: string; items: ReadonlyArray<{ to: str
       { to: "/settings/global-memory", key: "nav.global_memory" },
       { to: "/settings/compression", key: "nav.compression" },
       { to: "/settings/stats", key: "nav.stats" },
+      { to: "/settings/lan-sync", key: "nav.lan_sync" },
     ],
   },
   {

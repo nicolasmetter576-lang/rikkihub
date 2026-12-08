@@ -29,6 +29,7 @@ export default [
     route("settings/global-memory", "routes/settings.global-memory.tsx"),
     route("settings/compression", "routes/settings.compression.tsx"),
     route("settings/stats", "routes/settings.stats.tsx"),
+    route("settings/lan-sync", "routes/settings.lan-sync.tsx"),
   ]),
   layout("routes/workspaces.tsx", [
     route("workspaces", "routes/workspaces.index.tsx"),

@@ -311,6 +311,8 @@ class WebServerManager(
     private val remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
     private val acpSessionManager: me.rerere.rikkihub.data.cli.AcpSessionManager? = null,
     private val envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
+    private val localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
+    private val lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
 ) {
     companion object {
         @Volatile
@@ -383,6 +385,8 @@ class WebServerManager(
                                 remoteService = remoteService,
                                 acpSessionManager = acpSessionManager,
                                 envSetupService = envSetupService,
+                                localConversion = localConversion,
+                                lanSync = lanSync,
                                 localhostOnly = localhostOnly,
                             )
                         }.start(wait = false)

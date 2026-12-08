@@ -48,6 +48,13 @@ class WorkspaceRemoteTargetResolver(
     private val remoteDao: WorkspaceRemoteConfigDAO,
     private val secretStore: WorkspaceRemoteSecretStore,
 ) {
+    /** The saved connection of [workspaceId] whether or not it is bound right now (converted workspaces keep theirs). */
+    suspend fun resolveStored(workspaceId: String): SshTarget? {
+        val config = remoteDao.getByWorkspaceId(workspaceId) ?: return null
+        val secret = secretStore.loadSecret(workspaceId) ?: return null
+        return SshTarget(config.toEndpointConfig(), secret)
+    }
+
     suspend fun resolveByRoot(root: String): SshTarget? {
         val workspace = workspaceDao.getAll().firstOrNull { it.root == root } ?: return null
         if (!workspace.remoteEnabled) return null

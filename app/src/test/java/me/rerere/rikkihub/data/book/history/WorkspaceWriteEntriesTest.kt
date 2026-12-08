@@ -25,6 +25,9 @@ class WorkspaceWriteEntriesTest {
         "app/src/main/java/me/rerere/rikkihub/data/book/transfer/BookImportSource.kt" to 2, // 导入的临时文件
         "app/src/main/java/me/rerere/rikkihub/data/book/transfer/BookImporter.kt" to 5, // 流式写 staging 临时目录；只新建，同名报错
         "app/src/main/java/me/rerere/rikkihub/data/files/FileManagerService.kt" to 4, // 导出 zip 到外部
+        "lansync/src/main/java/me/rerere/lansync/FolderIndex.kt" to 1, // 同步索引 index.bin 原子替换，在应用私有目录
+        "lansync/src/main/java/me/rerere/lansync/Puller.kt" to 6, // FolderIo：覆盖、挪走、删除已有项前先报 observe（:workspace 在此转 WorkspaceChanges.notify，定稿锁拒写）；其余是下载临时文件与冲突副本（只新建）
+        "workspace/src/main/java/me/rerere/workspace/LanSyncWrites.kt" to 4, // 留底 sync-versions/ 恢复：先 notify 再从 .rikkihub-tmp- 临时文件原子替换；清理临时文件与过期留底（应用私有目录）
         "workspace/src/main/java/me/rerere/workspace/LocalWorkspaceBackend.kt" to 1, // 设备目录占位说明
         "workspace/src/main/java/me/rerere/workspace/RootfsInstaller.kt" to 19, // linux/ 与共享 rootfs 下载缓存/原子切换
         "workspace/src/main/java/me/rerere/workspace/RootfsPatcher.kt" to 4, // linux/ 补丁与 xdg-open 包装
@@ -40,8 +43,9 @@ class WorkspaceWriteEntriesTest {
         "workspace/src/main/java/me/rerere/workspace/WorkspaceTreeImport.kt" to 3, // 只新建
         "workspace/src/main/java/me/rerere/workspace/WorkspaceUrlHandoff.kt" to 3, // cacheDir 内 URL 移交令牌文件
         "workspace/src/main/java/me/rerere/workspace/ssh/RoutingWorkspaceBackend.kt" to 1, // 跨后端传输的暂存目录清理，落盘走目标 backend 的 importFromHost
-        "workspace/src/main/java/me/rerere/workspace/ssh/SshWorkspaceBackend.kt" to 9, // 非作品直连 SFTP 临时文件与压缩/解压/复制 staging
-        "workspace/src/main/java/me/rerere/workspace/ssh/SyncedBookSshBackend.kt" to 23, // 拉取/单文件轮询流式落外部临时文件再替换镜像：删除/覆盖前经 beforePullReplaces 让历史补存当前版，事后 onRemotePulled 扫描；外部临时文件、未推送拒写回滚备份与空目录恢复、同步状态文件失效与冲突符号链接清理
+        "workspace/src/main/java/me/rerere/workspace/ssh/SshFolderTransfer.kt" to 12, // 转为本地的暂存区与基线文件、外部临时文件；同步回电脑改手机 files/ 的冲突改名、拉回覆盖、删除均先 WorkspaceChanges.notify
+        "workspace/src/main/java/me/rerere/workspace/ssh/SshWorkspaceBackend.kt" to 11, // 非作品直连 SFTP 临时文件与压缩/解压/复制 staging；下载到外部临时文件（作品镜像与转为本地共用）
+        "workspace/src/main/java/me/rerere/workspace/ssh/SyncedBookSshBackend.kt" to 21, // 拉取/单文件轮询流式落外部临时文件再替换镜像：删除/覆盖前经 beforePullReplaces 让历史补存当前版，事后 onRemotePulled 扫描；外部临时文件、未推送拒写回滚备份与空目录恢复、同步状态文件失效与冲突符号链接清理
     )
 
     @Test
@@ -49,6 +53,7 @@ class WorkspaceWriteEntriesTest {
         val repo = File("").absoluteFile.let { if (File(it, "workspace").isDirectory) it else it.parentFile }
         val scanned = listOf(
             "workspace/src/main/java/me/rerere/workspace",
+            "lansync/src/main/java/me/rerere/lansync",
             "app/src/main/java/me/rerere/rikkihub/data/book",
             "app/src/main/java/me/rerere/rikkihub/data/repository/WorkspaceRepository.kt",
             "app/src/main/java/me/rerere/rikkihub/data/files/FileManagerService.kt",

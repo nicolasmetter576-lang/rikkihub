@@ -89,6 +89,8 @@ fun Application.configureWebApi(
     webAuthSecurity: WebAuthSecurity? = null,
     acpSessionManager: me.rerere.rikkihub.data.cli.AcpSessionManager? = null,
     envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
+    localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
+    lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
     localhostOnly: Boolean = false,
 ) {
     install(ContentNegotiation) {
@@ -190,6 +192,8 @@ fun Application.configureWebApi(
                     remoteService = remoteService,
                     acpSessionManager = acpSessionManager,
                     envSetupService = envSetupService,
+                    localConversion = localConversion,
+                    lanSync = lanSync,
                     authConfigProvider = currentAuthConfig,
                 )
             }
@@ -241,6 +245,8 @@ private fun Route.installApiRoutes(
     remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
     acpSessionManager: me.rerere.rikkihub.data.cli.AcpSessionManager? = null,
     envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
+    localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
+    lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
     authConfigProvider: (() -> WebAuthConfig)? = null,
 ) {
     conversationRoutes(
@@ -291,6 +297,8 @@ private fun Route.installApiRoutes(
         book = book,
         remoteService = remoteService,
         envSetupService = envSetupService,
+        localConversion = localConversion,
+        lanSync = lanSync,
         authConfigProvider = authConfigProvider,
     )
     filesRoutes(filesManager, context)

@@ -83,7 +83,7 @@ class BookBranchRoutesTest {
 
     private fun withApi(block: suspend Api.() -> Unit) = testApplication {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val previousObserver = WorkspaceChanges.observer
+        val previousObserver = WorkspaceChanges.observers
         try {
             val base = tmp.root
             val manager = WorkspaceManager(base)
@@ -112,7 +112,7 @@ class BookBranchRoutesTest {
             val store = BookStore(repository, cache)
             val history = BookHistory(scope, freeSpace = { Long.MAX_VALUE })
             history.setBooks(mapOf(workspaceId to files))
-            WorkspaceChanges.observer = history::onChange
+            WorkspaceChanges.observers = listOf(history::onChange)
             val undoDir = File(base, "undo")
             val replacer = BookReplacer(store, undoDir, history)
             val ai = BookAi(ProviderManager(OkHttpClient(), FakeContext(cache)))
@@ -136,7 +136,7 @@ class BookBranchRoutesTest {
             }
             Api(client, files, store, history, undoDir).block()
         } finally {
-            WorkspaceChanges.observer = previousObserver
+            WorkspaceChanges.observers = previousObserver
             scope.cancel()
         }
     }

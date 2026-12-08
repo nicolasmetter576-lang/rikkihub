@@ -52,7 +52,7 @@ class BookBranchStoreTest {
 
     @After
     fun tearDown() {
-        WorkspaceChanges.observer = null
+        WorkspaceChanges.observers = emptyList()
         scope.cancel()
     }
 
@@ -60,7 +60,7 @@ class BookBranchStoreTest {
 
     private fun attachHistory() = BookHistory(scope, freeSpace = { free }) { now }.also {
         it.setBooks(mapOf("w" to files))
-        WorkspaceChanges.observer = it::onChange
+        WorkspaceChanges.observers = listOf(it::onChange)
     }
 
     private fun seed(path: String, text: String) = File(files, path).apply {

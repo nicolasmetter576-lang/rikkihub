@@ -39,12 +39,12 @@ class BookHistoryScanTest {
     fun setUp() {
         files = File(tmp.newFolder("book"), "files").apply { mkdirs() }.canonicalFile
         history.setBooks(mapOf("w" to files))
-        WorkspaceChanges.observer = history::onChange
+        WorkspaceChanges.observers = listOf(history::onChange)
     }
 
     @After
     fun tearDown() {
-        WorkspaceChanges.observer = null
+        WorkspaceChanges.observers = emptyList()
     }
 
     private fun disk(freeSpace: (File) -> Long = { Long.MAX_VALUE }) = BookHistoryStore(files, { now }, freeSpace)
@@ -269,7 +269,7 @@ class BookHistoryScanTest {
 
     @Test
     fun `low free space pauses history without blocking the write`() {
-        WorkspaceChanges.observer = null
+        WorkspaceChanges.observers = emptyList()
         val store = disk(freeSpace = { 0L })
         seed("a.md", "v0")
         store.overwrite(File(files, "a.md"), { "v1".toByteArray() }, turn1)

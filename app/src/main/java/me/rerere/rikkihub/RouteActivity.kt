@@ -151,6 +151,7 @@ import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookReplacePage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookTrashPage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.ChapterOutlinePage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceDeviceDirectoryPage
+import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceLanSyncPage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceFileEditorPage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceReaderPage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceTerminalPage
@@ -177,6 +178,7 @@ import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesGeneralPage
 import me.rerere.rikkihub.ui.pages.setting.SettingCCDisguisePage
 import me.rerere.rikkihub.ui.pages.setting.SettingCacheKeepAlivePage
 import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesNetworkPage
+import me.rerere.rikkihub.ui.pages.setting.SettingLanSyncPage
 import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesWorkspacePage
 import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesUIPage
 import me.rerere.rikkihub.ui.pages.setting.SettingThemePage
@@ -826,6 +828,10 @@ class RouteActivity : ComponentActivity() {
                                 SettingPreferencesNetworkPage()
                             }
 
+                            entry<Screen.SettingLanSync> {
+                                SettingLanSyncPage()
+                            }
+
                             entry<Screen.SettingPreferencesWorkspace> {
                                 SettingPreferencesWorkspacePage()
                             }
@@ -1061,6 +1067,10 @@ class RouteActivity : ComponentActivity() {
                                 WorkspaceDeviceDirectoryPage(key.id, onEditingChanged = ::reportAssistiveDeviceEditing)
                             }
 
+                            entry<Screen.WorkspaceLanSync> { key ->
+                                WorkspaceLanSyncPage(key.id)
+                            }
+
                             entry<Screen.SkillDetail> { key ->
                                 SkillDetailPage(skillName = key.skillName)
                             }
@@ -1264,6 +1274,9 @@ sealed interface Screen : NavKey {
     data object SettingPreferencesNetwork : Screen
 
     @Serializable
+    data object SettingLanSync : Screen
+
+    @Serializable
     data object SettingPreferencesWorkspace : Screen
 
     @Serializable
@@ -1429,6 +1442,9 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data class WorkspaceDeviceDirectory(val id: String) : Screen
+
+    @Serializable
+    data class WorkspaceLanSync(val id: String) : Screen
 
     @Serializable
     /** [importToWorkspace]: the pick returns files and folders to copy into a workspace, not chat attachments. */

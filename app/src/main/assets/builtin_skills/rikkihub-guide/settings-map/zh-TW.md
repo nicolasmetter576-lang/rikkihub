@@ -104,6 +104,12 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 限流自動重試 [switch]
   - 配置
   - 測試連接
+- 區域網路同步
+  - 啟用區域網路同步
+  - 背景保持同步
+  - 本機裝置名稱
+  - 本機裝置 ID
+  - 新增裝置
 
 ## 模型與服務
 

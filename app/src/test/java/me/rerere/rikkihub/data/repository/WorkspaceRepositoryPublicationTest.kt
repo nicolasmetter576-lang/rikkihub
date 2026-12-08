@@ -410,12 +410,12 @@ class WorkspaceRepositoryPublicationTest {
                 h.dao, LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null),
                 detachedSettingsStore(), bookHistory = history,
             )
-            val previous = WorkspaceChanges.observer
+            val previous = WorkspaceChanges.observers
             var source: HistorySource? = null
-            WorkspaceChanges.observer = {
+            WorkspaceChanges.observers = listOf({
                 source = BookHistory.currentSource()
                 history.onChange(it)
-            }
+            })
             try {
                 val error = runCatching {
                     repository.appendNoteToFile(workspace.id, chapter.name, "More", create = false)
@@ -425,7 +425,7 @@ class WorkspaceRepositoryPublicationTest {
                 assertEquals("Final chapter", chapter.readText())
                 assertTrue(history.isBook(workspace.id))
             } finally {
-                WorkspaceChanges.observer = previous
+                WorkspaceChanges.observers = previous
             }
         }
     }

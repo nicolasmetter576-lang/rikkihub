@@ -244,6 +244,8 @@ val repositoryModule = module {
         synced
     }
 
+    single { me.rerere.workspace.ssh.SshFolderTransfer(pool = get(), sshBackend = get()) }
+
     single { ConcurrentHashMap<String, Pair<Long, WorkspaceBackendKind>>() }
 
     single<WorkspaceBackend> {
@@ -300,6 +302,7 @@ val repositoryModule = module {
                 me.rerere.rikkihub.data.files.BuiltinSkills.workspaceMountSource(context)
             },
             onDeleted = { id ->
+                koin.get<me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion>().forget(id)
                 get<BookStore>().forget(id)
                 get<BookReplacer>().forget(id)
                 get<BookHistory>().forget(id)
@@ -426,6 +429,17 @@ val repositoryModule = module {
 
     // Started in RikkihubApp (write observer, book list, foreground scans).
     single { BookHistory(scope = get<AppScope>(), monotonic = android.os.SystemClock::elapsedRealtime) }
+
+    single {
+        me.rerere.rikkihub.data.lansync.LanSyncManager(
+            context = get(),
+            dao = get(),
+            workspaceDao = get(),
+            workspaceManager = get(),
+            bookHistory = get(),
+            appScope = get<AppScope>(),
+        )
+    }
 
     single { BookHistoryActions(store = get(), history = get()) }
     single { me.rerere.rikkihub.data.book.history.TurnReviewActions(store = get(), history = get()) }

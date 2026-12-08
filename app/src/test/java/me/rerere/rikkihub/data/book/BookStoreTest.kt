@@ -405,11 +405,11 @@ class BookStoreTest {
 
     private fun withHistory(block: suspend (BookHistory) -> Unit) {
         val history = BookHistory(scope).apply { setBooks(mapOf("w" to root)) }
-        WorkspaceChanges.observer = history::onChange
+        WorkspaceChanges.observers = listOf(history::onChange)
         try {
             runBlocking { block(history) }
         } finally {
-            WorkspaceChanges.observer = null
+            WorkspaceChanges.observers = emptyList()
         }
     }
 

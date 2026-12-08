@@ -40,6 +40,7 @@ import me.rerere.rikkihub.data.db.dao.NoteDAO
 import me.rerere.rikkihub.data.db.dao.OperationReceiptDAO
 import me.rerere.rikkihub.data.db.dao.SubagentPresetLibraryDAO
 import me.rerere.rikkihub.data.db.dao.TranslationHistoryDAO
+import me.rerere.rikkihub.data.db.dao.LanSyncDAO
 import me.rerere.rikkihub.data.db.dao.UsageRecordDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceDeviceMountDAO
@@ -388,6 +389,7 @@ class Batch4Group5Test {
         override fun mediaCreationDao(): MediaCreationDAO = mediaDao
         override fun characterDao(): CharacterDAO = unusedProxy()
         override fun usageRecordDao(): UsageRecordDAO = unusedProxy()
+        override fun lanSyncDao(): LanSyncDAO = unusedProxy()
         override fun noteDao(): NoteDAO = unusedProxy()
     }
 

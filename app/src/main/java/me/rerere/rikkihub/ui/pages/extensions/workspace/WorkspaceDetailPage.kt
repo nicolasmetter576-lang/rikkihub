@@ -76,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ComputerPhoneSync
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Bash
 import me.rerere.hugeicons.stroke.ComputerTerminal01
@@ -84,6 +85,7 @@ import me.rerere.hugeicons.stroke.FolderSymlink
 import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.workspace.WorkspaceTransferState
 import me.rerere.rikkihub.Screen
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
@@ -197,6 +199,10 @@ fun WorkspaceDetailPage(id: String) {
     var showInstallDialog by remember { mutableStateOf(false) }
     var showRemoteDialog by remember { mutableStateOf(false) }
     val remoteStatus by vm.remoteStatus.collectAsStateWithLifecycle()
+    val localTransfer by vm.localTransfer.collectAsStateWithLifecycle()
+    val hasConversionBaseline by vm.hasConversionBaseline.collectAsStateWithLifecycle()
+    val unboundLocalFiles by vm.unboundLocalFiles.collectAsStateWithLifecycle()
+    var localTransferRequest by remember { mutableStateOf<LocalTransferRequest?>(null) }
     val sharedRuntimeSnapshot by vm.sharedRuntimeState.collectAsStateWithLifecycle()
     val storageStats by vm.storageStats.collectAsStateWithLifecycle()
     val runtimeModeBusy by vm.runtimeModeBusy.collectAsStateWithLifecycle()
@@ -262,6 +268,12 @@ fun WorkspaceDetailPage(id: String) {
                     workspace = state.workspace,
                     remoteStatus = remoteStatus,
                     onOpenRemoteConfig = { showRemoteDialog = true },
+                    localTransfer = localTransfer,
+                    hasConversionBaseline = hasConversionBaseline,
+                    onLocalTransferRequest = { localTransferRequest = it },
+                    onCancelLocalTransfer = vm::cancelLocalTransfer,
+                    onAbandonConversion = vm::abandonConversion,
+                    onCloseLocalTransfer = vm::dismissLocalTransfer,
                     presetVm = vm,
                     installProgress = installProgress,
                     onInstallRootfs = {
@@ -291,6 +303,7 @@ fun WorkspaceDetailPage(id: String) {
                     },
                     onFirstMessageFileSnapshotDepthChange = vm::setFirstMessageFileSnapshotDepth,
                     onOpenDeviceDirectory = { navController.navigate(Screen.WorkspaceDeviceDirectory(id)) },
+                    onOpenLanSync = { navController.navigate(Screen.WorkspaceLanSync(id)) },
                     onToolApprovalChange = vm::setToolApproval,
                     onToolEnablementChange = vm::setToolEnablement,
                     onToolEnablementReset = vm::resetToolEnablement,
@@ -385,6 +398,21 @@ fun WorkspaceDetailPage(id: String) {
         }
     }
 
+    LocalTransferDialogs(
+        request = localTransferRequest,
+        onRequestDone = { localTransferRequest = null },
+        workspaceName = state.workspace?.name.orEmpty(),
+        transfer = localTransfer,
+        showLinuxHint = state.workspace?.let { !it.bookMode && !it.shellReady } == true,
+        loadPreflight = vm::conversionPreflight,
+        onStartConversion = vm::startConversion,
+        hasLocalChanges = vm::hasLocalChangesSinceConversion,
+        loadPreview = vm::previewPushback,
+        onStartPushback = vm::startPushback,
+        reconnect = vm::reconnectToPc,
+        onDismissResult = vm::dismissLocalTransfer,
+    )
+
     if (showRemoteDialog) {
         val ws = state.workspace
         WorkspaceRemoteConfigDialog(
@@ -395,6 +423,17 @@ fun WorkspaceDetailPage(id: String) {
             onTestAndBrowse = vm::testAndBrowseRemote,
             onSave = vm::saveRemote,
             onUnbind = if (ws?.remoteEnabled == true) vm::unbindRemote else null,
+            notice = if (unboundLocalFiles) stringResource(R.string.workspace_remote_local_files_notice) else null,
+            extraActions = if (localTransfer == null || localTransfer?.status == WorkspaceTransferState.Status.DONE) {
+                {
+                    LocalTransferPanelActions(isRemote = ws?.remoteEnabled == true, hasBaseline = hasConversionBaseline) {
+                        showRemoteDialog = false
+                        localTransferRequest = it
+                    }
+                }
+            } else {
+                null
+            },
             onDismiss = { showRemoteDialog = false },
         )
     }
@@ -448,6 +487,12 @@ private fun WorkspaceBasicPage(
     workspace: WorkspaceEntity?,
     remoteStatus: me.rerere.rikkihub.data.workspace.WorkspaceRemoteStatus?,
     onOpenRemoteConfig: () -> Unit,
+    localTransfer: me.rerere.rikkihub.data.workspace.WorkspaceTransferState?,
+    hasConversionBaseline: Boolean,
+    onLocalTransferRequest: (LocalTransferRequest) -> Unit,
+    onCancelLocalTransfer: () -> Unit,
+    onAbandonConversion: () -> Unit,
+    onCloseLocalTransfer: () -> Unit,
     presetVm: WorkspaceDetailVM,
     installProgress: RootfsInstallProgress?,
     onInstallRootfs: () -> Unit,
@@ -461,6 +506,7 @@ private fun WorkspaceBasicPage(
     onOpenEnvSetup: () -> Unit,
     onFirstMessageFileSnapshotDepthChange: (Int) -> Unit,
     onOpenDeviceDirectory: () -> Unit,
+    onOpenLanSync: () -> Unit,
     onToolApprovalChange: (String, Boolean) -> Unit,
     onToolEnablementChange: (String, Boolean) -> Unit,
     onToolEnablementReset: () -> Unit,
@@ -511,14 +557,14 @@ private fun WorkspaceBasicPage(
                     supportingContent = {
                         val cfg = remoteStatus?.config
                         Text(
-                            if (isRemote && cfg != null) {
-                                stringResource(
+                            when {
+                                isRemote && cfg != null -> stringResource(
                                     R.string.workspace_remote_desc_connected,
                                     "${cfg.username}@${cfg.host}:${cfg.port}",
                                     cfg.remotePath,
                                 )
-                            } else {
-                                stringResource(R.string.workspace_remote_desc_disconnected)
+                                hasConversionBaseline -> stringResource(R.string.workspace_converted_desc)
+                                else -> stringResource(R.string.workspace_remote_desc_disconnected)
                             },
                         )
                     },
@@ -537,6 +583,15 @@ private fun WorkspaceBasicPage(
                         }
                     },
                 )
+                if (workspace != null) {
+                    localTransferItem(
+                        transfer = localTransfer,
+                        onRequest = onLocalTransferRequest,
+                        onCancel = onCancelLocalTransfer,
+                        onAbandon = onAbandonConversion,
+                        onClose = onCloseLocalTransfer,
+                    )
+                }
                 if (!isRemote) {
                     item(
                         headlineContent = { Text(stringResource(R.string.workspace_detail_shell_status)) },
@@ -798,6 +853,13 @@ private fun WorkspaceBasicPage(
                         leadingContent = { Icon(HugeIcons.FolderSymlink, contentDescription = null) },
                         headlineContent = { Text(stringResource(R.string.workspace_device_title)) },
                         supportingContent = { Text(stringResource(R.string.workspace_device_entry_desc)) },
+                        trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                    )
+                    item(
+                        onClick = onOpenLanSync,
+                        leadingContent = { Icon(HugeIcons.ComputerPhoneSync, contentDescription = null) },
+                        headlineContent = { Text(stringResource(R.string.lan_sync_title)) },
+                        supportingContent = { Text(stringResource(R.string.lan_sync_workspace_entry_desc)) },
                         trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
                     )
                 }

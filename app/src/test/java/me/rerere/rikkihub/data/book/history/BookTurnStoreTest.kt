@@ -43,7 +43,7 @@ class BookTurnStoreTest {
         files = File(tmp.newFolder("book"), "files").apply { mkdirs() }.canonicalFile
         history.setBooks(mapOf("w" to files))
         history.isGenerating = { _, _ -> generating }
-        WorkspaceChanges.observer = history::onChange
+        WorkspaceChanges.observers = listOf(history::onChange)
         history.writeBack = { _, path, compute ->
             val snapshot = fs.readTextSnapshot(files, path)
             val next = compute(snapshot.content)
@@ -59,7 +59,7 @@ class BookTurnStoreTest {
 
     @After
     fun tearDown() {
-        WorkspaceChanges.observer = null
+        WorkspaceChanges.observers = emptyList()
     }
 
     private fun seed(path: String, text: String) = File(files, path).apply { parentFile.mkdirs(); writeText(text); setLastModified(now) }

@@ -104,6 +104,12 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - レート制限時に再試行 [switch]
   - 設定
   - 接続テスト
+- LAN 同期
+  - LAN 同期を有効にする
+  - バックグラウンドで同期を続ける
+  - デバイス名
+  - このデバイスの ID
+  - デバイスを追加
 
 ## モデルとサービス
 

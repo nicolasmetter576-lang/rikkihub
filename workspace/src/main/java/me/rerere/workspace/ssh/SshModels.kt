@@ -55,6 +55,10 @@ sealed interface SshSecret {
     }
 }
 
+/** Identity of a PC for sync baselines: another host, port, account or host key means another PC. */
+internal fun sshEndpointKey(config: SshEndpointConfig): String =
+    "${config.host.trim().lowercase()}:${config.port}:${config.username}:${config.trustedFingerprint.orEmpty()}"
+
 data class SshTarget(
     val config: SshEndpointConfig,
     val secret: SshSecret,

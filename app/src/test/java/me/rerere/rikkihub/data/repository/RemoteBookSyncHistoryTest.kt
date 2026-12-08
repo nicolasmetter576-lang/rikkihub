@@ -105,7 +105,7 @@ class RemoteBookSyncHistoryTest {
         synced = SyncedBookSshBackend(pool, ssh, local)
         routing = RoutingWorkspaceBackend(local, ssh, synced) { WorkspaceBackendKind.SSH_SYNCED_BOOK }
         history = BookHistory(scope, freeSpace = { Long.MAX_VALUE })
-        WorkspaceChanges.observer = history::onChange
+        WorkspaceChanges.observers = listOf(history::onChange)
         synced.onRemotePulled = { scope.launch { history.scanBooks(setOf("w")) } }
         synced.beforePullReplaces = history::beforeExternalWrite
         history.writeBack = { _, path, compute ->
@@ -137,7 +137,7 @@ class RemoteBookSyncHistoryTest {
 
     @After
     fun tearDown() {
-        WorkspaceChanges.observer = null
+        WorkspaceChanges.observers = emptyList()
         pool.closeAll()
         runCatching { sshd.stop(true) }
         scope.cancel()
@@ -264,9 +264,8 @@ class RemoteBookSyncHistoryTest {
         val historyDir = File(files.parentFile, "history")
         val blocker = File(historyDir, ".index.json.tmp")
 
-        val baseObserver = WorkspaceChanges.observer
-        WorkspaceChanges.observer = { change ->
-            baseObserver?.invoke(change)
+        val baseObserver = WorkspaceChanges.observers
+        WorkspaceChanges.observers = baseObserver + { change ->
             if (change is me.rerere.workspace.WorkspaceChange.Created && change.file.invariantSeparatorsPath.contains("/.book/branches/")) {
                 blocker.mkdirs()
                 File(blocker, "hold").writeText("block commitBranch index save")
@@ -280,7 +279,7 @@ class RemoteBookSyncHistoryTest {
                 // expected
             }
         } finally {
-            WorkspaceChanges.observer = baseObserver
+            WorkspaceChanges.observers = baseObserver
             blocker.deleteRecursively()
         }
 

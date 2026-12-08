@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.sp
 import me.rerere.rikkihub.ui.components.ui.CompactListItem
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ComputerPhoneSync
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.AiEditing
 import me.rerere.hugeicons.stroke.AiMagic
@@ -239,6 +240,7 @@ internal val settingBlocks = listOf(
             SettingEntry(R.string.setting_page_root_privilege, HugeIcons.Tools, Screen.SettingRootPrivilege),
             SettingEntry(R.string.setting_page_preferences_workspace, HugeIcons.TextFont, Screen.SettingPreferencesWorkspace),
             SettingEntry(R.string.setting_page_preferences_network, HugeIcons.Internet, Screen.SettingPreferencesNetwork),
+            SettingEntry(R.string.lan_sync_title, HugeIcons.ComputerPhoneSync, Screen.SettingLanSync),
         )
     ),
     SettingBlock(

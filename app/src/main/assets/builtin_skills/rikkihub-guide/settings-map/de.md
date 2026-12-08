@@ -104,6 +104,12 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Bei Drosselung erneut versuchen [switch]
   - Konfigurieren
   - Verbindung testen
+- LAN-Synchronisierung
+  - LAN-Synchronisierung aktivieren
+  - Im Hintergrund weiter synchronisieren
+  - Gerätename
+  - ID dieses Geräts
+  - Gerät hinzufügen
 
 ## Modelle & Dienste
 

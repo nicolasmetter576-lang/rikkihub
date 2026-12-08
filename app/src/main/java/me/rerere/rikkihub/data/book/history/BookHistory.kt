@@ -429,6 +429,16 @@ class BookHistory(
         }
     }
 
+    /**
+     * 这本书上有命令在跑，或者有还在生成的回合（没收尾、也不在生成的是被杀留下的，不算）：
+     * 局域网同步这时先不往书里写，回合结束后再拉。
+     */
+    fun hasActiveWatch(workspaceId: String): Boolean {
+        val store = books[workspaceId] ?: return false
+        if (store.commandRunning) return true
+        return runCatching { store.openTurns() }.getOrDefault(emptyList()).any { isGenerating(it.conversationId, it.messageId) }
+    }
+
     /** 终端这类开着就可能随时改文件的（打开前由调用方 [scan]）：[awaitDone] 返回（退出）后再扫。 */
     fun scanAfter(workspaceId: String, awaitDone: suspend () -> Unit) {
         val store = books[workspaceId] ?: return
