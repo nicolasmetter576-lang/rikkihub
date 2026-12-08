@@ -53,6 +53,7 @@ import me.rerere.common.prompt.PromptTemplateCodec
 import me.rerere.common.prompt.PromptTemplateListSerializer
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.cli.CliEnvOverride
+import me.rerere.rikkihub.data.cli.CliHistoryPrompt
 import me.rerere.rikkihub.data.cli.CustomCliAgentConfig
 import me.rerere.rikkihub.data.ai.tools.ToolExecutionConfig
 import me.rerere.rikkihub.data.ai.CompressionConfig
@@ -353,6 +354,7 @@ class SettingsStore private constructor(
         val SHARED_CLI_WORKSPACE_ID = stringPreferencesKey("shared_cli_workspace_id")
         val DEFAULT_CLI_PERMISSION_MODE = stringPreferencesKey("default_cli_permission_mode")
         val CLI_AGENT_DEFAULTS = stringPreferencesKey("cli_agent_defaults")
+        val CLI_HISTORY_PROMPT = stringPreferencesKey("cli_history_prompt")
 
         // 统计
         val LAUNCH_COUNT = intPreferencesKey("launch_count")
@@ -566,6 +568,9 @@ class SettingsStore private constructor(
                 }
                 if (old == null || old.cliAgentDefaults != settings.cliAgentDefaults) {
                     preferences[CLI_AGENT_DEFAULTS] = JsonInstant.encodeToString(settings.cliAgentDefaults)
+                }
+                if (old == null || old.cliHistoryPrompt != settings.cliHistoryPrompt) {
+                    preferences[CLI_HISTORY_PROMPT] = JsonInstant.encodeToString(settings.cliHistoryPrompt)
                 }
                 if (old == null || old.sponsorAlertDismissedAt != settings.sponsorAlertDismissedAt)
                     preferences[SPONSOR_ALERT_DISMISSED_AT] = settings.sponsorAlertDismissedAt
@@ -1136,6 +1141,9 @@ class SettingsStore private constructor(
                 cliAgentDefaults = preferences[CLI_AGENT_DEFAULTS]?.let {
                     runCatching { JsonInstant.decodeFromString<List<CliAgentDefaultConfig>>(it) }.getOrNull()
                 } ?: emptyList(),
+                cliHistoryPrompt = preferences[CLI_HISTORY_PROMPT]?.let {
+                    runCatching { JsonInstant.decodeFromString<CliHistoryPrompt>(it) }.getOrNull()
+                } ?: CliHistoryPrompt(),
                 sponsorAlertDismissedAt = preferences[SPONSOR_ALERT_DISMISSED_AT] ?: 0,
             )
     }
@@ -1558,6 +1566,8 @@ data class Settings(
     val defaultCliPermissionMode: CliPermissionMode = CliPermissionMode.ASK,
     /** 每个 CLI 智能体的默认模型 / 模式 / 配置选项（按 agentId 一项，供新建 CLI 对话预填）。 */
     val cliAgentDefaults: List<CliAgentDefaultConfig> = emptyList(),
+    /** 新开的 CLI 会话怎样拿到之前的聊天：开关和自定义引导语。 */
+    val cliHistoryPrompt: CliHistoryPrompt = CliHistoryPrompt(),
     val sponsorAlertDismissedAt: Int = 0,
 ) {
     companion object {

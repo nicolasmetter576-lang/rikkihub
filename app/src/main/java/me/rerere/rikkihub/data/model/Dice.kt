@@ -34,7 +34,7 @@ sealed interface DiceRoll {
 }
 
 @Serializable
-enum class DicePosition { SYSTEM_END, USER_TOP, USER_BOTTOM }
+enum class DicePosition { SYSTEM_TOP, SYSTEM_END, USER_TOP, USER_BOTTOM }
 
 /** 一档结果：点数在 [from]..[to]（含两端）时插入 [prompt]；[prompt] 为空表示这一档什么都不插。 */
 @Serializable

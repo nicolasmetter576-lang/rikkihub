@@ -437,6 +437,7 @@ function DiceEditor({ dice }: { dice: Dice }) {
             </Chip>
           ))}
         </ChipRow>
+        {draft.position === "SYSTEM_TOP" ? <Hint>{t("dice.systemTopHint")}</Hint> : null}
         {draft.position === "SYSTEM_END" ? <Hint>{t("dice.systemEndHint")}</Hint> : null}
       </div>
 
@@ -565,8 +566,15 @@ function outcomeProblem(problems: DiceProblem[], index: number, t: Translate): s
   return null;
 }
 
+const POSITION_KEYS: Record<DicePosition, string> = {
+  SYSTEM_TOP: "dice.positionSystemTop",
+  SYSTEM_END: "dice.positionSystemEnd",
+  USER_TOP: "dice.positionUserTop",
+  USER_BOTTOM: "dice.positionUserBottom",
+};
+
 function positionKey(position: DicePosition): string {
-  return position === "SYSTEM_END" ? "dice.positionSystemEnd" : position === "USER_TOP" ? "dice.positionUserTop" : "dice.positionUserBottom";
+  return POSITION_KEYS[position];
 }
 
 function formatPercent(value: number): string {

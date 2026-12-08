@@ -113,11 +113,29 @@ object DiceRecord {
             .takeIf { it.isNotEmpty() }
             ?.joinToString("\n\n") { "<${it.tag}>\n${it.text}\n</${it.tag}>" }
 
-    /** 系统提示词末尾的块：只看最后一条真实用户消息（不算合成消息、压缩检查点）的结果。 */
-    fun systemBlock(messages: List<UIMessage>): String? {
-        val last = messages.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint } ?: return null
-        return of(last)?.let { block(it, DicePosition.SYSTEM_END) }
+    /**
+     * 把这条用户消息冻结的顶部 / 尾部块并进文字：顶部并进第一个文字段开头，尾部并进最后一个文字段末尾，
+     * 消息只有一个文字段时仍是一个文字段（有的网关只认字符串 content）；没有文字段（纯图片、文档）时才另加一段。
+     * 不是用户消息、合成消息、没有记录的原样返回。
+     */
+    fun withUserBlocks(message: UIMessage): UIMessage {
+        if (message.role != MessageRole.USER || message.isSynthetic) return message
+        val results = of(message.parts) ?: return message
+        val top = block(results, DicePosition.USER_TOP)
+        val bottom = block(results, DicePosition.USER_BOTTOM)
+        if (top == null && bottom == null) return message
+        return message.copy(parts = message.parts.withTextAround(top?.let { "$it\n\n" }, bottom?.let { "\n\n$it" }))
     }
+
+    /** 系统提示词顶部 / 末尾的块：只看最后一条真实用户消息（不算合成消息、压缩检查点）的结果。 */
+    fun systemBlock(messages: List<UIMessage>, position: DicePosition): String? {
+        val last = messages.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint } ?: return null
+        return of(last)?.let { block(it, position) }
+    }
+
+    /** 两个系统位置的块，顶部在前（CLI 的本轮前置内容、Token 统计）。 */
+    fun systemBlocks(messages: List<UIMessage>): List<String> =
+        listOfNotNull(systemBlock(messages, DicePosition.SYSTEM_TOP), systemBlock(messages, DicePosition.SYSTEM_END))
 
     private fun UIMessagePart.withMetadata(metadata: JsonObject?): UIMessagePart = when (this) {
         is UIMessagePart.Text -> copy(metadata = metadata)
@@ -129,42 +147,36 @@ object DiceRecord {
     }
 }
 
+private fun List<UIMessagePart>.withTextAround(prefix: String?, suffix: String?): List<UIMessagePart> {
+    val first = indexOfFirst { it is UIMessagePart.Text }
+    if (first < 0) return listOfNotNull(prefix?.let { UIMessagePart.Text(it) }) + this + listOfNotNull(suffix?.let { UIMessagePart.Text(it) })
+    val last = indexOfLast { it is UIMessagePart.Text }
+    return mapIndexed { index, part ->
+        if (part !is UIMessagePart.Text || (index != first && index != last)) return@mapIndexed part
+        val before = if (index == first) prefix.orEmpty() else ""
+        val after = if (index == last) suffix.orEmpty() else ""
+        part.copy(text = before + part.text + after)
+    }
+}
+
 /**
  * 请求时插入冻结的骰子结果（只给模型看）。排在所有输入转换器之后：
- * - 用户消息顶部 / 尾部：并进第一个 / 最后一个文字段，消息只有一个文字段时仍按字符串发送（有的网关只认字符串 content）；
- *   没有文字段（纯图片、文档）时才另加一段。消息模板、提示词正则都不会碰到它。
- * - 系统提示词末尾：追加在第一条 system 消息最后（在工作区提醒、标题约定之后），没有 system 消息就插一条。
+ * - 用户消息顶部 / 尾部：[DiceRecord.withUserBlocks]，消息模板、提示词正则都不会碰到它。
+ * - 系统提示词顶部 / 末尾：插在第一条 system 消息最前 / 最后（末尾在工作区提醒、标题约定之后），没有 system 消息就插一条。
  */
 object DiceTransformer : InputMessageTransformer {
     override suspend fun transform(ctx: TransformerContext, messages: List<UIMessage>): List<UIMessage> {
-        val withUserBlocks = messages.map { message ->
-            if (message.role != MessageRole.USER || message.isSynthetic) return@map message
-            val results = DiceRecord.of(message.parts) ?: return@map message
-            val top = DiceRecord.block(results, DicePosition.USER_TOP)
-            val bottom = DiceRecord.block(results, DicePosition.USER_BOTTOM)
-            if (top == null && bottom == null) message
-            else message.copy(parts = message.parts.withTextAround(top?.let { "$it\n\n" }, bottom?.let { "\n\n$it" }))
-        }
-        val system = DiceRecord.systemBlock(messages) ?: return withUserBlocks
+        val withUserBlocks = messages.map(DiceRecord::withUserBlocks)
+        val top = DiceRecord.systemBlock(messages, DicePosition.SYSTEM_TOP)
+        val end = DiceRecord.systemBlock(messages, DicePosition.SYSTEM_END)
+        if (top == null && end == null) return withUserBlocks
         val systemIndex = withUserBlocks.indexOfFirst { it.role == MessageRole.SYSTEM }
-        return if (systemIndex >= 0) {
-            withUserBlocks.toMutableList().apply {
-                this[systemIndex] = this[systemIndex].appendText("\n\n$system").copy(isSynthetic = true)
-            }
-        } else {
-            listOf(UIMessage.system(system).copy(isSynthetic = true)) + withUserBlocks
+        if (systemIndex < 0) {
+            return listOf(UIMessage.system(listOfNotNull(top, end).joinToString("\n\n")).copy(isSynthetic = true)) + withUserBlocks
         }
-    }
-
-    private fun List<UIMessagePart>.withTextAround(prefix: String?, suffix: String?): List<UIMessagePart> {
-        val first = indexOfFirst { it is UIMessagePart.Text }
-        if (first < 0) return listOfNotNull(prefix?.let { UIMessagePart.Text(it) }) + this + listOfNotNull(suffix?.let { UIMessagePart.Text(it) })
-        val last = indexOfLast { it is UIMessagePart.Text }
-        return mapIndexed { index, part ->
-            if (part !is UIMessagePart.Text || (index != first && index != last)) return@mapIndexed part
-            val before = if (index == first) prefix.orEmpty() else ""
-            val after = if (index == last) suffix.orEmpty() else ""
-            part.copy(text = before + part.text + after)
-        }
+        var system = withUserBlocks[systemIndex]
+        if (top != null) system = system.copy(parts = system.parts.withTextAround("$top\n\n", null))
+        if (end != null) system = system.appendText("\n\n$end")
+        return withUserBlocks.toMutableList().apply { this[systemIndex] = system.copy(isSynthetic = true) }
     }
 }

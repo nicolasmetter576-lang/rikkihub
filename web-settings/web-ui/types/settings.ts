@@ -76,7 +76,7 @@ export type DiceRoll =
   | { type: "range"; min: number; max: number }
   | { type: "expression"; count: number; sides: number; modifier?: number };
 
-export type DicePosition = "SYSTEM_END" | "USER_TOP" | "USER_BOTTOM";
+export type DicePosition = "SYSTEM_TOP" | "SYSTEM_END" | "USER_TOP" | "USER_BOTTOM";
 
 export interface DiceOutcome {
   from: number;

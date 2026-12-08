@@ -218,6 +218,35 @@ class DiceTest {
         assertEquals("<s>\nnew\n</s>", noSystem[0].toText())
     }
 
+    @Test fun systemTopGoesBeforeTheFirstSystemMessageAndEndAfterIt() = runBlocking {
+        val latest = userWith(
+            listOf(
+                result("e", DicePosition.SYSTEM_END, "end"),
+                result("t", DicePosition.SYSTEM_TOP, "top"),
+                result("t2", DicePosition.SYSTEM_TOP, "top2"),
+            ),
+            UIMessagePart.Text("hi"),
+        )
+        val out = DiceTransformer.transform(ctx(), listOf(UIMessage.system("main"), latest))
+        assertEquals("<t>\ntop\n</t>\n\n<t2>\ntop2\n</t2>\n\nmain\n\n<e>\nend\n</e>", out[0].toText())
+        assertTrue(out[0].isSynthetic)
+        assertEquals("hi", out[1].toText())
+
+        val topOnly = userWith(listOf(result("t", DicePosition.SYSTEM_TOP, "top")), UIMessagePart.Text("hi"))
+        assertEquals("<t>\ntop\n</t>\n\nmain", DiceTransformer.transform(ctx(), listOf(UIMessage.system("main"), topOnly))[0].toText())
+        val noSystem = DiceTransformer.transform(ctx(), listOf(latest))
+        assertEquals(MessageRole.SYSTEM, noSystem[0].role)
+        assertEquals("<t>\ntop\n</t>\n\n<t2>\ntop2\n</t2>\n\n<e>\nend\n</e>", noSystem[0].toText())
+        // CLI sends both as turn context blocks, top first
+        assertEquals(listOf("<t>\ntop\n</t>\n\n<t2>\ntop2\n</t2>", "<e>\nend\n</e>"), DiceRecord.systemBlocks(listOf(latest)))
+    }
+
+    @Test fun systemTopSurvivesExportAndImport() {
+        val text = exportText(listOf(die(position = DicePosition.SYSTEM_TOP)))
+        assertTrue(text, text.contains("\"SYSTEM_TOP\""))
+        assertEquals(DicePosition.SYSTEM_TOP, DiceSerializer.decode(text).single().position)
+    }
+
     @Test fun messagesWithoutRecordsAreLeftAlone() = runBlocking {
         val messages = listOf(UIMessage.system("main"), UIMessage.user("hi"))
         assertEquals(messages, DiceTransformer.transform(ctx(), messages))

@@ -89,12 +89,14 @@ import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliApprovalDecision
 import me.rerere.rikkihub.data.cli.CliBusyException
 import me.rerere.rikkihub.data.cli.CliHistory
+import me.rerere.rikkihub.data.cli.CliHistoryPrompt
 import me.rerere.rikkihub.data.cli.CliHookDependencyMissingException
 import me.rerere.rikkihub.data.cli.CliLaunch
 import me.rerere.rikkihub.data.cli.CliNotInstalledException
 import me.rerere.rikkihub.data.cli.CliPermissionMode
 import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.cli.CliRemoteWorkspaceUnsupportedException
+import me.rerere.rikkihub.data.cli.CliSkills
 import me.rerere.rikkihub.data.cli.CliTavernAdapter
 import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.ai.ui.stripMessageTitle
@@ -1485,6 +1487,7 @@ class ChatService(
                             history = currentConversation.currentMessages,
                             ownMacros = RikkihubMacros.resolvers(context, settings, cliModel, assistant),
                             character = activeCharacterOf(currentConversation, settings),
+                            dice = DiceRecord.selected(assistant, settings, currentConversation.diceIds),
                         )
                     }
                     sent.globalVariables?.let { updated ->
@@ -2965,7 +2968,7 @@ class ChatService(
         val exposedTargets = if (usesShared) {
             buildSet { if (hasUploadAttachments) add("/upload") }
         } else {
-            workspaceRepository.exposedTargetsReadOnly(workspaceId, filesScope)
+            workspaceRepository.exposedTargetsReadOnly(workspaceId, filesScope).withBuiltinSkillsMount()
         }
         val exposeUpload = "/upload" in exposedTargets
         val rootfsEnv = if (usesShared) null else workspace?.let { workspaceRepository.rootfsEnvironment(it) }
@@ -2978,21 +2981,32 @@ class ChatService(
         val effectiveMode = profileStore.resolveEffectiveMode(cli, guardConfig, usesShared)
         val hasReadFileTool = effectiveMode == AgyProfileMode.RAW_AGY || "read_file" in baseBuiltin
         val transcript = if (messages.isNotEmpty()) {
-            CliPrompts.transcript(messages, filesScope = filesScope, exposeUpload = exposeUpload)
+            CliPrompts.transcript(messages.map(DiceRecord::withUserBlocks), filesScope = filesScope, exposeUpload = exposeUpload)
         } else {
             emptyList()
         }
         val userNotes = if (messages.isNotEmpty()) {
             withContext(Dispatchers.IO) { acpSessionManager?.history?.readUserNotes(conversationId) }
         } else null
-        val inlineHistory = if (!hasReadFileTool && transcript.isNotEmpty()) {
+        val inlineHistory = if (settings.cliHistoryPrompt.enabled && !hasReadFileTool && transcript.isNotEmpty()) {
             CliHistory.buildInlineHistory(transcript, userNotes = userNotes)
         } else null
+        val skillDelivery = CliPrompts.skillDelivery(
+            assistant = assistant,
+            allSkills = skillManager?.listSkillsReadOnly().orEmpty(),
+            usesSharedWorkspace = usesShared,
+            canReadFiles = hasReadFileTool,
+            exposedTargets = exposedTargets,
+            filesScope = filesScope,
+        )
 
         val nativeTools = buildList {
             addAll(
                 AcpLocalBridge.nativeToolsToBridge(
-                    chatToolFactory.buildCliNativeTools(settings, assistant, usesSharedWorkspace = usesShared),
+                    chatToolFactory.buildCliNativeTools(
+                        settings, assistant,
+                        bridgeSkills = skillDelivery?.via == CliPrompts.SkillDelivery.Via.TOOL,
+                    ),
                 ),
             )
             if (inlineHistory?.truncated == true) {
@@ -3020,11 +3034,11 @@ class ChatService(
             exposedTargets = exposedTargets,
             filesScope = filesScope,
             rootfsEnvironment = rootfsEnv,
-            allSkills = skillManager?.listSkillsReadOnly().orEmpty(),
             usesSharedWorkspace = usesShared,
             memoryFiles = memoryFiles,
             bookPromptLanguage = if (usesShared) null else workspace?.promptLanguage(),
             bridgedToolCheatSheet = cheatSheet,
+            skillDelivery = skillDelivery,
         )
         val (prompt, stablePromptSections) = CliTavernAdapter.buildStablePromptDetailed(previewTurn, appendix, appendixSections)
         val promptHash = CliPrompts.hash(prompt)
@@ -3089,6 +3103,7 @@ class ChatService(
             messages = messages,
             transcript = transcript,
             userNotes = userNotes,
+            historyPrompt = settings.cliHistoryPrompt,
             inlineHistoryText = inlineHistory?.blockText?.takeIf { it.isNotBlank() },
             previewTurn = previewTurn,
             willRebuild = willRebuild,
@@ -3158,6 +3173,7 @@ class ChatService(
         messages: List<UIMessage>,
         transcript: List<CliPrompts.TranscriptEntry>,
         userNotes: String?,
+        historyPrompt: CliHistoryPrompt,
         inlineHistoryText: String?,
         previewTurn: me.rerere.rikkihub.data.ai.tavern.PreparedTurn,
         willRebuild: Boolean,
@@ -3167,14 +3183,14 @@ class ChatService(
             org.koin.java.KoinJavaComponent.getKoin().get<BookHistory>()
         }.getOrNull()
         val dynamicSections = mutableListOf<AgyContextSection>()
-        if (willRebuild && transcript.isNotEmpty()) {
+        if (willRebuild && transcript.isNotEmpty() && historyPrompt.enabled) {
             val isShortSingle = transcript.size == 1 &&
                 (transcript.first().body.toByteArray(Charsets.UTF_8).size +
                     (userNotes?.toByteArray(Charsets.UTF_8)?.size ?: 0)) <= CliHistory.SINGLE_MESSAGE_INLINE_MAX_BYTES
             val historyGuide = when {
                 inlineHistoryText != null -> inlineHistoryText
                 isShortSingle -> CliHistory.buildInlineHistory(transcript, userNotes = userNotes).blockText.takeIf { it.isNotBlank() }
-                else -> CliHistory.GUIDE
+                else -> historyPrompt.effectiveGuide
             }
             if (historyGuide != null) {
                 val isInline = inlineHistoryText != null || isShortSingle
@@ -3602,7 +3618,7 @@ class ChatService(
         val exposedTargets = if (usesSharedWorkspace) {
             buildSet { if (hasUploadAttachments) add("/upload") }
         } else {
-            workspaceRepository.executionMounts(workspaceId, filesScope).exposedTargets
+            workspaceRepository.executionMounts(workspaceId, filesScope).exposedTargets.withBuiltinSkillsMount()
         }
         val exposeUpload = "/upload" in exposedTargets
         val rootfsEnv = if (usesSharedWorkspace) null else workspace?.let { workspaceRepository.rootfsEnvironment(it) }
@@ -3624,21 +3640,46 @@ class ChatService(
         }
 
         val transcript = if (history.isNotEmpty()) {
-            CliPrompts.transcript(history, filesScope = filesScope, exposeUpload = exposeUpload)
+            // 骰子的顶部 / 尾部块随消息冻结，重建会话时也和普通聊天一样带上
+            CliPrompts.transcript(history.map(DiceRecord::withUserBlocks), filesScope = filesScope, exposeUpload = exposeUpload)
         } else {
             emptyList()
         }
         val userNotes = if (history.isNotEmpty()) {
             withContext(Dispatchers.IO) { manager.history.readUserNotes(conversationId) }
         } else null
-        val inlineHistory = if (!hasReadFileTool && transcript.isNotEmpty()) {
+        val inlineHistory = if (settings.cliHistoryPrompt.enabled && !hasReadFileTool && transcript.isNotEmpty()) {
             CliHistory.buildInlineHistory(transcript, userNotes = userNotes)
         } else null
+        val skillDelivery = CliPrompts.skillDelivery(
+            assistant = assistant,
+            allSkills = skillManager?.listSkills().orEmpty(),
+            usesSharedWorkspace = usesSharedWorkspace,
+            canReadFiles = hasReadFileTool,
+            exposedTargets = exposedTargets,
+            filesScope = filesScope,
+        )
+        // Copies of the enabled skills at /.rkskills; emptied when this turn delivers skills another way.
+        // A failed copy leaves the turn running: only the skill files are missing.
+        skillManager?.let { skills ->
+            val folder = skillDelivery?.takeIf { it.via == CliPrompts.SkillDelivery.Via.FOLDER }?.entries.orEmpty()
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    CliSkills.sync(
+                        manager.history.skillsMountSource(conversationId),
+                        folder.map { entry -> entry to skills.listSkillFiles(entry.skill).orEmpty() },
+                    )
+                }.onFailure { Log.w(TAG, "CLI skill folder sync failed", it) }
+            }
+        }
 
         val nativeTools = buildList {
             addAll(
                 AcpLocalBridge.nativeToolsToBridge(
-                    chatToolFactory.buildCliNativeTools(settings, assistant, usesSharedWorkspace = usesSharedWorkspace),
+                    chatToolFactory.buildCliNativeTools(
+                        settings, assistant,
+                        bridgeSkills = skillDelivery?.via == CliPrompts.SkillDelivery.Via.TOOL,
+                    ),
                 ),
             )
             if (inlineHistory?.truncated == true) {
@@ -3678,11 +3719,11 @@ class ChatService(
             exposedTargets = exposedTargets,
             filesScope = filesScope,
             rootfsEnvironment = rootfsEnv,
-            allSkills = skillManager?.listSkills().orEmpty(),
             usesSharedWorkspace = usesSharedWorkspace,
             memoryFiles = memoryFiles,
             bookPromptLanguage = if (usesSharedWorkspace) null else workspace?.promptLanguage(),
             bridgedToolCheatSheet = cheatSheet,
+            skillDelivery = skillDelivery,
         )
         val prompt = CliTavernAdapter.buildStablePrompt(preparedTurn, appendix)
         val promptHash = CliPrompts.hash(prompt)
@@ -3844,9 +3885,10 @@ class ChatService(
                             (transcript.first().body.toByteArray(Charsets.UTF_8).size +
                                 (userNotes?.toByteArray(Charsets.UTF_8)?.size ?: 0)) <= CliHistory.SINGLE_MESSAGE_INLINE_MAX_BYTES
                         when {
+                            !settings.cliHistoryPrompt.enabled -> null
                             inlineHistory != null -> inlineHistory.blockText.takeIf { it.isNotBlank() }
                             isShortSingle -> CliHistory.buildInlineHistory(transcript, userNotes = userNotes).blockText.takeIf { it.isNotBlank() }
-                            written -> CliHistory.GUIDE
+                            written -> settings.cliHistoryPrompt.effectiveGuide
                             else -> null
                         }
                     } else null
@@ -3914,9 +3956,11 @@ class ChatService(
                         firstFileSnapshotBlock?.let { add(cliContextBlock(it)) }
                         timeReminderBlock?.let { add(cliContextBlock(it)) }
                         dynamicTavern.blockText?.let { add(cliContextBlock(it)) }
+                        // 系统位置的骰子每轮不同，进稳定系统提示词会让会话每轮重建，所以作本轮前置块
+                        DiceRecord.systemBlocks(messages).forEach { add(cliContextBlock(it)) }
                         addAll(
                             cliPromptBlocks(
-                                message = userMessage,
+                                message = DiceRecord.withUserBlocks(userMessage),
                                 images = acp.agent.imagePrompts,
                                 filesScope = filesScope,
                                 exposeUpload = exposeUpload,
@@ -4139,7 +4183,9 @@ class ChatService(
             ?: request.options.firstOrNull { it.kind.startsWith("reject") }
         val mode = sessions[conversationId]?.state?.value?.cliSession?.permissionMode
         if (mode == CliPermissionMode.AUTO && allow != null) return AcpPermissionOutcome.Selected(allow.optionId)
-        if (allow != null && CliHistory.isHistoryRead(request.toolCall)) return AcpPermissionOutcome.Selected(allow.optionId)
+        if (allow != null && (CliHistory.isHistoryRead(request.toolCall) || CliSkills.isSkillsRead(request.toolCall))) {
+            return AcpPermissionOutcome.Selected(allow.optionId)
+        }
         if (allow != null && isAutoAllowedBridgeToolCall(manager.liveBridge(conversationId), request.toolCall)) {
             return AcpPermissionOutcome.Selected(allow.optionId)
         }
@@ -5962,7 +6008,7 @@ class ChatService(
                 dryRun = true,
             )
             activeLorebookCount = turn.activations.size
-            DiceRecord.systemBlock(activeMessages)?.let { systemPromptTokens += TokenCounter.count(it) }
+            DiceRecord.systemBlocks(activeMessages).forEach { systemPromptTokens += TokenCounter.count(it) }
             val assembled = turn.inspect(activeMessages, rikkihubContext = "")
             assembled.forEach { item ->
                 if (item !is AssembledItem.Generated) return@forEach
@@ -6618,6 +6664,7 @@ class ChatService(
     /**
      * 重掷最新一条用户消息的骰子：按会话现在选用的骰子重新掷，结果作为这条用户消息的新分支，
      * 再像重新生成一样生成回复（后面已有回复时新回复成为另一个分支，旧回复保留）。
+     * CLI 会话不留分支：和 CLI 的编辑、重新生成一样原地换成新消息，截掉后面的回复再跑一轮。
      * 会话必须空闲；重掷、建分支、生成在同一个生成任务里做完。
      */
     fun rerollDice(conversationId: Uuid, messageId: Uuid) {
@@ -6625,11 +6672,12 @@ class ChatService(
         synchronized(session) {
             requireIdle(session, conversationId)
             val conversation = session.state.value
-            check(conversation.cliSession == null) { "Dice are not rolled in CLI conversations" }
+            val cli = conversation.cliSession
             val messages = conversation.currentMessages
             val index = messages.indexOfLast { it.role == MessageRole.USER && !it.isContextCheckpoint }
             val message = messages.getOrNull(index)
             require(message?.id == messageId && !message.literalInput) { "Only the latest user message can be rerolled" }
+            val nodeId = conversation.getMessageNodeByMessageId(messageId)?.id
             val settings = settingsStore.settingsFlow.value
             val assistant = settings.getAssistantById(conversation.assistantId) ?: settings.getCurrentAssistant()
             val dice = DiceRecord.selected(assistant, settings, conversation.diceIds)
@@ -6640,7 +6688,8 @@ class ChatService(
                     session.discardMessageRun()
                     clearConversationErrors(conversationId)
                     session.replyMessageId.value = null
-                    val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId) ?: Model()
+                    val model = cli?.let(::cliVirtualModel)
+                        ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId) ?: Model()
                     val rolled = tavernInput.processReroll(
                         parts = message.parts,
                         dice = dice,
@@ -6658,19 +6707,23 @@ class ChatService(
                     }
                     persistConversationUpdate(conversationId, invalidateOverflow = true) { latest ->
                         val (nodes, edited) = applyEditedMessageNodes(
-                            latest.messageNodes, messageId, rolled.parts, isCli = false,
+                            latest.messageNodes, messageId, rolled.parts, isCli = cli != null,
                             dice = DiceRecord.of(rolled.parts).orEmpty(),
                         )
                         if (!edited) return@persistConversationUpdate null
                         latest.copy(messageNodes = nodes, tavernMetadata = rolled.metadata ?: latest.tavernMetadata)
                     }
                     val updated = session.state.value
-                    val rerolled = updated.messageNodes
-                        .firstOrNull { node -> node.messages.any { it.id == messageId } }
-                        ?.currentMessage
+                    val nodeIndex = updated.messageNodes.indexOfFirst { it.id == nodeId }
+                    val rerolled = updated.messageNodes.getOrNull(nodeIndex)?.currentMessage
                         ?.takeIf { it.id != messageId }
                         ?: return@launchGenerationJob
-                    regenerateAfterUserMessage(conversationId, updated, rerolled)
+                    if (cli != null) {
+                        saveConversation(conversationId, updated.copy(messageNodes = updated.messageNodes.subList(0, nodeIndex + 1)))
+                        handleCliMessageComplete(conversationId)
+                    } else {
+                        regenerateAfterUserMessage(conversationId, updated, rerolled)
+                    }
                     _generationDoneFlow.emit(conversationId)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
@@ -7324,6 +7377,9 @@ internal fun isSilentCliReply(reply: UIMessage): Boolean = reply.parts.all { par
  * of these ends with a blank line to keep the next block from running on in the same line.
  */
 internal fun cliContextBlock(text: String) = cliTextBlock(text.trimEnd() + "\n\n")
+
+/** `/builtin_skills` is bound together with `/skills` (see `WorkspaceManager`), so a CLI prompt can point at packaged skills. */
+private fun Set<String>.withBuiltinSkillsMount(): Set<String> = if ("/skills" in this) this + "/builtin_skills" else this
 
 /** The user's message as ACP content: text, images when the agent takes them, other files by workspace path or bounded inline text. */
 internal suspend fun cliPromptBlocks(

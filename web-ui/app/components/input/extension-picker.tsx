@@ -101,13 +101,6 @@ function getQuickMessages(source: unknown): QuickMessage[] {
 type ActiveTab = "quickmessages" | "mode" | "lorebook" | "dice" | "skills";
 /** Same tabs as the App's ExtensionSelector, always shown (empty ones link to their manager). */
 export const EXTENSION_TABS: ReadonlyArray<ActiveTab> = ["quickmessages", "mode", "lorebook", "dice", "skills"];
-/** CLI chats support quick messages, prompt library entries, and lorebooks (dice are not rolled there). */
-export const CLI_EXTENSION_TABS: ReadonlyArray<ActiveTab> = ["quickmessages", "mode", "lorebook"];
-
-export function visibleExtensionTabs(isCliSession: boolean): ReadonlyArray<ActiveTab> {
-  return isCliSession ? CLI_EXTENSION_TABS : EXTENSION_TABS;
-}
-
 export const EXTENSION_MANAGE_LINKS: Record<ActiveTab, string> = {
   quickmessages: "/settings/extensions?tab=quick",
   mode: "/settings/extensions?tab=library",
@@ -172,8 +165,7 @@ export function ExtensionPickerButton({
   const setDraftPromptInjectionIds = useChatInputStore((state) => state.setPromptInjectionIds);
 
   const [activeTab, setActiveTab] = React.useState<ActiveTab>("quickmessages");
-  const tabs = visibleExtensionTabs(isCliSession);
-  const currentTab: ActiveTab = tabs.includes(activeTab) ? activeTab : "quickmessages";
+  const currentTab: ActiveTab = EXTENSION_TABS.includes(activeTab) ? activeTab : "quickmessages";
 
   const canUse = Boolean(settings && currentAssistant && !disabled);
   const { error, setError, popoverProps } = usePickerPopover(canUse);
@@ -182,7 +174,7 @@ export function ExtensionPickerButton({
   const skillsQuery = useQuery({
     queryKey: skillsQueryKey,
     queryFn: skillsApi.list,
-    enabled: Boolean(settings && currentAssistant && !isCliSession),
+    enabled: Boolean(settings && currentAssistant),
     staleTime: 30_000,
   });
   const skills = skillsQuery.data ?? [];
@@ -260,7 +252,8 @@ export function ExtensionPickerButton({
     selectedModeInjectionIds.length +
     selectedQuickMessageIds.length +
     selectedLorebookIds.length +
-    (isCliSession ? 0 : selectedSkillNames.length + selectedDiceIds.filter((id) => diceIdSet.has(id)).length);
+    selectedSkillNames.length +
+    selectedDiceIds.filter((id) => diceIdSet.has(id)).length;
   React.useEffect(() => {
     if (!canUse) {
       popoverProps.onOpenChange(false);
@@ -274,12 +267,12 @@ export function ExtensionPickerButton({
       setActiveTab("mode");
     } else if (lorebooks.length > 0) {
       setActiveTab("lorebook");
-    } else if (!isCliSession && dice.length > 0) {
+    } else if (dice.length > 0) {
       setActiveTab("dice");
-    } else if (!isCliSession && skills.length > 0) {
+    } else if (skills.length > 0) {
       setActiveTab("skills");
     }
-  }, [isCliSession, quickMessages.length, modeInjections.length, lorebooks.length, dice.length, skills.length]);
+  }, [quickMessages.length, modeInjections.length, lorebooks.length, dice.length, skills.length]);
 
   const updateAssistantExtensionsMutation = useMutation({
     mutationFn: ({
@@ -538,7 +531,7 @@ export function ExtensionPickerButton({
           <PickerErrorAlert error={error} />
 
           <div className="bg-muted flex flex-wrap rounded-xl p-1" role="tablist">
-            {tabs.map((tab) => (
+            {EXTENSION_TABS.map((tab) => (
               <button
                 key={tab}
                 type="button"

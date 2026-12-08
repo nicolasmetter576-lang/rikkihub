@@ -212,6 +212,7 @@
     "unnamed": "Unnamed dice",
     "nothing": "Nothing happens",
     "reroll": "Reroll and regenerate",
+    "position_SYSTEM_TOP": "Added at the top of the system prompt",
     "position_SYSTEM_END": "Added at the end of the system prompt",
     "position_USER_TOP": "Added at the top of the message",
     "position_USER_BOTTOM": "Added at the bottom of the message"

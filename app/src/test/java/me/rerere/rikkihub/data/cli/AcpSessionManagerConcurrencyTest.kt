@@ -249,18 +249,21 @@ class AcpSessionManagerConcurrencyTest {
     )
 
     @Test
-    fun `every agent process gets its conversation's history folder bound`(): Unit = runBlocking {
+    fun `every agent process gets its conversation's history and skills folders bound`(): Unit = runBlocking {
         withTimeout(10_000L) {
             val requests = CopyOnWriteArrayList<WorkspaceSubprocessRequest>()
             val (manager, _, _) = buildFixture(onRequest = { requests += it }) { FakeAcpSubprocess() }
             val conversation = Uuid.random()
             manager.withAgent(testLaunch(conversation)) { Unit }
-            val bind = requests.single().extraBinds.single()
-            assertEquals(CliHistory.GUEST_DIR, bind.target)
-            assertTrue(bind.required)
-            assertEquals(manager.history.filesDir(conversation.toString()).canonicalFile, bind.source)
-            // Created empty before any history exists, so the bind is never skipped
-            assertTrue(bind.source.isDirectory)
+            val binds = requests.single().extraBinds.associateBy { it.target }
+            assertEquals(setOf(CliHistory.GUEST_DIR, CliSkills.GUEST_DIR), binds.keys)
+            assertEquals(manager.history.filesDir(conversation.toString()).canonicalFile, binds.getValue(CliHistory.GUEST_DIR).source)
+            assertEquals(manager.history.skillsMountSource(conversation), binds.getValue(CliSkills.GUEST_DIR).source)
+            for (bind in binds.values) {
+                assertTrue(bind.required)
+                // Created empty before anything is written, so the bind is never skipped
+                assertTrue(bind.source.isDirectory)
+            }
             manager.closeConversation(conversation)
         }
     }

@@ -140,6 +140,7 @@ private fun rollDetail(result: DiceResult): String {
 }
 
 internal fun dicePositionLabel(position: DicePosition): Int = when (position) {
+    DicePosition.SYSTEM_TOP -> R.string.dice_position_system_top
     DicePosition.SYSTEM_END -> R.string.dice_position_system_end
     DicePosition.USER_TOP -> R.string.dice_position_user_top
     DicePosition.USER_BOTTOM -> R.string.dice_position_user_bottom

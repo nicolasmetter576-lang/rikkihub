@@ -593,7 +593,6 @@
   <string name="cli_character_chat_plain_hint">캐릭터 채팅은 일반 HTTP 모드를 사용합니다(작업 공간 CLI 비활성화)</string>
   <string name="cli_prompt_entries_scope_hint">CLI 모드에서는 활성화된 일반 텍스트 항목만 전달됩니다</string>
   <string name="cli_mode_injections_scope_hint">CLI 모드에서는 활성화된 일반 텍스트 항목만 적용됩니다</string>
-  <string name="cli_skills_unsupported_hint">CLI 모드에서는 앱 내 스킬이 아직 자동으로 주입되지 않습니다</string>
   <string name="cli_system_prompt_restarts_hint">수정하면 다음 턴에 CLI 세션이 다시 시작됩니다</string>
   <string name="cli_assistant_default_banner">이 어시스턴트는 기본적으로 워크스페이스 CLI를 사용합니다. HTTP 모델과 샘플링 설정은 일반 대화에서만 적용됩니다</string>
   <string name="cli_assistant_default_clear">기본 CLI 끄기</string>
@@ -601,6 +600,10 @@
   <string name="cli_error_curl_missing">워크스페이스 컨테이너에 curl이 없어 Antigravity 가드를 활성화할 수 없습니다. 터미널에서 curl을 설치하거나 CLI 패널에서 \'원본 agy\'로 전환하세요.</string>
   <string name="cli_shared_env_title">공유 CLI 런타임 (순수 채팅용)</string>
   <string name="cli_shared_env_desc">순수 채팅 세션은 agy 런타임만 빌려 쓰며 워크스페이스 파일은 완전히 격리됩니다.</string>
+  <string name="cli_history_title">새 세션에 이전 대화 전달</string>
+  <string name="cli_history_desc">CLI 세션이 새로 시작될 때(첫 턴, 재시작, 편집, 재생성) 에이전트에게 /.antihistory에서 이전 메시지를 읽도록 안내하거나 짧은 대화는 바로 첨부합니다. 끄면 새 메시지만 전달되며 기록 폴더는 유지됩니다.</string>
+  <string name="cli_history_guide_title">기록 안내 문구</string>
+  <string name="cli_history_guide_desc">이전 대화가 /.antihistory에 있을 때 새 세션 시작 시 보냅니다. 비워 두면 입력란에 표시된 기본 문구를 사용합니다.</string>
   <string name="cli_shared_env_off">끄기</string>
   <string name="cli_shared_env_auto">agy가 설치된 로컬 워크스페이스 자동 선택</string>
   <string name="cli_global_defaults_title">전역 기본값</string>
@@ -931,10 +934,16 @@
   <string name="dice_not_found">이 주사위는 더 이상 없습니다</string>
   <string name="dice_outcomes_count">결과 %1$d개</string>
   <string name="dice_position">삽입 위치</string>
+  <string name="dice_position_system_top">시스템 앞</string>
+  <string name="dice_position_group_system">시스템 프롬프트</string>
+  <string name="dice_position_group_user">메시지</string>
+  <string name="dice_position_top">앞</string>
+  <string name="dice_position_bottom">뒤</string>
   <string name="dice_position_system_end">시스템 끝</string>
   <string name="dice_position_user_top">메시지 앞</string>
   <string name="dice_position_user_bottom">메시지 뒤</string>
   <string name="dice_system_end_cache_hint">이 위치에서는 메시지마다 시스템 프롬프트가 바뀌어 제공자의 프롬프트 캐시가 대화를 재사용하지 못하고 비용이 늘 수 있습니다. 메시지 앞이나 뒤에 넣으면 캐시가 유지됩니다.</string>
+  <string name="dice_system_top_cache_hint">맨 앞에 두면 메시지마다 시스템 프롬프트 전체가 바뀌어 제공자의 프롬프트 캐시를 전혀 쓸 수 없고 비용이 늘 수 있습니다. 메시지 앞이나 뒤에 넣으면 캐시가 유지됩니다.</string>
   <string name="dice_type_range">정수 범위</string>
   <string name="dice_type_expression">주사위 표기</string>
   <string name="dice_range_min">최소</string>

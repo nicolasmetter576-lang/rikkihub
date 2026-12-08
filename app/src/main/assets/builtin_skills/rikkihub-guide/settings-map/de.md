@@ -128,6 +128,8 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - Arbeitsbereich-CLI
   - Standard-Genehmigung
   - Geteilte CLI-Laufzeit (Nur Chat)
+  - Neuen Sitzungen den bisherigen Chat geben
+  - Verlaufshinweis
   - Standardmodelle und Optionen
   - Integriert
   - Eigene

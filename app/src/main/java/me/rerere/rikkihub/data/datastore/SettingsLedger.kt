@@ -148,6 +148,7 @@ internal fun settingsObjects(settings: Settings): Map<String, Any?> = buildMap {
     put("setting:sharedCliWorkspaceId", settings.sharedCliWorkspaceId ?: "")
     put("setting:defaultCliPermissionMode", settings.defaultCliPermissionMode.name)
     put("setting:cliAgentDefaults", settings.cliAgentDefaults)
+    put("setting:cliHistoryPrompt", settings.cliHistoryPrompt)
 }
 
 /** Predicate revisions also change when a binding changes without adding/removing an object. */

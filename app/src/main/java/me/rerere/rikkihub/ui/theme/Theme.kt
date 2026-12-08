@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialExpressiveTheme
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTonalElevationEnabled
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
@@ -121,7 +122,10 @@ fun RikkihubTheme(
         // 强劲模式下按钮等带色调高度的容器也保持纯黑，不叠主色调
         LocalTonalElevationEnabled provides !amoledStrong,
         LocalExtendColors provides extendColors,
-        LocalOverscrollFactory provides null
+        LocalOverscrollFactory provides null,
+        // Material 不设默认内容色（回落成黑色）；悬浮窗等没有 Scaffold/Surface 根的界面里，底色带透明度的 Surface
+        // 匹配不到对应的内容色，图标就成了黑色，暗色尤其强劲模式下看不见
+        LocalContentColor provides colorSchemeConverted.onSurface,
     ) {
         MaterialExpressiveTheme(
             colorScheme = colorSchemeConverted,

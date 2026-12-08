@@ -128,6 +128,8 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 - 작업 공간 CLI
   - 기본 승인 방식
   - 공유 CLI 런타임 (순수 채팅용)
+  - 새 세션에 이전 대화 전달
+  - 기록 안내 문구
   - 기본 모델 및 옵션
   - 내장
   - 사용자 지정

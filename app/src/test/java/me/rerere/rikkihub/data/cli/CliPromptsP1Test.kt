@@ -62,7 +62,7 @@ class CliPromptsP1Test {
     }
 
     @Test
-    fun `available_skills is gated on skills target, deduplicates user over builtin, excludes qubagu-rules, and never mentions use_skill`() {
+    fun `available_skills points at the skills mounts or the rkskills copies, deduplicates user over builtin, excludes qubagu-rules, and never mentions use_skill`() {
         val skills = listOf(
             SkillMetadata(
                 name = "pdf-tools",
@@ -98,7 +98,10 @@ class CliPromptsP1Test {
             filesScope = null,
             allSkills = skills,
         )
-        assertFalse(withoutSkillsTarget, withoutSkillsTarget.contains("<available_skills>"))
+        assertTrue(withoutSkillsTarget, withoutSkillsTarget.contains("<path>/.rkskills/pdf-tools/SKILL.md</path>"))
+        assertTrue(withoutSkillsTarget, withoutSkillsTarget.contains("User override PDF helper"))
+        assertFalse(withoutSkillsTarget, withoutSkillsTarget.contains(QUBAGU_RULES_SKILL))
+        assertFalse(withoutSkillsTarget, withoutSkillsTarget.contains("use_skill"))
 
         val withSkillsTarget = CliPrompts.systemPrompt(
             assistant = baseAssistant,

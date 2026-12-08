@@ -128,6 +128,8 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 - 工作区 CLI
   - 默认审批方式
   - 共享 CLI 运行环境（未绑工作区纯聊用）
+  - 新会话附带之前的聊天
+  - 历史引导语
   - 默认模型与选项
   - 内置
   - 自定义

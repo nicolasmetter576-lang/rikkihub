@@ -595,7 +595,6 @@
   <string name="cli_character_chat_plain_hint">Character chats use ordinary HTTP mode (Workspace CLI disabled)</string>
   <string name="cli_prompt_entries_scope_hint">Only enabled plain-text entries are passed to the CLI</string>
   <string name="cli_mode_injections_scope_hint">Only enabled plain-text entries apply in CLI mode</string>
-  <string name="cli_skills_unsupported_hint">In-app skills are not automatically injected in CLI mode yet</string>
   <string name="cli_system_prompt_restarts_hint">Editing this will restart the CLI session on the next turn</string>
   <string name="cli_assistant_default_banner">This assistant defaults to Workspace CLI: HTTP model and sampling parameters apply only in standard chats</string>
   <string name="cli_assistant_default_clear">Turn off default CLI</string>
@@ -603,6 +602,10 @@
   <string name="cli_error_curl_missing">curl is not installed in this workspace container, which is required for the Antigravity guard bridge. Open the terminal to install curl, or switch to Raw agy in the CLI panel.</string>
   <string name="cli_shared_env_title">Shared CLI runtime (pure chat)</string>
   <string name="cli_shared_env_desc">Pure-chat sessions borrow only the agy runtime; workspace files stay completely isolated and invisible.</string>
+  <string name="cli_history_title">Give new sessions the earlier chat</string>
+  <string name="cli_history_desc">When a CLI session starts over (first turn, restart, edit, regenerate), the agent is told to read the earlier messages from /.antihistory, or gets short chats inline. Off: the agent sees only the new message; the history folder is still kept.</string>
+  <string name="cli_history_guide_title">History guide</string>
+  <string name="cli_history_guide_desc">Sent at the start of a new session when the earlier chat is in /.antihistory. Leave empty for the built-in text shown in the box.</string>
   <string name="cli_shared_env_off">Off</string>
   <string name="cli_shared_env_auto">Auto-pick local workspace with agy</string>
   <string name="cli_global_defaults_title">Global defaults</string>
@@ -938,10 +941,16 @@
   <string name="dice_not_found">This dice no longer exists</string>
   <string name="dice_outcomes_count">%1$d outcomes</string>
   <string name="dice_position">Insert at</string>
+  <string name="dice_position_system_top">System prompt top</string>
+  <string name="dice_position_group_system">System prompt</string>
+  <string name="dice_position_group_user">User message</string>
+  <string name="dice_position_top">Top</string>
+  <string name="dice_position_bottom">Bottom</string>
   <string name="dice_position_system_end">System prompt end</string>
   <string name="dice_position_user_top">Message top</string>
   <string name="dice_position_user_bottom">Message bottom</string>
   <string name="dice_system_end_cache_hint">Here the system prompt changes with every message, so the provider\'s prompt cache can\'t reuse the conversation and requests may cost more. Message top or bottom keeps the cache working.</string>
+  <string name="dice_system_top_cache_hint">At the top, the whole system prompt changes with every message, so the provider\'s prompt cache can\'t reuse any of it and requests may cost more. Message top or bottom keeps the cache working.</string>
   <string name="dice_type_range">Number range</string>
   <string name="dice_type_expression">Dice notation</string>
   <string name="dice_range_min">Min</string>

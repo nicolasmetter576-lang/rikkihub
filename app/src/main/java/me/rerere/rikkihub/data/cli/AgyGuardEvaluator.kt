@@ -327,8 +327,11 @@ object AgyGuardEvaluator {
             checkSharedRuntimeSensitivePath(guestPath, ctx)?.let { return it }
         }
 
-        // Explicit read allowances: .antihistory and rikkihub-mcp schemas.
-        if (isGuestSubpath(guestPath, CliHistory.GUEST_DIR) || guestPath.contains("/mcp/${AcpLocalBridge.SERVER_NAME}/")) {
+        // Explicit read allowances: .antihistory, .rkskills and rikkihub-mcp schemas.
+        if (isGuestSubpath(guestPath, CliHistory.GUEST_DIR) ||
+            isGuestSubpath(guestPath, CliSkills.GUEST_DIR) ||
+            guestPath.contains("/mcp/${AcpLocalBridge.SERVER_NAME}/")
+        ) {
             return null
         }
 
@@ -392,6 +395,7 @@ object AgyGuardEvaluator {
             return "守卫禁止修改只读历史目录（${CliHistory.GUEST_DIR}）。"
         }
         if (isGuestSubpath(guestPath, "/upload") ||
+            isGuestSubpath(guestPath, CliSkills.GUEST_DIR) ||
             isGuestSubpath(guestPath, "/skills") ||
             isGuestSubpath(guestPath, "/builtin_skills")
         ) {

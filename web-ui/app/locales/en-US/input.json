@@ -17,6 +17,7 @@
     "tab_dice": "Dice",
     "empty_dice": "No dice yet",
     "unnamed_dice": "Unnamed dice",
+    "dice_position_SYSTEM_TOP": "System prompt top",
     "dice_position_SYSTEM_END": "System prompt end",
     "dice_position_USER_TOP": "Message top",
     "dice_position_USER_BOTTOM": "Message bottom",

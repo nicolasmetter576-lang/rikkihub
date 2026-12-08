@@ -58,7 +58,6 @@ import me.rerere.rikkihub.data.model.DiceProblem
 import me.rerere.rikkihub.data.model.DiceRoll
 import me.rerere.rikkihub.data.model.DiceRules
 import me.rerere.rikkihub.data.model.DiceThrow
-import me.rerere.rikkihub.ui.components.message.dicePositionLabel
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -226,18 +225,34 @@ fun DiceDetailPage(id: String, vm: PromptVM = koinViewModel()) {
                         }
                     }
                     Text(stringResource(R.string.dice_position), style = MaterialTheme.typography.titleSmall)
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        DicePosition.entries.forEachIndexed { index, position ->
-                            SegmentedButton(
-                                selected = current.position == position,
-                                onClick = { draft = current.copy(position = position) },
-                                shape = SegmentedButtonDefaults.itemShape(index, DicePosition.entries.size),
-                            ) { Text(stringResource(dicePositionLabel(position)), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    // 四个位置分两组（系统提示词 / 用户消息）各一行「顶部 | 尾部」，四项里只选一项；短标签在各语言里都放得下
+                    listOf(
+                        R.string.dice_position_group_system to listOf(DicePosition.SYSTEM_TOP, DicePosition.SYSTEM_END),
+                        R.string.dice_position_group_user to listOf(DicePosition.USER_TOP, DicePosition.USER_BOTTOM),
+                    ).forEach { (group, positions) ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Text(stringResource(group), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                            SingleChoiceSegmentedButtonRow(modifier = Modifier.weight(2f)) {
+                                positions.forEachIndexed { index, position ->
+                                    SegmentedButton(
+                                        selected = current.position == position,
+                                        onClick = { draft = current.copy(position = position) },
+                                        shape = SegmentedButtonDefaults.itemShape(index, positions.size),
+                                    ) {
+                                        Text(stringResource(if (index == 0) R.string.dice_position_top else R.string.dice_position_bottom))
+                                    }
+                                }
+                            }
                         }
                     }
-                    if (current.position == DicePosition.SYSTEM_END) {
+                    val cacheHint = when (current.position) {
+                        DicePosition.SYSTEM_TOP -> R.string.dice_system_top_cache_hint
+                        DicePosition.SYSTEM_END -> R.string.dice_system_end_cache_hint
+                        DicePosition.USER_TOP, DicePosition.USER_BOTTOM -> null
+                    }
+                    if (cacheHint != null) {
                         Text(
-                            stringResource(R.string.dice_system_end_cache_hint),
+                            stringResource(cacheHint),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

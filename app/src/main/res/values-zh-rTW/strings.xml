@@ -593,7 +593,6 @@
   <string name="cli_character_chat_plain_hint">角色對話將使用普通 HTTP 模式（不啟用工作區 CLI）</string>
   <string name="cli_prompt_entries_scope_hint">CLI 模式下僅已啟用的純文字條目會傳入對話</string>
   <string name="cli_mode_injections_scope_hint">CLI 模式下僅已啟用的純文字條目生效</string>
-  <string name="cli_skills_unsupported_hint">CLI 模式暫未自動注入應用程式內技能</string>
   <string name="cli_system_prompt_restarts_hint">修改後下一輪將重啟 CLI 工作階段</string>
   <string name="cli_assistant_default_banner">目前助手預設使用工作區 CLI：HTTP 模型與採樣參數僅在一般對話生效</string>
   <string name="cli_assistant_default_clear">關閉預設 CLI</string>
@@ -601,6 +600,10 @@
   <string name="cli_error_curl_missing">工作區容器內未偵測到 curl，無法啟用 Antigravity 淨化與安全守衛。請先開啟終端機安裝 curl，或在 CLI 面板切換為「原始 agy」。</string>
   <string name="cli_shared_env_title">共享 CLI 執行環境（未綁工作區純聊用）</string>
   <string name="cli_shared_env_desc">純聊會話僅借用 agy 執行環境，原工作區檔案完全隔離不可見。</string>
+  <string name="cli_history_title">新工作階段附帶先前的聊天</string>
+  <string name="cli_history_desc">CLI 工作階段重新開始時（首輪、重新啟動、編輯、重新產生），讓智慧體去 /.antihistory 讀先前的訊息，短聊天直接附上。關閉後智慧體只看到新訊息，歷史資料夾照常保留。</string>
+  <string name="cli_history_guide_title">歷史引導語</string>
+  <string name="cli_history_guide_desc">先前的聊天存在 /.antihistory 時，新工作階段開頭發給智慧體。留空則用框內顯示的內建文案。</string>
   <string name="cli_shared_env_off">關閉</string>
   <string name="cli_shared_env_auto">自動選用已裝 agy 的本地工作區</string>
   <string name="cli_global_defaults_title">全域預設</string>
@@ -931,10 +934,16 @@
   <string name="dice_not_found">這個骰子已經不存在</string>
   <string name="dice_outcomes_count">%1$d 檔</string>
   <string name="dice_position">插入位置</string>
-  <string name="dice_position_system_end">系統提示詞末尾</string>
+  <string name="dice_position_system_top">系統提示詞頂部</string>
+  <string name="dice_position_group_system">系統提示詞</string>
+  <string name="dice_position_group_user">使用者訊息</string>
+  <string name="dice_position_top">頂部</string>
+  <string name="dice_position_bottom">尾部</string>
+  <string name="dice_position_system_end">系統提示詞尾部</string>
   <string name="dice_position_user_top">使用者訊息頂部</string>
   <string name="dice_position_user_bottom">使用者訊息尾部</string>
   <string name="dice_system_end_cache_hint">放在這裡時，每傳一則訊息系統提示詞都會變，供應商的提示詞快取用不上前面的對話，費用可能更高。放在使用者訊息頂部或尾部則不影響快取。</string>
+  <string name="dice_system_top_cache_hint">放在系統提示詞頂部時，每傳一則訊息整段系統提示詞都會變，供應商的提示詞快取完全用不上，費用可能更高。放在使用者訊息頂部或尾部則不影響快取。</string>
   <string name="dice_type_range">整數區間</string>
   <string name="dice_type_expression">骰子表達式</string>
   <string name="dice_range_min">最小值</string>

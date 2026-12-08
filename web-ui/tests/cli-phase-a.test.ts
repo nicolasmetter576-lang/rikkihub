@@ -55,9 +55,6 @@ const { compressErrorKey } = await import("../app/components/compress-dialog");
 const { ConversationNotices } = await import("../app/components/conversation-notices");
 const { CharacterPickerCliNotice } = await import("../app/components/character-picker");
 const { ChatInput } = await import("../app/components/input/chat-input");
-const { visibleExtensionTabs, EXTENSION_TABS } = await import(
-  "../app/components/input/extension-picker"
-);
 const { MessageParts } = await import("../app/components/message/message-part");
 const { ChatMessage } = await import("../app/components/message/chat-message");
 const { ToolPart } = await import("../app/components/message/parts/tool-part");
@@ -297,11 +294,6 @@ test("ChatInput hides HTTP/tavern/tool controls in CLI sessions while keeping ex
   assert.match(httpHtml, /data-tavern-picker/);
   assert.match(httpHtml, /data-testid="chat-polish-button"/);
   assert.match(httpHtml, /Claude Opus 5\.5/);
-});
-
-test("ExtensionPicker exposes lorebook tab while hiding skills tab in CLI sessions", () => {
-  assert.deepEqual([...visibleExtensionTabs(false)], [...EXTENSION_TABS]);
-  assert.deepEqual([...visibleExtensionTabs(true)], ["quickmessages", "mode", "lorebook"]);
 });
 
 function extractExecutable(relativePath: string, name: string, bindings: Record<string, unknown>) {

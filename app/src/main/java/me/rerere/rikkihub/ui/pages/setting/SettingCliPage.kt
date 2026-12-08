@@ -53,6 +53,7 @@ import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliAgentDefaultConfig
 import me.rerere.rikkihub.data.cli.CliCatalogStore
 import me.rerere.rikkihub.data.cli.CliEnvOverride
+import me.rerere.rikkihub.data.cli.CliHistory
 import me.rerere.rikkihub.data.cli.CliPermissionMode
 import me.rerere.rikkihub.data.cli.CustomCliAgentConfig
 import me.rerere.rikkihub.data.datastore.Settings
@@ -64,6 +65,7 @@ import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.CompactListItem
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
+import me.rerere.rikkihub.ui.components.ui.switchItem
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
@@ -251,6 +253,72 @@ fun SettingCliPage(vm: SettingVM = koinViewModel()) {
                                     selected = settings.sharedCliWorkspaceId == ws.id,
                                     onClick = { vm.updateSettings { it.copy(sharedCliWorkspaceId = ws.id) } },
                                 )
+                            }
+                        }
+                    }
+
+                    switchItem(
+                        checked = settings.cliHistoryPrompt.enabled,
+                        onCheckedChange = { enabled ->
+                            vm.updateSettings { it.copy(cliHistoryPrompt = it.cliHistoryPrompt.copy(enabled = enabled)) }
+                        },
+                        supportingContent = { Text(stringResource(R.string.cli_history_desc)) },
+                        searchKey = R.string.cli_history_title,
+                        modifier = Modifier.testTag("cli_history_enabled"),
+                    ) {
+                        Text(stringResource(R.string.cli_history_title))
+                    }
+
+                    if (settings.cliHistoryPrompt.enabled) {
+                        formItem(
+                            headlineContent = { Text(stringResource(R.string.cli_history_guide_title)) },
+                            supportingContent = { Text(stringResource(R.string.cli_history_guide_desc)) },
+                            searchKey = R.string.cli_history_guide_title,
+                        ) {
+                            val stored = settings.cliHistoryPrompt.guide
+                            var text by remember(stored) { mutableStateOf(stored) }
+                            OutlinedTextField(
+                                value = text,
+                                onValueChange = { text = it },
+                                placeholder = {
+                                    Text(CliHistory.GUIDE, style = MaterialTheme.typography.bodySmall)
+                                },
+                                textStyle = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("cli_history_guide"),
+                                minLines = 3,
+                            )
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                if (stored.isNotEmpty()) {
+                                    TextButton(
+                                        onClick = {
+                                            vm.updateSettings { it.copy(cliHistoryPrompt = it.cliHistoryPrompt.copy(guide = "")) }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.heightIn(min = 28.dp),
+                                    ) {
+                                        Text(
+                                            stringResource(R.string.tavern_note_use_default),
+                                            style = MaterialTheme.typography.labelMedium,
+                                        )
+                                    }
+                                }
+                                TextButton(
+                                    onClick = {
+                                        vm.updateSettings { it.copy(cliHistoryPrompt = it.cliHistoryPrompt.copy(guide = text.trim())) }
+                                    },
+                                    enabled = text.trim() != stored,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 28.dp)
+                                        .testTag("cli_history_guide_save"),
+                                ) {
+                                    Text(
+                                        stringResource(R.string.chat_page_save),
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
                             }
                         }
                     }

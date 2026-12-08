@@ -680,16 +680,16 @@ class ChatToolFactory(
 
     /**
      * Collects RikkiHub-native tools bridged into `AcpLocalBridge` (`/mcp`) for CLI sessions:
-     * memory, Qubagu rules, recent chats, non-PseudoIo local tools, and (in pure-chat mode without
-     * `read_file`) skill reading tools.
+     * memory, Qubagu rules, recent chats, non-PseudoIo local tools, and `use_skill` when [bridgeSkills]
+     * (the turn's skills go through the bridge, see `CliPrompts.skillDelivery`).
      */
     suspend fun buildCliNativeTools(
         settings: Settings,
         assistant: Assistant,
-        usesSharedWorkspace: Boolean,
+        bridgeSkills: Boolean,
     ): List<Tool> {
         val nonPseudoLocal = assistant.localTools.filter { it !is LocalToolOption.PseudoIo }
-        val allSkills = if (usesSharedWorkspace && assistant.enabledSkills.isNotEmpty()) {
+        val allSkills = if (bridgeSkills && assistant.enabledSkills.isNotEmpty()) {
             skillManager.listSkills()
         } else {
             emptyList()
@@ -713,7 +713,7 @@ class ChatToolFactory(
                     ),
                 )
             }
-            if (usesSharedWorkspace && assistant.enabledSkills.any { it != QUBAGU_RULES_SKILL }) {
+            if (bridgeSkills && assistant.enabledSkills.any { it != QUBAGU_RULES_SKILL }) {
                 addAll(
                     createSkillTools(
                         enabledSkills = assistant.enabledSkills - QUBAGU_RULES_SKILL,

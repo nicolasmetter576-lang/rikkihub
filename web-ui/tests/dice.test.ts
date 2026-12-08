@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import enInput from "../app/locales/en-US/input.json";
+import enMessage from "../app/locales/en-US/message.json";
+import zhInput from "../app/locales/zh-CN/input.json";
+import zhMessage from "../app/locales/zh-CN/message.json";
+import enTavern from "../app/overlay/locales/en-US/tavern.json";
+import zhTavern from "../app/overlay/locales/zh-CN/tavern.json";
 import {
+  DICE_POSITIONS,
   canonicalDiceJson,
   diceExportJson,
   diceResultsOfParts,
@@ -124,4 +131,17 @@ test("results are read from the first part carrying the dice record", () => {
   assert.equal(diceRollDetail(result as never), "2d6+3 = 4 + 5 + 3 = 12");
   assert.equal(diceRollDetail({ ...result, roll: "1–20", faces: [], value: 7 } as never), "1–20 → 7");
   assert.equal(diceRollDetail({ ...result, roll: "2d6-1", faces: [1, 2], value: 2 } as never), "2d6-1 = 1 + 2 + (-1) = 2");
+});
+
+test("every insert position has a label in the editor, the picker and the result chip", () => {
+  const editorKey = (position: string) =>
+    "position" + position.toLowerCase().replace(/(^|_)([a-z])/g, (_, __, c: string) => c.toUpperCase());
+  for (const position of DICE_POSITIONS) {
+    for (const [tavern, input, message] of [[enTavern, enInput, enMessage], [zhTavern, zhInput, zhMessage]] as const) {
+      assert.ok((tavern.dice as Record<string, string>)[editorKey(position)], `editor ${position}`);
+      assert.ok((input.injection as Record<string, string>)[`dice_position_${position}`], `picker ${position}`);
+      assert.ok((message.dice as Record<string, string>)[`position_${position}`], `chip ${position}`);
+    }
+  }
+  assert.deepEqual([...DICE_POSITIONS].sort(), ["SYSTEM_END", "SYSTEM_TOP", "USER_BOTTOM", "USER_TOP"]);
 });

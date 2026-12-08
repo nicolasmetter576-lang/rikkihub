@@ -25,6 +25,18 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import kotlin.uuid.Uuid
 
+/** What a fresh CLI session is told about the earlier chat (CLI settings page). */
+@Serializable
+data class CliHistoryPrompt(
+    /** Off: no history guide, no inline earlier chat and no `history_read` tool; the history folder is still written. */
+    val enabled: Boolean = true,
+    /** Replaces [CliHistory.GUIDE] when not blank. */
+    val guide: String = "",
+) {
+    /** The first-prompt text pointing at the history files. */
+    val effectiveGuide: String get() = guide.trim().ifEmpty { CliHistory.GUIDE }
+}
+
 /**
  * The earlier chat as files that a fresh ACP session reads itself at [GUEST_DIR], instead of text in
  * its first prompt (an agent's single message has a size cap; a tool result does not).
@@ -50,6 +62,13 @@ class CliHistory(private val root: File) {
      * written. Canonical, as a required bind must be (Android's files dir `/data/user/0/…` is a link).
      */
     fun mountSource(conversationId: Uuid): File = filesDir(conversationId.toString()).apply { mkdirs() }.canonicalFile
+
+    /**
+     * The folder bound at [CliSkills.GUEST_DIR]: beside `files`, so it goes with the conversation (deleted and swept
+     * with it) but stays out of the file manager.
+     */
+    fun skillsMountSource(conversationId: Uuid): File =
+        File(root, "$conversationId/$SKILLS_DIR").apply { mkdirs() }.canonicalFile
 
     /** Reads which conversations have a history folder (startup). */
     fun load() {
@@ -165,6 +184,7 @@ class CliHistory(private val root: File) {
         const val INDEX = "index.md"
         const val RECENT = "recent.md"
         private const val FILES_DIR = "files"
+        private const val SKILLS_DIR = "skills"
         private const val STATE_FILE = "state.json"
 
         /** One `read_file` of agy reads at most 800 lines or 46,080 bytes, line-number prefixes included. */
@@ -330,14 +350,17 @@ class CliHistory(private val root: File) {
          * reading the history is what the first prompt asks for, so it is not put to the user. Outside the
          * workspace, agy asks before every read, which stalled each rebuilt session on approvals.
          */
-        fun isHistoryRead(toolCall: JsonObject): Boolean {
+        fun isHistoryRead(toolCall: JsonObject): Boolean = isReadInside(toolCall, GUEST_DIR)
+
+        /** Whether [toolCall] is a read whose every path lies in the absolute guest directory [root]. */
+        internal fun isReadInside(toolCall: JsonObject, root: String): Boolean {
             if (toolCall.str("kind") != "read") return false
             val paths = toolCall.arr("locations").mapNotNull { (it as? JsonObject)?.str("path") } +
                 toolCall.obj("rawInput")?.filterKeys { it.equals("path", ignoreCase = true) || it.equals("file_path", ignoreCase = true) }
                     ?.values?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
             return paths.isNotEmpty() && paths.all { path ->
                 val normalized = Paths.get(path).normalize().toString()
-                path.startsWith("/") && (normalized == GUEST_DIR || normalized.startsWith("$GUEST_DIR/"))
+                path.startsWith("/") && (normalized == root || normalized.startsWith("$root/"))
             }
         }
 
@@ -355,7 +378,7 @@ class CliHistory(private val root: File) {
         }
 
         /** Deletes [path] and everything under it without following links (a link is removed, not its target). */
-        private fun deleteTree(path: Path) {
+        internal fun deleteTree(path: Path) {
             if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return
             Files.walkFileTree(path, object : SimpleFileVisitor<Path>() {
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {

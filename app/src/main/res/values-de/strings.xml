@@ -1115,7 +1115,6 @@
   <string name="cli_character_chat_plain_hint">Charakter-Chats verwenden den normalen HTTP-Modus (Arbeitsbereichs-CLI deaktiviert)</string>
   <string name="cli_prompt_entries_scope_hint">Im CLI-Modus werden nur aktivierte Nur-Text-Einträge übergeben</string>
   <string name="cli_mode_injections_scope_hint">Im CLI-Modus gelten nur aktivierte Nur-Text-Einträge</string>
-  <string name="cli_skills_unsupported_hint">App-interne Skills werden im CLI-Modus noch nicht automatisch eingefügt</string>
   <string name="cli_system_prompt_restarts_hint">Eine Änderung startet die CLI-Sitzung beim nächsten Zug neu</string>
   <string name="cli_assistant_default_banner">Dieser Assistent nutzt standardmäßig die Workspace-CLI: HTTP-Modell- und Sampling-Parameter gelten nur in normalen Chats</string>
   <string name="cli_assistant_default_clear">Standard-CLI ausschalten</string>
@@ -1123,6 +1122,10 @@
   <string name="cli_error_curl_missing">curl wurde im Workspace-Container nicht gefunden und wird für den Antigravity-Guard benötigt. Installiere curl im Terminal oder wechsle im CLI-Panel auf „Roh-agy“.</string>
   <string name="cli_shared_env_title">Geteilte CLI-Laufzeit (Nur Chat)</string>
   <string name="cli_shared_env_desc">Reine Chat-Sitzungen nutzen nur die agy-Laufzeit; Arbeitsbereich-Dateien bleiben vollständig isoliert.</string>
+  <string name="cli_history_title">Neuen Sitzungen den bisherigen Chat geben</string>
+  <string name="cli_history_desc">Wenn eine CLI-Sitzung neu beginnt (erste Runde, Neustart, Bearbeiten, Neu generieren), soll der Agent die bisherigen Nachrichten aus /.antihistory lesen oder bekommt kurze Chats direkt mit. Aus: Der Agent sieht nur die neue Nachricht; der Verlaufsordner bleibt erhalten.</string>
+  <string name="cli_history_guide_title">Verlaufshinweis</string>
+  <string name="cli_history_guide_desc">Wird zu Beginn einer neuen Sitzung gesendet, wenn der bisherige Chat in /.antihistory liegt. Leer lassen für den eingebauten Text im Feld.</string>
   <string name="cli_shared_env_off">Aus</string>
   <string name="cli_shared_env_auto">Lokalen Arbeitsbereich mit agy automatisch wählen</string>
   <string name="cli_global_defaults_title">Globale Standards</string>
@@ -1632,10 +1635,16 @@
   <string name="dice_not_found">Diesen Würfel gibt es nicht mehr</string>
   <string name="dice_outcomes_count">%1$d Ergebnisse</string>
   <string name="dice_position">Einfügen bei</string>
+  <string name="dice_position_system_top">Anfang System-Prompt</string>
+  <string name="dice_position_group_system">System-Prompt</string>
+  <string name="dice_position_group_user">Nachricht</string>
+  <string name="dice_position_top">Anfang</string>
+  <string name="dice_position_bottom">Ende</string>
   <string name="dice_position_system_end">Ende System-Prompt</string>
   <string name="dice_position_user_top">Nachrichtenanfang</string>
   <string name="dice_position_user_bottom">Nachrichtenende</string>
   <string name="dice_system_end_cache_hint">Hier ändert sich der System-Prompt mit jeder Nachricht, der Prompt-Cache des Anbieters kann den Chat also nicht wiederverwenden und Anfragen können mehr kosten. Nachrichtenanfang oder -ende lassen den Cache intakt.</string>
+  <string name="dice_system_top_cache_hint">Ganz oben ändert sich der gesamte System-Prompt mit jeder Nachricht; der Prompt-Cache des Anbieters kann nichts davon wiederverwenden, und Anfragen können mehr kosten. Nachrichtenanfang oder -ende lassen den Cache intakt.</string>
   <string name="dice_type_range">Zahlenbereich</string>
   <string name="dice_type_expression">Würfelnotation</string>
   <string name="dice_range_min">Min</string>

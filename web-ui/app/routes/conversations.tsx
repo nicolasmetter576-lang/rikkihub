@@ -1064,7 +1064,7 @@ const ConversationTimeline = React.memo(
                     onOpenContextUsage={isCliSession ? undefined : onOpenContextUsage}
                     onRegenerate={onRegenerate}
                     onRerollDice={
-                      !isCliSession && !isGenerating && message.id === latestUserMessageId ? onRerollDice : undefined
+                      !isGenerating && message.id === latestUserMessageId ? onRerollDice : undefined
                     }
                     onSelectBranch={onSelectBranch}
                     onToggleFavorite={onToggleFavorite}

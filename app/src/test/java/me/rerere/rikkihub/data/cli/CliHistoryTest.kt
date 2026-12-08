@@ -218,6 +218,16 @@ class CliHistoryTest {
     }
 
     @Test
+    fun historyPromptDefaultsToTheBuiltInGuideAndStoredSettingsKeepWorking() {
+        assertTrue(CliHistoryPrompt().enabled)
+        assertEquals(CliHistory.GUIDE, CliHistoryPrompt(guide = "   ").effectiveGuide)
+        assertEquals("Read /.antihistory first.", CliHistoryPrompt(guide = "  Read /.antihistory first.\n").effectiveGuide)
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        assertEquals(CliHistoryPrompt(enabled = false), json.decodeFromString<CliHistoryPrompt>("{\"enabled\":false}"))
+        assertEquals(CliHistoryPrompt(), json.decodeFromString<CliHistoryPrompt>("{}"))
+    }
+
+    @Test
     fun onlyReadsInsideTheHistoryFolderGoWithoutAsking() {
         fun call(kind: String, vararg paths: String, raw: String? = null) = buildJsonObject {
             put("kind", kind)

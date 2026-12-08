@@ -258,8 +258,9 @@ object CreatorSchemaCatalog {
                         "(at most ${DiceRules.MAX_RANGE_SPAN} apart, within ±${DiceRules.MAX_RANGE_VALUE}); " +
                         "{\"type\":\"expression\",\"count\":2,\"sides\":6,\"modifier\":3}: the sum of count dice with sides faces, plus modifier " +
                         "(count 1..${DiceRules.MAX_COUNT}, sides ${DiceRules.MIN_SIDES}..${DiceRules.MAX_SIDES}, modifier within ±${DiceRules.MAX_MODIFIER})",
-                    "position" to "USER_BOTTOM (end of the user's message), USER_TOP (start of it) or SYSTEM_END (end of the system prompt; " +
-                        "the system prompt then changes every turn, which defeats prompt caching)",
+                    "position" to "USER_BOTTOM (end of the user's message), USER_TOP (start of it), SYSTEM_END (end of the system prompt) or " +
+                        "SYSTEM_TOP (start of the system prompt); in the system prompt it changes every turn, which defeats prompt caching " +
+                        "(SYSTEM_TOP for the whole prompt)",
                     "tag" to "XML tag name: letters, digits, _ - . ; starts with a letter or _; at most ${DiceRules.MAX_TAG_LENGTH} characters. " +
                         "When several selected dice share a tag, they are numbered by priority: dice_1, dice_2",
                     "outcomes" to "up to ${DiceRules.MAX_OUTCOMES} items {from, to, label, prompt}: from..to is an inclusive range of rolled values " +

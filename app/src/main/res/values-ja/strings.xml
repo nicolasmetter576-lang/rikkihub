@@ -593,7 +593,6 @@
   <string name="cli_character_chat_plain_hint">キャラクターチャットは通常の HTTP モードを使用します（ワークスペース CLI 無効）</string>
   <string name="cli_prompt_entries_scope_hint">CLI モードでは有効なプレーンテキスト項目のみが渡されます</string>
   <string name="cli_mode_injections_scope_hint">CLI モードでは有効なプレーンテキスト項目のみが適用されます</string>
-  <string name="cli_skills_unsupported_hint">CLI モードではアプリ内スキルはまだ自動注入されません</string>
   <string name="cli_system_prompt_restarts_hint">変更すると次のターンで CLI セッションが再起動します</string>
   <string name="cli_assistant_default_banner">このアシスタントは既定でワークスペース CLI を使用します。HTTP モデルとサンプリング設定は通常チャットでのみ有効です</string>
   <string name="cli_assistant_default_clear">既定の CLI をオフにする</string>
@@ -601,6 +600,10 @@
   <string name="cli_error_curl_missing">このワークスペースコンテナに curl が見つからないため、Antigravity ガードを有効にできません。ターミナルで curl をインストールするか、CLI パネルで「Raw agy」に切り替えてください。</string>
   <string name="cli_shared_env_title">共有 CLI ランタイム（純チャット用）</string>
   <string name="cli_shared_env_desc">純チャットは agy ランタイムのみを借用し、ワークスペースのファイルは完全に隔離されます。</string>
+  <string name="cli_history_title">新しいセッションにこれまでの会話を渡す</string>
+  <string name="cli_history_desc">CLI セッションが新しく始まるとき（初回、再起動、編集、再生成）、エージェントに /.antihistory からこれまでのメッセージを読むよう伝えます（短い会話はそのまま添付）。オフにすると新しいメッセージだけが渡されます。履歴フォルダーは残ります。</string>
+  <string name="cli_history_guide_title">履歴の案内文</string>
+  <string name="cli_history_guide_desc">これまでの会話が /.antihistory にあるとき、新しいセッションの最初に送ります。空欄なら欄内に表示されている組み込みの文を使います。</string>
   <string name="cli_shared_env_off">オフ</string>
   <string name="cli_shared_env_auto">agy 導入済みのローカルワークスペースを自動選択</string>
   <string name="cli_global_defaults_title">グローバル既定値</string>
@@ -931,10 +934,16 @@
   <string name="dice_not_found">このダイスはもうありません</string>
   <string name="dice_outcomes_count">%1$d 段階</string>
   <string name="dice_position">挿入位置</string>
+  <string name="dice_position_system_top">システム先頭</string>
+  <string name="dice_position_group_system">システムプロンプト</string>
+  <string name="dice_position_group_user">メッセージ</string>
+  <string name="dice_position_top">先頭</string>
+  <string name="dice_position_bottom">末尾</string>
   <string name="dice_position_system_end">システム末尾</string>
   <string name="dice_position_user_top">メッセージ先頭</string>
   <string name="dice_position_user_bottom">メッセージ末尾</string>
   <string name="dice_system_end_cache_hint">この位置ではメッセージごとにシステムプロンプトが変わるため、プロバイダーのプロンプトキャッシュが会話を再利用できず、料金が上がることがあります。メッセージの先頭か末尾ならキャッシュは効いたままです。</string>
+  <string name="dice_system_top_cache_hint">先頭に置くとメッセージごとにシステムプロンプト全体が変わるため、プロバイダーのプロンプトキャッシュがまったく使えず、料金が上がることがあります。メッセージの先頭か末尾ならキャッシュは効いたままです。</string>
   <string name="dice_type_range">整数の範囲</string>
   <string name="dice_type_expression">ダイス表記</string>
   <string name="dice_range_min">最小</string>

@@ -15,7 +15,7 @@ export const MAX_MODIFIER = 1000;
 export const MAX_RANGE_VALUE = 1_000_000;
 export const MAX_RANGE_SPAN = 100_000;
 
-export const DICE_POSITIONS: ReadonlyArray<DicePosition> = ["USER_BOTTOM", "USER_TOP", "SYSTEM_END"];
+export const DICE_POSITIONS: ReadonlyArray<DicePosition> = ["SYSTEM_TOP", "SYSTEM_END", "USER_TOP", "USER_BOTTOM"];
 
 const TAG = /^[\p{L}_][\p{L}\p{N}_.-]*$/u;
 const EXPRESSION = /^\s*(\d*)\s*[dD]\s*(\d+)\s*(?:([+-])\s*(\d+))?\s*$/;

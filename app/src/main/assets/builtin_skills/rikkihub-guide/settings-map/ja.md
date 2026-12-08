@@ -128,6 +128,8 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - ワークスペース CLI
   - 既定の承認方式
   - 共有 CLI ランタイム（純チャット用）
+  - 新しいセッションにこれまでの会話を渡す
+  - 履歴の案内文
   - 既定のモデルとオプション
   - 内蔵
   - カスタム

@@ -6,7 +6,8 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.prompts.buildMemoryPrompt
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
-import me.rerere.rikkihub.data.ai.tools.QUBAGU_RULES_SKILL
+import me.rerere.rikkihub.data.ai.tools.escapeSkillXmlText
+import me.rerere.rikkihub.data.ai.tools.formatAvailableSkillsXml
 import me.rerere.rikkihub.data.ai.tools.formatEffectiveSkillsXml
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.files.SkillMetadata
@@ -64,6 +65,7 @@ object CliPrompts {
         memoryFiles: List<MemoryFile> = emptyList(),
         bookPromptLanguage: BookPromptLanguage? = null,
         bridgedToolCheatSheet: String? = null,
+        skillDelivery: SkillDelivery? = skillDelivery(assistant, allSkills, usesSharedWorkspace, true, exposedTargets, filesScope),
     ): String {
         val basePrompt = conversation.customSystemPrompt
             ?.takeIf { assistant.allowConversationSystemPrompt && it.isNotBlank() }
@@ -90,11 +92,11 @@ object CliPrompts {
             exposedTargets = exposedTargets,
             filesScope = filesScope,
             rootfsEnvironment = rootfsEnvironment,
-            allSkills = allSkills,
             usesSharedWorkspace = usesSharedWorkspace,
             memoryFiles = memoryFiles,
             bookPromptLanguage = bookPromptLanguage,
             bridgedToolCheatSheet = bridgedToolCheatSheet,
+            skillDelivery = skillDelivery,
         )
 
         val assembled = (anchored(LibraryEntryMeta.BEFORE_SYSTEM) +
@@ -106,6 +108,40 @@ object CliPrompts {
             .joinToString("\n\n")
 
         return applyStaticMacros(assembled, userName = userName, charName = assistant.name)
+    }
+
+    /** How a CLI turn gets the assistant's enabled skills ([entries]: the effective skills, in listing order). */
+    data class SkillDelivery(val via: Via, val entries: List<CliSkills.Entry>) {
+        enum class Via {
+            /** The bridged `use_skill` tool. */
+            TOOL,
+            /** The workspace's `/skills` and `/builtin_skills` mounts. */
+            MOUNTS,
+            /** Copies of the enabled skills at [CliSkills.GUEST_DIR]. */
+            FOLDER,
+        }
+    }
+
+    /**
+     * Shared pure-chat workspaces and agents that cannot read files load skills through the bridged `use_skill`;
+     * a workspace that mounts `/skills` (chat not confined to a FILES subdirectory) lists them there; any other
+     * agent reads the per-conversation copies at [CliSkills.GUEST_DIR]. Null when no skill is enabled.
+     */
+    fun skillDelivery(
+        assistant: Assistant,
+        allSkills: List<SkillMetadata>,
+        usesSharedWorkspace: Boolean,
+        canReadFiles: Boolean,
+        exposedTargets: Set<String>,
+        filesScope: String?,
+    ): SkillDelivery? {
+        val entries = CliSkills.layout(assistant.enabledSkills, allSkills).takeIf { it.isNotEmpty() } ?: return null
+        val via = when {
+            usesSharedWorkspace || !canReadFiles -> SkillDelivery.Via.TOOL
+            filesScope == null && "/skills" in exposedTargets -> SkillDelivery.Via.MOUNTS
+            else -> SkillDelivery.Via.FOLDER
+        }
+        return SkillDelivery(via, entries)
     }
 
     /** Named section captured during [rikkihubAppendixDetailed] / [CliTavernAdapter.buildStablePromptDetailed] without changing output bytes. */
@@ -122,22 +158,22 @@ object CliPrompts {
         exposedTargets: Set<String> = emptySet(),
         filesScope: String? = null,
         rootfsEnvironment: RootfsEnvironment? = null,
-        allSkills: List<SkillMetadata> = emptyList(),
         usesSharedWorkspace: Boolean = false,
         memoryFiles: List<MemoryFile> = emptyList(),
         bookPromptLanguage: BookPromptLanguage? = null,
         bridgedToolCheatSheet: String? = null,
+        skillDelivery: SkillDelivery? = null,
     ): String = rikkihubAppendixDetailed(
         assistant = assistant,
         settings = settings,
         exposedTargets = exposedTargets,
         filesScope = filesScope,
         rootfsEnvironment = rootfsEnvironment,
-        allSkills = allSkills,
         usesSharedWorkspace = usesSharedWorkspace,
         memoryFiles = memoryFiles,
         bookPromptLanguage = bookPromptLanguage,
         bridgedToolCheatSheet = bridgedToolCheatSheet,
+        skillDelivery = skillDelivery,
     ).first
 
     /** Same byte-exact text as [rikkihubAppendix], paired with ordered section metadata for transparent previews. */
@@ -147,11 +183,11 @@ object CliPrompts {
         exposedTargets: Set<String> = emptySet(),
         filesScope: String? = null,
         rootfsEnvironment: RootfsEnvironment? = null,
-        allSkills: List<SkillMetadata> = emptyList(),
         usesSharedWorkspace: Boolean = false,
         memoryFiles: List<MemoryFile> = emptyList(),
         bookPromptLanguage: BookPromptLanguage? = null,
         bridgedToolCheatSheet: String? = null,
+        skillDelivery: SkillDelivery? = null,
     ): Pair<String, List<PromptSection>> {
         val envSection = if (usesSharedWorkspace) {
             null
@@ -184,49 +220,43 @@ object CliPrompts {
             null
         }
 
-        val skillsSection = if (
-            !usesSharedWorkspace &&
-            filesScope == null &&
-            "/skills" in exposedTargets &&
-            assistant.enabledSkills.isNotEmpty()
-        ) {
-            val available = allSkills
-                .sortedBy { it.isBuiltin }
-                .distinctBy { it.name }
-                .filter { it.name in assistant.enabledSkills && it.name != QUBAGU_RULES_SKILL }
-            if (available.isNotEmpty()) {
-                buildString {
-                    appendLine("**Skills**")
-                    appendLine(
-                        "You have access to the following skills. Read a skill's `SKILL.md` with your file-reading tool when the user's request matches, and follow its instructions."
-                    )
-                    appendLine("<available_skills>")
-                    appendLine(formatEffectiveSkillsXml(available, exposedTargets).trimEnd())
-                    append("</available_skills>")
+        val skillsSection = skillDelivery?.let { delivery ->
+            val skills = delivery.entries.map { it.skill }
+            buildString {
+                appendLine("**Skills**")
+                when (delivery.via) {
+                    SkillDelivery.Via.TOOL -> {
+                        appendLine(
+                            "You have access to the following skills. Load a skill with `call_mcp_tool(ServerName=\"${AcpLocalBridge.SERVER_NAME}\", ToolName=\"${AcpLocalBridge.NATIVE_PREFIX}use_skill\", Arguments={\"name\":\"...\"})` when relevant."
+                        )
+                        appendLine("<available_skills>")
+                        appendLine(formatEffectiveSkillsXml(skills, emptySet()).trimEnd())
+                    }
+                    SkillDelivery.Via.MOUNTS -> {
+                        appendLine(
+                            "You have access to the following skills. Read a skill's `SKILL.md` with your file-reading tool when the user's request matches, and follow its instructions."
+                        )
+                        appendLine("<available_skills>")
+                        appendLine(formatEffectiveSkillsXml(skills, exposedTargets).trimEnd())
+                    }
+                    SkillDelivery.Via.FOLDER -> {
+                        appendLine(
+                            "You have access to the following skills. Their files are copied under `${CliSkills.GUEST_DIR}` (read-only). Read a skill's `SKILL.md` with your file-reading tool when the user's request matches, and follow its instructions."
+                        )
+                        appendLine("<available_skills>")
+                        appendLine(formatAvailableSkillsXml(skills.map { it.name to it.description }).trimEnd())
+                        appendLine("<skill_locations>")
+                        delivery.entries.forEach { entry ->
+                            appendLine(
+                                "<skill_location><name>${escapeSkillXmlText(entry.skill.name)}</name>" +
+                                    "<path>${escapeSkillXmlText(entry.guestPath)}</path></skill_location>"
+                            )
+                        }
+                        appendLine("</skill_locations>")
+                    }
                 }
-            } else {
-                null
+                append("</available_skills>")
             }
-        } else if (usesSharedWorkspace && assistant.enabledSkills.any { it != QUBAGU_RULES_SKILL }) {
-            val available = allSkills
-                .sortedBy { it.isBuiltin }
-                .distinctBy { it.name }
-                .filter { it.name in assistant.enabledSkills && it.name != QUBAGU_RULES_SKILL }
-            if (available.isNotEmpty()) {
-                buildString {
-                    appendLine("**Skills**")
-                    appendLine(
-                        "You have access to the following skills. Load a skill with `call_mcp_tool(ServerName=\"${AcpLocalBridge.SERVER_NAME}\", ToolName=\"${AcpLocalBridge.NATIVE_PREFIX}use_skill\", Arguments={\"name\":\"...\"})` when relevant."
-                    )
-                    appendLine("<available_skills>")
-                    appendLine(formatEffectiveSkillsXml(available, emptySet()).trimEnd())
-                    append("</available_skills>")
-                }
-            } else {
-                null
-            }
-        } else {
-            null
         }
 
         val titleSection = if (assistant.enableMessageTitle) {

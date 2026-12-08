@@ -131,6 +131,8 @@ internal val settingSearchItems = listOf(
     // SettingCliPage
     SettingSearchItem(R.string.cli_default_permission_title, Screen.SettingCli),
     SettingSearchItem(R.string.cli_shared_env_title, Screen.SettingCli),
+    SettingSearchItem(R.string.cli_history_title, Screen.SettingCli),
+    SettingSearchItem(R.string.cli_history_guide_title, Screen.SettingCli),
     SettingSearchItem(R.string.cli_default_options_title, Screen.SettingCli),
     SettingSearchItem(R.string.cli_builtin, Screen.SettingCli),
     SettingSearchItem(R.string.cli_custom, Screen.SettingCli),

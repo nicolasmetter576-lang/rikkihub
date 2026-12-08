@@ -61,8 +61,8 @@ data class CliLaunch(
     val usesSharedWorkspace: Boolean = false,
     /** Minimal exposed mount targets when [usesSharedWorkspace] is true (e.g. `/upload` for attachments). */
     val exposedTargetsOverride: Set<String> = emptySet(),
-    /** Whether to bind `CliHistory` at `/.antihistory`; disabled for ephemeral catalog probes. */
-    val mountHistory: Boolean = true,
+    /** Whether to bind the conversation's folders (`CliHistory` at `/.antihistory`, `CliSkills` at `/.rkskills`); off for ephemeral catalog probes. */
+    val mountConversationFolders: Boolean = true,
     /** Explicit isolated `/workspace` directory for ephemeral probes so shared pure-chat workspace is never touched. */
     val explicitWorkspaceDir: java.io.File? = null,
 )
@@ -409,7 +409,7 @@ class AcpSessionManager internal constructor(
             useLocalBridge = false,
             usesSharedWorkspace = true,
             exposedTargetsOverride = emptySet(),
-            mountHistory = false,
+            mountConversationFolders = false,
             explicitWorkspaceDir = probeDir,
         )
         var victimToRetire: Live? = null
@@ -733,11 +733,18 @@ class AcpSessionManager internal constructor(
                         baseArgs
                     }
                     val extraBinds = buildList {
-                        if (launch.mountHistory) {
+                        if (launch.mountConversationFolders) {
                             add(
                                 WorkspaceBindMount(
                                     source = history.mountSource(launch.conversationId),
                                     target = CliHistory.GUEST_DIR,
+                                    required = true,
+                                ),
+                            )
+                            add(
+                                WorkspaceBindMount(
+                                    source = history.skillsMountSource(launch.conversationId),
+                                    target = CliSkills.GUEST_DIR,
                                     required = true,
                                 ),
                             )
@@ -795,7 +802,7 @@ class AcpSessionManager internal constructor(
             env.keys.firstNotNullOfOrNull { agent.apiKeyAuth[it] }
                 ?.takeIf { method -> started.session.agent.authMethods.any { it.id == method } }
                 ?.let { started.session.authenticate(it) }
-            if (catalogStore != null && launch.mountHistory) {
+            if (catalogStore != null && launch.mountConversationFolders) {
                 started.catalogObserver = scope.launch {
                     started.session.runtime
                         .map { Triple(it.configOptions, it.models, it.modes) }

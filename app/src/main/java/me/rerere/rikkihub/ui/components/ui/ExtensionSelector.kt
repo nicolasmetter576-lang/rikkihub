@@ -11,7 +11,6 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -248,28 +247,11 @@ fun ExtensionSelector(
 
                 ExtensionTab.SKILLS -> {
                     Column(modifier = Modifier.fillMaxSize()) {
-                        if (isCliSession) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                shape = MaterialTheme.shapes.small,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.cli_skills_unsupported_hint),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.padding(10.dp),
-                                )
-                            }
-                        }
                         if (skills.isNotEmpty()) {
                             SkillsContent(
                                 skills = skills,
                                 enabledSkills = assistant.enabledSkills,
                                 onToggle = { name, checked ->
-                                    if (isCliSession) return@SkillsContent
                                     val newSkills = if (checked) {
                                         assistant.enabledSkills + name
                                     } else {

@@ -128,6 +128,8 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - Workspace CLI
   - Default approval mode
   - Shared CLI runtime (pure chat)
+  - Give new sessions the earlier chat
+  - History guide
   - Default models and options
   - Built in
   - Custom

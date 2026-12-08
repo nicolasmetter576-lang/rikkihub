@@ -593,7 +593,6 @@
   <string name="cli_character_chat_plain_hint">Чаты с персонажами используют обычный режим HTTP (без CLI рабочего пространства)</string>
   <string name="cli_prompt_entries_scope_hint">В режиме CLI передаются только включённые текстовые записи</string>
   <string name="cli_mode_injections_scope_hint">В режиме CLI действуют только включённые текстовые записи</string>
-  <string name="cli_skills_unsupported_hint">Встроенные навыки пока не добавляются автоматически в режиме CLI</string>
   <string name="cli_system_prompt_restarts_hint">Изменение перезапустит сессию CLI на следующем шаге</string>
   <string name="cli_assistant_default_banner">Этот ассистент по умолчанию использует CLI рабочей области: параметры HTTP-модели и сэмплирования действуют только в обычных чатах</string>
   <string name="cli_assistant_default_clear">Отключить CLI по умолчанию</string>
@@ -601,6 +600,10 @@
   <string name="cli_error_curl_missing">В контейнере рабочей области не найден curl, необходимый для защиты Antigravity. Установите curl через терминал или переключитесь на «Исходный agy» в панели CLI.</string>
   <string name="cli_shared_env_title">Общая среда CLI (чистый чат)</string>
   <string name="cli_shared_env_desc">Сессии чистого чата используют только среду agy; файлы рабочей области полностью изолированы.</string>
+  <string name="cli_history_title">Передавать новым сеансам прежний чат</string>
+  <string name="cli_history_desc">Когда сеанс CLI начинается заново (первый ход, перезапуск, правка, повторная генерация), агенту предлагается прочитать прежние сообщения из /.antihistory, а короткий чат передаётся сразу. Выкл.: агент видит только новое сообщение; папка истории сохраняется.</string>
+  <string name="cli_history_guide_title">Подсказка об истории</string>
+  <string name="cli_history_guide_desc">Отправляется в начале нового сеанса, когда прежний чат лежит в /.antihistory. Оставьте пустым, чтобы использовать встроенный текст из поля.</string>
   <string name="cli_shared_env_off">Выкл</string>
   <string name="cli_shared_env_auto">Автовыбор локальной среды с agy</string>
   <string name="cli_global_defaults_title">Глобальные настройки по умолчанию</string>
@@ -931,10 +934,16 @@
   <string name="dice_not_found">Этого кубика больше нет</string>
   <string name="dice_outcomes_count">Результатов: %1$d</string>
   <string name="dice_position">Куда вставлять</string>
+  <string name="dice_position_system_top">Начало системного</string>
+  <string name="dice_position_group_system">Системный промпт</string>
+  <string name="dice_position_group_user">Сообщение</string>
+  <string name="dice_position_top">Начало</string>
+  <string name="dice_position_bottom">Конец</string>
   <string name="dice_position_system_end">Конец системного</string>
   <string name="dice_position_user_top">Начало сообщения</string>
   <string name="dice_position_user_bottom">Конец сообщения</string>
   <string name="dice_system_end_cache_hint">Здесь системный промпт меняется с каждым сообщением, поэтому кэш промптов у провайдера не может переиспользовать диалог, и запросы могут стоить дороже. В начале или конце сообщения кэш продолжает работать.</string>
+  <string name="dice_system_top_cache_hint">В начале системный промпт целиком меняется с каждым сообщением, поэтому кэш промптов у провайдера не работает совсем, и запросы могут стоить дороже. В начале или конце сообщения кэш продолжает работать.</string>
   <string name="dice_type_range">Диапазон чисел</string>
   <string name="dice_type_expression">Запись кубиков</string>
   <string name="dice_range_min">Мин.</string>
