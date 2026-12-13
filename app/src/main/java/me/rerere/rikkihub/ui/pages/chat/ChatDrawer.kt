@@ -4,12 +4,15 @@ import androidx.compose.foundation.BorderStroke
 import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
 import me.rerere.rikkihub.ui.theme.amoledOutline
 import androidx.activity.ComponentActivity
-import androidx.compose.foundation.clickable
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -21,10 +24,13 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.TextAutoSize
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import androidx.compose.material3.DrawerDefaults
@@ -39,8 +45,8 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -51,10 +57,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.collectAsLazyPagingItems
@@ -62,7 +69,11 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.CheckList
 import me.rerere.hugeicons.stroke.File02
+import me.rerere.hugeicons.stroke.Forward02
+import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.ChartColumn
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Folder01
@@ -103,6 +114,36 @@ import me.rerere.hugeicons.stroke.Sorting01
 import me.rerere.hugeicons.stroke.ImageToVideo
 import me.rerere.rikkihub.ui.theme.AppSpacing
 
+private class DrawerSelection(val assistantId: Uuid, val folderId: Uuid?) {
+    var active by mutableStateOf(false)
+    var needsReview by mutableStateOf(false)
+    val items = mutableStateMapOf<Uuid, Conversation>()
+
+    fun accepts(item: Conversation) = item.assistantId == assistantId && item.folderId == folderId
+
+    fun toggle(item: Conversation) {
+        if (!accepts(item)) return
+        if (item.id in items) items.remove(item.id) else items[item.id] = item
+        if (items.isEmpty()) needsReview = false
+    }
+
+    fun clear() {
+        active = false
+        needsReview = false
+        items.clear()
+    }
+}
+
+private enum class DrawerDialog { Delete, Regenerate, Folder, NewFolder, Assistant }
+
+private val DrawerBatchAction.label: Int
+    get() = when (this) {
+        DrawerBatchAction.Delete -> R.string.chat_page_delete
+        DrawerBatchAction.RegenerateTitles -> R.string.chat_page_regenerate_title
+        is DrawerBatchAction.MoveToFolder, is DrawerBatchAction.CreateFolder -> R.string.chat_page_move_to_folder
+        is DrawerBatchAction.MoveToAssistant -> R.string.chat_page_move_to_assistant
+    }
+
 @Composable
 fun ChatDrawerContent(
     navController: Navigator,
@@ -117,6 +158,50 @@ fun ChatDrawerContent(
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
     // Keep Paging3 collection active at a stable composition site while the drawer is closed.
     val conversations = drawerVm.conversations.collectAsLazyPagingItems()
+    val folderId by drawerVm.selectedFolderId.collectAsStateWithLifecycle()
+    val selection = remember(settings.assistantId, folderId, currentId) {
+        DrawerSelection(settings.assistantId, folderId)
+    }
+    val batch by drawerVm.batch.collectAsStateWithLifecycle()
+    val result = batch?.takeUnless { it.running }
+    // Keep result handling alive when the drawer closes during a batch.
+    if (result != null) {
+        val toaster = LocalToaster.current
+        LaunchedEffect(result, selection) {
+            val shouldNavigate = drawerVm.isBatchNavigationCurrent(result, currentId)
+            if (drawerVm.batch.value !== result) return@LaunchedEffect
+            val partial = result.failed.isNotEmpty() || result.skipped.isNotEmpty()
+            selection.clear()
+            if (partial) {
+                result.items.forEach { item ->
+                    if (item.id !in result.succeeded && selection.accepts(item)) selection.items[item.id] = item
+                }
+                selection.active = selection.items.isNotEmpty()
+                selection.needsReview = selection.active
+            }
+            drawerVm.clearBatchResult()
+            conversations.refresh()
+            toaster.show(
+                context.getString(
+                    R.string.chat_batch_result, result.succeeded.size, result.skipped.size, result.failed.size,
+                ),
+                type = if (partial) ToastType.Warning else ToastType.Success,
+            )
+            if (shouldNavigate) {
+                when (val action = result.action) {
+                    DrawerBatchAction.Delete -> navigateToChatPage(navController)
+                    is DrawerBatchAction.MoveToAssistant -> vm.updateSettings { latest ->
+                        if (latest.assistants.any { it.id == action.assistantId }) {
+                            latest.copy(assistantId = action.assistantId)
+                        } else latest
+                    }
+                    DrawerBatchAction.RegenerateTitles,
+                    is DrawerBatchAction.MoveToFolder,
+                    is DrawerBatchAction.CreateFolder -> Unit
+                }
+            }
+        }
+    }
 
     if (!contentVisible) return
 
@@ -131,6 +216,8 @@ fun ChatDrawerContent(
             conversations = conversations,
             settings = settings,
             currentId = currentId,
+            selection = selection,
+            batch = batch,
         )
     }
 }
@@ -143,6 +230,8 @@ private fun ChatDrawerBody(
     conversations: LazyPagingItems<ConversationListItem>,
     settings: Settings,
     currentId: Uuid,
+    selection: DrawerSelection,
+    batch: DrawerBatchState?,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -150,7 +239,7 @@ private fun ChatDrawerBody(
     val repo = koinInject<ConversationRepository>()
 
     val folders by drawerVm.folders.collectAsStateWithLifecycle()
-    val selectedFolderId by drawerVm.selectedFolderId.collectAsStateWithLifecycle()
+    val selectedFolderId = selection.folderId
     val memoryDreaming by drawerVm.memoryDreaming.collectAsStateWithLifecycle()
     val favouriteCharacters by drawerVm.favouriteCharacters.collectAsStateWithLifecycle()
     val conversationListState = rememberLazyListState(
@@ -178,19 +267,27 @@ private fun ChatDrawerBody(
         initialValue = emptyMap(),
     )
 
-    // 移动对话状态
-    var showMoveToAssistantSheet by remember { mutableStateOf(false) }
-    var conversationToMove by remember { mutableStateOf<Conversation?>(null) }
-    val bottomSheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
+    val focusManager = LocalFocusManager.current
+    var dialog by remember(selection) { mutableStateOf<DrawerDialog?>(null) }
+    var conversationToMove by remember(selection) { mutableStateOf<Conversation?>(null) }
+    var targetAssistant by remember(selection) { mutableStateOf<Assistant?>(null) }
+    val selecting = selection.active
+    val busy = batch != null
+    BackHandler(enabled = selecting && !busy && dialog == null && targetAssistant == null) {
+        selection.clear()
+    }
+
+    fun submit(action: DrawerBatchAction) {
+        if (drawerVm.runBatch(selection.items.values.toList(), action)) {
+            dialog = null
+            targetAssistant = null
+        }
+    }
 
     // 角色选择层
     var showCharacterSheet by remember { mutableStateOf(false) }
 
     // 文件夹相关状态
-    var showMoveToFolderSheet by remember { mutableStateOf(false) }
-    var conversationToMoveFolder by remember { mutableStateOf<Conversation?>(null) }
-    val folderSheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
-    var showCreateFolderDialog by remember { mutableStateOf(false) }
     var folderToRename by remember { mutableStateOf<Folder?>(null) }
     var folderToDelete by remember { mutableStateOf<Folder?>(null) }
 
@@ -198,6 +295,11 @@ private fun ChatDrawerBody(
         modifier = Modifier.padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (batch != null) {
+            BatchProgress(batch)
+        } else if (selecting) {
+            SelectionHeader(selection, conversations)
+        } else {
             BackupReminderCard(
                 settings = settings,
                 onClick = { navController.navigate(Screen.Backup) },
@@ -222,11 +324,26 @@ private fun ChatDrawerBody(
                     folders = folders,
                     selectedFolderId = selectedFolderId,
                     onSelect = { drawerVm.selectFolder(it) },
-                    onCreate = { showCreateFolderDialog = true },
+                    onCreate = { dialog = DrawerDialog.NewFolder },
                     onRename = { folderToRename = it },
                     onDelete = { folderToDelete = it },
                     modifier = Modifier.weight(1f),
                 )
+
+                Surface(
+                    onClick = {
+                        focusManager.clearFocus(force = true)
+                        selection.active = true
+                    },
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.testTag("drawer_select_chats"),
+                ) {
+                    val label = stringResource(R.string.media_creation_page_select)
+                    Tooltip(tooltip = { Text(label) }) {
+                        Icon(HugeIcons.CheckList, label, modifier = Modifier.padding(8.dp).size(16.dp))
+                    }
+                }
 
                 ConversationSortButton(
                     sortOrder = settings.displaySetting.conversationSortOrder,
@@ -239,43 +356,55 @@ private fun ChatDrawerBody(
                     },
                 )
             }
+        }
 
-            ConversationList(
-                currentId = currentId,
-                conversations = conversations,
-                conversationJobs = conversationJobs.keys,
-                listState = conversationListState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                onClick = {
-                    navigateToChatPage(navController, it.id)
-                },
-                onRegenerateTitle = {
-                    vm.generateTitle(it, true)
-                },
-                onDelete = {
-                    scope.launch {
-                        vm.deleteConversation(it).join()
-                        conversations.refresh()
-                        if (it.id == currentId) {
-                            navigateToChatPage(navController)
-                        }
-                    }
-                },
-                onPin = {
-                    vm.updatePinnedStatus(it)
-                },
-                onMoveToAssistant = {
-                    conversationToMove = it
-                    showMoveToAssistantSheet = true
-                },
-                onMoveToFolder = {
-                    conversationToMoveFolder = it
-                    showMoveToFolderSheet = true
+        ConversationList(
+            currentId = currentId,
+            conversations = conversations,
+            conversationJobs = conversationJobs.keys,
+            listState = conversationListState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            enabled = !busy,
+            selectedIds = if (selecting) selection.items.keys else null,
+            onStartSelection = if (busy) null else { item ->
+                if (selection.accepts(item)) {
+                    selection.active = true
+                    selection.toggle(item)
                 }
-            )
+            },
+            onClick = {
+                if (selecting) selection.toggle(it) else navigateToChatPage(navController, it.id)
+            },
+            onRegenerateTitle = {
+                vm.generateTitle(it, true)
+            },
+            onDelete = {
+                scope.launch {
+                    vm.deleteConversation(it).join()
+                    conversations.refresh()
+                    if (it.id == currentId) {
+                        navigateToChatPage(navController)
+                    }
+                }
+            },
+            onPin = {
+                vm.updatePinnedStatus(it)
+            },
+            onMoveToAssistant = {
+                conversationToMove = it
+                dialog = DrawerDialog.Assistant
+            },
+            onMoveToFolder = {
+                conversationToMove = it
+                dialog = DrawerDialog.Folder
+            }
+        )
 
+        if (selecting && !busy) {
+            BatchActions(enabled = selection.items.isNotEmpty()) { dialog = it }
+        } else if (!busy) {
             if (memoryDreaming) {
                 MemoryDreamingEntry(
                     onClick = { navController.navigate(Screen.AssistantMemory(settings.assistantId.toString())) },
@@ -401,6 +530,7 @@ private fun ChatDrawerBody(
                 )
             }
         }
+    }
 
     // 选择角色 Bottom Sheet
     if (showCharacterSheet) {
@@ -424,108 +554,119 @@ private fun ChatDrawerBody(
         )
     }
 
-    // 移动到文件夹 Bottom Sheet
-    if (showMoveToFolderSheet) {
-        val doMove: (Uuid?) -> Unit = { folderId ->
-            conversationToMoveFolder?.let { conversation ->
-                drawerVm.moveConversationToFolder(conversation.id, folderId)
+    val target = targetAssistant
+    val confirm = when {
+        dialog == DrawerDialog.Delete -> DrawerBatchAction.Delete
+        dialog == DrawerDialog.Regenerate -> DrawerBatchAction.RegenerateTitles
+        target != null -> DrawerBatchAction.MoveToAssistant(target.id)
+        else -> null
+    }
+    if (confirm != null) {
+        fun dismiss() {
+            dialog = null
+            targetAssistant = null
+        }
+        val count = selection.items.size
+        AlertDialog(
+            onDismissRequest = ::dismiss,
+            title = { Text(stringResource(confirm.label)) },
+            text = {
+                val message = when {
+                    target != null -> stringResource(
+                        R.string.chat_batch_move_confirm,
+                        count,
+                        target.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) },
+                    )
+                    confirm == DrawerBatchAction.Delete -> stringResource(R.string.chat_batch_delete_confirm, count)
+                    else -> stringResource(R.string.chat_batch_titles_confirm, count)
+                }
+                Text(message, modifier = Modifier.verticalScroll(rememberScrollState()))
+            },
+            confirmButton = {
+                TextButton(onClick = { submit(confirm) }, enabled = !busy && count > 0) {
+                    if (confirm == DrawerBatchAction.Delete) {
+                        Text(stringResource(R.string.chat_page_delete), color = MaterialTheme.colorScheme.error)
+                    } else {
+                        Text(stringResource(R.string.common_confirm))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = ::dismiss) { Text(stringResource(R.string.chat_page_cancel)) }
+            },
+        )
+    }
+
+    if (dialog == DrawerDialog.Folder) {
+        val folderSheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
+        val currentFolder = if (selecting) selectedFolderId else conversationToMove?.folderId
+        fun moveToFolder(folderId: Uuid?) {
+            if (selecting) {
+                submit(DrawerBatchAction.MoveToFolder(folderId))
+            } else {
+                val item = conversationToMove ?: return
+                drawerVm.moveConversationToFolder(item.id, folderId)
                 scope.launch {
                     folderSheetState.hide()
-                    showMoveToFolderSheet = false
-                    conversationToMoveFolder = null
+                    dialog = null
+                    conversationToMove = null
                     conversations.refresh()
                 }
             }
         }
         ModalBottomSheet(
             onDismissRequest = {
-                showMoveToFolderSheet = false
-                conversationToMoveFolder = null
+                dialog = null
+                conversationToMove = null
             },
-            sheetState = folderSheetState
+            sheetState = folderSheetState,
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 400.dp)
-                    .padding(AppSpacing.sm),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp).padding(AppSpacing.sm),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = stringResource(R.string.chat_page_move_to_folder),
-                    style = MaterialTheme.typography.compactSheetTitle,
-                    modifier = Modifier.padding(bottom = 4.dp)
-                )
-
-                // 移出文件夹（未归类）
-                Surface(
-                    onClick = { doMove(null) },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
-                    color = if (conversationToMoveFolder?.folderId == null) {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    } else {
-                        MaterialTheme.colorScheme.surface
-                    },
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(AppSpacing.sm),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(HugeIcons.Folder01, null)
-                        Text(
-                            text = stringResource(R.string.chat_page_remove_from_folder),
-                            style = MaterialTheme.typography.titleMedium,
+                item {
+                    Text(
+                        text = stringResource(R.string.chat_page_move_to_folder),
+                        style = MaterialTheme.typography.compactSheetTitle,
+                        modifier = Modifier.padding(bottom = 4.dp),
+                    )
+                }
+                if (selecting) {
+                    item {
+                        FolderDestination(
+                            label = stringResource(R.string.chat_page_create_folder),
+                            icon = HugeIcons.FolderAdd,
+                            onClick = { dialog = DrawerDialog.NewFolder },
                         )
                     }
                 }
-
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(folders, key = { it.id }, contentType = { "folder" }) { folder ->
-                        val isCurrent = folder.id == conversationToMoveFolder?.folderId
-                        Surface(
-                            onClick = { doMove(folder.id) },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = MaterialTheme.shapes.medium,
-                            color = if (isCurrent) {
-                                MaterialTheme.colorScheme.surfaceVariant
-                            } else {
-                                MaterialTheme.colorScheme.surface
-                            },
-                            tonalElevation = if (isCurrent) 2.dp else 0.dp
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(AppSpacing.sm),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Icon(HugeIcons.Folder01, null)
-                                Text(
-                                    text = folder.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
+                if (!selecting || currentFolder != null) {
+                    item {
+                        FolderDestination(
+                            label = stringResource(R.string.chat_page_remove_from_folder),
+                            current = currentFolder == null,
+                            onClick = { moveToFolder(null) },
+                        )
                     }
+                }
+                val targets = folders.filter { it.assistantId == settings.assistantId && (!selecting || it.id != currentFolder) }
+                items(targets, key = { it.id }, contentType = { "folder" }) { folder ->
+                    FolderDestination(
+                        label = folder.name,
+                        current = folder.id == currentFolder,
+                        onClick = { moveToFolder(folder.id) },
+                    )
                 }
             }
         }
     }
 
     // 新建文件夹对话框
-    if (showCreateFolderDialog) {
+    if (dialog == DrawerDialog.NewFolder) {
         var name by remember { mutableStateOf("") }
         AlertDialog(
-            onDismissRequest = { showCreateFolderDialog = false },
+            onDismissRequest = { dialog = null },
             title = { Text(stringResource(R.string.chat_page_create_folder)) },
             text = {
                 OutlinedTextField(
@@ -539,14 +680,20 @@ private fun ChatDrawerBody(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        drawerVm.createFolder(name)
-                        showCreateFolderDialog = false
+                        if (selecting) {
+                            submit(DrawerBatchAction.CreateFolder(name.trim()))
+                        } else {
+                            drawerVm.createFolder(name)
+                            dialog = null
+                        }
                     },
-                    enabled = name.isNotBlank()
-                ) { Text(stringResource(R.string.chat_page_save)) }
+                    enabled = name.isNotBlank() && !busy,
+                ) {
+                    Text(stringResource(if (selecting) R.string.chat_batch_create_move else R.string.chat_page_save))
+                }
             },
             dismissButton = {
-                TextButton(onClick = { showCreateFolderDialog = false }) {
+                TextButton(onClick = { dialog = null }) {
                     Text(stringResource(R.string.chat_page_cancel))
                 }
             }
@@ -611,10 +758,11 @@ private fun ChatDrawerBody(
     }
 
     // 移动到助手 Bottom Sheet
-    if (showMoveToAssistantSheet) {
+    if (dialog == DrawerDialog.Assistant) {
+        val bottomSheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
         ModalBottomSheet(
             onDismissRequest = {
-                showMoveToAssistantSheet = false
+                dialog = null
                 conversationToMove = null
             },
             sheetState = bottomSheetState
@@ -635,17 +783,26 @@ private fun ChatDrawerBody(
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    val targets = settings.assistants.filter { it.enabled || it.id == conversationToMove?.assistantId }
+                    val targets = settings.assistants.filter {
+                        if (selecting) it.enabled && it.id != settings.assistantId
+                        else it.enabled || it.id == conversationToMove?.assistantId
+                    }
+                    if (targets.isEmpty()) {
+                        item { Text(stringResource(R.string.chat_batch_no_target), modifier = Modifier.padding(8.dp)) }
+                    }
                     items(targets, key = { it.id }, contentType = { "assistant" }) { assistant ->
                         AssistantItem(
                             assistant = assistant,
                             isCurrentAssistant = assistant.id == conversationToMove?.assistantId,
                             onClick = {
-                                conversationToMove?.let { conversation ->
+                                if (selecting) {
+                                    dialog = null
+                                    targetAssistant = assistant
+                                } else conversationToMove?.let { conversation ->
                                     vm.moveConversationToAssistant(conversation, assistant.id)
                                     scope.launch {
                                         bottomSheetState.hide()
-                                        showMoveToAssistantSheet = false
+                                        dialog = null
                                         conversationToMove = null
                                     }
                                 }
@@ -654,6 +811,165 @@ private fun ChatDrawerBody(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SelectionHeader(
+    selection: DrawerSelection,
+    conversations: LazyPagingItems<ConversationListItem>,
+) {
+    val snapshot = conversations.itemSnapshotList.items
+    val loaded = remember(snapshot, selection) {
+        snapshot.mapNotNull { (it as? ConversationListItem.Item)?.conversation?.takeIf(selection::accepts) }
+    }
+    val allLoaded = selection.items.isNotEmpty() && loaded.all { it.id in selection.items }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.history_page_selected_count, selection.items.size),
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.titleSmall,
+        )
+        TextButton(
+            onClick = {
+                if (allLoaded) {
+                    selection.items.clear()
+                    selection.needsReview = false
+                } else {
+                    loaded.forEach { if (it.id !in selection.items) selection.items[it.id] = it }
+                }
+            },
+            enabled = loaded.isNotEmpty() || allLoaded,
+            modifier = Modifier.weight(1.2f).testTag("drawer_select_loaded"),
+        ) {
+            Text(
+                text = stringResource(
+                    if (allLoaded) R.string.media_creation_page_deselect_all else R.string.chat_batch_select_loaded,
+                ),
+                maxLines = 2,
+                autoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = 14.sp),
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        IconButton(
+            onClick = selection::clear,
+            modifier = Modifier.size(40.dp).testTag("drawer_cancel_selection"),
+        ) {
+            Icon(HugeIcons.Cancel01, stringResource(R.string.media_creation_page_exit_selection))
+        }
+    }
+    if (selection.needsReview) {
+        Text(
+            text = stringResource(R.string.chat_batch_review),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+    }
+}
+
+@Composable
+private fun BatchProgress(batch: DrawerBatchState) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(batch.action.label),
+            style = MaterialTheme.typography.titleSmall,
+            modifier = Modifier.weight(1f),
+        )
+        Text("${batch.completed} / ${batch.total}", style = MaterialTheme.typography.labelLarge)
+    }
+    LinearProgressIndicator(
+        progress = { batch.completed.toFloat() / batch.total },
+        modifier = Modifier.fillMaxWidth().testTag("drawer_batch_progress"),
+    )
+}
+
+@Composable
+private fun BatchActions(enabled: Boolean, onAction: (DrawerDialog) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        BatchButton(HugeIcons.Folder01, R.string.chat_page_move_to_folder, enabled) {
+            onAction(DrawerDialog.Folder)
+        }
+        BatchButton(HugeIcons.Forward02, R.string.chat_page_move_to_assistant, enabled) {
+            onAction(DrawerDialog.Assistant)
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        BatchButton(HugeIcons.Refresh01, R.string.chat_page_regenerate_title, enabled) {
+            onAction(DrawerDialog.Regenerate)
+        }
+        BatchButton(HugeIcons.Delete01, R.string.chat_page_delete, enabled) {
+            onAction(DrawerDialog.Delete)
+        }
+    }
+}
+
+@Composable
+private fun RowScope.BatchButton(
+    icon: ImageVector,
+    label: Int,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = MaterialTheme.shapes.medium,
+        color = colors.surfaceContainerLow,
+        contentColor = when {
+            !enabled -> colors.onSurface.copy(alpha = 0.38f)
+            label == R.string.chat_page_delete -> colors.error
+            else -> colors.onSurface
+        },
+        modifier = Modifier.weight(1f).amoledOutline(MaterialTheme.shapes.medium),
+    ) {
+        Row(
+            modifier = Modifier.heightIn(min = 44.dp).padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(icon, null, modifier = Modifier.size(17.dp))
+            Text(
+                text = stringResource(label),
+                style = MaterialTheme.typography.labelMedium.copy(lineHeight = 15.sp),
+                maxLines = 2,
+                autoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = 13.sp),
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun FolderDestination(
+    label: String,
+    icon: ImageVector = HugeIcons.Folder01,
+    current: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = if (current) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
+        tonalElevation = if (current) 2.dp else 0.dp,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(AppSpacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(icon, null)
+            Text(label, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

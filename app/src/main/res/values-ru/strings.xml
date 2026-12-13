@@ -492,6 +492,14 @@
   <string name="chat_page_nickname_placeholder">Введите никнейм</string>
   <string name="chat_page_no_conversations">Нет бесед</string>
   <string name="chat_page_regenerate_title">Сгенерировать заголовок заново</string>
+  <string name="chat_batch_select_loaded">Выбрать загруженные чаты</string>
+  <string name="chat_batch_delete_confirm">Удалить выбранные чаты (%1$d)? Занятые или изменённые чаты будут пропущены.</string>
+  <string name="chat_batch_titles_confirm">Заново создать заголовки выбранных чатов (%1$d)? Для каждого чата может потребоваться отдельный платный запрос к модели. Занятые или изменённые чаты будут пропущены.</string>
+  <string name="chat_batch_move_confirm">Переместить выбранные чаты (%1$d) к ассистенту «%2$s»? При смене рабочего пространства сеансы CLI сбросятся. Если нет подходящего локального пространства или используется удалённое, чаты могут стать обычными с сохранением истории. Занятые или изменённые чаты будут пропущены.</string>
+  <string name="chat_batch_create_move">Создать и переместить</string>
+  <string name="chat_batch_no_target">Других включённых ассистентов нет.</string>
+  <string name="chat_batch_result">Готово %1$d · Пропущено %2$d · Ошибок %3$d</string>
+  <string name="chat_batch_review">Незавершённые чаты остаются выбранными. Занятые или изменённые чаты пропускаются. Перед повторной попыткой заново выберите изменённые чаты.</string>
   <string name="chat_page_save">Сохранить</string>
   <string name="chat_page_scroll_to_bottom">Прокрутить вниз</string>
   <string name="chat_page_search_chats">Поиск чатов</string>

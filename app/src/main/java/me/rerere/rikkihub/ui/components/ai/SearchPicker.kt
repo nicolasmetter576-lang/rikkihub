@@ -115,17 +115,13 @@ internal fun nextSearchModeOnToggle(
 
 /** 工具栏上的搜索按钮（只在搜索开着时显示）：点按开关，长按打开搜索设置面板。 */
 @Composable
-fun SearchPickerButton(
-    enableSearch: Boolean,
+internal fun SearchPickerButton(
+    mode: SearchMode,
     settings: Settings,
     modifier: Modifier = Modifier,
     onToggle: () -> Unit,
-    onUpdateSearchMode: (SearchMode) -> Unit,
-    onUpdateSearchService: (Int) -> Unit,
-    model: Model?,
+    onLongClick: (() -> Unit)?,
 ) {
-    var showSearchPicker by remember { mutableStateOf(false) }
-    val mode = currentSearchMode(enableSearch, model)
     val currentService = settings.searchServices.getOrNull(settings.searchServiceSelected)
     val tint = MaterialTheme.colorScheme.primary
     Row(
@@ -135,7 +131,7 @@ fun SearchPickerButton(
             .testTag("chat_toolbar_search")
             .combinedClickable(
                 onClick = onToggle,
-                onLongClick = { showSearchPicker = true },
+                onLongClick = onLongClick,
                 onLongClickLabel = stringResource(R.string.search_picker_title),
                 role = Role.Switch,
             )
@@ -159,20 +155,9 @@ fun SearchPickerButton(
             overflow = TextOverflow.Ellipsis,
         )
     }
-
-    if (showSearchPicker) {
-        SearchPickerSheet(
-            enableSearch = enableSearch,
-            settings = settings,
-            model = model,
-            onUpdateSearchMode = onUpdateSearchMode,
-            onUpdateSearchService = onUpdateSearchService,
-            onDismiss = { showSearchPicker = false },
-        )
-    }
 }
 
-/** 搜索方式面板（本地搜索 / 模型内置搜索 / 关闭、选择搜索服务）。工具栏搜索按钮和「+」面板共用。 */
+/** 输入框顶栏和底栏的网络搜索按钮共用此面板。 */
 @Composable
 fun SearchPickerSheet(
     enableSearch: Boolean,

@@ -415,10 +415,18 @@ fun MarkdownBlock(
                 Column(
                     modifier = modifier.padding(horizontal = 4.dp)
                 ) {
-                    parsed.astTree.children.fastForEach { child ->
-                        MarkdownNode(
-                            node = child, content = parsed.preprocessed, onClickCitation = onClickCitation
-                        )
+                    val children = parsed.astTree.children
+                    children.fastForEach { child ->
+                        if (child.type == MarkdownTokenTypes.EOL && child.children.isEmpty()) return@fastForEach
+                        // A fresh AST can still contain unchanged literal paragraphs. Give Compose their stable text.
+                        val leaf = if (child.type == MarkdownElementTypes.PARAGRAPH) child.children.singleOrNull() else null
+                        if (leaf is LeafASTNode && leaf.type == MarkdownTokenTypes.TEXT) {
+                            PlainParagraph(leaf.getTextInNode(parsed.preprocessed), child !== children.last())
+                        } else {
+                            MarkdownNode(
+                                node = child, content = parsed.preprocessed, onClickCitation = onClickCitation
+                            )
+                        }
                     }
                 }
             }
@@ -920,6 +928,22 @@ private class ParagraphRendered(
     val hasInlineMath: Boolean,
 )
 
+private fun String.replaceBreakTags() = if ('<' in this) replace(BREAK_LINE_REGEX, "\n") else this
+
+@Composable
+private fun PlainParagraph(text: String, hasNext: Boolean) {
+    val quoteStyle = rememberQuotedTextStyle()
+    val findStyle = rememberFindHighlightStyle()
+    val rendered = remember(text, quoteStyle, findStyle) {
+        ParagraphRendered(
+            text = AnnotatedString(text.replaceBreakTags()).withQuotedTextHighlight(quoteStyle).withFindHighlight(findStyle),
+            inlineContents = emptyMap(),
+            hasInlineMath = false,
+        )
+    }
+    ParagraphText(rendered, hasNext, Modifier)
+}
+
 @Composable
 private fun Paragraph(
     node: ASTNode,
@@ -950,48 +974,53 @@ private fun Paragraph(
     val textStyle = LocalTextStyle.current
     val density = LocalDensity.current
     val latexColorArgb = LocalContentColor.current.toArgb()
+    val rendered = remember(
+        paragraphText,
+        node.type,
+        trim,
+        enableLatexRendering,
+        latexColorArgb,
+        colorScheme,
+        textStyle,
+        density,
+        quoteStyle,
+        findStyle,
+    ) {
+        val localInlines = HashMap<String, InlineTextContent>(0)
+        val annotatedString = buildAnnotatedString {
+            node.children.fastForEach { child ->
+                appendMarkdownNodeContent(
+                    node = child,
+                    content = content,
+                    inlineContents = localInlines,
+                    colorScheme = colorScheme,
+                    onClickCitation = { latestOnClickCitation(it) },
+                    style = textStyle,
+                    density = density,
+                    trim = trim,
+                    enableLatexRendering = enableLatexRendering,
+                    latexColorArgb = latexColorArgb,
+                )
+            }
+        }.withQuotedTextHighlight(quoteStyle).withFindHighlight(findStyle)
+        ParagraphRendered(
+            text = annotatedString,
+            inlineContents = if (localInlines.isEmpty()) emptyMap() else localInlines,
+            hasInlineMath = enableLatexRendering && node.findChildOfTypeRecursive(GFMElementTypes.INLINE_MATH) != null,
+        )
+    }
+    val hasNext = node.parent?.let { it.children.lastOrNull() !== node } == true
+    ParagraphText(rendered, hasNext, modifier)
+}
+
+@Composable
+private fun ParagraphText(rendered: ParagraphRendered, hasNext: Boolean, modifier: Modifier) {
     FlowRow(
         modifier = modifier.then(
-            if (node.nextSibling() != null) Modifier.padding(bottom = LocalTextStyle.current.fontSize.toDp() * LocalParagraphSpacingRatio.current)
+            if (hasNext) Modifier.padding(bottom = LocalTextStyle.current.fontSize.toDp() * LocalParagraphSpacingRatio.current)
             else Modifier
         )
     ) {
-        val rendered = remember(
-            paragraphText,
-            node.type,
-            trim,
-            enableLatexRendering,
-            latexColorArgb,
-            colorScheme,
-            textStyle,
-            density,
-            quoteStyle,
-            findStyle,
-        ) {
-            val localInlines = HashMap<String, InlineTextContent>(0)
-            val hasInlineMath = node.findChildOfTypeRecursive(GFMElementTypes.INLINE_MATH) != null
-            val annotatedString = buildAnnotatedString {
-                node.children.fastForEach { child ->
-                    appendMarkdownNodeContent(
-                        node = child,
-                        content = content,
-                        inlineContents = localInlines,
-                        colorScheme = colorScheme,
-                        onClickCitation = { latestOnClickCitation(it) },
-                        style = textStyle,
-                        density = density,
-                        trim = trim,
-                        enableLatexRendering = enableLatexRendering,
-                        latexColorArgb = latexColorArgb,
-                    )
-                }
-            }.withQuotedTextHighlight(quoteStyle).withFindHighlight(findStyle)
-            ParagraphRendered(
-                text = annotatedString,
-                inlineContents = if (localInlines.isEmpty()) emptyMap() else localInlines,
-                hasInlineMath = hasInlineMath,
-            )
-        }
         Text(
             text = rendered.text,
             modifier = Modifier,
@@ -999,7 +1028,7 @@ private fun Paragraph(
             softWrap = true,
             overflow = TextOverflow.Visible,
             style = LocalTextStyle.current.copy(
-                lineHeight = if (rendered.hasInlineMath && enableLatexRendering) TextUnit.Unspecified else LocalTextStyle.current.lineHeight
+                lineHeight = if (rendered.hasInlineMath) TextUnit.Unspecified else LocalTextStyle.current.lineHeight
             )
         )
     }
@@ -1191,16 +1220,8 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
         }
 
         node is LeafASTNode -> {
-            val text = node.getTextInNode(content).let {
-                if (trim) {
-                    it.trim()
-                } else {
-                    it
-                }.replace(BREAK_LINE_REGEX, "\n")
-            }
-            append(
-                text = text,
-            )
+            val text = node.getTextInNode(content)
+            append((if (trim) text.trim() else text).replaceBreakTags())
         }
 
         node.type == MarkdownElementTypes.EMPH -> {
@@ -1462,18 +1483,6 @@ private fun ASTNode.getTextInNode(text: String, type: IElementType): String {
         return ""
     }
     return text.substring(startOffset, endOffset)
-}
-
-private fun ASTNode.nextSibling(): ASTNode? {
-    val brother = this.parent?.children ?: return null
-    for (i in brother.indices) {
-        if (brother[i] == this) {
-            if (i + 1 < brother.size) {
-                return brother[i + 1]
-            }
-        }
-    }
-    return null
 }
 
 private fun ASTNode.findChildOfTypeRecursive(vararg types: IElementType): ASTNode? {

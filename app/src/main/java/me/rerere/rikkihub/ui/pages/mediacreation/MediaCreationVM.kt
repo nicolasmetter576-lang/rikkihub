@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
@@ -129,6 +130,8 @@ class MediaCreationVM(
 
     val nodes: Flow<PagingData<MediaCreationNode>> = repository.observeNodes(sessionId).cachedIn(viewModelScope)
 
+    internal fun observeRecord(id: Uuid) = repository.observeRecord(id).flowOn(Dispatchers.Default)
+
     val selection: StateFlow<MediaCreationModelSelection?> =
         combine(settingsStore.settingsFlow, draft) { settings, draft ->
             settings.mediaGenerationProviders.findSelection(draft.modelId)
@@ -180,9 +183,13 @@ class MediaCreationVM(
     override fun onCleared() {
         syncPrompt()
         val draft = draftState.value
-        service.clearActiveDraftPaths(vmDraftToken)
-        if (draft != null && draft != savedDraft) {
-            appScope.launch { repository.saveDraft(sessionId, draft) }
+        val previous = savedDraft
+        appScope.launch {
+            try {
+                if (draft != null && draft != previous) service.saveDraft(sessionId, draft)
+            } finally {
+                service.clearActiveDraftPaths(vmDraftToken)
+            }
         }
     }
 
@@ -193,29 +200,28 @@ class MediaCreationVM(
     }
 
     private suspend fun load() {
-        val session = repository.getSession(sessionId) ?: return
+        val draft = service.openDraft(sessionId, vmDraftToken) ?: return
         val providers = settingsStore.settingsFlow.first { !it.init }.mediaGenerationProviders
         val assets = withContext(Dispatchers.IO) {
-            val existingAssets = session.draft.assets.filter { repository.resolve(it.path).isFile }
-            val keepPaths = existingAssets.mapTo(HashSet()) { it.path }
-            service.updateActiveDraftPaths(sessionId, vmDraftToken, keepPaths)
-            // 草稿目录里不再被引用的文件是之前移除或上次异常退出的残留素材
-            service.pruneUnusedDraftFiles(sessionId, keepPaths)
-            existingAssets
+            draft.assets.filter { repository.resolve(it.path).isFile }
         }
-        val modelId = session.draft.modelId?.takeIf { providers.findSelection(it) != null }
+        val keepPaths = assets.mapTo(HashSet()) { it.path }
+        if (assets.size != draft.assets.size) service.updateActiveDraftPaths(sessionId, vmDraftToken, keepPaths)
+        // 草稿目录里不再被引用的文件是之前移除或上次异常退出的残留素材
+        service.pruneUnusedDraftFiles(sessionId, keepPaths)
+        val modelId = draft.modelId?.takeIf { providers.findSelection(it) != null }
             ?: providers.firstNotNullOfOrNull { provider ->
                 provider.models.firstOrNull { provider.capabilities(it.kind) != null }
             }?.id
-        val editingNodeId = session.draft.editingNodeId?.takeIf { repository.hasNode(it) }
-        savedDraft = session.draft
-        draftState.value = session.draft.copy(modelId = modelId, assets = assets, editingNodeId = editingNodeId)
-        promptState.setTextAndPlaceCursorAtEnd(session.draft.prompt)
+        val editingNodeId = draft.editingNodeId?.takeIf { repository.hasNode(it) }
+        savedDraft = draft
+        draftState.value = draft.copy(modelId = modelId, assets = assets, editingNodeId = editingNodeId)
+        promptState.setTextAndPlaceCursorAtEnd(draft.prompt)
     }
 
     private suspend fun save(draft: MediaCreationDraft) {
         if (draft == savedDraft) return
-        repository.saveDraft(sessionId, draft)
+        service.saveDraft(sessionId, draft)
         savedDraft = draft
     }
 
@@ -228,7 +234,7 @@ class MediaCreationVM(
     /** 清空提示词和素材，模型和参数保留。 */
     fun clearDraft() {
         promptState.clearText()
-        updateDraft { it.copy(prompt = "", assets = emptyList(), editingNodeId = null) }
+        updateDraft { it.copy(prompt = "", assets = emptyList(), editingNodeId = null, inputRecordId = null) }
     }
 
     /** 不再修改原来那一项：输入区的内容保留，生成时另起一项。 */
@@ -472,9 +478,12 @@ class MediaCreationVM(
                 prompt = submitted.prompt,
                 params = submitted.params,
                 assets = submitted.assets,
+                inputRecordId = submitted.inputRecordId,
             ),
             selection.capabilities,
         ) {
+            // 重跑的不同版本可能共用完全相同的素材和提示词。
+            if (draftState.value?.inputRecordId != submitted.inputRecordId) return@submit
             val untouched = promptState.text.toString() == submitted.prompt &&
                 draftState.value?.assets == submitted.assets
             if (untouched) {
@@ -509,6 +518,7 @@ class MediaCreationVM(
                 prompt = record.prompt,
                 params = record.params,
                 assets = record.inputs,
+                inputRecordId = record.id,
             ),
             capabilities,
         )
@@ -555,6 +565,7 @@ class MediaCreationVM(
                 prompt = record.prompt,
                 params = if (model != null) record.params else draft.params,
                 editingNodeId = record.nodeId,
+                inputRecordId = record.id,
             ).withAssets(record.inputs)
         }
         promptState.setTextAndPlaceCursorAtEnd(record.prompt)
@@ -577,15 +588,23 @@ class MediaCreationVM(
     fun delete(record: MediaCreationRecord) {
         viewModelScope.launch {
             service.deleteRecord(record.id)
-            val nodeRemoved = !repository.hasNode(record.nodeId)
-            // 草稿可能正引用着这条记录的文件，也可能正在修改刚刚消失的那一项
-            val recordDir = repository.relativePath(repository.recordDir(record.sessionId, record.id)) + File.separator
-            updateDraft { draft ->
-                draft.copy(
-                    assets = draft.assets.filterNot { it.path.startsWith(recordDir) },
-                    editingNodeId = draft.editingNodeId.takeUnless { nodeRemoved && it == record.nodeId },
-                )
-            }
+            val removed = if (repository.hasNode(record.nodeId)) emptySet() else setOf(record.nodeId)
+            forgetDeletedInputs(setOf(record.id), removed)
+        }
+    }
+
+    private fun forgetDeletedInputs(records: Set<Uuid>, nodes: Set<Uuid>) {
+        val recordDirs = records.map { repository.relativePath(repository.recordDir(sessionId, it)) + File.separator }
+        updateDraft { draft ->
+            val removedSource = draft.inputRecordId in records
+            draft.copy(
+                assets = draft.assets.filterNot { asset ->
+                    recordDirs.any { asset.path.startsWith(it) } ||
+                        removedSource && service.isSessionInputPath(sessionId, asset.path)
+                },
+                editingNodeId = draft.editingNodeId.takeUnless { it in nodes },
+                inputRecordId = draft.inputRecordId.takeUnless { removedSource },
+            )
         }
     }
 
@@ -633,14 +652,7 @@ class MediaCreationVM(
         _selectedNodes.value = null
         viewModelScope.launch {
             val records = service.deleteNodes(sessionId, nodeIds)
-            // 草稿可能正引用着这些记录的文件，也可能正在修改其中某一项
-            val recordDirs = records.map { repository.relativePath(repository.recordDir(sessionId, it)) + File.separator }
-            updateDraft { draft ->
-                draft.copy(
-                    assets = draft.assets.filterNot { asset -> recordDirs.any { asset.path.startsWith(it) } },
-                    editingNodeId = draft.editingNodeId.takeUnless { it in nodeIds },
-                )
-            }
+            forgetDeletedInputs(records.toSet(), nodeIds)
         }
     }
 

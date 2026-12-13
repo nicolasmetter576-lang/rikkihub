@@ -128,9 +128,9 @@ import me.rerere.ai.ui.CodemodeMetadata
 import me.rerere.ai.ui.metadataAs
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.GenerationPhase
+import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.model.PendingToolRef
 import me.rerere.rikkihub.data.model.generationPhase
-import me.rerere.rikkihub.data.model.pendingToolCalls
 import me.rerere.rikkihub.data.model.pendingToolRefs
 import me.rerere.rikkihub.ui.components.message.tools.extractCodemodeScriptCode
 import me.rerere.rikkihub.service.ChatError
@@ -1540,6 +1540,14 @@ internal class FloatingMessageItemCache {
     }
 }
 
+private fun MessageNode.findReply(id: Uuid): UIMessage? {
+    for (index in messages.indices) {
+        val message = messages[index]
+        if (message.id == id) return message
+    }
+    return null
+}
+
 /** 提取整场对话的多轮悬浮展示消息；重新生成早先节点时以正在生成的分支为准并截断后续旧节点 */
 internal fun buildFloatingChatMessages(
     conversation: Conversation,
@@ -1551,7 +1559,7 @@ internal fun buildFloatingChatMessages(
     val result = ArrayList<FloatingChatMessageItem>(conversation.messageNodes.size)
     for (node in conversation.messageNodes) {
         val matchedGenerating = if (generating && replyMessageId != null) {
-            node.messages.firstOrNull { it.id == replyMessageId }
+            node.findReply(replyMessageId)
         } else null
         val isStreaming = matchedGenerating != null
         val message = matchedGenerating ?: node.messages.getOrNull(node.selectIndex) ?: continue
@@ -1661,7 +1669,7 @@ internal fun buildFloatingChatUiState(
 ): FloatingChatUiState {
     // 不看末尾也不看节点选中的分支：重新生成较早的消息时，后面的节点还在，用户也可能切回了旧回复
     val reply = replyMessageId?.let { id ->
-        conversation.messageNodes.firstNotNullOfOrNull { node -> node.messages.firstOrNull { it.id == id } }
+        conversation.messageNodes.firstNotNullOfOrNull { node -> node.findReply(id) }
     }
     val text = reply?.parts?.filterIsInstance<UIMessagePart.Text>()
         ?.map { reply.displayTextOf(it, streaming = true).trim() }
@@ -1669,6 +1677,7 @@ internal fun buildFloatingChatUiState(
         ?.joinToString("\n\n")
         .orEmpty()
     val reasoning = reply?.parts?.filterIsInstance<UIMessagePart.Reasoning>()?.lastOrNull()?.reasoning?.trim().orEmpty()
+    val pending = conversation.pendingToolRefs
     return FloatingChatUiState(
         conversationId = conversation.id,
         title = conversation.title,
@@ -1681,8 +1690,8 @@ internal fun buildFloatingChatUiState(
         preview = previewTail(text.ifEmpty { reasoning }),
         previewIsReasoning = text.isEmpty(),
         // 和 ChatService 判断是否在等审批用同一个条件，否则快速回复会被审批挡住却看不到原因
-        pendingTools = conversation.pendingToolCalls,
-        pendingToolRefs = conversation.pendingToolRefs,
+        pendingTools = pending.map { it.tool },
+        pendingToolRefs = pending,
         queuedCount = queue.messages.size,
         queuePaused = queue.paused,
         error = error,

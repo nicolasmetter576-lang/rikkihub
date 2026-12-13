@@ -6,6 +6,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.data.model.addLocalFileUrls
 import me.rerere.rikkihub.data.model.localFileUrls
 import java.time.Instant
 import kotlin.uuid.Uuid
@@ -97,7 +98,7 @@ object ConversationCommandApplier {
         ids: ConversationHostIds,
         context: ConversationCommandContext,
     ): ConversationCommandResult {
-        val before = current.files.map { it.toString() }.toSet()
+        var removedUrls = emptySet<String>()
         val at = Instant.ofEpochMilli(ids.atMillis.takeIf { it > 0 } ?: System.currentTimeMillis())
         val next = when (command) {
             is ConversationMutationCommand.SetCollaboration -> current.copy(collaborationOverride = command.config)
@@ -133,6 +134,7 @@ object ConversationCommandApplier {
                 val node = current.messageNodes.firstOrNull { it.id == nodeId } ?: throw NoSuchElementException("Unknown node")
                 val index = node.messages.indexOfFirst { it.id == messageId }
                 require(index >= 0) { "Unknown candidate" }
+                removedUrls = current.affectedFileUrls(node, node.messages[index])
                 if (node.messages.size == 1) {
                     // The last candidate is an explicit node prune, never an empty node.
                     current.copy(messageNodes = current.messageNodes.filterNot { it.id == nodeId }, updateAt = at)
@@ -151,19 +153,32 @@ object ConversationCommandApplier {
             }
             is ConversationMutationCommand.PruneNode -> {
                 val nodeId = Uuid.parse(command.nodeId)
-                require(current.messageNodes.any { it.id == nodeId }) { "Unknown node" }
+                val node = requireNotNull(current.messageNodes.firstOrNull { it.id == nodeId }) { "Unknown node" }
+                removedUrls = current.affectedFileUrls(node)
                 current.copy(messageNodes = current.messageNodes.filterNot { it.id == nodeId }, updateAt = at)
             }
             is ConversationMutationCommand.CreateOrdinaryConversation,
             ConversationMutationCommand.SoftDelete,
             ConversationMutationCommand.Restore -> throw IllegalArgumentException("Lifecycle command is not a tree edit")
         }
-        val after = next.messageNodes.flatMap { node -> node.messages.flatMap { it.parts } }.localFileUrls()
+        val released = if (removedUrls.isEmpty()) emptySet() else removedUrls - next.localFileUrls()
         // Derived per-tree data (suggestions) is stale after a tree edit; it is never regenerated automatically.
         val result = if (command is ConversationMutationCommand.PatchMetadata ||
             command is ConversationMutationCommand.SetCollaboration
         ) next else next.copy(chatSuggestions = emptyList())
-        return ConversationCommandResult(result, before - after)
+        return ConversationCommandResult(result, released)
+    }
+
+    private fun Conversation.affectedFileUrls(target: MessageNode, candidate: UIMessage? = null): Set<String> = buildSet {
+        for (node in messageNodes) {
+            if (node.id != target.id) continue
+            // Edits replace every matching node. Only the first node supplies the surviving candidates.
+            if (node === target && candidate != null) {
+                addLocalFileUrls(candidate.parts)
+            } else {
+                for (message in node.messages) addLocalFileUrls(message.parts)
+            }
+        }
     }
 
     private fun patchMetadata(

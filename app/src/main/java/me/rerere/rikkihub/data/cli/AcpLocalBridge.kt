@@ -103,7 +103,10 @@ data class ActiveTurnContext(
     val onMcpResponse: ((String, JsonObject, JsonObject) -> Unit)? = null,
     val recordContext: CoroutineContext = EmptyCoroutineContext,
 ) {
-    internal fun idle() = ActiveTurnContext(guardContext = guardContext?.copy(turnKey = null))
+    internal fun idle() = ActiveTurnContext(guardContext = guardContext?.let { guard ->
+        // A Map.keys view would retain the tools, their callbacks and the turn's full history.
+        guard.copy(turnKey = null, allowedMcpToolNames = guard.allowedMcpToolNames.toSet())
+    })
 }
 
 /**

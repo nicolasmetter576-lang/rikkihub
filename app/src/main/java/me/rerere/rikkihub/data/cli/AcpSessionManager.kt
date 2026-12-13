@@ -680,9 +680,10 @@ class AcpSessionManager internal constructor(
         return existing
     }
 
-    private suspend fun retireIdleImmediate() {
+    internal suspend fun retireIdleImmediate(expected: AcpSession? = null) {
         val victim = mutex.withLock {
             val existing = live ?: return@withLock null
+            if (expected != null && existing.session !== expected) return@withLock null
             val hasPendingApproval = pendingApprovals.keys.any { it.first == existing.launch.conversationId }
             if (existing.busy || hasPendingApproval) return@withLock null
             detachLiveLocked(existing)

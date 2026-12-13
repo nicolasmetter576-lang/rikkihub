@@ -16,7 +16,6 @@ import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonObject
-import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
@@ -468,8 +467,8 @@ class BoardWorker(
                 applyCliChoices(session.channel, target.cli)
                 check(current(job)) { collaborationStatus.boardStale }
                 val lock = Any()
-                var reply = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
-                val result = session.prompt(prompt) { update -> synchronized(lock) { reply = AcpParts.fold(reply, update) } }
+                val reply = AcpParts.Transcript()
+                val result = session.prompt(prompt) { update -> synchronized(lock) { reply.ingest(update) } }
                 result.tokenUsage()?.let { usage ->
                     usageRecorder?.recordCliUsage(
                         agentId = target.agent.id,
@@ -482,8 +481,8 @@ class BoardWorker(
                     )
                 }
                 synchronized(lock) {
-                    check(completedAgyTurn(result, reply)) { collaborationStatus.agyIncomplete }
-                    listOf(AcpParts.finishTools(reply, "[${result.stopReason}]"))
+                    check(completedAgyTurn(result, reply.snapshot())) { collaborationStatus.agyIncomplete }
+                    listOf(reply.finish("[${result.stopReason}]"))
                 }
             } finally {
                 withContext(NonCancellable) {

@@ -1,0 +1,181 @@
+--- a/simple/src/simple_tokenizer.h
++++ b/simple/src/simple_tokenizer.h
+@@ -6,3 +6,3 @@
+ #ifdef USE_JIEBA
+-#include "cppjieba/Jieba.hpp"
++#include "cppjieba/MixSegment.hpp"
+ #endif
+--- a/simple/src/simple_tokenizer.cc
++++ b/simple/src/simple_tokenizer.cc
+@@ -5,2 +5,3 @@
+ #include <cstdlib>
++#include <cstring>
+ #include <set>
+@@ -67,5 +68,4 @@
+   (void)textLen;
+-  static cppjieba::Jieba jieba(jieba_dict_path + "jieba.dict.utf8", jieba_dict_path + "hmm_model.utf8",
+-                               jieba_dict_path + "user.dict.utf8", jieba_dict_path + "idf.utf8",
+-                               jieba_dict_path + "stop_words.utf8");
++  static const cppjieba::MixSegment jieba("contrib/jieba.z", jieba_dict_path + "hmm_model.utf8",
++                                         jieba_dict_path + "user.dict.utf8");
+   std::string tmp;
+@@ -161,5 +161,7 @@
+       if (enable_pinyin && category == TokenCategory::OTHER && (flags & FTS5_TOKENIZE_DOCUMENT)) {
+-        const std::vector<std::string> &pys = SimpleTokenizer::get_pinyin()->get_pinyin(result);
+-        for (const std::string &s : pys) {
+-          rc = xToken(pCtx, FTS5_TOKEN_COLOCATED, s.c_str(), (int)s.length(), start, index);
++        const char *reading = PinYin::get_pinyin(result);
++        while (*reading) {
++          const int size = static_cast<int>(std::strlen(reading));
++          rc = xToken(pCtx, FTS5_TOKEN_COLOCATED, reading, size, start, index);
++          reading += size + 1;
+         }
+--- a/simple/src/entry.cc
++++ b/simple/src/entry.cc
+@@ -5,2 +5,3 @@
+ #include <cstring>
++#include <exception>
+ #include <new>
+@@ -74,4 +75,10 @@
+       }
+-      std::string result = simple_tokenizer::SimpleTokenizer::tokenize_jieba_query(text, (int)std::strlen(text), flags);
+-      sqlite3_result_text(pCtx, result.c_str(), -1, SQLITE_TRANSIENT);
++      try {
++        std::string result = simple_tokenizer::SimpleTokenizer::tokenize_jieba_query(text, (int)std::strlen(text), flags);
++        sqlite3_result_text(pCtx, result.c_str(), -1, SQLITE_TRANSIENT);
++      } catch (const std::bad_alloc &) {
++        sqlite3_result_error_nomem(pCtx);
++      } catch (const std::exception &error) {
++        sqlite3_result_error(pCtx, error.what(), -1);
++      }
+       return;
+--- a/cppjieba/include/cppjieba/Trie.hpp
++++ b/cppjieba/include/cppjieba/Trie.hpp
+@@ -15,3 +15,3 @@
+ struct DictUnit {
+-  Unicode word;
++  size_t length;
+   double weight;
+--- a/cppjieba/include/cppjieba/MPSegment.hpp
++++ b/cppjieba/include/cppjieba/MPSegment.hpp
+@@ -116,6 +116,6 @@
+       if (p) {
+-        assert(p->word.size() >= 1);
+-        WordRange wr(begin + i, begin + i + p->word.size() - 1);
++        assert(p->length >= 1);
++        WordRange wr(begin + i, begin + i + p->length - 1);
+         words.push_back(wr);
+-        i += p->word.size();
++        i += p->length;
+       } else { //single chinese word
+--- a/simple/src/pinyin.h
++++ b/simple/src/pinyin.h
+@@ -4 +3,0 @@
+-#include <map>
+@@ -13 +11,0 @@
+-  std::map<int, std::vector<std::string> > pinyin;
+@@ -17,11 +14,0 @@
+-  const std::map<std::string, char> tone_to_plain = {
+-      {"ā", 'a'}, {"á", 'a'}, {"ǎ", 'a'}, {"à", 'a'},
+-      {"ē", 'e'}, {"é", 'e'}, {"ě", 'e'}, {"è", 'e'},
+-      {"ế", 'e'}, {"ề", 'e'}, {"ê", 'e'},
+-      {"ō", 'o'}, {"ó", 'o'}, {"ǒ", 'o'}, {"ò", 'o'},
+-      {"ī", 'i'}, {"í", 'i'}, {"ǐ", 'i'}, {"ì", 'i'},
+-      {"ū", 'u'}, {"ú", 'u'}, {"ǔ", 'u'}, {"ù", 'u'},
+-      {"ǘ", 'u'}, {"ǚ", 'u'}, {"ǜ", 'u'}, {"ü", 'u'},
+-      {"ń", 'n'}, {"ň", 'n'}, {"ǹ", 'n'},
+-      {"ḿ", 'm'},
+-  };
+@@ -108,2 +94,0 @@
+-  std::set<std::string> to_plain(const std::string &input);
+-  std::map<int, std::vector<std::string> > build_pinyin_map();
+@@ -114 +99 @@
+-  const std::vector<std::string> &get_pinyin(const std::string &chinese);
++  static const char *get_pinyin(const std::string &chinese);
+@@ -117 +101,0 @@
+-  PinYin();
+--- a/simple/src/pinyin.cc
++++ b/simple/src/pinyin.cc
+@@ -2,6 +2 @@
+-
+-#include <cmrc/cmrc.hpp>
+-#include <map>
+-#include <regex>
+-#include <set>
+-#include <sstream>
++#include <cstdint>
+@@ -9,3 +4 @@
+-#include <vector>
+-
+-CMRC_DECLARE(pinyin_text);
++#include "PinyinIndex.hpp"
+@@ -14,60 +6,0 @@
+-
+-PinYin::PinYin() { pinyin = build_pinyin_map(); }
+-
+-std::set<std::string> PinYin::to_plain(const std::string &input) {
+-  std::set<std::string> s;
+-  std::string value;
+-  for (size_t i = 0, len = 0; i != input.length(); i += len) {
+-    auto byte = input[i];
+-    if (byte == ',') {
+-      s.insert(value);
+-      s.insert(value.substr(0, 1));
+-      value.clear();
+-      len = 1;
+-      continue;
+-    }
+-    len = get_str_len((unsigned char)byte);
+-    if (len == 1) {
+-      // Skip invisible byte
+-      // Fix the issue in Windows https://github.com/wangfenjin/simple/pull/143
+-      if (std::isspace(byte) || std::iscntrl(byte)) {
+-        continue;
+-      }
+-      value.push_back(byte);
+-      continue;
+-    }
+-    auto it = tone_to_plain.find(input.substr(i, len));
+-    if (it != tone_to_plain.end()) {
+-      value.push_back(it->second);
+-    } else {
+-      value.push_back(byte);
+-    }
+-  }
+-  s.insert(value);
+-  s.insert(value.substr(0, 1));
+-  return s;
+-}
+-
+-// clang-format off
+-std::map<int, std::vector<std::string> > PinYin::build_pinyin_map() {
+-  std::map<int, std::vector<std::string> > map;
+-  // clang-format on
+-  auto fs = cmrc::pinyin_text::get_filesystem();
+-  auto pinyin_data = fs.open("contrib/pinyin.txt");
+-  std::istringstream pinyin_file(std::string(pinyin_data.begin(), pinyin_data.end()));
+-  std::string line;
+-  char delimiter = ' ';
+-  std::string cp, py;
+-  while (std::getline(pinyin_file, line)) {
+-    if (line.length() == 0 || line[0] == '#') continue;
+-    std::stringstream tokenStream(line);
+-    std::getline(tokenStream, cp, delimiter);
+-    std::getline(tokenStream, py, delimiter);
+-    int codepoint = static_cast<int>(std::stoul(cp.substr(2, cp.length() - 3), 0, 16l));
+-    std::set<std::string> s = to_plain(py);
+-    std::vector<std::string> m(s.size());
+-    std::copy(s.begin(), s.end(), m.begin());
+-    map[codepoint] = m;
+-  }
+-  return map;
+-}
+@@ -107 +40,7 @@
+-const std::vector<std::string> &PinYin::get_pinyin(const std::string &chinese) { return pinyin[codepoint(chinese)]; }
++const char *PinYin::get_pinyin(const std::string &chinese) {
++  const uint32_t cp = static_cast<uint32_t>(codepoint(chinese));
++  const auto page = cp >> 8;
++  if (page >= sizeof(PINYIN_PAGES) / sizeof(PINYIN_PAGES[0])) return "";
++  const auto group = PINYIN_GROUPS[PINYIN_PAGES[page] * 256 + (cp & 255)];
++  return reinterpret_cast<const char *>(PINYIN_TOKENS + PINYIN_OFFSETS[group]);
++}

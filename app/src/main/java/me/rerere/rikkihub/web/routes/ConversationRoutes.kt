@@ -245,7 +245,7 @@ fun Route.conversationRoutes(
         // GET /api/conversations/{id} - Get single conversation
         get("/{id}") {
             val uuid = call.parameters["id"].toUuid("conversation id")
-            val conversation = conversationRepo.getConversationById(uuid)
+            val conversation = conversationRepo.getConversationById(uuid, seedBaseline = false)
                 ?: throw NotFoundException("Conversation not found")
 
             val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
@@ -264,7 +264,7 @@ fun Route.conversationRoutes(
             val uuid = call.parameters["id"].toUuid("conversation id")
             val body = call.receive<JsonObject>()
 
-            val conversation = conversationRepo.getConversationById(uuid)
+            val conversation = conversationRepo.getConversationById(uuid, seedBaseline = false)
                 ?: throw NotFoundException("Conversation not found")
 
             val settings = settingsStore.settingsFlow.first()
@@ -304,7 +304,7 @@ fun Route.conversationRoutes(
         // DELETE /api/conversations/{id} - Delete conversation
         delete("/{id}") {
             val uuid = call.parameters["id"].toUuid("conversation id")
-            val conversation = conversationRepo.getConversationById(uuid)
+            val conversation = conversationRepo.getConversationById(uuid, seedBaseline = false)
                 ?: throw NotFoundException("Conversation not found")
 
             conversationRepo.deleteConversation(conversation)
@@ -325,7 +325,7 @@ fun Route.conversationRoutes(
         // POST /api/conversations/{id}/regenerate-title - Regenerate conversation title
         post("/{id}/regenerate-title") {
             val uuid = call.parameters["id"].toUuid("conversation id")
-            val conversation = conversationRepo.getConversationById(uuid)
+            val conversation = conversationRepo.getConversationById(uuid, seedBaseline = false)
                 ?: throw NotFoundException("Conversation not found")
 
             chatService.generateTitle(uuid, conversation, force = true)
@@ -357,7 +357,7 @@ fun Route.conversationRoutes(
         post("/{id}/injections") {
             val uuid = call.parameters["id"].toUuid("conversation id")
             val request = call.receive<UpdateConversationInjectionsRequest>()
-            val conversation = conversationRepo.getConversationById(uuid)
+            val conversation = conversationRepo.getConversationById(uuid, seedBaseline = false)
                 ?: throw NotFoundException("Conversation not found")
 
             val settings = settingsStore.settingsFlow.first()
@@ -721,9 +721,7 @@ fun Route.conversationRoutes(
         // POST /api/conversations/{id}/tool-approval - Handle tool approval (sync 200 / 409)
         post("/{id}/tool-approval") {
             val uuid = call.parameters["id"].toUuid("conversation id")
-            if (chatService.getConversationIfLoaded(uuid) == null &&
-                conversationRepo.getConversationById(uuid) == null
-            ) {
+            if (chatService.getConversationIfLoaded(uuid) == null && !conversationRepo.existsConversationById(uuid)) {
                 throw NotFoundException("Conversation not found")
             }
             chatService.initializeConversation(uuid)
@@ -761,7 +759,7 @@ fun Route.conversationRoutes(
             }
             val wantOverflow = call.request.queryParameters["overflow"] == "true"
             val conversation = chatService.getConversationIfLoaded(uuid)
-                ?: conversationRepo.getConversationById(uuid)
+                ?: conversationRepo.getConversationById(uuid, seedBaseline = false)
                 ?: throw NotFoundException("Conversation not found")
             val expectedLogPath = CodemodeRunLogStore.relativePathForRun(runId)
             val expectedOverflowPath = CodemodeRunLogStore.relativePathForOverflow(runId)

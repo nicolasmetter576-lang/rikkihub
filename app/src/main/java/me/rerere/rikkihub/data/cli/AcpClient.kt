@@ -73,6 +73,9 @@ class AcpClient(
     private val failure = AtomicReference<AcpClosedException?>(null)
     private val stderrTail = StringBuilder()
 
+    // A failed request can resume on another thread before the reader has drained the pending map.
+    internal val isClosed: Boolean get() = failure.get() != null
+
     /** Completes when stdout has ended; the value says why. */
     val closed = CompletableDeferred<AcpClosedException>()
 
@@ -111,7 +114,10 @@ class AcpClient(
         pending[id] = entry
         response.invokeOnCompletion { pending.remove(id) }
         // Closing between the check above and registration: fail it here, the reader has already swept.
-        failure.get()?.let { response.completeExceptionally(it) }
+        failure.get()?.let {
+            response.completeExceptionally(it)
+            return response
+        }
         try {
             write(buildJsonObject {
                 put("jsonrpc", "2.0")

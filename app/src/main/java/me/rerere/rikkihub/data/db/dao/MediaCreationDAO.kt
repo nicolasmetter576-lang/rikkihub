@@ -127,8 +127,17 @@ interface MediaCreationDAO {
     @Query("SELECT * FROM media_creation_record WHERE id = :id")
     suspend fun getRecord(id: String): MediaCreationRecordEntity?
 
+    @Query("SELECT * FROM media_creation_record WHERE id = :id")
+    fun observeRecord(id: String): Flow<MediaCreationRecordEntity?>
+
     @Query("SELECT * FROM media_creation_record WHERE session_id = :sessionId")
     suspend fun getRecordsOfSession(sessionId: String): List<MediaCreationRecordEntity>
+
+    @Query("SELECT inputs FROM media_creation_record WHERE session_id = :sessionId")
+    suspend fun getSessionInputs(sessionId: String): List<String>
+
+    @Query("SELECT inputs FROM media_creation_record WHERE session_id = :sessionId AND node_id = :nodeId")
+    suspend fun getNodeInputs(sessionId: String, nodeId: String): List<String>
 
     @Query("SELECT * FROM media_creation_record WHERE status IN (:statuses)")
     suspend fun getRecordsByStatus(statuses: List<String>): List<MediaCreationRecordEntity>

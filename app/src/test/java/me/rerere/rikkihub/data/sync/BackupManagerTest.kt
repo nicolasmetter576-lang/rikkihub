@@ -72,9 +72,10 @@ class BackupManagerTest {
         val jsonFile = temp.newFile("settings.json").apply { writeBytes(jsonText) }
 
         ZipOutputStream(FileOutputStream(zipFile)).use { zip ->
-            BackupManager.addArchiveFile(zip, jpgFile, "upload/sample.jpg")
-            BackupManager.addArchiveFile(zip, emptyWebp, "upload/empty.webp")
-            BackupManager.addArchiveFile(zip, jsonFile, "settings.json")
+            val buffer = ByteArray(64 * 1024)
+            BackupManager.addArchiveFile(zip, jpgFile, "upload/sample.jpg", buffer)
+            BackupManager.addArchiveFile(zip, emptyWebp, "upload/empty.webp", buffer)
+            BackupManager.addArchiveFile(zip, jsonFile, "settings.json", buffer)
         }
 
         ZipFile(zipFile).use { zip ->

@@ -40,14 +40,14 @@ fun rememberRegexedText(
 ): String {
     val runtime = koinInject<TavernRuntime>()
     val regexes = remember(runtime) { TavernRegexes(runtime) }
+    val hasDisplayScripts = remember(settings.tavern.regexScripts, assistant?.promptPreset, character?.regexScripts) {
+        regexes.hasDisplayScripts(settings, assistant, character)
+    }
+    if (!hasDisplayScripts) return text
+
     var shown by remember { mutableStateOf(text) }
     LaunchedEffect(text, role, settings.tavern.regexScripts, assistant?.promptPreset, isReasoning, depthFromEnd, character?.regexScripts, character?.name) {
-        shown = if (regexes.hasDisplayScripts(settings, assistant, character)) {
-            regexes.display(text, role, depth = depthFromEnd, settings = settings, assistant = assistant, isReasoning = isReasoning, character = character)
-        } else {
-            text
-        }
+        shown = regexes.display(text, role, depth = depthFromEnd, settings = settings, assistant = assistant, isReasoning = isReasoning, character = character)
     }
-    // 文本变了而异步结果还没出来的那一帧，没有脚本就直接用新文本，避免多显示一帧旧内容
-    return if (shown == text || regexes.hasDisplayScripts(settings, assistant, character)) shown else text
+    return shown
 }

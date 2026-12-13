@@ -81,6 +81,8 @@ internal class MaterialLimit(@androidx.annotation.StringRes val reason: Int, pri
 internal data class MaterialRecipient(val identity: String, val key: String, val title: String)
 
 internal class CompanionMaterialDraft(val scope: CoroutineScope) {
+    class Addition(val target: String?, val notes: NotePaste.Files?)
+
     val input = ChatInputState()
     var instructions by mutableStateOf("")
     var visible by mutableStateOf(false)
@@ -88,8 +90,22 @@ internal class CompanionMaterialDraft(val scope: CoroutineScope) {
     var busy by mutableStateOf(false)
     var problem by mutableStateOf<String?>(null)
     var prepared: CompanionMaterial? = null
+    var addition by mutableStateOf<Addition?>(null)
+    var pickingDocuments by mutableStateOf(false)
 
     fun hasContent() = !input.isEmpty() || instructions.isNotBlank()
+
+    fun openFiles(recipient: MaterialRecipient?) = open(recipient, null)
+
+    fun addNotes(recipient: MaterialRecipient?, paste: NotePaste.Files) = open(recipient, paste)
+
+    private fun open(recipient: MaterialRecipient?, notes: NotePaste.Files?) {
+        if (busy || input.savingSketch || pickingDocuments || addition != null) return
+        if (!hasContent()) destination = recipient
+        // A previous draft keeps its recipient until the user explicitly changes it in the sheet.
+        addition = Addition(recipient?.key, notes)
+        visible = true
+    }
 
     fun clear(files: FilesManager) {
         val urls = input.draftAttachmentFileUrls()
@@ -98,6 +114,7 @@ internal class CompanionMaterialDraft(val scope: CoroutineScope) {
         destination = null
         problem = null
         prepared = null
+        addition = null
         if (urls.isNotEmpty()) scope.launch(Dispatchers.IO) { files.deleteChatFiles(urls.map { it.toUri() }) }
     }
 }
@@ -209,7 +226,9 @@ internal fun MaterialSheet(
     val latestRecipient by rememberUpdatedState(recipient)
     val selected = draft.destination
     val canSend = recipient != null && recipient.key == selected?.key
-    val busy = draft.busy || input.savingSketch
+    val addition = draft.addition
+    val adding = addition != null && addition.target == selected?.key
+    val busy = draft.busy || input.savingSketch || draft.pickingDocuments || adding
     val workspace = workspaceImageContext(
         route.assistant.workspaceId?.toString(), route.conversation.workspaceCwd, route.conversation.workspaceCwdScoped,
     )
@@ -255,7 +274,13 @@ internal fun MaterialSheet(
             }
         }
     }
+    fun attachNotes(paste: NotePaste.Files) = attach {
+        val contents = paste.notes.map { it.content }
+        files.createChatMarkdownAttachments(NoteTitle.attachmentNames(contents).zip(contents)).map { it.part }
+    }
     val openDocuments = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (!draft.pickingDocuments) return@rememberLauncherForActivityResult
+        draft.pickingDocuments = false
         if (uris.isNotEmpty()) attach {
             val images = parts.filterIsInstance<UIMessagePart.Image>()
             var count = images.size
@@ -286,6 +311,26 @@ internal fun MaterialSheet(
             names.mapIndexed { index, (name, mime) -> materialPart(name, mime, copied[index].toString()) }
         }
     }
+    fun pickDocuments(mime: String) {
+        if (draft.pickingDocuments || draft.busy || input.savingSketch) return
+        draft.pickingDocuments = true
+        try {
+            openDocuments.launch(arrayOf(mime))
+        } catch (e: Exception) {
+            draft.pickingDocuments = false
+            if (e is CancellationException) throw e
+            draft.problem = context.getString(R.string.collab_unreadable)
+        }
+    }
+    LaunchedEffect(draft, addition, adding) {
+        if (addition == null || !adding) return@LaunchedEffect
+        draft.addition = null
+        if (addition.notes == null) pickDocuments("*/*") else attachNotes(addition.notes)
+    }
+    fun dismiss() {
+        draft.addition = null
+        onDismiss()
+    }
 
     if (discarding) {
         AlertDialog(
@@ -305,7 +350,7 @@ internal fun MaterialSheet(
         )
     }
     ModalBottomSheet(
-        onDismissRequest = { if (!busy) onDismiss() },
+        onDismissRequest = { if (!busy) dismiss() },
         sheetGesturesEnabled = !busy,
         sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Hidden,
@@ -329,6 +374,7 @@ internal fun MaterialSheet(
                 if (recipient != null) TextButton(
                     enabled = !busy,
                     onClick = {
+                        if (draft.addition?.target != recipient.key) draft.addition = null
                         draft.destination = recipient
                         draft.problem = null
                     },
@@ -347,10 +393,10 @@ internal fun MaterialSheet(
                     lineLimits = androidx.compose.foundation.text.input.TextFieldLineLimits.MultiLine(3, 7),
                 )
                 FlowRow {
-                    TextButton(enabled = !busy, onClick = { openDocuments.launch(arrayOf("*/*")) }) {
+                    TextButton(enabled = !busy, onClick = { pickDocuments("*/*") }) {
                         Text(stringResource(R.string.collab_local))
                     }
-                    TextButton(enabled = !busy, onClick = { openDocuments.launch(arrayOf("image/*")) }) {
+                    TextButton(enabled = !busy, onClick = { pickDocuments("image/*") }) {
                         Text(stringResource(R.string.photo))
                     }
                     TextButton(enabled = !busy, onClick = { notes = true }) { Text(stringResource(R.string.notes)) }
@@ -380,13 +426,13 @@ internal fun MaterialSheet(
                 if (draft.hasContent()) TextButton(enabled = !busy, onClick = { discarding = true }) {
                     Text(stringResource(R.string.material_discard), color = MaterialTheme.colorScheme.error)
                 }
-                TextButton(enabled = !busy, onClick = onDismiss) { Text(stringResource(R.string.material_close)) }
+                TextButton(enabled = !busy, onClick = ::dismiss) { Text(stringResource(R.string.material_close)) }
                 Button(
                     enabled = !busy && canSend && preview != null && draft.hasContent(),
                     onClick = {
                         val material = preview ?: return@Button
                         val destination = draft.destination ?: return@Button
-                        if (draft.busy || input.savingSketch || destination.key != latestRecipient?.key ||
+                        if (draft.busy || draft.pickingDocuments || input.savingSketch || destination.key != latestRecipient?.key ||
                             input.messageContent != parts
                         ) return@Button
                         val text = material.textWith(draft.instructions, input.textContent.text.toString())
@@ -420,10 +466,7 @@ internal fun MaterialSheet(
                 notes = false
                 when (paste) {
                     is NotePaste.Text -> input.appendText(paste.text)
-                    is NotePaste.Files -> attach {
-                        val contents = paste.notes.map { it.content }
-                        files.createChatMarkdownAttachments(NoteTitle.attachmentNames(contents).zip(contents)).map { it.part }
-                    }
+                    is NotePaste.Files -> attachNotes(paste)
                 }
             })
         }

@@ -16,6 +16,7 @@ import me.rerere.ai.util.InstantSerializer
 import me.rerere.rikkihub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkihub.data.datastore.Settings
 import java.time.Instant
+import java.util.regex.Pattern
 import kotlin.uuid.Uuid
 
 @Serializable
@@ -72,16 +73,17 @@ data class Conversation(
         get() {
             val cached = pendingApprovalCache.toInt()
             if (cached != 0) return cached == 2
-            val computed = messageNodes.any { it.hasPendingApproval }
+            val computed = if (messageNodes is ReplyNodes) {
+                messageNodes.historyPending || messageNodes.tail.hasPendingApproval
+            } else {
+                messageNodes.any { it.hasPendingApproval }
+            }
             pendingApprovalCache = if (computed) 2 else 1
             return computed
         }
 
     val files: List<Uri>
-        get() = messageNodes
-            .flatMap { node -> node.messages.flatMap { it.parts } }
-            .localFileUrls()
-            .map { it.toUri() }
+        get() = localFileUrls().map { it.toUri() }
 
     /**
      *  当前选中的 message
@@ -97,6 +99,37 @@ data class Conversation(
 
     fun getMessageNodeByMessageId(messageId: Uuid): MessageNode? {
         return messageNodes.firstOrNull { node -> node.messages.any { it.id == messageId } }
+    }
+
+    private class ReplyNodes(
+        val history: List<MessageNode>,
+        val tail: MessageNode,
+        val historyPending: Boolean = history.any { it.hasPendingApproval },
+    ) : AbstractList<MessageNode>(), RandomAccess {
+        override val size = history.size + 1
+        override fun get(index: Int) = if (index == history.size) tail else history[index]
+        override fun equals(other: Any?) =
+            if (other is ReplyNodes && history === other.history) tail == other.tail else super.equals(other)
+    }
+
+    internal val replyHistory: List<MessageNode>? get() = (messageNodes as? ReplyNodes)?.history
+
+    /** Share only this turn's flat history, never the previous frame. */
+    internal fun updateStreamReply(history: List<MessageNode>, reply: UIMessage): Conversation {
+        val nodes = messageNodes
+        if (nodes is ReplyNodes && nodes.history === history && nodes.tail.currentMessage.id == reply.id) {
+            if (nodes.tail.currentMessage === reply) return this
+            val tail = nodes.tail.copy(messages = listOf(reply))
+            return copy(messageNodes = ReplyNodes(history, tail, nodes.historyPending))
+        }
+
+        // Resolve the first frame and any intervening edit, branch or favourite through the usual id-based merge.
+        val merged = updateCurrentMessages(history.map { it.currentMessage } + reply)
+        val result = merged.messageNodes
+        if (result.size != history.size + 1 || result.last().messages.singleOrNull() !== reply ||
+            history.indices.any { result[it] !== history[it] }
+        ) return merged
+        return merged.copy(messageNodes = ReplyNodes(history, result.last()))
     }
 
     /**
@@ -254,13 +287,14 @@ fun UIMessage.toMessageNode(): MessageNode {
  * 但它们是压缩前生成的，按创建时间也算过时。
  */
 fun Conversation.lastContextTokens(): Int? {
-    val messages = currentMessages
-    val replyIndex = messages.indexOfLast { it.role == MessageRole.ASSISTANT }
+    val replyIndex = messageNodes.indexOfLast { it.currentMessage.role == MessageRole.ASSISTANT }
     if (replyIndex < 0) return null
-    val checkpointIndex = messages.indexOfLast { it.isContextCheckpoint }
+    val reply = messageNodes[replyIndex].currentMessage
+    val tokens = reply.contextTokens() ?: return null
+    val checkpointIndex = messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
     if (checkpointIndex > replyIndex) return null
-    if (checkpointIndex >= 0 && messages[replyIndex].createdAt < messages[checkpointIndex].createdAt) return null
-    return messages[replyIndex].contextTokens()
+    if (checkpointIndex >= 0 && reply.createdAt < messageNodes[checkpointIndex].currentMessage.createdAt) return null
+    return tokens
 }
 
 /** 精确指向某条消息内指定下标的待审批工具卡片，避免重复或空 `toolCallId` 误命中。 */
@@ -272,19 +306,18 @@ data class PendingToolRef(
 
 /** 当前分支上等待用户审批的工具调用（带精确 messageId + partIndex）。 */
 internal val Conversation.pendingToolRefs: List<PendingToolRef>
-    get() = currentMessages.flatMap { message ->
-        message.parts.mapIndexedNotNull { idx, part ->
-            if (part is UIMessagePart.Tool && part.isPending) {
-                PendingToolRef(message.id, idx, part)
-            } else {
-                null
+    get() {
+        if (!hasPendingApproval) return emptyList()
+        return buildList {
+            for (node in messageNodes) {
+                if (!node.hasPendingApproval) continue
+                val message = node.currentMessage
+                message.parts.forEachIndexed { idx, part ->
+                    if (part is UIMessagePart.Tool && part.isPending) add(PendingToolRef(message.id, idx, part))
+                }
             }
         }
     }
-
-/** 当前分支上等待用户审批的工具调用（含 CLI 回合进行中的审批卡） */
-internal val Conversation.pendingToolCalls: List<UIMessagePart.Tool>
-    get() = pendingToolRefs.map { it.tool }
 
 /**
  * 在 [afterNodeId] 节点之后插入压缩检查点（一条带标记的摘要用户消息，或清空上下文空检查点）；
@@ -347,46 +380,63 @@ private fun UIMessage.fillModelSnapshot(models: Map<Uuid, Model>): UIMessage {
     return copy(modelSnapshot = ModelSnapshot(modelId = model.modelId, displayName = model.displayName))
 }
 
-/** 本地附件引用，包含工具结果/参数中的嵌套附件。 */
-@Suppress("DEPRECATION") // ToolResult/ToolCall 旧件在持久消息中仍可能出现
+internal fun Conversation.localFileUrls(): Set<String> = buildSet {
+    addLocalFileUrls(this@localFileUrls)
+}
+
 internal fun List<UIMessagePart>.localFileUrls(): Set<String> = buildSet {
-    this@localFileUrls.forEach { part ->
-        val url = when (part) {
+    addLocalFileUrls(this@localFileUrls)
+}
+
+/** 未选中的消息分支也要保护，嵌套工具和重复引用沿用首次出现的顺序。 */
+internal fun MutableSet<String>.addLocalFileUrls(conversation: Conversation) {
+    for (node in conversation.messageNodes) {
+        for (i in node.messages.indices) addLocalFileUrls(node.messages[i].parts)
+    }
+}
+
+@Suppress("DEPRECATION") // ToolResult/ToolCall 旧件在持久消息中仍可能出现
+internal fun MutableSet<String>.addLocalFileUrls(parts: List<UIMessagePart>) {
+    for (i in parts.indices) {
+        val url = when (val part = parts[i]) {
             is UIMessagePart.Image -> part.url
             is UIMessagePart.Document -> part.url
             is UIMessagePart.Video -> part.url
             is UIMessagePart.Audio -> part.url
             is UIMessagePart.Tool -> {
-                addAll(part.output.localFileUrls())
+                addLocalFileUrls(part.output)
                 // 工具入参 JSON 字符串里可能嵌 file:// 引用（如读图工具）
-                addAll(extractLocalFileUrlsFromText(part.input))
-                null
+                addLocalFileUrlsFromText(part.input)
+                continue
             }
 
             is UIMessagePart.ServerTool -> {
-                part.input?.let { addAll(extractLocalFileUrlsFromText(it.toString())) }
-                part.output?.let { addAll(extractLocalFileUrlsFromText(it.toString())) }
-                null
+                part.input?.let { addLocalFileUrlsFromText(it.toString()) }
+                part.output?.let { addLocalFileUrlsFromText(it.toString()) }
+                continue
             }
 
             is UIMessagePart.ToolResult -> {
-                addAll(extractLocalFileUrlsFromText(part.content.toString()))
-                null
+                addLocalFileUrlsFromText(part.content.toString())
+                continue
             }
 
             is UIMessagePart.ToolCall -> {
-                addAll(extractLocalFileUrlsFromText(part.arguments))
-                null
+                addLocalFileUrlsFromText(part.arguments)
+                continue
             }
 
-            else -> null
+            is UIMessagePart.Text, is UIMessagePart.Reasoning, UIMessagePart.Search -> continue
         }
-        if (url?.startsWith("file://") == true) add(url)
+        if (url.startsWith("file://")) add(url)
     }
 }
 
 // 保守地从 JSON/文本中提取 file:// 引用：误报只是多保护一个文件，不会误删。
-private val LOCAL_FILE_URL_IN_TEXT_REGEX = Regex("file://[^\"'\\s\\\\]+")
+private val LOCAL_FILE_URL_IN_TEXT_REGEX = Pattern.compile("file://[^\"'\\s\\\\]+")
 
-internal fun extractLocalFileUrlsFromText(text: String): Set<String> =
-    LOCAL_FILE_URL_IN_TEXT_REGEX.findAll(text).map { it.value }.toSet()
+private fun MutableSet<String>.addLocalFileUrlsFromText(text: String) {
+    if ("file://" !in text) return
+    val matches = LOCAL_FILE_URL_IN_TEXT_REGEX.matcher(text)
+    while (matches.find()) add(matches.group())
+}

@@ -26,7 +26,6 @@ import me.rerere.rikkihub.data.assistive.AssistivePostAction
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
-import me.rerere.rikkihub.data.model.pendingToolCalls
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
@@ -143,6 +142,10 @@ class ConversationSession(
     internal suspend fun <T> withPersistence(block: suspend () -> T): T =
         persistenceMutex.withLock { block() }
 
+    // Lock initialization before persistence. Do not re-enter either lock or perform network work inside.
+    internal suspend fun <T> withMetadataPersistence(block: suspend () -> T): T =
+        initializationMutex.withLock { persistenceMutex.withLock { block() } }
+
     internal suspend fun updateMetadata(
         update: (Conversation) -> Conversation,
         persist: suspend (Conversation) -> Unit,
@@ -249,7 +252,7 @@ class ConversationSession(
         reply: UIMessage?,
     ): Pair<AssistivePostAction, String>? {
         val run = activeMessageRun?.takeIf { it.runId == runId } ?: return null
-        if (conversation.pendingToolCalls.isNotEmpty()) return null
+        if (conversation.hasPendingApproval) return null
         activeMessageRun = null
         if (run.postAction == AssistivePostAction.NONE || reply?.role != MessageRole.ASSISTANT ||
             reply.stopReason != null || reply.getTools().any { !it.isExecuted }

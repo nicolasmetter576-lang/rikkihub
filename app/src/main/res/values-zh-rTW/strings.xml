@@ -492,6 +492,14 @@
   <string name="chat_page_nickname_placeholder">請輸入暱稱</string>
   <string name="chat_page_no_conversations">沒有對話記錄</string>
   <string name="chat_page_regenerate_title">重新生成標題</string>
+  <string name="chat_batch_select_loaded">選取已載入的對話</string>
+  <string name="chat_batch_delete_confirm">刪除選取的 %1$d 個對話？執行中或已變更的對話會略過。</string>
+  <string name="chat_batch_titles_confirm">為選取的 %1$d 個對話重新產生標題？這會分別呼叫模型，可能產生費用。執行中或已變更的對話會略過。</string>
+  <string name="chat_batch_move_confirm">將選取的 %1$d 個對話移至「%2$s」？跨工作區會重設 CLI 工作階段。若目標助理沒有適用的本機工作區或使用遠端工作區，對話可能轉成一般聊天，並保留歷史紀錄。執行中或已變更的對話會略過。</string>
+  <string name="chat_batch_create_move">新增並移入</string>
+  <string name="chat_batch_no_target">沒有其他已啟用的助理。</string>
+  <string name="chat_batch_result">成功 %1$d · 略過 %2$d · 失敗 %3$d</string>
+  <string name="chat_batch_review">未完成的對話仍保持選取。執行中或已變更的對話會略過，已變更的請重新選取後再試。</string>
   <string name="chat_page_save">保存</string>
   <string name="chat_page_scroll_to_bottom">滾動到底部</string>
   <string name="chat_page_search_chats">搜尋聊天</string>

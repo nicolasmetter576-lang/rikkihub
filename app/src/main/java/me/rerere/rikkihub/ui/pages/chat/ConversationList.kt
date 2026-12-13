@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.pages.chat
 
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.CheckList
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.Forward02
 import me.rerere.hugeicons.stroke.Pin
@@ -18,13 +19,16 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -43,6 +47,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -54,9 +59,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.datastore.ConversationSortOrder
 import me.rerere.rikkihub.ui.theme.extendColors
-import me.rerere.rikkihub.utils.toLocalString
 import java.time.LocalDate
-import java.time.ZoneId
 import kotlin.uuid.Uuid
 import me.rerere.rikkihub.ui.components.ui.CardGroupCorner
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -88,12 +91,16 @@ fun ColumnScope.ConversationList(
     onRegenerateTitle: (Conversation) -> Unit = {},
     onPin: (Conversation) -> Unit = {},
     onMoveToAssistant: (Conversation) -> Unit = {},
-    onMoveToFolder: (Conversation) -> Unit = {}
+    onMoveToFolder: (Conversation) -> Unit = {},
+    enabled: Boolean = true,
+    selectedIds: Set<Uuid>? = null,
+    onStartSelection: ((Conversation) -> Unit)? = null,
 ) {
     var hasScrolledToCurrent by remember(currentId) { mutableStateOf(false) }
+    val selecting = selectedIds != null
 
-    LaunchedEffect(currentId, conversations.itemCount, hasScrolledToCurrent) {
-        if (hasScrolledToCurrent) return@LaunchedEffect
+    LaunchedEffect(currentId, conversations.itemCount, hasScrolledToCurrent, selecting) {
+        if (hasScrolledToCurrent || selecting) return@LaunchedEffect
         val currentIndex = conversations.itemSnapshotList.items.indexOfFirst {
             (it as? ConversationListItem.Item)?.conversation?.id == currentId
         }
@@ -158,7 +165,10 @@ fun ColumnScope.ConversationList(
                 is ConversationListItem.Item -> {
                     ConversationItem(
                         conversation = item.conversation,
+                        enabled = enabled,
                         selected = item.conversation.id == currentId,
+                        checked = selectedIds?.contains(item.conversation.id),
+                        onStartSelection = onStartSelection,
                         loading = item.conversation.id in conversationJobs,
                         onClick = onClick,
                         onDelete = onDelete,
@@ -229,7 +239,10 @@ private fun PinnedHeader(
 @Composable
 private fun ConversationItem(
     conversation: Conversation,
+    enabled: Boolean,
     selected: Boolean,
+    checked: Boolean?,
+    onStartSelection: ((Conversation) -> Unit)?,
     loading: Boolean,
     modifier: Modifier = Modifier,
     onDelete: (Conversation) -> Unit = {},
@@ -241,41 +254,52 @@ private fun ConversationItem(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focusManager = LocalFocusManager.current
-    val backgroundColor = if (selected) {
+    val backgroundColor = if (checked ?: selected) {
         MaterialTheme.colorScheme.surfaceColorAtElevation(8.dp)
     } else {
         Color.Transparent
     }
-    var showDropdownMenu by remember {
+    var showDropdownMenu by remember(checked != null) {
         mutableStateOf(false)
+    }
+    val interaction = if (checked != null) {
+        Modifier.toggleable(value = checked, enabled = enabled, role = Role.Checkbox) { onClick(conversation) }
+    } else {
+        Modifier.combinedClickable(
+            enabled = enabled,
+            interactionSource = interactionSource,
+            indication = LocalIndication.current,
+            onClick = { onClick(conversation) },
+            onLongClick = {
+                // Also clear chat input focus when the drawer is permanently visible.
+                focusManager.clearFocus(force = true)
+                showDropdownMenu = true
+            },
+        )
     }
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(50f))
-            .combinedClickable(
-                interactionSource = interactionSource,
-                indication = LocalIndication.current,
-                onClick = { onClick(conversation) },
-                onLongClick = {
-                    // Also clear chat input focus when the drawer is permanently visible.
-                    focusManager.clearFocus(force = true)
-                    showDropdownMenu = true
-                }
-            )
+            .then(interaction)
             .background(backgroundColor),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .then(if (checked != null) Modifier.heightIn(min = 42.dp) else Modifier)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (checked != null) {
+                Checkbox(checked = checked, enabled = enabled, onCheckedChange = null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.size(8.dp))
+            }
             Text(
                 text = conversation.title.ifBlank { stringResource(id = R.string.chat_page_new_message) },
+                modifier = Modifier.weight(1f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(Modifier.weight(1f))
 
             // 置顶图标
             AnimatedVisibility(conversation.isPinned) {
@@ -301,6 +325,16 @@ private fun ConversationItem(
                 expanded = showDropdownMenu,
                 onDismissRequest = { showDropdownMenu = false },
             ) {
+                if (onStartSelection != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.media_creation_page_select)) },
+                        leadingIcon = { Icon(HugeIcons.CheckList, null) },
+                        onClick = {
+                            showDropdownMenu = false
+                            onStartSelection(conversation)
+                        },
+                    )
+                }
                 DropdownMenuItem(
                     text = {
                         Text(

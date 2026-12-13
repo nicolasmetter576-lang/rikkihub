@@ -53,7 +53,7 @@ private fun FolderEntity.toFolder(): Folder = Folder(
     createAt = Instant.ofEpochMilli(createAt),
 )
 
-private fun Folder.toEntity(): FolderEntity = FolderEntity(
+internal fun Folder.toEntity(): FolderEntity = FolderEntity(
     id = id.toString(),
     assistantId = assistantId.toString(),
     name = name,

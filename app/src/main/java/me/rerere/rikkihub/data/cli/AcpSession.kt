@@ -168,7 +168,7 @@ class AcpSession(
         private set
 
     val closed get() = client.closed
-    val isClosed: Boolean get() = client.closed.isCompleted
+    val isClosed: Boolean get() = client.isClosed
 
     fun stderrTail(): String = client.stderrTail()
 

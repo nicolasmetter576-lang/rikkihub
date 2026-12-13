@@ -250,7 +250,7 @@ class MemoryConsolidator(
             limit = scanLimit,
         )
         return collectPending(candidates, limit = limit) { id ->
-            conversationRepo.getConversationById(Uuid.parse(id))?.let { pendingOf(it) }
+            conversationRepo.getConversationById(Uuid.parse(id), seedBaseline = false)?.let { pendingOf(it) }
                 ?.takeIf { it.memoryId == memoryId }
         }
     }
@@ -300,19 +300,20 @@ class MemoryConsolidator(
             emptyList()
         } else {
             conversationIds
-                .mapNotNull { conversationRepo.getConversationById(it) }
-                .filter { it.assistantId in assistantIds }
-                .sortedByDescending { it.updateAt }
-                .mapNotNull { conversation ->
-                    val pending = loadPendingTurns(conversation, memoryId)
-                    if (pending.turns.isEmpty()) null else Batch(conversation, pending, settings.toolOverrides)
+                .mapNotNull { id ->
+                    val conversation = conversationRepo.getConversationById(id, seedBaseline = false)
+                        ?.takeIf { it.assistantId in assistantIds } ?: return@mapNotNull null
+                    val dialogue = conversation.dialogueMessages()
+                    val pending = loadPendingTurns(conversation, memoryId, dialogue)
+                    if (pending.turns.isEmpty()) null else Batch(conversation, dialogue, pending, settings.toolOverrides)
                 }
+                .sortedByDescending { it.updateAt }
                 .withinTranscriptBudget()
         }
         // 没有新的轮次时，只有手动清理且记忆库里有东西才值得调用模型
         if (batches.isEmpty() && (!fullReview || files.isEmpty())) return null
 
-        val assistant = batches.firstOrNull()?.conversation?.assistantId
+        val assistant = batches.firstOrNull()?.assistantId
             ?.let { id -> assistants.find { it.id == id } }
             ?: assistants.firstOrNull()
             ?: Assistant()
@@ -344,7 +345,7 @@ class MemoryConsolidator(
         )
 
         val advanced = batches.filter { batch ->
-            batch.pending.consolidatedThrough?.let { advance(batch.conversation.id, memoryId, it) } == true
+            batch.consolidatedThrough?.let { advance(batch.conversationId, memoryId, it) } == true
         }
 
         // 整理用的工具没有改名，按默认名认；同时收集 Codemode 脚本内执行过的记忆写路径
@@ -366,12 +367,15 @@ class MemoryConsolidator(
             changedPaths = touched.filter { it in remaining },
             deletedPaths = touched.filterNot { it in remaining },
             titles = touched.mapNotNull { path -> remaining[path]?.let { path to it.title } }.toMap(),
-            advancedConversations = advanced.map { it.conversation.id }.toSet(),
+            advancedConversations = advanced.map { it.conversationId }.toSet(),
         )
     }
 
-    private suspend fun loadPendingTurns(conversation: Conversation, memoryId: String): PendingMemoryTurns {
-        val messages = conversation.dialogueMessages()
+    private suspend fun loadPendingTurns(
+        conversation: Conversation,
+        memoryId: String,
+        messages: List<UIMessage> = conversation.dialogueMessages(),
+    ): PendingMemoryTurns {
         val consolidatedAt = consolidationDao.getConsolidatedAt(conversation.id.toString(), memoryId)
             // 第一次见到这个对话在该记忆库下的记录：定下从哪里开始整理并记下来，这之后的轮次一轮都不会被跳过
             ?: initialMemoryProgress(messages).also { advance(conversation.id, memoryId, it) }
@@ -399,20 +403,28 @@ class MemoryConsolidator(
 }
 
 private class Batch(
-    val conversation: Conversation,
-    val pending: PendingMemoryTurns,
-    private val toolOverrides: Map<String, ToolOverride>,
+    conversation: Conversation,
+    dialogue: List<UIMessage>,
+    pending: PendingMemoryTurns,
+    toolOverrides: Map<String, ToolOverride>,
 ) {
-    val input: MemoryConsolidationConversation by lazy {
-        val messages = conversation.dialogueMessages().withIndex().filterNot { it.value.isContextCheckpoint }
+    val conversationId = conversation.id
+    val assistantId = conversation.assistantId
+    val updateAt = conversation.updateAt
+    val consolidatedThrough = pending.consolidatedThrough
+    val input: MemoryConsolidationConversation
+
+    init {
         val firstPosition = pending.turns.first().position
-        MemoryConsolidationConversation(
+        val recent = (firstPosition - 1 downTo 0).asSequence()
+            .filterNot { dialogue[it].isContextCheckpoint }
+            .take(RECENT_CONTEXT_MESSAGES)
+            .map { IndexedValue(it, dialogue[it]) }
+            .toList().asReversed()
+        input = MemoryConsolidationConversation(
             id = conversation.id.toString(),
             title = conversation.title,
-            recentContext = messages
-                .filter { it.index < firstPosition }
-                .takeLast(RECENT_CONTEXT_MESSAGES)
-                .toMemoryTranscript(RECENT_CONTEXT_MESSAGE_LENGTH, RECENT_CONTEXT_MESSAGE_LENGTH, toolOverrides),
+            recentContext = recent.toMemoryTranscript(RECENT_CONTEXT_MESSAGE_LENGTH, RECENT_CONTEXT_MESSAGE_LENGTH, toolOverrides),
             newTurns = pending.turns
                 .flatMap { it.messages }
                 .toMemoryTranscript(USER_MESSAGE_LENGTH, ASSISTANT_MESSAGE_LENGTH, toolOverrides),

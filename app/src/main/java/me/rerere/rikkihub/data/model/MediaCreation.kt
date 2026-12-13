@@ -38,6 +38,8 @@ data class MediaCreationDraft(
     val assets: List<MediaCreationAsset> = emptyList(),
     val params: MediaCreationParams = MediaCreationParams(),
     val editingNodeId: Uuid? = null,
+    /** 同一素材可供多个版本使用，删除时仍按填回草稿的那条记录处理。 */
+    val inputRecordId: Uuid? = null,
 )
 
 @Serializable

@@ -1360,8 +1360,10 @@ data class ContextCheckpointRecord(
     val supersededByNodeId: Uuid?,
 )
 
+private val PREVIEW_WHITESPACE = Regex("\\s+")
+
 private fun messagePreviewSnippet(message: UIMessage): String {
-    val text = message.toText().replace(Regex("\\s+"), " ").trim()
+    val text = message.toText().replace(PREVIEW_WHITESPACE, " ").trim()
     if (text.isNotEmpty()) return text.take(160)
     return when (val firstPart = message.parts.firstOrNull()) {
         is UIMessagePart.Tool -> "[Tool: ${firstPart.toolName}]"
@@ -1379,54 +1381,44 @@ private fun messagePreviewSnippet(message: UIMessage): String {
 internal fun listContextRecords(nodes: List<MessageNode>): List<ContextCheckpointRecord> {
     val checkpointIndices = nodes.indices.filter { nodes[it].currentMessage.isContextCheckpoint }
     if (checkpointIndices.isEmpty()) return emptyList()
-    val lastCheckpointIndex = checkpointIndices.last()
-    return checkpointIndices.mapIndexed { pos, cpIdx ->
+    val checkpointIds = checkpointIndices.map { nodes[it].id }
+    val nodeIndexById by lazy(LazyThreadSafetyMode.NONE) {
+        buildMap { nodes.forEachIndexed { index, node -> putIfAbsent(node.id, index) } }
+    }
+    // 从原文重压时范围会重叠。按位置复用这一次快照的预览，避免把旧分支带到下一次查询。
+    val previewByIndex = arrayOfNulls<ContextRecordMessagePreview>(checkpointIndices.last())
+    val records = ArrayList<ContextCheckpointRecord>(checkpointIndices.size)
+    var nextFromOriginal: Uuid? = null
+    for (pos in checkpointIndices.indices.reversed()) {
+        val cpIdx = checkpointIndices[pos]
         val cpNode = nodes[cpIdx]
         val cpMsg = cpNode.currentMessage
         val meta = cpMsg.checkpointMeta
         val prevCpIdx = if (pos > 0) checkpointIndices[pos - 1] else -1
 
-        val startMetaIdx = meta?.rangeStartNodeId?.let { sid ->
-            nodes.indexOfFirst { it.id == sid }.takeIf { it in 0 until cpIdx }
-        }
-        val endMetaIdx = meta?.rangeEndNodeId?.let { eid ->
-            nodes.indexOfFirst { it.id == eid }.takeIf { it in 0 until cpIdx }
-        }
-        val coveredIndexed = when {
-            meta?.kind == ContextCheckpointKind.CLEAR && meta.summarizedCount == 0 -> emptyList()
+        val startMetaIdx = meta?.rangeStartNodeId?.let { nodeIndexById[it] }?.takeIf { it < cpIdx }
+        val endMetaIdx = meta?.rangeEndNodeId?.let { nodeIndexById[it] }?.takeIf { it < cpIdx }
+        val range = when {
+            meta?.kind == ContextCheckpointKind.CLEAR && meta.summarizedCount == 0 -> IntRange.EMPTY
             startMetaIdx != null && endMetaIdx != null && startMetaIdx <= endMetaIdx ->
-                (startMetaIdx..endMetaIdx).mapNotNull { i ->
-                    nodes[i].takeUnless { it.currentMessage.isContextCheckpoint }?.let { i to it }
-                }
-            meta?.fromOriginal == true ->
-                (0 until cpIdx).mapNotNull { i ->
-                    nodes[i].takeUnless { it.currentMessage.isContextCheckpoint }?.let { i to it }
-                }
-            else ->
-                ((prevCpIdx + 1) until cpIdx).mapNotNull { i ->
-                    nodes[i].takeUnless { it.currentMessage.isContextCheckpoint }?.let { i to it }
-                }
+                startMetaIdx..endMetaIdx
+            meta?.fromOriginal == true -> 0 until cpIdx
+            else -> (prevCpIdx + 1) until cpIdx
         }
-        val previews = coveredIndexed.map { (idx, node) ->
+        val previews = range.mapNotNull { idx ->
+            val node = nodes[idx]
             val msg = node.currentMessage
-            ContextRecordMessagePreview(
+            if (msg.isContextCheckpoint) return@mapNotNull null
+            previewByIndex[idx] ?: ContextRecordMessagePreview(
                 nodeId = node.id,
                 messageId = msg.id,
                 nodeIndex = idx,
                 role = msg.role,
                 previewText = messagePreviewSnippet(msg),
-            )
+            ).also { previewByIndex[idx] = it }
         }
-        val laterIds = checkpointIndices.drop(pos + 1).map { nodes[it].id }
-        val isActive = cpIdx == lastCheckpointIndex
-        val supersededBy = if (isActive) {
-            null
-        } else {
-            val fromOrigLater = checkpointIndices.drop(pos + 1)
-                .firstOrNull { nodes[it].currentMessage.checkpointMeta?.fromOriginal == true }
-            nodes[fromOrigLater ?: checkpointIndices[pos + 1]].id
-        }
-        ContextCheckpointRecord(
+        val laterIds = checkpointIds.subList(pos + 1, checkpointIds.size)
+        records += ContextCheckpointRecord(
             nodeId = cpNode.id,
             messageId = cpMsg.id,
             nodeIndex = cpIdx,
@@ -1434,17 +1426,20 @@ internal fun listContextRecords(nodes: List<MessageNode>): List<ContextCheckpoin
             isClear = cpMsg.isClearContextCheckpoint,
             summaryText = if (cpMsg.isClearContextCheckpoint) "" else cpMsg.toText(),
             meta = meta,
-            rangeStartIndex = coveredIndexed.firstOrNull()?.first,
-            rangeEndIndex = coveredIndexed.lastOrNull()?.first,
-            rangeStartNodeId = coveredIndexed.firstOrNull()?.second?.id ?: meta?.rangeStartNodeId,
-            rangeEndNodeId = coveredIndexed.lastOrNull()?.second?.id ?: meta?.rangeEndNodeId,
-            coveredMessageCount = if (coveredIndexed.isNotEmpty()) coveredIndexed.size else (meta?.summarizedCount ?: 0),
+            rangeStartIndex = previews.firstOrNull()?.nodeIndex,
+            rangeEndIndex = previews.lastOrNull()?.nodeIndex,
+            rangeStartNodeId = previews.firstOrNull()?.nodeId ?: meta?.rangeStartNodeId,
+            rangeEndNodeId = previews.lastOrNull()?.nodeId ?: meta?.rangeEndNodeId,
+            coveredMessageCount = if (previews.isNotEmpty()) previews.size else (meta?.summarizedCount ?: 0),
             coveredPreviews = previews,
-            isActive = isActive,
+            isActive = laterIds.isEmpty(),
             laterCheckpointNodeIds = laterIds,
-            supersededByNodeId = supersededBy,
+            supersededByNodeId = nextFromOriginal ?: laterIds.firstOrNull(),
         )
+        if (meta?.fromOriginal == true) nextFromOriginal = cpNode.id
     }
+    records.reverse()
+    return records
 }
 
 /** 会话非空且最后一条还不是「清空上下文」时才允许清空上下文。 */

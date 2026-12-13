@@ -50,6 +50,7 @@ import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -317,8 +318,13 @@ private fun MediaCreationTimeline(
         ) { index ->
             val node = nodes[index]
             if (node != null) {
-                MediaCreationRecordItem(
-                    node = node,
+                // 快速完成的任务可能在两次分页加载之间落库。只为仍显示进行中的版本观察这一行。
+                val record = if (node.record.status.isActive) key(node.record.id) {
+                    remember(vm) { vm.observeRecord(node.record.id) }
+                        .collectAsStateWithLifecycle(initialValue = node.record).value
+                } else node.record
+                if (record != null) MediaCreationRecordItem(
+                    node = if (record === node.record) node else node.copy(record = record),
                     editing = node.id == editingNodeId,
                     selected = selectedNodes?.let { node.id in it },
                     vm = vm,

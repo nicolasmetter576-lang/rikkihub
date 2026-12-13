@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ocr
 
+import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
@@ -30,6 +31,10 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.lang.reflect.InvocationTargetException
+import java.nio.Buffer
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -781,19 +786,25 @@ class PaddleOcrRuntime(
             }
 
             currentCoroutineContext().ensureActive()
-            val detInput = preprocessDet(softwareBitmap)
+            // Each tensor is closed before the next crop overwrites the same direct buffer.
+            val buffer = InputBuffer()
+            val detInput = preprocessDet(softwareBitmap, buffer)
             val (detOut, detShape) = OnnxTensor.createTensor(
                 env,
-                FloatBuffer.wrap(detInput.data),
+                detInput.data,
                 longArrayOf(1L, 3L, detInput.height.toLong(), detInput.width.toLong()),
             ).use { inTensor ->
                 det.run(mapOf(detIn to inTensor)).use { result ->
                     val outTensor = result.get(0) as OnnxTensor
                     val shape = outTensor.info.shape
-                    val fb = outTensor.floatBuffer.duplicate()
+                    // ORT returns an independent FloatBuffer copy for FLOAT outputs.
+                    val fb = outTensor.floatBuffer
                     fb.rewind()
-                    val out = FloatArray(fb.remaining())
-                    fb.get(out)
+                    val out = if (fb.hasArray() && fb.arrayOffset() == 0 && fb.remaining() == fb.array().size) {
+                        fb.array()
+                    } else {
+                        FloatArray(fb.remaining()).also { fb.get(it) }
+                    }
                     out to shape
                 }
             }
@@ -819,10 +830,10 @@ class PaddleOcrRuntime(
                 currentCoroutineContext().ensureActive()
                 val crop = QuadTextCrop.crop(softwareBitmap, quad) ?: continue
                 try {
-                    val recInput = preprocessRecSingle(crop)
+                    val recInput = preprocessRecSingle(crop, buffer)
                     val decoded = OnnxTensor.createTensor(
                         env,
-                        FloatBuffer.wrap(recInput.data),
+                        recInput.data,
                         longArrayOf(1L, 3L, REC_FIXED_HEIGHT.toLong(), recInput.width.toLong()),
                     ).use { inTensor ->
                         rec.run(mapOf(recIn to inTensor)).use { result ->
@@ -835,12 +846,7 @@ class PaddleOcrRuntime(
                             } else {
                                 existingRow
                             }
-                            CtcDecoder.decode(
-                                buffer = outTensor.floatBuffer,
-                                shape = rShape,
-                                characterList = dict,
-                                rowBuffer = activeRow,
-                            )
+                            decodeRecognition(outTensor, rShape, dict, activeRow)
                         }
                     }
 
@@ -871,6 +877,41 @@ class PaddleOcrRuntime(
                 softwareBitmap.recycle()
             }
         }
+    }
+
+    // ORT 1.21.1 copies the whole prediction matrix in getFloatBuffer(). Its internal CPU
+    // view is only valid while the enclosing Result is open, so decode it synchronously here.
+    private val recognitionView by lazy {
+        try {
+            OnnxTensor::class.java.getDeclaredMethod("getBuffer").apply { isAccessible = true }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun decodeRecognition(
+        tensor: OnnxTensor,
+        shape: LongArray,
+        dictionary: List<String>,
+        row: FloatArray?,
+    ): CtcDecodeResult? {
+        val getter = recognitionView
+        val view = if (getter != null && shape.size == 3 && tensor.info.type == OnnxJavaType.FLOAT) {
+            try {
+                val bytes = getter.invoke(tensor) as? ByteBuffer
+                if (bytes != null && bytes.isDirect && bytes.order() == ByteOrder.nativeOrder() &&
+                    bytes.remaining().toLong() == tensor.info.numElements * Float.SIZE_BYTES
+                ) {
+                    bytes.asFloatBuffer()
+                } else null
+            } catch (e: InvocationTargetException) {
+                throw e.targetException
+            } catch (_: IllegalAccessException) {
+                // A runtime that cannot expose this view still supports its public copying reader.
+                null
+            }
+        } else null
+        return CtcDecoder.decode(view ?: tensor.floatBuffer, shape, dictionary, row)
     }
 
     private fun scheduleIdleReleaseLocked(targetGeneration: Long) {
@@ -917,7 +958,57 @@ class PaddleOcrRuntime(
         loadedInstallDirName = null
     }
 
-    private fun preprocessDet(bitmap: Bitmap): DetInput {
+    private class InputBuffer {
+        private var tensor: FloatBuffer? = null
+        private var pixels = IntArray(0)
+        private var slab = FloatArray(0)
+
+        inline fun fill(
+            source: Bitmap,
+            width: Int,
+            height: Int,
+            normalize: (IntArray, FloatArray, Int) -> Unit,
+        ): FloatBuffer {
+            val area = width * height
+            val required = 3 * area
+            val data = tensor?.takeIf { it.capacity() >= required }
+                ?: ByteBuffer.allocateDirect(required * Float.SIZE_BYTES)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer().also { tensor = it }
+            val cursor: Buffer = data
+            cursor.clear()
+            cursor.limit(required)
+            val rows = minOf(16, height)
+            val stripe = width * rows
+            if (pixels.size < stripe) {
+                pixels = IntArray(stripe)
+                slab = FloatArray(3 * stripe)
+            }
+            val scaled = if (source.width == width && source.height == height) {
+                source
+            } else {
+                Bitmap.createScaledBitmap(source, width, height, true)
+            }
+            try {
+                // Each stripe is planar. Use bulk copies instead of direct-buffer writes per pixel.
+                for (y in 0 until height step rows) {
+                    val lines = minOf(rows, height - y)
+                    val count = width * lines
+                    scaled.getPixels(pixels, 0, width, 0, y, width, lines)
+                    normalize(pixels, slab, count)
+                    for (plane in 0..2) {
+                        cursor.position(plane * area + y * width)
+                        data.put(slab, plane * count, count)
+                    }
+                }
+            } finally {
+                if (scaled !== source) scaled.recycle()
+            }
+            cursor.rewind()
+            return data
+        }
+    }
+
+    private fun preprocessDet(bitmap: Bitmap, buffer: InputBuffer): DetInput {
         val origW = bitmap.width
         val origH = bitmap.height
         val maxOrig = maxOf(origW, origH)
@@ -925,81 +1016,58 @@ class PaddleOcrRuntime(
         val newW = maxOf(roundHalfToEven((origW * ratio) / 32.0) * 32, 32)
         val newH = maxOf(roundHalfToEven((origH * ratio) / 32.0) * 32, 32)
 
-        val scaled = if (newW == origW && newH == origH) {
-            bitmap
-        } else {
-            Bitmap.createScaledBitmap(bitmap, newW, newH, true)
-        }
-        val area = newW * newH
-        val pixels = IntArray(area)
-        try {
-            scaled.getPixels(pixels, 0, newW, 0, 0, newW, newH)
-        } finally {
-            if (scaled !== bitmap) scaled.recycle()
-        }
-
         // PP-OCRv6 det expects BGR channel order with ImageNet normalization.
-        val data = FloatArray(3 * area)
         val s0 = 1f / (255f * 0.229f)
         val s1 = 1f / (255f * 0.224f)
         val s2 = 1f / (255f * 0.225f)
         val o0 = 0.485f / 0.229f
         val o1 = 0.456f / 0.224f
         val o2 = 0.406f / 0.225f
-        val plane2 = 2 * area
-        for (i in 0 until area) {
-            val p = pixels[i]
-            val r = (p ushr 16) and 0xFF
-            val g = (p ushr 8) and 0xFF
-            val b = p and 0xFF
-            data[i] = b * s0 - o0
-            data[area + i] = g * s1 - o1
-            data[plane2 + i] = r * s2 - o2
+        val data = buffer.fill(bitmap, newW, newH) { pixels, values, area ->
+            val plane2 = 2 * area
+            for (i in 0 until area) {
+                val p = pixels[i]
+                val r = (p ushr 16) and 0xFF
+                val g = (p ushr 8) and 0xFF
+                val b = p and 0xFF
+                values[i] = b * s0 - o0
+                values[area + i] = g * s1 - o1
+                values[plane2 + i] = r * s2 - o2
+            }
         }
         return DetInput(data = data, height = newH, width = newW)
     }
 
-    private fun preprocessRecSingle(crop: Bitmap): RecInput {
+    private fun preprocessRecSingle(crop: Bitmap, buffer: InputBuffer): RecInput {
         val h = crop.height
         val w = crop.width
         val aspect = if (h > 0) w.toDouble() / h.toDouble() else 1.0
         val newW = ceil(REC_FIXED_HEIGHT * aspect).toInt().coerceIn(1, REC_MAX_WIDTH)
-        val scaled = if (newW == w && REC_FIXED_HEIGHT == h) {
-            crop
-        } else {
-            Bitmap.createScaledBitmap(crop, newW, REC_FIXED_HEIGHT, true)
-        }
-        val area = REC_FIXED_HEIGHT * newW
-        val pixels = IntArray(area)
-        try {
-            scaled.getPixels(pixels, 0, newW, 0, 0, newW, REC_FIXED_HEIGHT)
-        } finally {
-            if (scaled !== crop) scaled.recycle()
-        }
 
         // PP-OCRv6 rec expects RGB channel order normalized to [-1, 1].
-        val data = FloatArray(3 * area)
-        val plane2 = 2 * area
-        for (i in 0 until area) {
-            val p = pixels[i]
-            val r = (p ushr 16) and 0xFF
-            val g = (p ushr 8) and 0xFF
-            val b = p and 0xFF
-            data[i] = r / 127.5f - 1.0f
-            data[area + i] = g / 127.5f - 1.0f
-            data[plane2 + i] = b / 127.5f - 1.0f
+        val data = buffer.fill(crop, newW, REC_FIXED_HEIGHT) { pixels, values, area ->
+            val plane2 = 2 * area
+            for (i in 0 until area) {
+                val p = pixels[i]
+                val r = (p ushr 16) and 0xFF
+                val g = (p ushr 8) and 0xFF
+                val b = p and 0xFF
+                values[i] = r / 127.5f - 1.0f
+                values[area + i] = g / 127.5f - 1.0f
+                values[plane2 + i] = b / 127.5f - 1.0f
+            }
         }
         return RecInput(data = data, width = newW)
     }
 
     private data class DetInput(
-        val data: FloatArray,
+        val data: FloatBuffer,
         val height: Int,
         val width: Int,
     )
 
     private data class RecInput(
-        val data: FloatArray,
+        val data: FloatBuffer,
         val width: Int,
     )
 

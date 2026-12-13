@@ -54,6 +54,19 @@ class ModelsDevCatalog private constructor(
         private const val TOOL_CALL = 4
         private const val REASONING = 8
 
+        private val textOnly = setOf(Modality.TEXT)
+        private val textAndImage = buildSet {
+            add(Modality.TEXT)
+            add(Modality.IMAGE)
+        }
+        private val noAbilities = emptySet<ModelAbility>()
+        private val toolOnly = setOf(ModelAbility.TOOL)
+        private val reasoningOnly = setOf(ModelAbility.REASONING)
+        private val toolAndReasoning = buildSet {
+            add(ModelAbility.TOOL)
+            add(ModelAbility.REASONING)
+        }
+
         fun decode(input: InputStream): ModelsDevCatalog = decode(input.bufferedReader(Charsets.UTF_8).readText())
 
         fun decode(text: String): ModelsDevCatalog {
@@ -69,16 +82,29 @@ class ModelsDevCatalog private constructor(
             return ModelsDevCatalog(parsed)
         }
 
+        private fun JsonPrimitive.entryInt(): Int {
+            // Avoid a JSON lexer per field for plain decimals that cannot overflow Int.
+            val digits = content
+            if (!isString && digits.length in 1..9 && (digits.length == 1 || digits[0] != '0') &&
+                digits.all { it in '0'..'9' }
+            ) {
+                return digits.toInt()
+            }
+            return int
+        }
+
         private fun decodeEntry(entry: JsonArray): ModelInfo? {
             if (entry.size < 2) return null
-            val flags = runCatching { entry[0].jsonPrimitive.int }.getOrNull() ?: return null
-            val context = runCatching { entry[1].jsonPrimitive.int }.getOrNull() ?: 0
+            val flags = runCatching { entry[0].jsonPrimitive.entryInt() }.getOrNull() ?: return null
+            val context = runCatching { entry[1].jsonPrimitive.entryInt() }.getOrNull() ?: 0
             return ModelInfo(
-                inputModalities = modalities(imageSupported = flags and IMAGE_INPUT != 0),
-                outputModalities = modalities(imageSupported = flags and IMAGE_OUTPUT != 0),
-                abilities = buildSet {
-                    if (flags and TOOL_CALL != 0) add(ModelAbility.TOOL)
-                    if (flags and REASONING != 0) add(ModelAbility.REASONING)
+                inputModalities = if (flags and IMAGE_INPUT != 0) textAndImage else textOnly,
+                outputModalities = if (flags and IMAGE_OUTPUT != 0) textAndImage else textOnly,
+                abilities = when (flags and (TOOL_CALL or REASONING)) {
+                    TOOL_CALL -> toolOnly
+                    REASONING -> reasoningOnly
+                    TOOL_CALL or REASONING -> toolAndReasoning
+                    else -> noAbilities
                 },
                 contextLength = context.takeIf { it > 0 },
                 referencePrice = decodePrice(entry),
@@ -93,8 +119,5 @@ class ModelsDevCatalog private constructor(
             val output = at(3) ?: return null
             return ModelPricing(input = input, output = output, cachedInput = at(4))
         }
-
-        private fun modalities(imageSupported: Boolean): Set<Modality> =
-            if (imageSupported) setOf(Modality.TEXT, Modality.IMAGE) else setOf(Modality.TEXT)
     }
 }

@@ -36,6 +36,7 @@ internal class AgySpecialistCalls(
     }
 
     private val calls = mutableListOf<Call>()
+    private val cards = HashMap<String, Call>()
 
     @Synchronized
     fun onHook(id: String, input: JsonObject) {
@@ -51,9 +52,12 @@ internal class AgySpecialistCalls(
     fun onCard(event: JsonObject) {
         val id = (event["toolCallId"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() } ?: return
         val status = (event["status"] as? JsonPrimitive)?.content
-        val existing = calls.firstOrNull { it.acpId == id }
+        val existing = cards[id]
         if (existing != null) {
-            if (!existing.claimed && (status == "completed" || status == "failed")) calls.remove(existing)
+            if (!existing.claimed && (status == "completed" || status == "failed")) {
+                cards.remove(id)
+                calls.remove(existing)
+            }
             return
         }
         val input = (event["rawInput"] ?: event["args"]) as? JsonObject ?: return
@@ -61,8 +65,10 @@ internal class AgySpecialistCalls(
         val call = calls.firstOrNull { it.hookId == id && it.args == args }
             ?: calls.firstOrNull { it.acpId == null && it.args == args }
             ?: Call(args).also(calls::add)
+        call.acpId?.let { cards.remove(it) }
         call.acpId = id
         if (!call.claimed && (status == "completed" || status == "failed")) calls.remove(call)
+        else cards[id] = call
     }
 
     @Synchronized
@@ -84,10 +90,15 @@ internal class AgySpecialistCalls(
     @Synchronized
     fun apply(message: UIMessage): UIMessage {
         if (calls.none { it.metadata != null }) return message
-        return message.copy(parts = message.parts.map { part ->
-            if (part !is UIMessagePart.Tool) return@map part
-            val metadata = calls.firstOrNull { it.acpId == part.toolCallId }?.metadata ?: return@map part
-            part.copy(metadata = JsonObject(part.metadata.orEmpty() + metadata))
-        })
+        var updated: MutableList<UIMessagePart>? = null
+        for (index in message.parts.indices) {
+            val part = message.parts[index] as? UIMessagePart.Tool ?: continue
+            val metadata = cards[part.toolCallId]?.metadata ?: continue
+            val current = part.metadata
+            if (current != null && metadata.all { (key, value) -> current[key] === value }) continue
+            if (updated == null) updated = message.parts.toMutableList()
+            updated[index] = part.copy(metadata = JsonObject(current.orEmpty() + metadata))
+        }
+        return if (updated == null) message else message.copy(parts = updated)
     }
 }

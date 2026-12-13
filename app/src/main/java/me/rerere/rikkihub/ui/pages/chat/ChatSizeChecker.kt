@@ -44,7 +44,7 @@ fun rememberConversationSizeInfo(conversation: Conversation): ConversationSizeIn
         } else {
             // 最后一次请求的输入；压缩（插入检查点）之后、下一次回复之前按 0 算
             val lastAssistantInputTokens = conversation.lastContextTokens()?.let {
-                conversation.currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
+                conversation.messageNodes.lastOrNull { it.currentMessage.role == MessageRole.ASSISTANT }?.currentMessage
                     ?.lastRequestUsage()?.promptTokens
             } ?: 0
             val exceedInputTokenThreshold = lastAssistantInputTokens > LAST_ASSISTANT_INPUT_TOKEN_WARNING_THRESHOLD

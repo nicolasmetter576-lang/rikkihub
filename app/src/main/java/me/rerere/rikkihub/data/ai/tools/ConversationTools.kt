@@ -47,7 +47,7 @@ fun createConversationTools(
         },
         execute = {
             val limit = (it.jsonObject["limit"]?.jsonPrimitive?.intOrNull ?: 10).coerceIn(1, 30)
-            val recent = conversationRepo.getRecentConversations(
+            val recent = conversationRepo.getRecentConversationSummaries(
                 assistantId = assistantId,
                 limit = limit,
             )
@@ -118,15 +118,18 @@ private const val READ_MESSAGE_LENGTH = 12_000
 const val CONVERSATION_READ_TOOL = "conversation_read"
 
 /**
- * 给后台记忆整理用的对话查询工具，只能看到 [assistantIds] 这些助手的非 CLI 对话：
- * 独立记忆库的助手不该读到别的助手的对话内容，CLI 工作区会话也不进入长期记忆。
+ * 后台记忆整理只能读取属于 [assistantIds] 的对话，包括这些助手的 CLI 会话。
  */
 fun createMemoryConversationTools(
     conversationRepo: ConversationRepository,
     assistantIds: Set<Uuid>,
 ): List<Tool> = createMemoryConversationTools(
     searchMessages = conversationRepo::searchMessagesOfAssistants,
-    getConversationById = conversationRepo::getConversationById,
+    getConversationById = { conversationRepo.getConversationById(it, seedBaseline = false) },
+    conversationOwners = { ids ->
+        conversationRepo.getActiveConversationSummaries(ids.map { it.toString() }).values
+            .associate { Uuid.parse(it.id) to Uuid.parse(it.assistantId) }
+    },
     assistantIds = assistantIds,
 )
 
@@ -134,25 +137,17 @@ internal fun createMemoryConversationTools(
     searchMessages: suspend (query: String, assistantIds: Set<Uuid>) -> List<MessageSearchResult>,
     getConversationById: suspend (Uuid) -> Conversation?,
     assistantIds: Set<Uuid>,
+    conversationOwners: suspend (Set<Uuid>) -> Map<Uuid, Uuid?> = { ids ->
+        ids.associateWith { getConversationById(it)?.assistantId }
+    },
 ): List<Tool> = listOf(
     conversationSearchTool { query, limit ->
-        val allowedByConversation = HashMap<String, Boolean>()
-        val raw = searchMessages(query, assistantIds)
-        val filtered = ArrayList<MessageSearchResult>(minOf(raw.size, limit))
-        for (result in raw) {
-            val allowed = allowedByConversation.getOrPut(result.conversationId) {
-                val conversation = runCatching { Uuid.parse(result.conversationId) }
-                    .getOrNull()
-                    ?.let { id -> getConversationById(id) }
-                conversation != null &&
-                    conversation.assistantId in assistantIds
-            }
-            if (allowed) {
-                filtered.add(result)
-                if (filtered.size >= limit) break
-            }
-        }
-        filtered
+        val hits = searchMessages(query, assistantIds)
+        val owners = conversationOwners(hits.mapNotNullTo(mutableSetOf()) { Uuid.parseOrNull(it.conversationId) })
+        hits.asSequence()
+            .filter { owners[Uuid.parseOrNull(it.conversationId)] in assistantIds }
+            .take(limit)
+            .toList()
     },
     Tool(
         name = CONVERSATION_READ_TOOL,
@@ -198,7 +193,7 @@ internal fun createMemoryConversationTools(
                 put("title", conversation.title.ifBlank { "Untitled" })
                 put("total", messages.size)
                 put("messages", buildJsonArray {
-                    messages.drop(offset).take(limit).forEachIndexed { index, message ->
+                    messages.asSequence().drop(offset).take(limit).forEachIndexed { index, message ->
                         add(buildJsonObject {
                             put("position", offset + index)
                             put("role", message.role.name)
@@ -215,4 +210,6 @@ internal fun createMemoryConversationTools(
 
 /** 当前分支上用户和助手的消息，位置编号以这个列表为准 */
 internal fun Conversation.dialogueMessages(): List<UIMessage> =
-    currentMessages.filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
+    messageNodes.mapNotNull { node ->
+        node.currentMessage.takeIf { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
+    }

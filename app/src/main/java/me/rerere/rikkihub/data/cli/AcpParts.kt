@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.ToolApprovalState
@@ -64,14 +65,50 @@ object AcpParts {
         return diffs.takeIf { it.isNotEmpty() }?.joinToString("\n")
     }
 
+    /** For consumers that read only progress checkpoints and the final reply. Owned by one prompt. */
+    internal class Transcript {
+        private class TextRun(val kind: String, val startedAt: Instant) {
+            val text = StringBuilder()
+        }
+
+        private var message = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
+        private var pending: TextRun? = null
+
+        fun ingest(update: JsonObject, now: Instant = Clock.System.now()) {
+            val kind = update.str("sessionUpdate")
+            if (kind != "agent_message_chunk" && kind != "agent_thought_chunk") {
+                message = fold(snapshot(), update, now)
+                return
+            }
+            val text = update.obj("content")?.textOrNull() ?: return
+            val run = pending
+            if (run != null && run.kind == kind) {
+                run.text.append(text)
+            } else {
+                snapshot()
+                pending = TextRun(kind, now).also { it.text.append(text) }
+            }
+        }
+
+        fun snapshot(): UIMessage {
+            val run = pending ?: return message
+            // The first chunk opens a thought or closes it, even when that chunk is empty.
+            message = appendChunk(message, run.kind, run.text.toString(), run.startedAt)
+            pending = null
+            return message
+        }
+
+        fun finish(reason: String): UIMessage {
+            message = finishTools(snapshot(), reason)
+            return message
+        }
+    }
+
     /** Folds one `session/update` of the current turn into the assistant [message]. */
     fun fold(message: UIMessage, update: JsonObject, now: Instant = Clock.System.now()): UIMessage =
-        when (update.str("sessionUpdate")) {
-            "agent_message_chunk" -> update.obj("content")?.textOrNull()?.let { text ->
-                message.copy(parts = appendText(closeReasoning(message.parts, now), text))
-            } ?: message
-            "agent_thought_chunk" -> update.obj("content")?.textOrNull()?.let { text ->
-                message.copy(parts = appendReasoning(message.parts, text, now))
+        when (val kind = update.str("sessionUpdate")) {
+            "agent_message_chunk", "agent_thought_chunk" -> update.obj("content")?.textOrNull()?.let { text ->
+                appendChunk(message, kind, text, now)
             } ?: message
             "tool_call" -> message.copy(parts = upsertTool(closeReasoning(message.parts, now), update, now, create = true))
             "tool_call_update" -> message.copy(parts = upsertTool(message.parts, update, now, create = false))
@@ -192,23 +229,30 @@ object AcpParts {
 
     private fun JsonObject.textOrNull(): String? = if (str("type") == "text") str("text") else null
 
-    private fun closeReasoning(parts: List<UIMessagePart>, now: Instant): List<UIMessagePart> = parts.map { part ->
-        if (part is UIMessagePart.Reasoning && part.finishedAt == null) part.copy(finishedAt = now) else part
-    }
-
-    private fun appendText(parts: List<UIMessagePart>, text: String): List<UIMessagePart> {
-        val last = parts.lastOrNull()
-        return if (last is UIMessagePart.Text) parts.dropLast(1) + last.copy(text = last.text + text)
-        else parts + UIMessagePart.Text(text)
-    }
-
-    private fun appendReasoning(parts: List<UIMessagePart>, text: String, now: Instant): List<UIMessagePart> {
-        val last = parts.lastOrNull()
-        return if (last is UIMessagePart.Reasoning && last.finishedAt == null) {
-            parts.dropLast(1) + last.copy(reasoning = last.reasoning + text)
-        } else {
-            parts + UIMessagePart.Reasoning(reasoning = text, createdAt = now, finishedAt = null)
+    private fun closeReasoning(parts: List<UIMessagePart>, now: Instant): List<UIMessagePart> {
+        var closed: MutableList<UIMessagePart>? = null
+        for (index in parts.indices) {
+            val part = parts[index]
+            if (part is UIMessagePart.Reasoning && part.finishedAt == null) {
+                if (closed == null) closed = parts.toMutableList()
+                closed[index] = part.copy(finishedAt = now)
+            }
         }
+        return closed ?: parts
+    }
+
+    private fun appendChunk(message: UIMessage, kind: String, text: String, now: Instant): UIMessage {
+        val thought = kind == "agent_thought_chunk"
+        val parts = if (thought) message.parts else closeReasoning(message.parts, now)
+        val last = parts.lastOrNull()
+        val updated = when {
+            thought && last is UIMessagePart.Reasoning && last.finishedAt == null ->
+                parts.toMutableList().also { it[it.lastIndex] = last.copy(reasoning = last.reasoning + text) }
+            thought -> parts + UIMessagePart.Reasoning(reasoning = text, createdAt = now, finishedAt = null)
+            last is UIMessagePart.Text -> parts.toMutableList().also { it[it.lastIndex] = last.copy(text = last.text + text) }
+            else -> parts + UIMessagePart.Text(text)
+        }
+        return message.copy(parts = updated)
     }
 
     private fun upsertTool(parts: List<UIMessagePart>, update: JsonObject, now: Instant, create: Boolean): List<UIMessagePart> {

@@ -5,6 +5,14 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import kotlinx.serialization.json.Json
+import me.rerere.rikkihub.utils.JsonInstant
+
+// 只在写消息节点时省略默认值。思考中的 finishedAt 必须保留显式 null，缺失会被解码成当前时间。
+internal val MessageNodeJson = Json(JsonInstant) {
+    encodeDefaults = false
+    explicitNulls = true
+}
 
 @Entity(
     tableName = "message_node",

@@ -90,6 +90,7 @@ class ChatVM(
 
     // 聊天输入状态 - 保存在 ViewModel 中避免 TransactionTooLargeException
     val inputState = ChatInputState()
+    internal val stewardInputState = ChatInputState()
     internal val materialDraft = CompanionMaterialDraft(viewModelScope)
 
     private val _promptPolishErrors = MutableSharedFlow<Throwable>(extraBufferCapacity = 4)
@@ -701,7 +702,7 @@ class ChatVM(
 
     fun generateTitle(conversation: Conversation, force: Boolean = false) {
         viewModelScope.launch {
-            val conversationFull = conversationRepo.getConversationById(conversation.id) ?: return@launch
+            val conversationFull = conversationRepo.getConversationById(conversation.id, seedBaseline = false) ?: return@launch
             chatService.generateTitle(conversation.id, conversationFull, force)
         }
     }

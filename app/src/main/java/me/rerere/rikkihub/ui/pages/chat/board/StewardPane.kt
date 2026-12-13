@@ -15,24 +15,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
@@ -47,28 +39,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import dev.chrisbanes.haze.HazeState
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import me.rerere.ai.core.MessageRole
-import me.rerere.ai.ui.ContextCheckpointKind
-import me.rerere.ai.ui.ContextCheckpointMetadata
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
-import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Bot
-import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Brain02
+import me.rerere.hugeicons.stroke.CommandLine
 import me.rerere.hugeicons.stroke.Copy01
 import coil3.compose.AsyncImage
 import me.rerere.rikkihub.R
@@ -86,11 +74,14 @@ import me.rerere.rikkihub.ui.components.message.MessagePartsBlock
 import me.rerere.rikkihub.ui.hooks.ChatInputState
 import me.rerere.rikkihub.ui.pages.chat.materialStatus
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.amoledOutline
-import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.utils.plus
 import kotlin.uuid.Uuid
 import me.rerere.rikkihub.service.CompressState
+import me.rerere.rikkihub.ui.components.ai.ChatComposerField
+import me.rerere.rikkihub.ui.components.ai.ChatInputPanel
+import me.rerere.rikkihub.ui.components.ai.ChatInputTools
+import me.rerere.rikkihub.ui.components.ai.ChatModelButton
+import me.rerere.rikkihub.ui.components.ai.ChatSendButton
 import me.rerere.rikkihub.ui.components.ai.CompressReviewDialog
 
 internal sealed interface StewardDisplayItem {
@@ -110,6 +101,12 @@ internal sealed interface StewardDisplayItem {
     data class Reply(val seq: Long, val status: String?, val message: UIMessage) : StewardDisplayItem {
         override val key: String get() = "steward:$seq"
         override val nodeId: Uuid get() = message.id
+
+        fun withLiveReply(current: () -> Pair<Long, UIMessage>?): Reply {
+            if (status != CompanionEngine.STATUS_RUNNING) return this
+            val live = current() ?: return this
+            return if (seq == live.first) copy(message = live.second) else this
+        }
     }
 
     data class Checkpoint(val seq: Long, val message: UIMessage) : StewardDisplayItem {
@@ -123,76 +120,24 @@ internal sealed interface StewardDisplayItem {
     }
 }
 
-/**
- * Builds the Steward View display list in the exact logical order as [CompanionEngine.toVirtualConversation] (checkpoints
- * positioned at `cutSeq`), overlaying [liveReply] only while the Room row is still `RUNNING`.
- */
-internal fun buildStewardDisplayItems(
-    rows: List<BoardStewardMessageEntity>,
-    inbox: List<CompanionRoute.InboxItem>,
-    liveReply: Pair<Long, UIMessage>?,
-): List<StewardDisplayItem> {
-    val regulars = rows.filter { it.kind != CompanionEngine.KIND_CHECKPOINT }.sortedBy { it.seq }
-    val checkpoints = rows.filter { it.kind == CompanionEngine.KIND_CHECKPOINT }.sortedWith(
-        compareBy<BoardStewardMessageEntity> { it.cutSeq ?: Long.MAX_VALUE }.thenBy { it.seq },
-    )
-    val out = mutableListOf<StewardDisplayItem>()
-    var cpIdx = 0
-
-    fun decodeRow(json: String): UIMessage? =
-        runCatching { JsonInstant.decodeFromString(UIMessage.serializer(), json) }.getOrNull()
-
-    fun emitCheckpoint(cp: BoardStewardMessageEntity) {
-        val raw = decodeRow(cp.message) ?: UIMessage(role = MessageRole.USER, parts = emptyList())
-        val normalized = if (raw.isContextCheckpoint) {
-            raw
-        } else if (raw.toText().isBlank()) {
-            raw.copy(
-                role = MessageRole.USER,
-                parts = emptyList(),
-                isContextCheckpoint = true,
-                checkpointMeta = ContextCheckpointMetadata(kind = ContextCheckpointKind.CLEAR),
-            )
-        } else {
-            raw.copy(
-                role = MessageRole.USER,
-                isContextCheckpoint = true,
-                checkpointMeta = ContextCheckpointMetadata(kind = ContextCheckpointKind.MANUAL),
-            )
-        }
-        out += StewardDisplayItem.Checkpoint(cp.seq, normalized)
-    }
-
-    for (row in regulars) {
-        while (cpIdx < checkpoints.size && (checkpoints[cpIdx].cutSeq ?: Long.MAX_VALUE) <= row.seq) {
-            emitCheckpoint(checkpoints[cpIdx++])
-        }
-        val decoded = decodeRow(row.message) ?: continue
+internal class StewardHistory(rows: List<BoardStewardMessageEntity>) {
+    val lastRow = rows.lastOrNull()
+    private val items = ArrayList<StewardDisplayItem>(rows.size)
+    val nodes = CompanionEngine.historyNodes(rows) { row, message ->
         when (row.kind) {
-            CompanionEngine.KIND_FEED -> out += StewardDisplayItem.Feed(row.seq, decoded)
+            CompanionEngine.KIND_FEED -> items += StewardDisplayItem.Feed(row.seq, message)
             CompanionEngine.KIND_USER -> {
-                val firstText = decoded.parts.firstOrNull() as? UIMessagePart.Text
-                val source = (firstText?.metadata?.get(CompanionEngine.SOURCE_KEY) as? JsonPrimitive)?.contentOrNull
-                out += StewardDisplayItem.UserRequest(row.seq, decoded, source)
+                val first = message.parts.firstOrNull() as? UIMessagePart.Text
+                val source = (first?.metadata?.get(CompanionEngine.SOURCE_KEY) as? JsonPrimitive)?.contentOrNull
+                items += StewardDisplayItem.UserRequest(row.seq, message, source)
             }
-            CompanionEngine.KIND_STEWARD -> {
-                // Terminal DB status always wins over a stale streaming overlay.
-                val effective = if (row.status == CompanionEngine.STATUS_RUNNING && liveReply != null && liveReply.first == row.seq) {
-                    liveReply.second
-                } else {
-                    decoded
-                }
-                out += StewardDisplayItem.Reply(row.seq, row.status, effective)
-            }
+            CompanionEngine.KIND_STEWARD -> items += StewardDisplayItem.Reply(row.seq, row.status, message)
+            CompanionEngine.KIND_CHECKPOINT -> items += StewardDisplayItem.Checkpoint(row.seq, message)
         }
     }
-    while (cpIdx < checkpoints.size) {
-        emitCheckpoint(checkpoints[cpIdx++])
-    }
-    inbox.forEach { item ->
-        out += StewardDisplayItem.PendingInbox(item)
-    }
-    return out
+
+    fun displayItems(inbox: List<CompanionRoute.InboxItem>): List<StewardDisplayItem> =
+        if (inbox.isEmpty()) items else items + inbox.map { StewardDisplayItem.PendingInbox(it) }
 }
 
 /**
@@ -206,6 +151,7 @@ internal fun StewardPane(
     assistant: Assistant,
     settings: Settings,
     items: List<StewardDisplayItem>,
+    liveReply: () -> Pair<Long, UIMessage>?,
     stewardRunning: Boolean,
     backend: CompanionEngine.StewardBackend,
     problem: String?,
@@ -301,8 +247,9 @@ internal fun StewardPane(
                         allowEdit = false,
                     )
                     is StewardDisplayItem.Reply -> {
+                        val reply = item.withLiveReply(liveReply)
                         StewardReplyRow(
-                            item = item,
+                            item = reply,
                             assistant = assistant,
                             settings = settings,
                             model = apiModel,
@@ -312,7 +259,7 @@ internal fun StewardPane(
                             onCopy = onCopy,
                             onContinue = if (item === items.lastOrNull { it !is StewardDisplayItem.PendingInbox }) onContinue else null,
                         )
-                        reviewCards[item.message.id.toString()]?.let { card ->
+                        reviewCards[reply.message.id.toString()]?.let { card ->
                             TurnSmallLine(card) { onReview(card.record) }
                         }
                     }
@@ -633,9 +580,8 @@ internal fun StewardCompressionReview(conversationId: Uuid, state: CompressState
     )
 }
 
-/** Compact input bar dedicated to Steward View: separate draft, `+` drawer trigger, send & stop. */
 @Composable
-fun StewardInputBar(
+internal fun StewardInputBar(
     state: ChatInputState,
     running: Boolean,
     isAgy: Boolean,
@@ -643,90 +589,64 @@ fun StewardInputBar(
     collaborationButton: @Composable () -> Unit,
     onSendClick: () -> Unit,
     onStopClick: () -> Unit,
+    tools: ChatInputTools,
+    hazeState: HazeState,
     modifier: Modifier = Modifier,
     companionTitle: String = stringResource(R.string.board_steward_title),
+    modelLabel: String? = null,
+    onOpenModel: (() -> Unit)? = null,
     sending: Boolean = false,
 ) {
-    val shape = RoundedCornerShape(22.dp)
     val hasText = state.textContent.text.isNotBlank()
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
-            .imePadding(),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = AppSpacing.xs, vertical = 6.dp),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            IconButton(
-                onClick = onMoreClick,
-                modifier = Modifier.size(40.dp).testTag("steward_more_button"),
+    val placeholder = stringResource(
+        if (isAgy) R.string.board_steward_input_placeholder_agy else R.string.collab_send_to,
+        companionTitle,
+    )
+    ChatInputPanel(
+        state = state,
+        modifier = modifier,
+        hazeState = hazeState,
+        tools = tools,
+        placeholder = placeholder,
+        onMoreClick = onMoreClick,
+        moreTag = "steward_more_button",
+        collaborationButton = collaborationButton,
+        model = {
+            ChatModelButton(
+                label = modelLabel?.takeIf { it.isNotBlank() } ?: companionTitle,
+                onClick = onOpenModel,
             ) {
-                Icon(HugeIcons.Add01, contentDescription = stringResource(R.string.more_options), modifier = Modifier.size(20.dp))
+                Icon(
+                    imageVector = if (isAgy) HugeIcons.CommandLine else HugeIcons.Brain02,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
             }
-            Surface(
-                shape = shape,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(shape)
-                    .amoledOutline(shape),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                ) {
-                    if (state.textContent.text.isEmpty()) {
-                        Text(
-                            text = stringResource(
-                                if (isAgy) R.string.board_steward_input_placeholder_agy else R.string.collab_send_to,
-                                companionTitle,
-                            ),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    BasicTextField(
-                        state = state.textContent,
-                        lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 5),
-                        textStyle = LocalTextStyle.current.copy(color = MaterialTheme.colorScheme.onSurface),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        modifier = Modifier.fillMaxWidth().testTag("steward_input_field"),
-                    )
-                }
-            }
-            collaborationButton()
+        },
+        editor = {
+            ChatComposerField(
+                state = state.textContent,
+                modifier = Modifier.testTag("steward_input_field"),
+                placeholder = placeholder,
+            )
+        },
+        actions = {
             if (running) {
-                FilledIconButton(
+                ChatSendButton(
+                    showStop = true,
+                    enabled = true,
+                    tag = "steward_stop_button",
                     onClick = onStopClick,
-                    shape = CircleShape,
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                    ),
-                    modifier = Modifier.size(40.dp).testTag("steward_stop_button"),
-                ) {
-                    Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.stop), modifier = Modifier.size(18.dp))
-                }
+                )
             }
             if (!running || hasText) {
-                FilledIconButton(
-                    onClick = onSendClick,
+                ChatSendButton(
+                    showStop = false,
                     enabled = hasText && !sending,
-                    shape = CircleShape,
-                    modifier = Modifier.size(40.dp).testTag("steward_send_button"),
-                ) {
-                    Icon(HugeIcons.ArrowUp02, contentDescription = stringResource(R.string.send), modifier = Modifier.size(18.dp))
-                }
+                    tag = "steward_send_button",
+                    onClick = onSendClick,
+                )
             }
-        }
-    }
+        },
+    )
 }

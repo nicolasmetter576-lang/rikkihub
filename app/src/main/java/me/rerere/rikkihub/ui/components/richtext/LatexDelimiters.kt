@@ -10,21 +10,26 @@ private val LATEX_BLOCK_LINE_BREAK_REGEX = Regex("""[ \t]*\r?\n[ \t]*""")
  * 把 `\( \)`、`\[ \]` 形式的公式定界符换成解析器认识的 `$ $`、`$$ $$`，代码里的内容不动。
  * [collapseBlockLineBreaks] 为 true 时块级公式去掉首尾空白，内部换行合成一个空格。
  */
-internal fun normalizeLatexDelimiters(content: String, collapseBlockLineBreaks: Boolean): String =
-    LATEX_DELIMITER_REGEX.replace(content) { match ->
-        val inline = match.groups[2]?.value
-        val block = match.groups[3]?.value
-        when {
-            inline != null -> "\$" + inline + "\$"
-            block != null -> {
-                val formula = if (collapseBlockLineBreaks) {
-                    block.trim().replace(LATEX_BLOCK_LINE_BREAK_REGEX, " ")
-                } else {
-                    block
-                }
-                "\$\$" + formula + "\$\$"
-            }
-
-            else -> match.value
+internal fun normalizeLatexDelimiters(content: String, collapseBlockLineBreaks: Boolean): String {
+    if ("\\(" !in content && "\\[" !in content) return content
+    val matcher = LATEX_DELIMITER_REGEX.toPattern().matcher(content)
+    var result: StringBuilder? = null
+    var start = 0
+    while (matcher.find()) {
+        if (matcher.start(1) >= 0) continue
+        if (result == null) result = StringBuilder(content.length)
+        val block = matcher.start(3) >= 0
+        val group = if (block) 3 else 2
+        val delimiter = if (block) "\$\$" else "\$"
+        result.append(content, start, matcher.start()).append(delimiter)
+        if (block && collapseBlockLineBreaks) {
+            val text = content.substring(matcher.start(group), matcher.end(group))
+            result.append(text.trim().replace(LATEX_BLOCK_LINE_BREAK_REGEX, " "))
+        } else {
+            result.append(content, matcher.start(group), matcher.end(group))
         }
+        result.append(delimiter)
+        start = matcher.end()
     }
+    return result?.append(content, start, content.length)?.toString() ?: content
+}

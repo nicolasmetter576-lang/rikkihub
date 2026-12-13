@@ -140,9 +140,10 @@ class Scanner(
         if (!Files.isDirectory(rootPath, LinkOption.NOFOLLOW_LINKS)) throw FolderUnavailableException("$root is not a directory")
         val changed = ArrayList<FileInfo>()
         val seen = HashSet<String>()
-        val unreadable = ArrayList<String>()
+        val unreadable = HashSet<String>()
         val now = nowMillis()
-        val starts = paths?.map { it.trim('/') }?.filter { it.isNotEmpty() }?.distinct() ?: listOf("")
+        val starts = paths?.mapNotNullTo(LinkedHashSet()) { it.trim('/').ifEmpty { null } } ?: setOf("")
+        val hasher = lazy(LazyThreadSafetyMode.NONE) { BlockHasher() }
 
         for (start in starts) {
             val startPath = if (start.isEmpty()) rootPath else rootPath.resolve(start)
@@ -174,7 +175,7 @@ class Scanner(
                     if (reserved(rel) || ignores.isIgnored(rel)) return FileVisitResult.CONTINUE
                     if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
                     seen += rel
-                    scanFile(index, rel, file, attrs, now)?.let { changed += it.wire }
+                    scanFile(index, rel, file, attrs, now, hasher)?.let { changed += it.wire }
                     return FileVisitResult.CONTINUE
                 }
 
@@ -190,16 +191,36 @@ class Scanner(
             })
         }
 
-        val inScope = { name: String -> starts.any { it.isEmpty() || name == it || name.startsWith("$it/") } }
-        val underUnreadable = { name: String -> unreadable.any { u -> u.isEmpty() || name == u || name.startsWith("$u/") } }
-        index.localRecords()
-            .filter { !it.file.deleted && it.flags and LocalFlags.UNSUPPORTED == 0 }
-            .filter { it.file.name !in seen && inScope(it.file.name) && !underUnreadable(it.file.name) }
-            .sortedByDescending { it.file.name.count { c -> c == '/' } }
-            .forEach { gone -> vanished(index, ignores, gone, now)?.let { changed += it.wire } }
+        if (starts.isNotEmpty()) {
+            val scope = PathScope(starts)
+            val skipped = PathScope(unreadable)
+            index.localRecords().filter {
+                val name = it.file.name
+                !it.file.deleted && it.flags and LocalFlags.UNSUPPORTED == 0 &&
+                    name !in seen && name in scope && name !in skipped
+            }.sortedByDescending { it.file.name.count { c -> c == '/' } }
+                .forEach { gone -> vanished(index, ignores, gone, now)?.let { changed += it.wire } }
+        }
 
         if (receiveOnly) reconcileReceiveOnly(index)?.let(changed::addAll)
         return changed
+    }
+
+    private class PathScope(private val roots: Set<String>) {
+        private val minLength = roots.minOfOrNull { it.length } ?: Int.MAX_VALUE
+        private val prefix = roots.singleOrNull()?.let { "$it/" }
+
+        operator fun contains(name: String): Boolean {
+            if (name.length < minLength) return false
+            if (minLength == 0 || name in roots) return true
+            if (prefix != null) return name.startsWith(prefix)
+            var slash = name.lastIndexOf('/')
+            while (slash >= minLength) {
+                if (name.substring(0, slash) in roots) return true
+                slash = name.lastIndexOf('/', slash - 1)
+            }
+            return false
+        }
     }
 
     /**
@@ -272,7 +293,14 @@ class Scanner(
     )
 
     /** Stores and returns a new record for [rel], or null when it hasn't changed. */
-    private fun scanFile(index: FolderIndex, rel: String, path: Path, attrs: BasicFileAttributes, now: Long): FolderIndex.Local? {
+    private fun scanFile(
+        index: FolderIndex,
+        rel: String,
+        path: Path,
+        attrs: BasicFileAttributes,
+        now: Long,
+        hasher: Lazy<BlockHasher>,
+    ): FolderIndex.Local? {
         val current = index.local(rel)
         val before = DiskStamp(false, attrs.size(), attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS))
         // A receive-only change is compared like any other copy of ours (`IgnoreFlags` in walk.go).
@@ -286,7 +314,7 @@ class Scanner(
             if ((blockSize > old && blockSize / old <= 2) || (old > blockSize && old / blockSize <= 2)) blockSize = old
         }
         val blocks = try {
-            hashBlocks(path.toFile(), blockSize)
+            hasher.value.hash(path.toFile(), blockSize)
         } catch (_: IOException) {
             return null
         }
@@ -323,6 +351,33 @@ class Scanner(
         return index.putLocal(file, flags, before)
     }
 
+    private class BlockHasher {
+        private val buffer = ByteArray(64 shl 10)
+        private val digest = MessageDigest.getInstance("SHA-256")
+
+        fun hash(file: File, blockSize: Int): List<BlockInfo> = file.inputStream().use { input ->
+            // A previous file may have failed partway through a block.
+            digest.reset()
+            val blocks = ArrayList<BlockInfo>()
+            var offset = 0L
+            while (true) {
+                var n = 0
+                while (n < blockSize) {
+                    val read = input.read(buffer, 0, minOf(buffer.size, blockSize - n))
+                    if (read < 0) break
+                    digest.update(buffer, 0, read)
+                    n += read
+                }
+                if (n == 0) break
+                blocks += BlockInfo(offset, n, digest.digest())
+                offset += n
+                if (n < blockSize) break
+            }
+            // An empty file has one empty block, as in Syncthing's scanner; a file without blocks is a protocol error.
+            blocks.ifEmpty { listOf(BlockInfo(0, 0, digest.digest())) }
+        }
+    }
+
     companion object {
         private val INTERNAL = setOf(".stfolder", ".stignore", ".stversions")
         /** Local reasons we never had the cluster's copy (`ShouldConflict`). */
@@ -344,27 +399,7 @@ class Scanner(
         fun sameHashes(a: List<BlockInfo>, b: List<BlockInfo>) =
             a.size == b.size && a.indices.all { a[it].hash.contentEquals(b[it].hash) }
 
-        fun hashBlocks(file: File, blockSize: Int): List<BlockInfo> = file.inputStream().buffered(1 shl 16).use { input ->
-            val blocks = ArrayList<BlockInfo>()
-            val buffer = ByteArray(blockSize)
-            var offset = 0L
-            while (true) {
-                // InputStream.readNBytes needs Android 13; fill the block by hand.
-                var n = 0
-                while (n < blockSize) {
-                    val read = input.read(buffer, n, blockSize - n)
-                    if (read < 0) break
-                    n += read
-                }
-                if (n == 0) break
-                val digest = MessageDigest.getInstance("SHA-256").apply { update(buffer, 0, n) }.digest()
-                blocks += BlockInfo(offset, n, digest)
-                offset += n
-                if (n < blockSize) break
-            }
-            // An empty file has one empty block, as in Syncthing's scanner; a file without blocks is a protocol error.
-            blocks.ifEmpty { listOf(BlockInfo(0, 0, MessageDigest.getInstance("SHA-256").digest())) }
-        }
+        fun hashBlocks(file: File, blockSize: Int): List<BlockInfo> = BlockHasher().hash(file, blockSize)
 
         /** SHA-256 over all block hashes in order (`BlocksHash` in `lib/protocol/bep_fileinfo.go`). */
         fun blocksHash(blocks: List<BlockInfo>): ByteArray =

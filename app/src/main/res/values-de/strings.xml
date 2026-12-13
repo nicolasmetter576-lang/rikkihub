@@ -1004,6 +1004,14 @@
   <string name="chat_page_queue_resume">Senden fortsetzen</string>
   <string name="chat_page_queue_video">[Video]</string>
   <string name="chat_page_regenerate_title">Titel neu generieren</string>
+  <string name="chat_batch_select_loaded">Geladene Chats auswählen</string>
+  <string name="chat_batch_delete_confirm">Ausgewählte Chats löschen (%1$d)? Laufende oder geänderte Chats werden übersprungen.</string>
+  <string name="chat_batch_titles_confirm">Titel der ausgewählten Chats neu generieren (%1$d)? Für jeden Chat kann eine eigene kostenpflichtige Modellanfrage anfallen. Laufende oder geänderte Chats werden übersprungen.</string>
+  <string name="chat_batch_move_confirm">Ausgewählte Chats (%1$d) zu „%2$s“ verschieben? Ein Wechsel des Arbeitsbereichs setzt CLI-Sitzungen zurück. Fehlt ein passender lokaler Arbeitsbereich oder ist das Ziel ein Remote-Arbeitsbereich, können die Chats zu normalen Chats werden. Der Verlauf bleibt erhalten. Laufende oder geänderte Chats werden übersprungen.</string>
+  <string name="chat_batch_create_move">Erstellen und verschieben</string>
+  <string name="chat_batch_no_target">Keine anderen Assistenten sind aktiviert.</string>
+  <string name="chat_batch_result">Erfolgreich %1$d · Übersprungen %2$d · Fehlgeschlagen %3$d</string>
+  <string name="chat_batch_review">Nicht abgeschlossene Chats bleiben ausgewählt. Laufende oder geänderte Chats werden übersprungen. Geänderte Chats vor einem neuen Versuch erneut auswählen.</string>
   <string name="chat_page_remove_from_folder">Aus Ordner entfernen</string>
   <string name="chat_page_rename">Umbenennen</string>
   <string name="chat_page_rename_folder">Ordner umbenennen</string>

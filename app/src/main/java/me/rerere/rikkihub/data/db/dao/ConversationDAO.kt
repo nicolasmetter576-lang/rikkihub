@@ -13,7 +13,8 @@ import me.rerere.rikkihub.data.repository.LightConversationEntity
 
 private const val LIGHT_CONVERSATION_COLUMNS =
     "id, assistant_id as assistantId, title, is_pinned as isPinned, " +
-        "create_at as createAt, update_at as updateAt, folder_id as folderId, character_id as characterId"
+        "create_at as createAt, update_at as updateAt, folder_id as folderId, character_id as characterId, " +
+        "revision, generation"
 
 @Dao
 interface ConversationDAO {
@@ -49,8 +50,8 @@ interface ConversationDAO {
         sortByCreateTime: Boolean,
     ): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId AND deleted_at IS NULL ORDER BY is_pinned DESC, update_at DESC LIMIT :limit")
-    suspend fun getRecentConversationsOfAssistant(assistantId: String, limit: Int): List<ConversationEntity>
+    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE assistant_id = :assistantId AND deleted_at IS NULL ORDER BY is_pinned DESC, update_at DESC LIMIT :limit")
+    suspend fun getRecentConversationsOfAssistant(assistantId: String, limit: Int): List<LightConversationEntity>
 
     @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE assistant_id = :assistantId AND title LIKE '%' || :searchText || '%' AND deleted_at IS NULL ORDER BY is_pinned DESC, update_at DESC")
     fun searchConversationsOfAssistantPaging(assistantId: String, searchText: String): PagingSource<Int, LightConversationEntity>
@@ -64,6 +65,9 @@ interface ConversationDAO {
 
     @Query("SELECT id FROM conversationentity WHERE deleted_at IS NULL AND id IN (SELECT conversation_id FROM board_steward_inbox)")
     suspend fun getConversationsWithCompanionInbox(): List<String>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM board_steward_inbox WHERE conversation_id = :id)")
+    suspend fun hasCompanionInbox(id: String): Boolean
 
     @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE id IN (:ids) AND deleted_at IS NULL")
     suspend fun getLightConversationsByIds(ids: List<String>): List<LightConversationEntity>
@@ -202,13 +206,15 @@ interface ConversationDAO {
 
     @Query(
         "UPDATE conversationentity SET title = :title, revision=revision+1 " +
-            "WHERE id = :id AND generation = :expectedGeneration AND title = :expectedTitle AND deleted_at IS NULL"
+            "WHERE id = :id AND generation = :expectedGeneration AND title = :expectedTitle AND deleted_at IS NULL " +
+            "AND (:expectedRevision IS NULL OR revision = :expectedRevision)"
     )
     suspend fun updateTitleIfUnchanged(
         id: String,
         expectedGeneration: Long,
         expectedTitle: String,
         title: String,
+        expectedRevision: Long? = null,
     ): Int
 
     @Query("UPDATE conversationentity SET suggestions = :chatSuggestions, revision=revision+1 WHERE id = :id AND deleted_at IS NULL")

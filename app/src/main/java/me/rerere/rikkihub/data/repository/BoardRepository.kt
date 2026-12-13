@@ -552,12 +552,13 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
         dao.setSeenHead(boardId, conversationId, revision.id)
     }
 
-    /** Copies [revision] (an older one, or the head from elsewhere) to the end of a conversation. */
+    /** Copies the selected revision (an older one, or the head from elsewhere) to the end of a conversation. */
     suspend fun restore(
-        revision: BoardRevisionEntity,
+        revisionId: String,
         conversationId: String?,
         anchorMessageId: String?,
     ): BoardRevisionEntity = writeLock.withLock {
+        val revision = dao.getRevision(revisionId) ?: throw BoardOpException("board revision no longer exists")
         val boardUpdatedAt = dao.getBoard(revision.boardId)?.updatedAt ?: 0L
         val now = nextRevisionTimestampLocked(maxOf(revision.createdAt, boardUpdatedAt))
         val copy = revision.copy(
@@ -575,7 +576,7 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
     }
 
     suspend fun syncFromHead(boardId: String, conversationId: String, anchorMessageId: String?) {
-        val head = dao.getBoard(boardId)?.headRevisionId?.let { dao.getRevision(it) } ?: return
+        val head = dao.getBoard(boardId)?.headRevisionId ?: return
         restore(head, conversationId, anchorMessageId)
     }
 

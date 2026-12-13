@@ -13,7 +13,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolExecutionContext
 import me.rerere.ai.core.ToolProgressException
@@ -68,10 +67,10 @@ internal suspend fun runAgySpecialist(
     val steps = AtomicInteger()
     var model = target.cli.modelId
     var totalTokens: Long? = null
-    var reply = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
+    val reply = AcpParts.Transcript()
 
     suspend fun record(status: String, error: String? = null): SubagentRunResult {
-        val transcript = run.transcript(listOf(user, synchronized(lock) { reply }), status)
+        val transcript = run.transcript(listOf(user, synchronized(lock) { reply.snapshot() }), status)
         val now = System.currentTimeMillis()
         val running = status == "running"
         val (used, paths) = collectSubagentStats(transcript, status == "step_limit")
@@ -160,7 +159,7 @@ internal suspend fun runAgySpecialist(
                 run.requireCurrent()
                 val pending = async {
                     session.prompt(prompt) { change ->
-                        synchronized(lock) { reply = AcpParts.fold(reply, change) }
+                        synchronized(lock) { reply.ingest(change) }
                     }
                 }
                 while (withTimeoutOrNull(SUBAGENT_PROGRESS_FLUSH_INTERVAL_MS) { pending.join() } == null) {
@@ -183,9 +182,10 @@ internal suspend fun runAgySpecialist(
                 }
                 run.requireCurrent()
                 synchronized(lock) {
-                    check(steps.get() < preset.maxSteps && completedAgyTurn(result, reply))
-                    check(lastAssistantText(listOf(reply)).isNotBlank())
-                    reply = AcpParts.finishTools(reply, "[${result.stopReason}]")
+                    val snapshot = reply.snapshot()
+                    check(steps.get() < preset.maxSteps && completedAgyTurn(result, snapshot))
+                    check(lastAssistantText(listOf(snapshot)).isNotBlank())
+                    reply.finish("[${result.stopReason}]")
                 }
             } finally {
                 coroutineContext.cancelChildren()
@@ -202,7 +202,7 @@ internal suspend fun runAgySpecialist(
         } == true
         if (!completed) record("timeout", "The Antigravity specialist timed out.")
         else {
-            val error = run.complete(listOf(user, synchronized(lock) { reply }))
+            val error = run.complete(listOf(user, synchronized(lock) { reply.snapshot() }))
             withContext(NonCancellable) {
                 if (error == null) record("ok") else record("error", error)
             }

@@ -245,7 +245,8 @@ internal fun Route.companionRoutes(
     }
 
     suspend fun owner(id: Uuid): CompanionRoute {
-        val conversation = chat.getConversationIfLoaded(id) ?: conversations.getConversationById(id)
+        val conversation = chat.getConversationIfLoaded(id)
+            ?: conversations.getConversationById(id, seedBaseline = false)
             ?: throw NotFoundException("Conversation not found")
         return engine.route(conversation) ?: throw ForbiddenException("Collaboration unavailable")
     }

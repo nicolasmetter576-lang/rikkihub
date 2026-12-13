@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.foundation.content.MediaType
 import androidx.compose.foundation.content.ReceiveContentListener
 import androidx.compose.foundation.content.consume
@@ -41,6 +42,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.KeyboardActionHandler
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.material3.BasicAlertDialog
@@ -54,6 +56,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,11 +77,14 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
@@ -99,7 +105,11 @@ import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.Files02
+import me.rerere.hugeicons.stroke.Image02
+import me.rerere.hugeicons.stroke.Message02
+import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.Fullscreen
 import me.rerere.hugeicons.stroke.AiBeautify
@@ -108,11 +118,9 @@ import me.rerere.hugeicons.stroke.Package
 import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
-import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.ui.context.LocalNavController
-import kotlinx.coroutines.flow.flowOf
 import me.rerere.rikkihub.data.datastore.Settings
-import me.rerere.rikkihub.data.datastore.getCurrentAssistant
+import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.datastore.getQuickMessagesOfAssistant
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.QuickMessage
@@ -135,29 +143,39 @@ import me.rerere.rikkihub.ui.hooks.ChatInputState
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.utils.SoundEffectPlayer
 import org.koin.compose.koinInject
-import kotlin.time.Duration.Companion.seconds
 import me.rerere.rikkihub.ui.pages.chat.VoicePhase
 import me.rerere.rikkihub.ui.pages.chat.VoiceSessionState
 import kotlin.uuid.Uuid
 
+internal data class ChatInputTools(
+    val onOpenTerminal: () -> Unit,
+    val searchMode: SearchMode,
+    val onSearchClick: () -> Unit,
+    val onLongPressSearch: (() -> Unit)?,
+    val onPickImage: () -> Unit,
+    val onOpenPrompt: () -> Unit,
+    val onLongPressPrompt: (() -> Unit)?,
+    val onOpenNotes: () -> Unit,
+    val onPickFile: () -> Unit,
+    val onOpenExtensions: () -> Unit,
+) {
+    val searchInHeader get() = searchMode != SearchMode.OFF
+}
+
 @Composable
-fun ChatInput(
+internal fun ChatInput(
     state: ChatInputState,
     loading: Boolean,
     settings: Settings,
     hazeState: HazeState,
-    enableSearch: Boolean,
-    onUpdateSearchMode: (SearchMode) -> Unit,
-    onToggleSearch: () -> Unit,
+    assistant: Assistant,
     modifier: Modifier = Modifier,
     placeholderText: String? = null,
     completionProviders: List<ChatCompletionProvider> = emptyList(),
     onUpdateChatModel: (Model) -> Unit,
-    onUpdateSearchService: (Int) -> Unit,
     onMoreClick: () -> Unit,
     collaborationButton: @Composable () -> Unit,
-    onUploadFileClick: () -> Unit,
-    onExtensionsClick: () -> Unit,
+    tools: ChatInputTools,
     onCancelClick: () -> Unit,
     onSendClick: () -> Unit,
     onLongSendClick: () -> Unit,
@@ -187,28 +205,14 @@ fun ChatInput(
     LaunchedEffect(state) {
         snapshotFlow { state.textContent.text.toString() }.collect { onPolishTextChanged(it) }
     }
-    val assistant = remember(settings.assistants, settings.assistantId) {
-        settings.getCurrentAssistant()
-    }
     val quickMessages = remember(settings.quickMessages, assistant.quickMessageIds) {
         settings.getQuickMessagesOfAssistant(assistant)
     }
 
-    var isFullScreen by remember { mutableStateOf(false) }
     val navController = LocalNavController.current
-    val workspaceRepository: WorkspaceRepository = koinInject()
-    val boundWorkspace by remember(assistant.workspaceId, workspaceRepository) {
-        assistant.workspaceId?.let { workspaceRepository.getByIdFlow(it.toString()) } ?: flowOf(null)
-    }.collectAsStateWithLifecycle(initialValue = null)
-    val hazeTintColor = MaterialTheme.colorScheme.surfaceContainerLow
-    val inputHazeStyle = HazeBlurStyle.Material3 {
-        blurRadius(12.dp)
-    }
-
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
 
-    val containerShape = MaterialTheme.shapes.large
     val modelListState = rememberModelListState(
         modelId = assistant.chatModelId ?: settings.chatModelId,
         providers = settings.providers,
@@ -295,6 +299,162 @@ fun ChatInput(
         }
     }
 
+    val model = modelListState.currentModel
+    ChatInputPanel(
+        state = state,
+        modifier = modifier,
+        hazeState = hazeState,
+        tools = tools,
+        placeholder = placeholderText ?: stringResource(R.string.chat_input_placeholder),
+        onMoreClick = onMoreClick,
+        collaborationButton = collaborationButton,
+        readOnly = polishing,
+        beforePanel = {
+            MessageQueuePanel(
+                state = messageQueue,
+                onRemove = onRemoveQueuedMessage,
+                onBeginEdit = onBeginEditQueuedMessage,
+                onFinishEdit = onFinishEditQueuedMessage,
+                onResume = onResumeMessageQueue,
+            )
+        },
+        model = {
+            if (cliCapsule != null) {
+                cliCapsule()
+            } else {
+                ChatModelButton(
+                    label = model?.let { it.displayName.ifBlank { it.modelId } }
+                        ?: stringResource(R.string.model_list_select_model),
+                    onClick = modelListState::open,
+                    onLongClick = { navController.navigate(Screen.SettingProvider) },
+                ) {
+                    if (model == null) {
+                        Icon(HugeIcons.Brain02, contentDescription = null, modifier = Modifier.size(16.dp))
+                    } else {
+                        AutoAIIcon(
+                            name = model.modelId,
+                            modifier = Modifier.size(22.dp).clearAndSetSemantics { },
+                            color = Color.Transparent,
+                        )
+                    }
+                }
+            }
+        },
+        headerActions = {
+            if (tools.searchInHeader) {
+                SearchPickerButton(
+                    mode = tools.searchMode,
+                    settings = settings,
+                    modifier = Modifier.padding(start = AppSpacing.xxs).widthIn(max = 96.dp),
+                    onToggle = tools.onSearchClick,
+                    onLongClick = tools.onLongPressSearch,
+                )
+            }
+            if (quickMessages.isNotEmpty()) {
+                QuickMessageButton(quickMessages, state, enabled = !polishing)
+            }
+        },
+        editor = {
+            if (voiceState.phase != VoicePhase.Off) {
+                VoiceModeRow(
+                    state = voiceState,
+                    onStop = onStopVoiceMode,
+                    onRetry = { onStartVoiceMode?.invoke() },
+                )
+                androidx.compose.material3.HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                )
+            }
+            if (state.messageContent.isNotEmpty()) {
+                MediaFileInputRow(
+                    state = state,
+                    materialTarget = materialTarget,
+                    materialRecipient = materialRecipient,
+                    busy = materialBusy,
+                )
+            }
+
+            TextInputRow(
+                state = state,
+                completionProviders = completionProviders,
+                onSendMessage = { if (!polishing) sendMessage() },
+                placeholderText = placeholderText,
+                readOnly = polishing,
+            )
+        },
+        actions = {
+            if (cliCapsule == null) PolishButton(
+                modifier = Modifier.weight(1f, fill = false),
+                state = polishState,
+                enabled = !state.textContent.text.isBlank() && !voiceState.isActive && !asrState.isRecording,
+                onPolish = {
+                    // Like Send: drop focus first, otherwise every streamed write restarts the IME
+                    // and pops the keyboard back up.
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                    onPolish()
+                },
+                onCancel = onCancelPolish,
+                onUndo = onUndoPolish,
+                onLongClick = onOpenPolishSettings,
+            )
+
+            if (!voiceState.isActive && (asrState.isAvailable || asrState.isRecording)) {
+                CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                    AsrButton(
+                        state = asrState,
+                        onClick = ::toggleDictation,
+                    )
+                }
+            }
+
+            if (loading) {
+                KeepScreenOn()
+            }
+
+            AnimatedVisibility(
+                visible = !asrState.isRecording,
+                enter = fadeIn() + scaleIn(),
+                exit = fadeOut() + scaleOut(),
+            ) {
+                val empty = state.isEmpty()
+                ChatSendButton(
+                    showStop = loading && empty,
+                    enabled = !polishing && (loading || !empty),
+                    tag = "chat_send_button",
+                    onClick = { sendMessage() },
+                    onLongClick = { sendMessageWithoutAnswer() },
+                )
+            }
+        },
+    )
+
+    ModelListSheet(
+        state = modelListState,
+        onSelect = onUpdateChatModel,
+    )
+}
+
+@Composable
+internal fun ChatInputPanel(
+    state: ChatInputState,
+    hazeState: HazeState,
+    tools: ChatInputTools,
+    placeholder: String,
+    onMoreClick: () -> Unit,
+    collaborationButton: @Composable () -> Unit,
+    model: @Composable () -> Unit,
+    editor: @Composable () -> Unit,
+    actions: @Composable RowScope.() -> Unit,
+    modifier: Modifier = Modifier,
+    readOnly: Boolean = false,
+    moreTag: String? = null,
+    beforePanel: (@Composable () -> Unit)? = null,
+    headerActions: (@Composable () -> Unit)? = null,
+) {
+    var isFullScreen by remember(state) { mutableStateOf(false) }
+    val blur = LocalSettings.current.displaySetting.enableBlurEffect
+    val containerShape = MaterialTheme.shapes.large
     Surface(
         color = Color.Transparent,
     ) {
@@ -306,28 +466,22 @@ fun ChatInput(
                 .padding(bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            MessageQueuePanel(
-                state = messageQueue,
-                onRemove = onRemoveQueuedMessage,
-                onBeginEdit = onBeginEditQueuedMessage,
-                onFinishEdit = onFinishEditQueuedMessage,
-                onResume = onResumeMessageQueue,
-            )
+            beforePanel?.invoke()
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(containerShape)
                     .then(
-                        if (settings.displaySetting.enableBlurEffect) Modifier.hazeBlur(
+                        if (blur) Modifier.hazeBlur(
                             input = HazeInput.Sources(hazeState),
-                            style = inputHazeStyle,
-                        )
-                        else Modifier
+                            style = HazeBlurStyle.Material3 { blurRadius(12.dp) },
+                        ) else Modifier
                     ),
                 shape = containerShape,
                 tonalElevation = 0.dp,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-                color = if (settings.displaySetting.enableBlurEffect) Color.Transparent else hazeTintColor,
+                border = amoledOutlineBorder()
+                    ?: BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                color = if (blur) Color.Transparent else MaterialTheme.colorScheme.surfaceContainerLow,
             ) {
                 Column(
                     modifier = Modifier.padding(horizontal = AppSpacing.xs, vertical = AppSpacing.xxs),
@@ -338,57 +492,12 @@ fun ChatInput(
                             .padding(start = AppSpacing.xxs),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val model = modelListState.currentModel
-                        Box(Modifier.weight(1f)) {
-                            if (cliCapsule != null) {
-                                cliCapsule()
-                            } else {
-                                ChatModelButton(
-                                    label = model?.let { it.displayName.ifBlank { it.modelId } }
-                                        ?: stringResource(R.string.model_list_select_model),
-                                    onClick = modelListState::open,
-                                    onLongClick = { navController.navigate(Screen.SettingProvider) },
-                                ) {
-                                    if (model == null) {
-                                        Icon(HugeIcons.Brain02, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    } else {
-                                        AutoAIIcon(
-                                            name = model.modelId,
-                                            modifier = Modifier.size(22.dp).clearAndSetSemantics { },
-                                            color = Color.Transparent,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        if (cliCapsule == null && currentSearchMode(enableSearch, model) != SearchMode.OFF) {
-                            val enableSearchMsg = stringResource(R.string.web_search_enabled)
-                            val disableSearchMsg = stringResource(R.string.web_search_disabled)
-                            SearchPickerButton(
-                                modifier = Modifier.padding(start = AppSpacing.xxs).widthIn(max = 96.dp),
-                                enableSearch = enableSearch,
-                                settings = settings,
-                                onToggle = onToggleSearch,
-                                onUpdateSearchMode = { mode ->
-                                    onUpdateSearchMode(mode)
-                                    val enabled = mode != SearchMode.OFF
-                                    toaster.show(
-                                        message = if (enabled) enableSearchMsg else disableSearchMsg,
-                                        duration = 1.seconds,
-                                        type = if (enabled) ToastType.Success else ToastType.Normal,
-                                    )
-                                },
-                                onUpdateSearchService = onUpdateSearchService,
-                                model = model,
-                            )
-                        }
-                        if (quickMessages.isNotEmpty()) {
-                            QuickMessageButton(quickMessages, state, enabled = !polishing)
-                        }
+                        Box(Modifier.weight(1f)) { model() }
+                        headerActions?.invoke()
                         collaborationButton()
                         IconButton(
                             onClick = { isFullScreen = true },
-                            enabled = !polishing,
+                            enabled = !readOnly,
                             modifier = Modifier.size(width = 36.dp, height = 30.dp),
                         ) {
                             Icon(
@@ -399,152 +508,81 @@ fun ChatInput(
                             )
                         }
                     }
-
-                    if (voiceState.phase != VoicePhase.Off) {
-                        VoiceModeRow(
-                            state = voiceState,
-                            onStop = onStopVoiceMode,
-                            onRetry = { onStartVoiceMode?.invoke() },
-                        )
-                        androidx.compose.material3.HorizontalDivider(
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                        )
-                    }
-                    if (state.messageContent.isNotEmpty()) {
-                        MediaFileInputRow(
-                            state = state,
-                            materialTarget = materialTarget,
-                            materialRecipient = materialRecipient,
-                            busy = materialBusy,
-                        )
-                    }
-
-                    TextInputRow(
-                        state = state,
-                        completionProviders = completionProviders,
-                        onSendMessage = { if (!polishing) sendMessage() },
-                        placeholderText = placeholderText,
-                        readOnly = polishing,
-                    )
-
+                    editor()
+                    // Reserve the natural width for recording and send/stop. All other icons share the rest.
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xxs),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                            boundWorkspace?.takeIf { it.shellReady }?.let { workspace ->
-                                ToolbarIconButton(
-                                    onClick = { navController.navigate(Screen.WorkspaceTerminal(workspace.id)) },
-                                    imageVector = HugeIcons.ComputerTerminal01,
-                                    contentDescription = stringResource(R.string.workspace_terminal),
-                                )
-                            }
+                        ToolbarIconButton(tools.onOpenTerminal, HugeIcons.ComputerTerminal01, stringResource(R.string.workspace_terminal))
+                        if (tools.searchInHeader) {
+                            ToolbarIconButton(tools.onPickImage, HugeIcons.Image02, stringResource(R.string.photo))
+                        } else {
                             ToolbarIconButton(
-                                onClick = onUploadFileClick,
-                                imageVector = HugeIcons.Files02,
-                                contentDescription = stringResource(R.string.upload_file),
-                            )
-                            ToolbarIconButton(
-                                onClick = onExtensionsClick,
-                                imageVector = HugeIcons.Package,
-                                contentDescription = stringResource(R.string.assistant_page_tab_extensions),
+                                onClick = tools.onSearchClick,
+                                imageVector = HugeIcons.Search01,
+                                contentDescription = stringResource(R.string.use_web_search),
+                                onLongClick = tools.onLongPressSearch,
+                                onLongClickLabel = stringResource(R.string.search_picker_title),
+                                isSwitch = tools.onLongPressSearch != null,
+                                tag = "chat_more_search",
                             )
                         }
-
-                        IconButton(onClick = onMoreClick, modifier = Modifier.size(36.dp)) {
-                            Icon(HugeIcons.Add01, contentDescription = stringResource(R.string.more_options))
-                        }
-
-                        if (cliCapsule == null) PolishButton(
-                            state = polishState,
-                            enabled = !state.textContent.text.isBlank() && !voiceState.isActive && !asrState.isRecording,
-                            onPolish = {
-                                // Like Send: drop focus first, otherwise every streamed write restarts the IME
-                                // and pops the keyboard back up.
-                                focusManager.clearFocus(force = true)
-                                keyboardController?.hide()
-                                onPolish()
-                            },
-                            onCancel = onCancelPolish,
-                            onUndo = onUndoPolish,
-                            onLongClick = onOpenPolishSettings,
+                        ToolbarIconButton(
+                            onClick = tools.onOpenPrompt,
+                            imageVector = HugeIcons.Message02,
+                            contentDescription = stringResource(R.string.assistant_page_tab_prompt),
+                            onLongClick = tools.onLongPressPrompt,
+                            onLongClickLabel = stringResource(R.string.chat_more_open_assistant_settings),
+                            tag = "chat_more_prompt",
                         )
-
-                        if (!voiceState.isActive && (asrState.isAvailable || asrState.isRecording)) {
-                            AsrButton(
-                                state = asrState,
-                                onClick = ::toggleDictation,
-                            )
-                        }
-
-                        if (loading) {
-                            KeepScreenOn()
-                        }
-
-                        AnimatedVisibility(
-                            visible = !asrState.isRecording,
-                            enter = fadeIn() + scaleIn(),
-                            exit = fadeOut() + scaleOut(),
-                        ) {
-                            SendButton(
-                                loading = loading,
-                                empty = state.isEmpty(),
-                                enabled = !polishing,
-                                onClick = { sendMessage() },
-                                onLongClick = { sendMessageWithoutAnswer() },
-                            )
-                        }
+                        ToolbarIconButton(tools.onOpenNotes, HugeIcons.File02, stringResource(R.string.notes))
+                        ToolbarIconButton(tools.onPickFile, HugeIcons.Files02, stringResource(R.string.upload_file))
+                        ToolbarIconButton(tools.onOpenExtensions, HugeIcons.Package, stringResource(R.string.assistant_page_tab_extensions))
+                        ToolbarIconButton(onMoreClick, HugeIcons.Add01, stringResource(R.string.more_options), tag = moreTag)
+                        actions()
                     }
                 }
             }
-
         }
     }
-
     if (isFullScreen) {
         FullScreenEditor(
             textState = state.textContent,
-            placeholder = placeholderText ?: stringResource(R.string.chat_input_placeholder),
-        ) {
-            isFullScreen = false
-        }
+            placeholder = placeholder,
+            onDone = { isFullScreen = false },
+        )
     }
-
-    ModelListSheet(
-        state = modelListState,
-        onSelect = onUpdateChatModel,
-    )
 }
 
 @Composable
-private fun SendButton(
-    loading: Boolean,
-    empty: Boolean,
+internal fun ChatSendButton(
+    showStop: Boolean,
+    enabled: Boolean,
+    tag: String,
     onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
+    onLongClick: (() -> Unit)? = null,
 ) {
-    val showStop = loading && empty
     val containerColor = when {
         showStop -> MaterialTheme.colorScheme.errorContainer
-        empty || !enabled -> MaterialTheme.colorScheme.surfaceContainerHigh
+        !enabled -> MaterialTheme.colorScheme.surfaceContainerHigh
         else -> MaterialTheme.colorScheme.primary
     }
     val contentColor = when {
         showStop -> MaterialTheme.colorScheme.onErrorContainer
-        empty || !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+        !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
         else -> MaterialTheme.colorScheme.onPrimary
     }
     Box(
         contentAlignment = Alignment.Center,
-        modifier = modifier
+        modifier = Modifier
             .size(36.dp)
-            .testTag("chat_send_button")
+            .testTag(tag)
             .clip(CircleShape)
             .combinedClickable(
-                enabled = enabled && (showStop || !empty),
+                enabled = enabled,
+                role = Role.Button,
                 onClick = onClick,
                 onLongClick = onLongClick,
             )
@@ -570,6 +608,7 @@ private fun SendButton(
  */
 @Composable
 private fun PolishButton(
+    modifier: Modifier,
     state: PromptPolishState,
     enabled: Boolean,
     onPolish: () -> Unit,
@@ -581,7 +620,7 @@ private fun PolishButton(
     val active = state !is PromptPolishState.Idle || enabled
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier
+        modifier = modifier
             .size(36.dp)
             .testTag("chat_polish_button")
             .clip(CircleShape)
@@ -629,7 +668,7 @@ private fun PolishButton(
 @Composable
 internal fun ChatModelButton(
     label: String,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)?,
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
     icon: @Composable () -> Unit,
@@ -637,7 +676,11 @@ internal fun ChatModelButton(
     Surface(
         modifier = modifier
             .clip(CircleShape)
-            .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick),
+            .then(
+                if (onClick != null) {
+                    Modifier.combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick)
+                } else Modifier
+            ),
         shape = CircleShape,
         color = MaterialTheme.colorScheme.secondaryContainer,
     ) {
@@ -654,7 +697,9 @@ internal fun ChatModelButton(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
-            Icon(HugeIcons.ArrowDown01, contentDescription = null, modifier = Modifier.size(14.dp))
+            if (onClick != null) {
+                Icon(HugeIcons.ArrowDown01, contentDescription = null, modifier = Modifier.size(14.dp))
+            }
         }
     }
 }
@@ -664,13 +709,66 @@ private fun RowScope.ToolbarIconButton(
     onClick: () -> Unit,
     imageVector: ImageVector,
     contentDescription: String,
+    onLongClick: (() -> Unit)? = null,
+    onLongClickLabel: String? = null,
+    isSwitch: Boolean = false,
+    tag: String? = null,
 ) {
-    IconButton(
-        onClick = onClick,
-        modifier = Modifier.weight(1f, fill = false).size(width = 44.dp, height = 36.dp),
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .weight(1f, fill = false)
+            .size(width = 44.dp, height = 36.dp)
+            .then(if (tag != null) Modifier.testTag(tag) else Modifier)
+            .clip(CircleShape)
+            .combinedClickable(
+                role = if (isSwitch) Role.Switch else Role.Button,
+                onClick = onClick,
+                onLongClick = onLongClick,
+                onLongClickLabel = onLongClickLabel.takeIf { onLongClick != null },
+            )
+            .then(if (isSwitch) Modifier.semantics { selected = false } else Modifier),
     ) {
-        Icon(imageVector, contentDescription = contentDescription, modifier = Modifier.size(22.dp))
+        Icon(
+            imageVector,
+            contentDescription = contentDescription,
+            modifier = Modifier.padding(horizontal = 2.dp).size(22.dp),
+        )
     }
+}
+
+@Composable
+internal fun ChatComposerField(
+    state: TextFieldState,
+    modifier: Modifier,
+    placeholder: String,
+    readOnly: Boolean = false,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    onKeyboardAction: KeyboardActionHandler? = null,
+) {
+    TextField(
+        state = state,
+        readOnly = readOnly,
+        modifier = modifier.fillMaxWidth().heightIn(min = 40.dp),
+        contentPadding = PaddingValues(AppSpacing.xs),
+        placeholder = {
+            Text(
+                text = placeholder,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
+        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
+        keyboardOptions = keyboardOptions,
+        onKeyboardAction = onKeyboardAction,
+        colors = TextFieldDefaults.colors().copy(
+            unfocusedIndicatorColor = Color.Transparent,
+            focusedIndicatorColor = Color.Transparent,
+            focusedContainerColor = Color.Transparent,
+            unfocusedContainerColor = Color.Transparent,
+        ),
+    )
 }
 
 @Composable
@@ -804,27 +902,16 @@ private fun TextInputRow(
             )
         }
 
-        TextField(
+        ChatComposerField(
             state = state.textContent,
             readOnly = readOnly,
+            placeholder = placeholderText ?: stringResource(R.string.chat_input_placeholder),
             modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 40.dp)
                 .testTag("chat_input")
                 .contentReceiver(receiveContentListener)
                 .onFocusChanged {
                     isFocused = it.isFocused
                 },
-            contentPadding = PaddingValues(AppSpacing.xs),
-            placeholder = {
-                Text(
-                    text = placeholderText ?: stringResource(R.string.chat_input_placeholder),
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            },
-            lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
             keyboardOptions = KeyboardOptions(
                 capitalization = KeyboardCapitalization.Sentences,
                 imeAction = if (settings.displaySetting.sendOnEnter) ImeAction.Send else ImeAction.Default
@@ -834,12 +921,6 @@ private fun TextInputRow(
                     onSendMessage()
                 }
             },
-            colors = TextFieldDefaults.colors().copy(
-                unfocusedIndicatorColor = Color.Transparent,
-                focusedIndicatorColor = Color.Transparent,
-                focusedContainerColor = Color.Transparent,
-                unfocusedContainerColor = Color.Transparent,
-            ),
         )
         val reasoningState = state.editingReasoning
         if (isEditingReasoning && reasoningState != null) {

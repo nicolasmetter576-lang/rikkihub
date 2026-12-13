@@ -166,7 +166,8 @@ class BackupManager(
         var databaseBytes = 0L
         var attachmentFileCount = 0
 
-        ZipOutputStream(BufferedOutputStream(FileOutputStream(archive), 64 * 1024)).use { zip ->
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(archive), IO_BUFFER_BYTES)).use { zip ->
+            val buffer by lazy(LazyThreadSafetyMode.NONE) { ByteArray(IO_BUFFER_BYTES) }
             zip.putNextEntry(ZipEntry("settings.json"))
             json.encodeToStream(Settings.serializer(), settings, zip)
             zip.closeEntry()
@@ -179,7 +180,7 @@ class BackupManager(
                     conversationCount = database.conversationDao().countAll()
                     messageNodeCount = database.messageNodeDao().countAll()
                     noteCount = database.noteDao().countAll()
-                    addFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE)
+                    addArchiveFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE, buffer)
                 } finally {
                     snapshot.delete()
                 }
@@ -198,7 +199,7 @@ class BackupManager(
                         ) continue
                         val relative = file.relativeTo(directory).invariantSeparatorsPath
                         PendingRestore.resolveInside(directory, relative)
-                        addFile(zip, file, "$folder/$relative")
+                        addArchiveFile(zip, file, "$folder/$relative", buffer)
                         attachmentFileCount++
                     }
                 }
@@ -335,10 +336,6 @@ class BackupManager(
         return true
     }
 
-    private fun addFile(zip: ZipOutputStream, file: File, name: String) {
-        addArchiveFile(zip, file, name)
-    }
-
     companion object {
         private const val TEMP_DIR_NAME = "backup-tmp"
         private const val IO_BUFFER_BYTES = 64 * 1024
@@ -364,8 +361,12 @@ class BackupManager(
             return ext in STORED_EXTENSIONS
         }
 
-        internal fun addArchiveFile(zip: ZipOutputStream, file: File, name: String) {
-            val buffer = ByteArray(IO_BUFFER_BYTES)
+        internal fun addArchiveFile(
+            zip: ZipOutputStream,
+            file: File,
+            name: String,
+            buffer: ByteArray,
+        ) {
             if (shouldStoreUncompressed(name)) {
                 val crc = CRC32()
                 var size = 0L

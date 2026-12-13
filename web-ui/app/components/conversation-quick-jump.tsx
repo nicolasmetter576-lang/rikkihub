@@ -5,6 +5,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "~/components/ui/tooltip
 import { cn } from "~/lib/utils";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 
+export const MAX_QUICK_JUMP_ITEMS = 128;
+
 export function getConversationMessageAnchorId(messageId: string): string {
   return `message-anchor-${messageId}`;
 }
@@ -84,7 +86,7 @@ export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
   const { t } = useTranslation();
   const { scrollRef } = useStickToBottomContext();
   const [activeMessageId, setActiveMessageId] = React.useState<string | null>(null);
-  const canQuickJump = items.length > 1 && items.length <= 128;
+  const canQuickJump = items.length > 1 && items.length <= MAX_QUICK_JUMP_ITEMS;
   const activeIndex = React.useMemo(() => {
     if (!activeMessageId) return 0;
     const index = items.findIndex((item) => item.id === activeMessageId);

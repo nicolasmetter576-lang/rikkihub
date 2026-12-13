@@ -42,6 +42,7 @@ import me.rerere.rikkihub.data.creator.storage.CreatorReadDomain
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.BoardDAO
+import me.rerere.rikkihub.data.db.dao.BoardHistoryRow
 import me.rerere.rikkihub.data.db.dao.BoardRevisionRefRow
 import me.rerere.rikkihub.data.db.entity.BoardAssistantBindingEntity
 import me.rerere.rikkihub.data.db.entity.BoardBlobEntity
@@ -228,8 +229,11 @@ class BoardPhase4BEcosystemTest {
             revisions.values
                 .filter { it.boardId == boardId && it.conversationId == conversationId }
                 .map { BoardRevisionRefRow(it.id, it.conversationId, it.anchorMessageId, it.createdAt) }
-        override fun observeHistory(boardId: String, limit: Int): Flow<List<BoardRevisionEntity>> =
-            revisionTick.map { revisions.values.filter { it.boardId == boardId }.sortedByDescending { it.createdAt }.take(limit) }
+        override fun observeHistory(boardId: String, limit: Int): Flow<List<BoardHistoryRow>> =
+            revisionTick.map {
+                revisions.values.filter { it.boardId == boardId }.sortedByDescending { it.createdAt }.take(limit)
+                    .map { BoardHistoryRow(it.id, it.conversationId, it.createdAt, it.source, it.note) }
+            }
         override suspend fun getAllRevisions(boardId: String): List<BoardRevisionEntity> =
             revisions.values.filter { it.boardId == boardId }.sortedBy { it.createdAt }
         override suspend fun insertRevision(revision: BoardRevisionEntity) {

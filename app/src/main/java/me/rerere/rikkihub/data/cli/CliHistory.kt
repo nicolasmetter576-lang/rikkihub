@@ -16,6 +16,7 @@ import kotlinx.serialization.json.putJsonObject
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.workspace.WorkspaceNames
+import okio.utf8Size
 import java.io.File
 import java.io.IOException
 import java.nio.file.FileAlreadyExistsException
@@ -120,9 +121,11 @@ class CliHistory(private val root: File) {
             val files = render(entries, notesBytes)
             val sameRange = previous.checkpoint == checkpointId &&
                 (checkpointId == null || previous.messages == messageIds.take(previous.messages.size))
+            val hashes = LinkedHashMap<String, String>(files.size)
             for ((path, content) in files) {
                 val target = dir.resolve(path)
                 val hash = sha256(content)
+                hashes[path] = hash
                 val tracked = previous.files[path]
                 ensureParent(dir, target)
                 if (sameRange && tracked == hash && Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) continue
@@ -138,7 +141,7 @@ class CliHistory(private val root: File) {
                 writeAtomically(target, content)
             }
             removeUnedited(dir, previous.files - files.keys)
-            val state = State(files.mapValues { sha256(it.value) }, checkpointId, messageIds)
+            val state = State(hashes, checkpointId, messageIds)
             writeAtomically(stateFile(id).toPath(), json.encodeToString(state))
             if (checkpointId != null) syncCurrentView(conversationId, checkpointId, files.keys)
         }
@@ -454,34 +457,33 @@ class CliHistory(private val root: File) {
             val suffix = "</earlier_conversation>"
             val budget = (maxBytes - prefix.bytes() - suffix.bytes() - 256).coerceAtLeast(1024)
 
-            fun formatEntry(e: CliPrompts.TranscriptEntry): String =
-                "${header(e, continued = false)}${e.body}\n\n"
-
-            val formattedAll = entries.map(::formatEntry)
-            val totalBytes = formattedAll.sumOf { it.bytes() }
-            if (totalBytes <= budget) {
-                return InlineHistoryResult(
-                    blockText = prefix + formattedAll.joinToString("") + suffix,
-                    truncated = false,
-                    omittedRange = null,
-                    totalEntries = entries.size,
-                )
+            fun formatEntry(e: CliPrompts.TranscriptEntry): String {
+                // A body longer than the entire budget cannot fit. Keep a complete code point at the cutoff.
+                val body = if (e.body.length <= budget) e.body else truncateUtf8(e.body, budget)
+                return "${header(e, continued = false)}$body\n\n"
             }
 
-            // Budget exceeded: always preserve entry #1 (clamped to at most 40% of budget) + newest entries back-to-front.
+            val first = formatEntry(entries.first())
+            val firstBytes = first.bytes()
+            if (entries.size == 1 && firstBytes <= budget) {
+                return InlineHistoryResult(prefix + first + suffix, truncated = false, totalEntries = 1)
+            }
+
+            // Reserve the capped opening, then restore it in full if every entry fits.
             val firstCap = (budget * 2 / 5).coerceAtLeast(512)
-            val firstBlock = formattedAll.first().let { raw ->
-                if (raw.bytes() <= firstCap) raw else truncateUtf8(raw, firstCap - 32) + "\n...[truncated]\n\n"
-            }
-            var remaining = (budget - firstBlock.bytes()).coerceAtLeast(0)
+            val capped = if (firstBytes <= firstCap) first else truncateUtf8(first, firstCap - 32) + "\n...[truncated]\n\n"
+            val reserved = if (firstBytes <= firstCap) firstBytes else capped.bytes()
+            var remaining = (budget - reserved).coerceAtLeast(0)
+            var tailFits = true
             val tailBlocks = ArrayDeque<Pair<Int, String>>()
             for (idx in entries.lastIndex downTo 1) {
-                val block = formattedAll[idx]
+                val block = formatEntry(entries[idx])
                 val b = block.bytes()
                 if (b <= remaining) {
                     tailBlocks.addFirst(entries[idx].number to block)
                     remaining -= b
                 } else {
+                    tailFits = false
                     if (tailBlocks.isEmpty() && remaining >= 256) {
                         tailBlocks.addFirst(entries[idx].number to (truncateUtf8(block, remaining - 32) + "\n...[truncated]\n\n"))
                     }
@@ -489,10 +491,11 @@ class CliHistory(private val root: File) {
                 }
             }
 
+            val allFit = tailFits && firstBytes <= reserved + remaining
             val firstTailNum = tailBlocks.firstOrNull()?.first
             val omittedStart = 2
             val omittedEnd = (firstTailNum?.minus(1) ?: entries.last().number).coerceAtLeast(omittedStart)
-            val hasOmitted = entries.size > 1 && (firstTailNum == null || firstTailNum > 2)
+            val hasOmitted = !allFit && entries.size > 1 && (firstTailNum == null || firstTailNum > 2)
             val omittedRange = if (hasOmitted) omittedStart..omittedEnd else null
             val notice = if (omittedRange != null) {
                 "[Earlier messages #${omittedRange.first}..#${omittedRange.last} (of ${entries.size} total) were omitted to stay within context budget. " +
@@ -502,7 +505,7 @@ class CliHistory(private val root: File) {
             }
             val body = buildString {
                 append(prefix)
-                append(firstBlock)
+                append(if (allFit) first else capped)
                 append(notice)
                 tailBlocks.forEach { append(it.second) }
                 append(suffix)
@@ -595,9 +598,9 @@ class CliHistory(private val root: File) {
         }
 
         private fun sha256(text: String): String =
-            MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
+            MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).toHexString()
 
-        private fun String.bytes() = toByteArray().size
+        private fun String.bytes() = utf8Size().toInt()
         private fun String.lines() = count { it == '\n' }
 
         private fun writeAtomically(target: Path, content: String) {
@@ -630,67 +633,86 @@ class CliHistory(private val root: File) {
          */
         internal fun render(entries: List<CliPrompts.TranscriptEntry>, notesBytes: Int): LinkedHashMap<String, String> {
             val files = LinkedHashMap<String, String>()
-            val blocks = entries.map { it to blocks(it) }
-
-            val parts = pack(blocks.flatMap { (entry, pieces) -> pieces.map { entry to it } })
-            parts.forEachIndexed { index, part -> files[segmentPath(index, parts.size)] = file(part.map { it.second }) }
-
-            val first = blocks.firstOrNull { it.first.role == "User" }
-            val firstFiles = first?.let { (entry, pieces) -> pack(pieces.map { entry to it }) }.orEmpty()
+            val pieces = ArrayList<HistoryBlock>(entries.size)
+            var firstFiles = emptyList<List<HistoryBlock>>()
+            for (entry in entries) {
+                val blocks = blocks(entry)
+                if (firstFiles.isEmpty() && entry.role == "User") firstFiles = pack(blocks)
+                pieces.addAll(blocks)
+            }
+            val parts = pack(pieces)
+            parts.forEachIndexed { index, part -> files[segmentPath(index, parts.size)] = file(part) }
             firstFiles.forEachIndexed { index, part ->
-                files[if (index == 0) "first-message.md" else "first-message-${index + 1}.md"] = file(part.map { it.second })
+                files[if (index == 0) "first-message.md" else "first-message-${index + 1}.md"] = file(part)
             }
 
-            val recent = ArrayDeque<Pair<CliPrompts.TranscriptEntry, String>>()
+            val recent = ArrayDeque<HistoryBlock>()
             var bytes = GENERATED_HEADER.bytes()
             var lines = GENERATED_HEADER.lines()
-            for (piece in blocks.flatMap { (entry, pieces) -> pieces.map { entry to it } }.asReversed()) {
-                if (recent.isNotEmpty() && (bytes + piece.second.bytes() > FILE_BYTES || lines + piece.second.lines() > FILE_LINES)) break
+            for (piece in pieces.asReversed()) {
+                if (recent.isNotEmpty() && (bytes + piece.bytes > FILE_BYTES || lines + piece.lines > FILE_LINES)) break
                 recent.addFirst(piece)
-                bytes += piece.second.bytes()
-                lines += piece.second.lines()
+                bytes += piece.bytes
+                lines += piece.lines
             }
-            files[RECENT] = file(recent.map { it.second })
+            files[RECENT] = file(recent)
 
-            files[INDEX] = index(entries, parts, firstFiles.size, recent.first().first.number, notesBytes)
+            files[INDEX] = index(entries, parts, firstFiles.size, recent.first().entry.number, notesBytes)
             return files
         }
 
         private fun segmentPath(index: Int, count: Int) =
             "messages/" + (index + 1).toString().padStart(maxOf(3, count.toString().length), '0') + ".md"
 
-        private fun file(blocks: List<String>) = GENERATED_HEADER + blocks.joinToString("")
+        private class HistoryBlock(val entry: CliPrompts.TranscriptEntry, val text: String) {
+            val bytes = text.bytes()
+            val lines = text.lines()
+        }
+
+        private fun file(blocks: List<HistoryBlock>) = buildString(GENERATED_HEADER.length + blocks.sumOf { it.text.length }) {
+            append(GENERATED_HEADER)
+            blocks.forEach { append(it.text) }
+        }
 
         private fun header(entry: CliPrompts.TranscriptEntry, continued: Boolean) =
             "## #${entry.number} · ${entry.role} · ${entry.createdAt.toString().take(16).replace('T', ' ')}" +
                 (if (continued) " (continued)" else "") + "\n"
 
         /** [entry] as blocks that each fit in a file with the generated header: long messages are split. */
-        private fun blocks(entry: CliPrompts.TranscriptEntry): List<String> {
+        private fun blocks(entry: CliPrompts.TranscriptEntry): List<HistoryBlock> {
             val headerRoom = GENERATED_HEADER.bytes() + header(entry, continued = true).bytes() + 2
             val maxBytes = FILE_BYTES - headerRoom
             val maxLines = FILE_LINES - GENERATED_HEADER.lines() - 2
-            val pieces = mutableListOf<String>()
+            // The splitter folds leading empty lines. A body that fits and starts with text stays intact.
+            val body = entry.body
+            if (!body.startsWith('\n') && body.length < maxBytes && body.bytes() < maxBytes && body.lines() + 1 < maxLines) {
+                return listOf(HistoryBlock(entry, header(entry, continued = false) + body + "\n\n"))
+            }
+            val pieces = mutableListOf<HistoryBlock>()
             val current = StringBuilder()
             var currentBytes = 0
             var currentLines = 0
             fun flush() {
-                pieces += current.toString()
+                pieces += HistoryBlock(entry, header(entry, continued = pieces.isNotEmpty()) + current + "\n\n")
                 current.clear()
                 currentBytes = 0
                 currentLines = 0
             }
-            for (line in entry.body.split('\n')) {
+            for (line in body.splitToSequence('\n')) {
                 for (slice in sliceBytes(line, maxBytes - 1)) {
-                    if (current.isNotEmpty() && (currentBytes + 1 + slice.bytes() > maxBytes || currentLines + 1 >= maxLines)) flush()
-                    val add = if (current.isEmpty()) slice else "\n$slice"
-                    current.append(add)
-                    currentBytes += add.bytes()
+                    val size = slice.bytes()
+                    if (current.isNotEmpty() && (currentBytes + 1 + size > maxBytes || currentLines + 1 >= maxLines)) flush()
+                    if (current.isNotEmpty()) {
+                        current.append('\n')
+                        currentBytes++
+                    }
+                    current.append(slice)
+                    currentBytes += size
                     currentLines++
                 }
             }
             if (current.isNotEmpty() || pieces.isEmpty()) flush()
-            return pieces.mapIndexed { index, body -> header(entry, continued = index > 0) + body + "\n\n" }
+            return pieces
         }
 
         /** [line] cut into pieces of at most [maxBytes] UTF-8 bytes, never inside a character. */
@@ -716,31 +738,28 @@ class CliHistory(private val root: File) {
         }
 
         /** Consecutive [pieces] grouped into files that each fit in one read. */
-        private fun pack(
-            pieces: List<Pair<CliPrompts.TranscriptEntry, String>>,
-        ): List<List<Pair<CliPrompts.TranscriptEntry, String>>> {
-            val files = mutableListOf<List<Pair<CliPrompts.TranscriptEntry, String>>>()
-            var current = mutableListOf<Pair<CliPrompts.TranscriptEntry, String>>()
+        private fun pack(pieces: List<HistoryBlock>): List<List<HistoryBlock>> {
+            val files = mutableListOf<List<HistoryBlock>>()
+            var start = 0
             var bytes = GENERATED_HEADER.bytes()
             var lines = GENERATED_HEADER.lines()
-            for (piece in pieces) {
-                if (current.isNotEmpty() && (bytes + piece.second.bytes() > FILE_BYTES || lines + piece.second.lines() > FILE_LINES)) {
-                    files += current
-                    current = mutableListOf()
+            for ((index, piece) in pieces.withIndex()) {
+                if (index > start && (bytes + piece.bytes > FILE_BYTES || lines + piece.lines > FILE_LINES)) {
+                    files += pieces.subList(start, index)
+                    start = index
                     bytes = GENERATED_HEADER.bytes()
                     lines = GENERATED_HEADER.lines()
                 }
-                current += piece
-                bytes += piece.second.bytes()
-                lines += piece.second.lines()
+                bytes += piece.bytes
+                lines += piece.lines
             }
-            if (current.isNotEmpty()) files += current
+            if (start < pieces.size) files += pieces.subList(start, pieces.size)
             return files
         }
 
         private fun index(
             entries: List<CliPrompts.TranscriptEntry>,
-            parts: List<List<Pair<CliPrompts.TranscriptEntry, String>>>,
+            parts: List<List<HistoryBlock>>,
             firstFiles: Int,
             recentFrom: Int,
             notesBytes: Int,
@@ -765,9 +784,9 @@ class CliHistory(private val root: File) {
                 if (perSegment) {
                     append("- messages/: all $last messages in order:\n")
                     parts.forEachIndexed { index, part ->
-                        append("  - ${segmentPath(index, parts.size)}: #${part.first().first.number} to #${part.last().first.number}.")
+                        append("  - ${segmentPath(index, parts.size)}: #${part.first().entry.number} to #${part.last().entry.number}.")
                         if (previews) {
-                            part.firstOrNull { it.first.role == "User" }?.first?.body?.lineSequence()?.firstOrNull { it.isNotBlank() }
+                            part.firstOrNull { it.entry.role == "User" }?.entry?.body?.lineSequence()?.firstOrNull { it.isNotBlank() }
                                 ?.trim()?.let { preview ->
                                     val cut = if (preview.length > PREVIEW_CHARS) preview.take(PREVIEW_CHARS) + "…" else preview
                                     append(" A user message there begins: \"$cut\"")
@@ -781,8 +800,13 @@ class CliHistory(private val root: File) {
                 append("\nMessages: $last, from ${entries.first().createdAt.toString().take(16).replace('T', ' ')} ")
                 append("to ${entries.last().createdAt.toString().take(16).replace('T', ' ')}.\n")
             }
-            return listOf(build(true, true), build(false, true), build(false, false))
-                .first { it.bytes() <= FILE_BYTES && it.lines() <= FILE_LINES }
+            if (parts.size <= FILE_LINES) {
+                for (previews in listOf(true, false)) {
+                    val detailed = build(previews, true)
+                    if (detailed.bytes() <= FILE_BYTES && detailed.lines() <= FILE_LINES) return detailed
+                }
+            }
+            return build(false, false)
         }
     }
 }

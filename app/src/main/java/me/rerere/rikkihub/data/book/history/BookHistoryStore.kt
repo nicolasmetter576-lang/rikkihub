@@ -975,6 +975,17 @@ internal class BookHistoryStore(
         } else {
             trackedFiles(filesDir)
         }
+        // 空索引没有可认作改名的旧路径。普通导入可逐篇留底，仍等整轮成功才发布索引。
+        val importDirectly = files.isEmpty() && turn == null
+        fun addFile(path: String, head: Head, bytes: ByteArray) {
+            val key = newKey()
+            val branch = isBranchPath(path)
+            if (turn != null && !branch) storeTurn(head.sha, bytes) else store(head.sha, bytes)
+            files[path] = Tracked(key, if (firstScan) head else head.copy(source = source.takeUnless { it == HistorySource.External } ?: HistorySource.Initial))
+            if (!firstScan) changes += ScanChange(key, path, null, head.sha, trashed = null)
+            if (turn != null && !branch) touchTurn(turn, key, path, before = null, created = true)
+        }
+
         val appeared = ArrayList<Triple<String, Head, ByteArray>>()
         val presentBranches = ArrayList<String>()
         val departedBranches = ArrayList<String>()
@@ -994,7 +1005,10 @@ internal class BookHistoryStore(
             val bytes = file.readBytes()
             val sha = sha256(bytes)
             when {
-                tracked == null -> if (attributing) appeared += Triple(path, Head(sha, HistorySource.Initial, modifiedAt, modifiedAt, size, modifiedAt), bytes)
+                tracked == null -> if (attributing) {
+                    val initial = Head(sha, HistorySource.Initial, modifiedAt, modifiedAt, size, modifiedAt)
+                    if (importDirectly) addFile(path, initial, bytes) else appeared += Triple(path, initial, bytes)
+                }
                 head != null && head.sha == sha -> {
                     store(sha, bytes)
                     files[path] = tracked.copy(head = head.copy(size = size, modifiedAt = modifiedAt))
@@ -1013,7 +1027,7 @@ internal class BookHistoryStore(
                 }
             }
         }
-        if (only == null && attributing) {
+        if (only == null && attributing && !importDirectly) {
             val gone = files.keys - present.map { it.second }.toSet()
             for (path in gone) {
                 if (path in pendingPaths) continue
@@ -1049,14 +1063,7 @@ internal class BookHistoryStore(
                 files -= path
             }
         }
-        for ((path, head, bytes) in appeared) {
-            val key = newKey()
-            val branch = isBranchPath(path)
-            if (turn != null && !branch) storeTurn(head.sha, bytes) else store(head.sha, bytes)
-            files[path] = Tracked(key, if (firstScan) head else head.copy(source = source.takeUnless { it == HistorySource.External } ?: HistorySource.Initial))
-            if (!firstScan) changes += ScanChange(key, path, null, head.sha, trashed = null)
-            if (turn != null && !branch) touchTurn(turn, key, path, before = null, created = true)
-        }
+        for ((path, head, bytes) in appeared) addFile(path, head, bytes)
         save(files)
         consumeRecoveredManualDirty(only?.let(::relative))
         syncBranches {
@@ -2103,7 +2110,7 @@ internal class BookHistoryStore(
         fun newKey(): String = Uuid.random().toHexString()
 
         fun sha256(bytes: ByteArray): String =
-            MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
 
         fun fastGzip(output: OutputStream): GZIPOutputStream = object : GZIPOutputStream(output) {
             init {

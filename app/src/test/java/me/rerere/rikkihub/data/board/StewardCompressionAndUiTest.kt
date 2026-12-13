@@ -50,7 +50,7 @@ import me.rerere.rikkihub.ui.components.message.tools.SubagentToolUI
 import me.rerere.rikkihub.ui.components.message.tools.ToolUIRegistry
 import me.rerere.rikkihub.ui.components.message.tools.subagentPromptArg
 import me.rerere.rikkihub.ui.pages.chat.board.StewardDisplayItem
-import me.rerere.rikkihub.ui.pages.chat.board.buildStewardDisplayItems
+import me.rerere.rikkihub.ui.pages.chat.board.StewardHistory
 import me.rerere.rikkihub.utils.JsonInstant
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -428,16 +428,16 @@ class StewardCompressionAndUiTest {
             ),
         )
         val staleOverlay = 4L to UIMessage.assistant("过期流式草稿")
-        val items = buildStewardDisplayItems(rows, emptyList(), staleOverlay)
+        val items = StewardHistory(rows).displayItems(emptyList())
         assertEquals(5, items.size)
         assertTrue("checkpoint placed logically before seq 3", items[2] is StewardDisplayItem.Checkpoint)
-        val reply = items[4] as StewardDisplayItem.Reply
+        val reply = (items[4] as StewardDisplayItem.Reply).withLiveReply { staleOverlay }
         assertEquals("terminal DB row beats stale overlay", "最终落库回复", reply.message.toText())
 
         // While RUNNING, live overlay takes precedence.
         val runningRows = rows.map { if (it.seq == 4L) it.copy(status = CompanionEngine.STATUS_RUNNING) else it }
-        val runningItems = buildStewardDisplayItems(runningRows, emptyList(), staleOverlay)
-        val runningReply = runningItems[4] as StewardDisplayItem.Reply
+        val runningItems = StewardHistory(runningRows).displayItems(emptyList())
+        val runningReply = (runningItems[4] as StewardDisplayItem.Reply).withLiveReply { staleOverlay }
         assertEquals("过期流式草稿", runningReply.message.toText())
     }
 

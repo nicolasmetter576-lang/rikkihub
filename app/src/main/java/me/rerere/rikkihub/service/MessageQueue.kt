@@ -8,6 +8,7 @@ import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.rikkihub.data.ai.tavern.ProcessedInput
 import me.rerere.rikkihub.data.assistive.AssistivePostAction
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.addLocalFileUrls
 import me.rerere.rikkihub.data.model.localFileUrls
 import kotlin.uuid.Uuid
 
@@ -37,10 +38,11 @@ internal fun unreferencedQueuedAttachmentUrls(
     conversations: List<Conversation>,
     pendingMessages: List<QueuedMessage>,
 ): Set<String> {
-    val retainedParts = conversations.flatMap { conversation ->
-        conversation.messageNodes.flatMap { node -> node.messages.flatMap { it.parts } }
-    } + pendingMessages.flatMap { it.parts }
-    return previous.parts.localFileUrls() - retainedParts.localFileUrls()
+    val retained = buildSet {
+        conversations.forEach { addLocalFileUrls(it) }
+        pendingMessages.forEach { addLocalFileUrls(it.parts) }
+    }
+    return previous.parts.localFileUrls() - retained
 }
 
 /** Pending input is kept outside conversation history until dispatched. */

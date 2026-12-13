@@ -168,7 +168,7 @@ class SimpleDictManagerTest {
 
     @Test
     fun `upgrade from v1 to CURRENT_VERSION wipes legacy pos_dict and oversized idf`() {
-        assertEquals(2, SimpleDictManager.CURRENT_VERSION)
+        assertEquals(3, SimpleDictManager.CURRENT_VERSION)
         val files = tmp.newFolder("files")
         val legacyV1 = assets(
             files = mapOf(
@@ -182,23 +182,22 @@ class SimpleDictManagerTest {
         assertTrue(v1Dir.resolve("pos_dict/prob_emit.utf8").isFile)
         assertEquals("1", v1Dir.resolve("version.txt").readText())
 
-        val slimV2 = assets(
+        val slim = assets(
             files = mapOf(
-                "simple_dict/jieba.dict.utf8" to "词典 v2".toByteArray(),
                 "simple_dict/idf.utf8" to "劳动防护 13.900677652\n".toByteArray(),
             )
         )
-        val v2Dir = SimpleDictManager.ensureExtractedTo(files, assets = slimV2)
-        assertFalse("legacy pos_dict must be wiped on v2 upgrade", v2Dir.resolve("pos_dict").exists())
-        assertEquals("2", v2Dir.resolve("version.txt").readText())
-        assertEquals("劳动防护 13.900677652\n", v2Dir.resolve("idf.utf8").readText())
+        val currentDir = SimpleDictManager.ensureExtractedTo(files, assets = slim)
+        assertFalse("legacy pos_dict must be wiped on upgrade", currentDir.resolve("pos_dict").exists())
+        assertEquals("3", currentDir.resolve("version.txt").readText())
+        assertEquals("劳动防护 13.900677652\n", currentDir.resolve("idf.utf8").readText())
 
         // Subsequent ensureExtractedTo hits @Volatile fast-path with zero asset or version.txt reads
         val forbiddenAssets = object : DictAssetSource {
             override fun children(path: String): List<String> = error("should not touch assets on fast path")
             override fun open(path: String): ByteArrayInputStream = error("should not open assets on fast path")
         }
-        assertEquals(v2Dir, SimpleDictManager.ensureExtractedTo(files, assets = forbiddenAssets))
+        assertEquals(currentDir, SimpleDictManager.ensureExtractedTo(files, assets = forbiddenAssets))
     }
 
     @Test

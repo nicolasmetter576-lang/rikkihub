@@ -111,8 +111,11 @@ interface BoardDAO {
     )
     suspend fun getRevisionRefs(boardId: String, conversationId: String): List<BoardRevisionRefRow>
 
-    @Query("SELECT * FROM board_revision WHERE board_id = :boardId ORDER BY created_at DESC LIMIT :limit")
-    fun observeHistory(boardId: String, limit: Int): Flow<List<BoardRevisionEntity>>
+    @Query(
+        "SELECT id, conversation_id, created_at, source, note FROM board_revision " +
+            "WHERE board_id = :boardId ORDER BY created_at DESC LIMIT :limit"
+    )
+    fun observeHistory(boardId: String, limit: Int): Flow<List<BoardHistoryRow>>
 
     @Query("SELECT * FROM board_revision WHERE board_id = :boardId ORDER BY created_at")
     suspend fun getAllRevisions(boardId: String): List<BoardRevisionEntity>
@@ -161,4 +164,12 @@ data class BoardRevisionRefRow(
     @ColumnInfo("conversation_id") val conversationId: String?,
     @ColumnInfo("anchor_message_id") val anchorMessageId: String?,
     @ColumnInfo("created_at") val createdAt: Long,
+)
+
+data class BoardHistoryRow(
+    val id: String,
+    @ColumnInfo("conversation_id") val conversationId: String?,
+    @ColumnInfo("created_at") val createdAt: Long,
+    val source: String,
+    val note: String,
 )

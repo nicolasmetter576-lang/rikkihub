@@ -143,6 +143,7 @@ internal fun CollaborationSheet(
     generating: Boolean = false,
     backend: CompanionEngine.StewardBackend? = null,
     focusInboxItem: String? = null,
+    instructionsOnly: Boolean = false,
     onOpenBoard: (() -> Unit)? = null,
     onOpenCli: (() -> Unit)? = null,
     onDismiss: () -> Unit,
@@ -160,13 +161,13 @@ internal fun CollaborationSheet(
     val legacy = route?.legacyBoard == true
     val chat: ChatService = koinInject()
     val workspaces: WorkspaceRepository = koinInject()
-    val epochs = assistant.workspaceId?.let {
+    val epochs = if (instructionsOnly) null else assistant.workspaceId?.let {
         workspaces.runtimeGate.epochsFlow(it.toString()).collectAsStateWithLifecycle().value
     }
     val conversationId = route?.conversation?.id
     val settings = LocalSettings.current
     var refresh by remember { mutableStateOf(0) }
-    val stateResult = key(assistant, conversationId, route?.identity, presets, settings, epochs, refresh) {
+    val stateResult = if (instructionsOnly) null else key(assistant, conversationId, route?.identity, presets, settings, epochs, refresh) {
         val loaded by produceState<Result<SubagentState>?>(initialValue = null) {
             value = try {
                 Result.success(withContext(Dispatchers.IO) { chat.subagentState(assistant.id, conversationId) })
@@ -181,14 +182,19 @@ internal fun CollaborationSheet(
     val dispatch = stateResult?.getOrNull()
     val enabled = dispatch?.enabled == true
     val specialistsEnabled = enabled && dispatch.specialistsEnabled
-    val previewResult = if (route != null && presets != null) currentPreview(route, includeUnselected = false, refresh = refresh) else null
+    val previewResult = if (!instructionsOnly && route != null && presets != null) {
+        currentPreview(route, includeUnselected = false, refresh = refresh)
+    } else null
     val preview = previewResult?.getOrNull()
     val reasons = preview?.unavailable.orEmpty()
     val inactiveSolo = mode == CollaborationMode.SOLO && !specialistsEnabled
     val missingFusion = mode == CollaborationMode.FUSION && (specialist?.enabled != true || specialist.builtinKind != null)
     val nav = LocalNavController.current
     val scope = rememberCoroutineScope()
-    var editor by remember { mutableStateOf<Editor?>(null) }
+    var editor by remember(instructionsOnly) { mutableStateOf(if (instructionsOnly) Editor.INSTRUCTIONS else null) }
+    fun closeEditor() {
+        if (instructionsOnly) onDismiss() else editor = null
+    }
     var busy by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     val editable = !busy && !generating
@@ -211,12 +217,12 @@ internal fun CollaborationSheet(
     }
     fun save(value: CollaborationConfig?) {
         if (value == explicit) {
-            editor = null
+            closeEditor()
             return
         }
         submit {
             onSave(value)
-            editor = null
+            closeEditor()
         }
     }
     fun changeDispatch(edit: SubagentEdit) = submit {
@@ -233,7 +239,7 @@ internal fun CollaborationSheet(
             onOpenCli()
         } else open(Screen.SettingProvider)
     }
-    ModalBottomSheet(
+    if (!instructionsOnly) ModalBottomSheet(
         onDismissRequest = { if (!busy) onDismiss() },
         sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Hidden,
@@ -412,7 +418,7 @@ internal fun CollaborationSheet(
         var instructions by remember(page) { mutableStateOf(config.instructions) }
         var pool by remember(page) { mutableStateOf(selected) }
         ModalBottomSheet(
-            onDismissRequest = { if (!busy) editor = null },
+            onDismissRequest = { if (!busy) closeEditor() },
             sheetState = rememberBottomSheetState(
                 initialValue = SheetValue.Hidden,
                 enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
@@ -426,6 +432,7 @@ internal fun CollaborationSheet(
                     Editor.INSTRUCTIONS -> R.string.collab_instructions
                 }), style = MaterialTheme.typography.compactSheetTitle)
                 if (failed) Hint(stringResource(R.string.collab_save_failed), true)
+                if (instructionsOnly && generating) Hint(stringResource(R.string.collab_after_reply))
                 if (page != Editor.INSTRUCTIONS && presets == null) Hint(stringResource(R.string.collab_corrupt), true)
                 Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                     if (page == Editor.INSTRUCTIONS) {
@@ -507,7 +514,7 @@ internal fun CollaborationSheet(
                     }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(enabled = !busy, onClick = { editor = null }) { Text(stringResource(R.string.cancel)) }
+                    TextButton(enabled = !busy, onClick = ::closeEditor) { Text(stringResource(R.string.cancel)) }
                     if (page != Editor.SPECIALIST) {
                         Button(enabled = editable && (page == Editor.INSTRUCTIONS || presets != null), onClick = {
                             save(if (page == Editor.INSTRUCTIONS) config.copy(instructions = instructions)

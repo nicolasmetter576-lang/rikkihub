@@ -6,8 +6,10 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import androidx.core.net.toUri
 import me.rerere.ai.ui.UIMessagePart
+import okio.Buffer
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.OutputStream
 import java.util.Base64
 
 private val supportedTypes = setOf(
@@ -66,19 +68,16 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<Encoded
             }
             val mimeType = file.guessMimeType().getOrThrow()
             // 统一进行压缩处理
-            val (encoded, outputMimeType) = file.compressAndEncode(mimeType)
-            EncodedImage(
-                base64 = if (withPrefix) "data:$outputMimeType;base64,$encoded" else encoded,
-                mimeType = outputMimeType
-            )
+            val (encoded, outputMimeType) = file.compressAndEncode(mimeType, withPrefix = withPrefix)
+            EncodedImage(base64 = encoded, mimeType = outputMimeType)
         }
 
         this.url.startsWith("data:") -> {
-            // 从 data URL 提取 mime type
-            val mimeType = url.substringAfter("data:").substringBefore(";").ifBlank { "image/png" }
-            val rawBase64 = url.substringAfter("base64,", url)
+            val start = "data:".length
+            val end = url.indexOf(';', start)
+            val mimeType = url.substring(start, if (end < 0) url.length else end).ifBlank { "image/png" }
             EncodedImage(
-                base64 = if (withPrefix) url else rawBase64,
+                base64 = if (withPrefix) url else url.substringAfter("base64,", url),
                 mimeType = mimeType,
             )
         }
@@ -99,8 +98,7 @@ fun UIMessagePart.Video.encodeBase64(withPrefix: Boolean = true): Result<String>
             if (!file.exists()) {
                 throw IllegalArgumentException("File does not exist: ${this.url}")
             }
-            val encoded = file.encodeToBase64Streaming()
-            if (withPrefix) "data:video/mp4;base64,$encoded" else encoded
+            file.encodeToBase64Streaming(if (withPrefix) "data:video/mp4;base64," else "")
         }
 
         else -> throw IllegalArgumentException("Unsupported URL format: $url")
@@ -116,8 +114,7 @@ fun UIMessagePart.Audio.encodeBase64(withPrefix: Boolean = true): Result<String>
             if (!file.exists()) {
                 throw IllegalArgumentException("File does not exist: ${this.url}")
             }
-            val encoded = file.encodeToBase64Streaming()
-            if (withPrefix) "data:audio/mp3;base64,$encoded" else encoded
+            file.encodeToBase64Streaming(if (withPrefix) "data:audio/mp3;base64," else "")
         }
 
         else -> throw IllegalArgumentException("Unsupported URL format: $url")
@@ -129,21 +126,29 @@ internal fun File.compressAndEncode(
     maxDimension: Int = 10_000,
     maxPixels: Long = 16_000_000L,
     quality: Int = 85,
+    withPrefix: Boolean = false,
     compressJpeg: File.(Int, Long, Int) -> ByteArray = { d, p, q -> compressToJpeg(d, p, q) },
 ): Pair<String, String> {
+    val outputType = if (mimeType == "image/gif") mimeType else "image/jpeg"
+    val prefix = if (withPrefix) "data:$outputType;base64," else ""
     // GIF 保持原样（可能是动图）
     if (mimeType == "image/gif") {
-        return Pair(encodeToBase64Streaming(), mimeType)
+        return encodeToBase64Streaming(prefix) to outputType
     }
 
     val cacheKey = "$absolutePath|${lastModified()}|${length()}|$maxDimension|$maxPixels|$quality"
     ImageEncodeCache.get(cacheKey)
-        ?.let { cached -> runCatching { cached.encodeToBase64Streaming() }.getOrNull() }
-        ?.let { encoded -> return Pair(encoded, "image/jpeg") }
+        ?.let { cached -> runCatching { cached.encodeToBase64Streaming(prefix) }.getOrNull() }
+        ?.let { encoded -> return encoded to outputType }
 
     val jpegBytes = compressJpeg(maxDimension, maxPixels, quality)
     ImageEncodeCache.put(cacheKey, jpegBytes)
-    return Pair(Base64.getEncoder().encodeToString(jpegBytes), "image/jpeg")
+    val encoded = if (withPrefix) {
+        encodeBase64Streaming(prefix, jpegBytes.size.toLong()) { it.write(jpegBytes) }
+    } else {
+        Base64.getEncoder().encodeToString(jpegBytes)
+    }
+    return encoded to outputType
 }
 
 private fun File.compressToJpeg(maxDimension: Int, maxPixels: Long, quality: Int): ByteArray {
@@ -217,14 +222,24 @@ private fun applyExifTransform(bitmap: Bitmap, transform: ExifTransformType): Bi
     }.getOrElse { bitmap }
 }
 
-private fun File.encodeToBase64Streaming(): String {
-    val byteArrayOutputStream = ByteArrayOutputStream()
-    Base64.getEncoder().wrap(byteArrayOutputStream).use { base64Stream ->
-        inputStream().use { input ->
-            input.copyTo(base64Stream, bufferSize = 8 * 1024)
-        }
+internal fun File.encodeToBase64Streaming(prefix: String): String = inputStream().use { input ->
+    encodeBase64Streaming(prefix, length()) { input.copyTo(it) }
+}
+
+internal inline fun encodeBase64Streaming(prefix: String, sourceBytes: Long, write: (OutputStream) -> Unit): String {
+    // 编码后超过 8 MiB 或长度未知时按段增长，避免按不可信的长度预留大数组。
+    if (sourceBytes !in 0L..(6L * 1024 * 1024)) {
+        val chunks = Buffer().writeUtf8(prefix)
+        Base64.getEncoder().wrap(chunks.outputStream()).use { write(it) }
+        return chunks.readString(Charsets.ISO_8859_1)
     }
-    return byteArrayOutputStream.toString(Charsets.ISO_8859_1.name())
+    val capacity = ((sourceBytes + 2) / 3 * 4).toInt()
+    val output = ByteArrayOutputStream(capacity + prefix.length)
+    if (prefix.isNotEmpty()) output.write(prefix.toByteArray(Charsets.US_ASCII))
+    Base64.getEncoder().wrap(output).use { stream ->
+        write(stream)
+    }
+    return output.toString(Charsets.ISO_8859_1.name())
 }
 
 internal fun calculateImageInSampleSize(

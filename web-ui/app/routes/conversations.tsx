@@ -6,6 +6,7 @@ import { useNavigate, useParams } from "react-router";
 
 import {
   ConversationQuickJump,
+  MAX_QUICK_JUMP_ITEMS,
   getConversationMessageAnchorId,
   scrollToConversationMessage,
 } from "~/components/conversation-quick-jump";
@@ -49,7 +50,7 @@ import { isCreatorConversation } from "~/lib/creator-proposals";
 import { collectLocalAttachmentUrls } from "@overlay/lib/draft-attachments";
 import { useAttachmentDraftLeases } from "@overlay/hooks/use-attachment-draft-leases";
 import { ChatMessage } from "~/components/message/chat-message";
-import { ConversationLockCard } from "@overlay/components/workspace/conversation-lock-card";
+import { ConversationLockCard, useConversationLockCards } from "@overlay/components/workspace/conversation-lock-card";
 import { WorkspaceImageProvider } from "~/components/markdown/workspace-image-context";
 import { workspaceImageContext } from "~/lib/workspace-image";
 import { badgeVariants } from "~/components/ui/badge";
@@ -1095,8 +1096,8 @@ const ConversationTimeline = React.memo(
     onOpenContextUsage?: (messageId: string) => void;
   }) => {
     const { t } = useTranslation("page");
-    const canQuickJump =
-      Boolean(activeId) && !detailLoading && !detailError && selectedNodeMessages.length > 1;
+    const visible = Boolean(activeId) && !detailLoading && !detailError;
+    const canQuickJump = visible && selectedNodeMessages.length > 1 && selectedNodeMessages.length <= MAX_QUICK_JUMP_ITEMS;
     const assistant = React.useMemo(() => {
       if (!settings || !conversationAssistantId) return null;
       return settings.assistants.find((item) => item.id === conversationAssistantId) ?? null;
@@ -1116,6 +1117,22 @@ const ConversationTimeline = React.memo(
       return map;
     }, [settings]);
     const timelineNodes = React.useMemo(() => selectedNodeMessages.map((entry) => entry.node), [selectedNodeMessages]);
+    const book = useConversationLockCards(visible ? assistant?.workspaceId : null, activeId, timelineNodes, isGenerating);
+    const affectedMessageIds = React.useMemo(() => {
+      const affected = new Set<string>();
+      let laterCheckpoint = false;
+      // The first node containing an id wins, even when the id is on an unselected branch.
+      for (let i = selectedNodeMessages.length - 1; i >= 0; i--) {
+        const { node, message } = selectedNodeMessages[i];
+        if (message.isContextCheckpoint) {
+          laterCheckpoint = true;
+          for (const version of node.messages) affected.delete(version.id);
+        } else if (laterCheckpoint) {
+          for (const version of node.messages) affected.add(version.id);
+        }
+      }
+      return affected;
+    }, [selectedNodeMessages]);
     const awaitingApproval = React.useMemo(() => selectedNodeMessages.some(({ message }) =>
       message.parts.some((part) => part.type === "tool" && part.approvalState?.type === "pending" && !part.output?.length)
     ), [selectedNodeMessages]);
@@ -1181,13 +1198,7 @@ const ConversationTimeline = React.memo(
                     translating={translatingIds.has(message.id)}
                     onEdit={onEdit}
                     onDelete={onDelete}
-                    skipDeleteConfirm={
-                      Boolean(message.isContextCheckpoint) ||
-                      affectedCheckpointsForMessage(
-                        selectedNodeMessages.map((entry) => entry.node),
-                        message.id,
-                      ).length > 0
-                    }
+                    skipDeleteConfirm={Boolean(message.isContextCheckpoint) || affectedMessageIds.has(message.id)}
                     onFork={onFork}
                     onOpenContextUsage={onOpenContextUsage}
                     onRegenerate={onRegenerate}
@@ -1205,13 +1216,13 @@ const ConversationTimeline = React.memo(
                       busy={isGenerating || revisionBusy} pending={awaitingApproval} onSelect={onSelectBranch} />
                     <CompanionReports messageId={message.id} generating={isGenerating} />
                   </>}
-                  {message.role === "ASSISTANT" ? (
+                  {message.role === "ASSISTANT" && assistant?.workspaceId ? (
                     <ConversationLockCard
-                      workspaceId={assistant?.workspaceId}
+                      key={`${activeId}:${assistant.workspaceId}`}
+                      workspaceId={assistant.workspaceId}
                       conversationId={activeId}
-                      messageId={message.id}
-                      nodes={timelineNodes}
-                      generating={isGenerating}
+                      card={book.cards.get(message.id)}
+                      reminders={book.notices.get(message.id)}
                     />
                   ) : null}
                 </div>
@@ -1558,6 +1569,10 @@ function ConversationsPageInner() {
     () => conversationSizeInfo(detail?.messages ?? []),
     [detail?.messages],
   );
+  const contextTokens = React.useMemo(
+    () => isCliSession ? null : lastContextTokens(detail?.messages ?? []),
+    [detail?.messages, isCliSession],
+  );
 
   const {
     draftKey,
@@ -1756,16 +1771,18 @@ function ConversationsPageInner() {
     [activeId],
   );
 
+  const deleteBlocked = Boolean(detail?.isGenerating);
+  const deletableNodes = deleteBlocked ? undefined : detail?.messages;
   const handleDeleteMessage = React.useCallback(
     async (messageId: string) => {
       if (!activeId) return;
       // Deleting while a generation is in flight corrupts the turn (same guard
       // as the app, ChatPage onDelete).
-      if (detail?.isGenerating) {
+      if (deleteBlocked) {
         toast.error(t("conversations.delete_blocked_generating"));
         return;
       }
-      const nodes = detail?.messages ?? [];
+      const nodes = deletableNodes ?? [];
       const targetNode = nodes.find((node) => node.messages.some((msg) => msg.id === messageId));
       const targetMsg = targetNode?.messages.find((msg) => msg.id === messageId);
       if (targetMsg?.isContextCheckpoint) {
@@ -1787,7 +1804,7 @@ function ConversationsPageInner() {
       }
       await api.delete<{ status: string }>(`conversations/${activeId}/messages/${messageId}`);
     },
-    [activeId, detail?.isGenerating, detail?.messages, t],
+    [activeId, deleteBlocked, deletableNodes, t],
   );
 
   const handleToggleFavorite = React.useCallback(
@@ -2363,7 +2380,7 @@ function ConversationsPageInner() {
             conversationId={activeId}
             open={compressDialogOpen}
             onOpenChange={setCompressDialogOpen}
-            contextTokens={lastContextTokens(detail?.messages ?? [])}
+            contextTokens={contextTokens}
             contextLength={currentModel?.contextLength ?? null}
             nodes={detail?.messages ?? []}
             override={detail?.compression ?? null}

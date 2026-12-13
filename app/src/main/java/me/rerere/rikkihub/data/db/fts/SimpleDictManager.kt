@@ -14,8 +14,8 @@ object SimpleDictManager {
     private const val DICT_ASSET_DIR = "simple_dict"
     private const val VERSION_FILE = "version.txt"
 
-    // 与 assets 中的词典版本对齐，更新词典时递增此值
-    internal const val CURRENT_VERSION = 2
+    // 主词典已编入 libsimple。更新标记让升级时移除旧副本，回装旧版时也会重新解压完整词典。
+    internal const val CURRENT_VERSION = 3
 
     private val LOCK = Any()
 

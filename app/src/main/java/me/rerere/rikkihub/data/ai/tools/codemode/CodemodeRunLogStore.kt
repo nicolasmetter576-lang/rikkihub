@@ -9,8 +9,9 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
+import me.rerere.rikkihub.data.db.entity.MessageNodeJson
 import me.rerere.rikkihub.data.files.FileFolders
-import me.rerere.rikkihub.utils.JsonInstant
+import okio.utf8Size
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -126,24 +127,28 @@ object CodemodeRunLogStore {
             calls = meta.calls?.takeLast(MAX_INLINE_CALL_SUMMARIES),
             callsTruncated = meta.callsTruncated == true || (meta.calls?.size ?: 0) > MAX_INLINE_CALL_SUMMARIES,
         )
-        fun sizeOf(m: CodemodeMetadata): Int = m.toMetadata().toString().toByteArray(Charsets.UTF_8).size
-        if (sizeOf(current) <= CARD_METADATA_SOFT_BYTES) return current
+        fun CodemodeMetadata.exceeds(bytes: Int) = toMetadata().toString().exceedsUtf8Budget(bytes)
+        if (!current.exceeds(CARD_METADATA_SOFT_BYTES)) return current
 
         // Shrink argsPreview / errorPreview first, keeping newest calls.
         var calls = current.calls.orEmpty().map {
             it.copy(argsPreview = it.argsPreview?.take(80), errorPreview = it.errorPreview?.take(160))
         }
         current = current.copy(calls = calls)
-        while (calls.isNotEmpty() && sizeOf(current) > CARD_METADATA_SOFT_BYTES) {
+        while (calls.isNotEmpty() && current.exceeds(CARD_METADATA_SOFT_BYTES)) {
             calls = calls.drop(1)
             current = current.copy(calls = calls, callsTruncated = true)
         }
-        if (sizeOf(current) > CARD_METADATA_HARD_BYTES) {
+        if (current.exceeds(CARD_METADATA_HARD_BYTES)) {
             // Drop optional storeWrites only as absolute last resort if still over 128 KiB.
             current = current.copy(calls = emptyList(), callsTruncated = true)
         }
         return current
     }
+
+    // Each UTF-16 code unit takes at least one and at most three UTF-8 bytes.
+    private fun String.exceedsUtf8Budget(maxBytes: Int): Boolean =
+        length > maxBytes || (length > maxBytes / 3 && utf8Size() > maxBytes)
 
     /**
      * Enforces Android 2 MiB SQLite CursorWindow protection at whole-node granularity
@@ -158,8 +163,8 @@ object CodemodeRunLogStore {
         messages: List<UIMessage>,
         maxBytes: Int = MAX_NODE_UTF8_BYTES,
     ): Pair<List<UIMessage>, String> {
-        val initialJson = JsonInstant.encodeToString(messages)
-        if (initialJson.toByteArray(Charsets.UTF_8).size <= maxBytes) {
+        val initialJson = MessageNodeJson.encodeToString(messages)
+        if (!initialJson.exceedsUtf8Budget(maxBytes)) {
             return messages to initialJson
         }
         // Pass 1: drop inline Codemode call lists (full list already lives in `logPath`) & externalize large Codemode outputs.
@@ -178,7 +183,7 @@ object CodemodeRunLogStore {
                     partChanged = true
                 }
                 val combinedText = part.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
-                if (combinedText.toByteArray(Charsets.UTF_8).size > 8 * 1024) {
+                if (combinedText.exceedsUtf8Budget(8 * 1024)) {
                     val overflowPath = cm.overflowOutputPath ?: runCatching {
                         writeOverflowOutputAtomic(filesDir, runId, combinedText)
                     }.getOrNull()
@@ -201,8 +206,8 @@ object CodemodeRunLogStore {
             }
             if (changed) msg.copy(parts = newParts) else msg
         }
-        val compactedJson = JsonInstant.encodeToString(compacted)
-        val finalSize = compactedJson.toByteArray(Charsets.UTF_8).size
+        val compactedJson = MessageNodeJson.encodeToString(compacted)
+        val finalSize = compactedJson.utf8Size()
         if (finalSize > maxBytes) {
             throw IllegalStateException(
                 "Message node serialized size ($finalSize bytes) exceeds safe CursorWindow budget ($maxBytes bytes). " +

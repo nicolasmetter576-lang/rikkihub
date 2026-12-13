@@ -89,7 +89,8 @@ internal fun Route.collaborationRoutes(
         return settings.settingsFlow.value.getAssistantById(id) ?: throw NotFoundException("Assistant not found")
     }
 
-    suspend fun conversation(id: Uuid) = chat.getConversationIfLoaded(id) ?: conversations.getConversationById(id)
+    suspend fun conversation(id: Uuid) = chat.getConversationIfLoaded(id)
+        ?: conversations.getConversationById(id, seedBaseline = false)
         ?: throw NotFoundException("Conversation not found")
 
     suspend fun snapshot(owner: Assistant, conversation: Conversation?): CollaborationState {
@@ -208,7 +209,7 @@ internal fun Route.subagentRoutes(
             val id = parameters["id"].toUuid()
             val chatId = id.takeIf { scope == "conversations" }
             val owner = if (chatId == null) id else {
-                (chat.getConversationIfLoaded(id) ?: conversations.getConversationById(id))?.assistantId
+                (chat.getConversationIfLoaded(id) ?: conversations.getConversationById(id, seedBaseline = false))?.assistantId
                     ?: throw NotFoundException("Conversation not found")
             }
             if (chatId != null && edit?.action == "defaults" || chatId == null && edit?.action == "inherit") {

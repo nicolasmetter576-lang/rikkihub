@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.service
 
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import android.util.AtomicFile
@@ -105,6 +106,8 @@ internal object ContextJournal {
     private val reads = Dispatchers.IO.limitedParallelism(2)
     private val queued = AtomicLong()
     private const val MAX_BYTES = 48L * 1024 * 1024
+    private const val CHUNK_CHARS = 16 * 1024
+    private const val MIN_SECTION_CHARS = 2 * 1024
     private val meters = ConcurrentHashMap<String, ContextMeter>()
     private val lastObservation = mutableMapOf<String, Long>()
     private val pendingMeters = ConcurrentHashMap<String, Pair<Long, ContextMeter>>()
@@ -525,6 +528,42 @@ internal object ContextJournal {
         }
     }
 
+    // These are deduplication hints only. A different field order or an incidental nested
+    // match can change where we split a request, never what we store or return.
+    private inline fun forEachChunk(kind: String, text: String, store: (Int, ByteArray) -> Unit) {
+        // Offline reconstructions already put the stable fields first, so leave short ones intact.
+        val boundaries = if (kind == "request" && text.length >= 8 * 1024 ||
+            kind == "reconstruction" && text.length > 2 * CHUNK_CHARS
+        ) {
+            intArrayOf(
+                text.indexOf(",\"tools\":["),
+                text.indexOf(",\"contents\":["),
+                text.indexOf("{\"role\":\"user\""),
+            ).apply { sort() }.takeIf { it.last() > 0 }
+        } else null
+        var pos = 0
+        while (pos < text.length) {
+            var end = minOf(text.length, pos + CHUNK_CHARS)
+            if (boundaries != null) {
+                // Isolate even a short changing header from the history following it.
+                val minEnd = if (pos == 0 && text.length > CHUNK_CHARS) 1 else pos + MIN_SECTION_CHARS
+                for (cut in boundaries) {
+                    if (cut < minEnd || cut > text.length - MIN_SECTION_CHARS) continue
+                    if (cut <= end) end = cut
+                    else if (cut - end < MIN_SECTION_CHARS) end = cut - MIN_SECTION_CHARS
+                    break
+                }
+                // Reuse the prefix of a growing partial chunk, leaving a short mutable tail.
+                if (text.length > 2 * CHUNK_CHARS && end - pos in 3 * MIN_SECTION_CHARS until CHUNK_CHARS) {
+                    end = pos + (end - pos - MIN_SECTION_CHARS).takeHighestOneBit()
+                }
+            }
+            if (end < text.length && text[end - 1].isHighSurrogate() && text[end].isLowSurrogate()) end--
+            store(pos, text.encodeToByteArray(pos, end))
+            pos = end
+        }
+    }
+
     private fun persistEntry(
         run: ContextRun, kind: String, label: String, text: String, source: String, failed: Boolean, size: Long,
     ): Long {
@@ -536,11 +575,7 @@ internal object ContextJournal {
             val seq = long("SELECT last_insert_rowid()")
             sequence = seq
             val checksum = MessageDigest.getInstance("SHA-256")
-            var pos = 0
-            while (pos < text.length) {
-                var end = minOf(text.length, pos + 16384)
-                if (end < text.length && text[end - 1].isHighSurrogate()) end--
-                val part = text.encodeToByteArray(pos, end)
+            forEachChunk(kind, text) { pos, part ->
                 checksum.update(part)
                 val hash = digest(part)
                 if (!exists("SELECT 1 FROM contents WHERE hash=?", hash)) {
@@ -549,7 +584,6 @@ internal object ContextJournal {
                     execSQL("INSERT INTO contents(hash,data) VALUES(?,?)", arrayOf<Any>(hash, buffer.toByteArray()))
                 }
                 execSQL("INSERT INTO chunks VALUES(?,?,?)", arrayOf<Any>(seq, pos, hash))
-                pos = end
             }
             execSQL("UPDATE entries SET digest=? WHERE seq=?", arrayOf<Any>(checksum.digest().toHexString(), seq))
             if (failed) execSQL("UPDATE runs SET failed=1 WHERE id=?", arrayOf(run.id))
@@ -933,6 +967,7 @@ internal object ContextJournal {
         return withContext(reads) {
             val cid = conversationId.toString()
             val matches = mutableListOf<String>()
+            val search = query.takeIf { it.isNotBlank() }?.let(::EntrySearch)
             var skip = offset
             val sql = if (anchor == null) "SELECT grp FROM runs WHERE cid=? GROUP BY grp ORDER BY min(stamp) DESC,min(rowid) DESC" else
                 """SELECT grp FROM runs WHERE cid=? AND (anchor=? OR EXISTS
@@ -942,7 +977,7 @@ internal object ContextJournal {
                 while (matches.size <= 20 && groups.moveToNext()) {
                     currentCoroutineContext().ensureActive()
                     val group = groups.getString(0)
-                    if (query.isNotBlank() && !db.matches(cid, group, query)) continue
+                    if (search != null && !search.matches(db, cid, group)) continue
                     if (skip-- > 0) continue
                     matches += group
                 }
@@ -973,24 +1008,50 @@ internal object ContextJournal {
         }
     }
 
-    private suspend fun SQLiteDatabase.matches(cid: String, group: String, query: String): Boolean {
-        val caller = currentCoroutineContext()
-        rawQuery("SELECT seq,title,origin FROM entries JOIN runs ON run=runs.id WHERE cid=? AND grp=?", arrayOf(cid, group)).use { rows ->
-            while (rows.moveToNext()) {
-                caller.ensureActive()
-                if (rows.getString(1).contains(query, true) || rows.getString(2).contains(query, true)) return true
-                var tail = ""
-                rawQuery("SELECT data FROM chunks JOIN contents USING(hash) WHERE seq=? ORDER BY pos",
-                    arrayOf(rows.getLong(0).toString())).use { parts ->
-                    while (parts.moveToNext()) {
-                        caller.ensureActive()
-                        val text = tail + GZIPInputStream(parts.getBlob(0).inputStream()).use { it.readBytes().decodeToString() }
-                        if (text.contains(query, true)) return true
-                        tail = text.takeLast(query.length - 1)
+    // One search may encounter the same prompt prefix hundreds of times. Cache only this
+    // query's result and the edges needed to match across different neighbouring chunks.
+    private class EntrySearch(private val query: String) {
+        private class Part(val hit: Boolean, val start: String, val end: String)
+
+        private val overlap = query.length - 1
+        private val limit = minOf(1024, 128 * 1024 / query.length)
+        private val cache = object : LinkedHashMap<String, Part>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Part>?) = size > limit
+        }
+
+        suspend fun matches(db: SQLiteDatabase, cid: String, group: String): Boolean {
+            val caller = currentCoroutineContext()
+            db.rawQuery("SELECT seq,title,origin FROM entries JOIN runs ON run=runs.id WHERE cid=? AND grp=?",
+                arrayOf(cid, group)).use { rows ->
+                while (rows.moveToNext()) {
+                    caller.ensureActive()
+                    if (rows.getString(1).contains(query, true) || rows.getString(2).contains(query, true)) return true
+                    db.rawQuery("SELECT hash,data FROM chunks JOIN contents USING(hash) WHERE seq=? ORDER BY pos",
+                        arrayOf(rows.getLong(0).toString())).use { parts ->
+                        if (matchesContent(parts, caller)) return true
                     }
                 }
             }
+            return false
         }
-        return false
+
+        private fun matchesContent(parts: Cursor, caller: CoroutineContext): Boolean {
+            fun readText() = GZIPInputStream(parts.getBlob(1).inputStream()).use { it.readBytes().decodeToString() }
+            val single = parts.count == 1
+            var tail = ""
+            while (parts.moveToNext()) {
+                caller.ensureActive()
+                if (single) return readText().contains(query, true)
+                val part = cache.getOrPut(parts.getString(0)) {
+                    val text = readText()
+                    Part(text.contains(query, true), text.take(overlap), text.takeLast(overlap))
+                }
+                if (part.hit) return true
+                val boundary = tail + part.start
+                if (tail.isNotEmpty() && boundary.contains(query, true)) return true
+                tail = if (part.end.length == overlap) part.end else boundary.takeLast(overlap)
+            }
+            return false
+        }
     }
 }

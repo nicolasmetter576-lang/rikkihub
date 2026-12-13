@@ -1824,13 +1824,15 @@ class GenerationLoop(
                 // 本步从清空的统计开始（StreamChunkHandler 的 merge 只适合同一次请求内的
                 // 快照），结束时再与之前的步骤累加。
                 var stepBase = messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
-                var responseBaseMessages = if (stepBase != null) {
-                    messages.dropLast(1) + stepBase.copy(
+                // The handler only changes the assistant. Reattach this flat history when publishing.
+                val history = if (stepBase != null) messages.dropLast(1) else messages.toList()
+                var responseBase = if (stepBase != null) {
+                    stepBase.copy(
                         usage = null, generationTimeMs = null, lastUsage = null,
                         finishedAt = null, usageComplete = false, stopReason = null,
                     )
                 } else {
-                    messages + UIMessage(
+                    UIMessage(
                         role = MessageRole.ASSISTANT,
                         parts = emptyList(),
                         modelId = model.id,
@@ -1840,7 +1842,8 @@ class GenerationLoop(
                     firstChunk: TimeMark?,
                     hasCompleteUsage: Boolean,
                     stepFinished: Boolean = false,
-                ): List<UIMessage> = replaceLast(
+                ): List<UIMessage> = StepMessages(
+                    history,
                     last().withStepStats(
                         stepBase = stepBase,
                         stepTimeMillis = firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L,
@@ -1871,7 +1874,7 @@ class GenerationLoop(
                     } ?: attempt.internalMessages
                     val params = attempt.params
                     val streamChunkHandler = StreamChunkHandler(model)
-                    var attemptMessages = responseBaseMessages
+                    var attemptMessages = listOf(responseBase)
                     var attemptFinishReason: String? = null
                     var attemptConversationTitle: String? = null
                     // TPS 只算模型实际生成的时间：从首个 chunk 到响应结束
@@ -2029,7 +2032,7 @@ class GenerationLoop(
                                 continue
                             }
                             // 回滚到这一步开始前的消息（含之前步骤的统计）
-                            val baseMessage = stepBase ?: responseBaseMessages.last()
+                            val baseMessage = stepBase ?: responseBase
                             Log.w(
                                 TAG,
                                 "generateInternal: stream protocol failure " +
@@ -2103,9 +2106,7 @@ class GenerationLoop(
                                 stepBase = freshBase
                                 messages = messages.replaceLast(freshBase)
                             }
-                            responseBaseMessages = responseBaseMessages.replaceLast(
-                                responseBaseMessages.last().copy(id = freshId)
-                            )
+                            responseBase = responseBase.copy(id = freshId)
                         }
                     }
                 }
@@ -2609,9 +2610,18 @@ internal suspend fun UIMessage.transformNewParts(
     return transformed.copy(parts = parts.take(keep) + transformed.parts)
 }
 
+internal class StepMessages(
+    val history: List<UIMessage>,
+    val reply: UIMessage,
+) : AbstractList<UIMessage>(), RandomAccess {
+    override val size = history.size + 1
+    override fun get(index: Int) = if (index == size - 1) reply else history[index]
+}
+
 private fun List<UIMessage>.replaceLast(newLast: UIMessage): List<UIMessage> {
     if (isEmpty()) return listOf(newLast)
     if (last() === newLast) return this
+    if (this is StepMessages) return StepMessages(history, newLast)
     val out = ArrayList<UIMessage>(size)
     for (i in 0 until lastIndex) out.add(this[i])
     out.add(newLast)

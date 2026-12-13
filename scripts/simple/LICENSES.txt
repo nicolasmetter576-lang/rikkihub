@@ -1,0 +1,35 @@
+libsimple — third-party notices
+
+simple (MIT option), https://github.com/wangfenjin/simple/tree/v0.6.1
+Copyright (c) 2020, 2025 Wang Fenjin
+
+cppjieba and limonp, https://github.com/yanyiwu/cppjieba/tree/194c144d8b5ed1baf3190d07c5226e804454ab47
+Copyright (c) 2013
+
+jieba, https://github.com/fxsjy/jieba
+Copyright (c) 2013 Sun Junyi
+
+pinyin-data, https://github.com/mozillazg/pinyin-data/tree/v0.15.0
+Copyright (c) 2016 mozillazg
+
+CMakeRC, https://github.com/vector-of-bool/cmrc
+Copyright (c) 2017 vector-of-bool <vectorofbool@gmail.com>
+
+The MIT License (MIT)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

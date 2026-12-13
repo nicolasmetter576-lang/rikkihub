@@ -12,13 +12,50 @@ import me.rerere.ai.provider.providers.deepseek.DeepSeekTitleMessage
 import me.rerere.ai.provider.providers.deepseek.DeepSeekTitleOutcome
 import me.rerere.ai.provider.providers.deepseek.isDeepSeekOfficialHost
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.displayTextOf
 import me.rerere.ai.ui.stripMessageTitle
+import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Conversation
 
 private const val MAX_TITLE_MESSAGE_WINDOW = 4
 private const val MAX_TITLE_MESSAGE_CODE_POINTS = 300
 internal const val DEFAULT_FALLBACK_TITLE_CODE_POINTS = 18
+
+/** 只保留截字用的首条用户正文和模型用的最近窗口。命令的回复也可能包含执行结果，不能单独摘出。 */
+internal fun selectCliTitleMessages(
+    conversation: Conversation,
+    excluded: Set<String>,
+    internalErrorMarker: String?,
+): List<UIMessage> {
+    val nodes = conversation.messageNodes
+    val recent = ArrayDeque<UIMessage>(MAX_TITLE_MESSAGE_WINDOW + 1)
+    var firstUser: UIMessage? = null
+    var skipReply = false
+    val start = nodes.indexOfLast { it.currentMessage.isClearContextCheckpoint } + 1
+    for (index in start until nodes.size) {
+        val message = nodes[index].currentMessage
+        val user = message.role == MessageRole.USER
+        if (!user && message.role != MessageRole.ASSISTANT) continue
+        val hidden = message.isSynthetic || message.isContextCheckpoint ||
+            (excluded.isNotEmpty() && message.id.toString() in excluded)
+        if (user) skipReply = hidden
+        if (hidden || skipReply) continue
+        val part = message.parts.firstOrNull { it is UIMessagePart.Text && message.displayTextOf(it).isNotBlank() }
+            as? UIMessagePart.Text ?: continue
+        if (user && !message.literalInput && (CliInput.parse(part.text) != CliInput.Prompt || CliInput.slashName(part.text) != null)) {
+            skipReply = true
+            continue
+        }
+        if (!user && internalErrorMarker != null && message.parts.any { it is UIMessagePart.Text && internalErrorMarker in it.text }) continue
+        if (user && firstUser == null) firstUser = message
+        if (recent.size == MAX_TITLE_MESSAGE_WINDOW) recent.removeFirst()
+        recent.addLast(message)
+    }
+    if (firstUser != null && recent.none { it === firstUser }) recent.addFirst(firstUser)
+    return recent
+}
 
 internal data class ResolvedDeepSeekTitleSource(
     val credentialSource: DeepSeekTitleCredentialSource,
@@ -76,7 +113,7 @@ internal fun selectMessagesForDeepSeekTitle(
     maxWindow: Int = MAX_TITLE_MESSAGE_WINDOW,
     maxCodePointsPerMessage: Int = MAX_TITLE_MESSAGE_CODE_POINTS,
 ): List<DeepSeekTitleMessage> {
-    val nonEmpty = messages.mapNotNull { message ->
+    val selected = messages.asReversed().asSequence().mapNotNull { message ->
         if (message.isSynthetic || message.isContextCheckpoint) return@mapNotNull null
         if (message.role != MessageRole.USER && message.role != MessageRole.ASSISTANT) return@mapNotNull null
         val rawText = message.toText()
@@ -90,9 +127,9 @@ internal fun selectMessagesForDeepSeekTitle(
             role = message.role,
             text = truncateByCodePoints(text, maxCodePointsPerMessage),
         )
-    }
-    if (nonEmpty.isEmpty()) return emptyList()
-    return DeepSeekTitleClient.normalizeConversationMessages(nonEmpty.takeLast(maxWindow))
+    }.take(maxWindow).toList().asReversed()
+    if (selected.isEmpty()) return emptyList()
+    return DeepSeekTitleClient.normalizeConversationMessages(selected)
 }
 
 /**

@@ -9,6 +9,10 @@ import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import androidx.paging.insertSeparators
 import androidx.paging.map
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -23,18 +27,24 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.character.CharacterListing
 import me.rerere.rikkihub.data.character.observeListing
 import me.rerere.rikkihub.data.character.setFavorite
 import me.rerere.rikkihub.data.datastore.ConversationSortOrder
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.model.CharacterSummary
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.Folder
+import me.rerere.rikkihub.data.mutation.ConversationBusyException
+import me.rerere.rikkihub.data.mutation.ConversationDirtyException
+import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.CharacterRepository
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.FolderRepository
+import me.rerere.rikkihub.data.repository.matchesDrawerSelection
 import me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.rikkihub.data.repository.memoryId
@@ -46,10 +56,30 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "ChatDrawerVM"
 
+internal sealed interface DrawerBatchAction {
+    data object Delete : DrawerBatchAction
+    data object RegenerateTitles : DrawerBatchAction
+    data class MoveToFolder(val folderId: Uuid?) : DrawerBatchAction
+    data class CreateFolder(val name: String) : DrawerBatchAction
+    data class MoveToAssistant(val assistantId: Uuid) : DrawerBatchAction
+}
+
+internal data class DrawerBatchState(
+    val action: DrawerBatchAction,
+    val items: List<Conversation>,
+    val completed: Int = 0,
+    val succeeded: Set<Uuid> = emptySet(),
+    val skipped: Set<Uuid> = emptySet(),
+    val failed: Set<Uuid> = emptySet(),
+    val running: Boolean = true,
+) {
+    val total get() = items.size
+}
+
 class ChatDrawerVM(
     private val context: Application,
     private val settingsStore: SettingsStore,
-    conversationRepo: ConversationRepository,
+    private val conversationRepo: ConversationRepository,
     private val folderRepo: FolderRepository,
     private val characterRepo: CharacterRepository,
     private val chatService: ChatService,
@@ -64,6 +94,126 @@ class ChatDrawerVM(
     // 当前选中的文件夹筛选，null 表示「未归类」视图
     private val _selectedFolderId = MutableStateFlow<Uuid?>(null)
     val selectedFolderId: StateFlow<Uuid?> = _selectedFolderId.asStateFlow()
+
+    private val _batch = MutableStateFlow<DrawerBatchState?>(null)
+    internal val batch = _batch.asStateFlow()
+
+    internal fun clearBatchResult() {
+        val current = _batch.value ?: return
+        if (!current.running) _batch.compareAndSet(current, null)
+    }
+
+    internal suspend fun isBatchNavigationCurrent(result: DrawerBatchState, id: Uuid): Boolean {
+        if (id !in result.succeeded) return false
+        val selected = result.items.first { it.id == id }
+        return try {
+            when (val action = result.action) {
+                DrawerBatchAction.Delete -> {
+                    val current = conversationRepo.managedRow(id)
+                    current == null || current.deletedAt != null && current.generation == selected.generation + 1
+                }
+                is DrawerBatchAction.MoveToAssistant -> conversationRepo.managedRow(id)?.let {
+                    it.deletedAt == null && it.generation == selected.generation && it.assistantId == action.assistantId &&
+                        it.createAt.toEpochMilli() == selected.createAt.toEpochMilli()
+                } == true
+                else -> false
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot confirm batch navigation for $id: ${e.javaClass.simpleName}")
+            false
+        }
+    }
+
+    internal fun runBatch(items: List<Conversation>, action: DrawerBatchAction): Boolean {
+        if (items.isEmpty() || action is DrawerBatchAction.CreateFolder && action.name.isBlank()) return false
+        val initial = DrawerBatchState(action, items.distinctBy { it.id })
+        if (!_batch.compareAndSet(null, initial)) return false
+        val sourceAssistant = settingsStore.settingsFlow.value.assistantId
+        val sourceFolder = selectedFolderId.value
+        viewModelScope.launch(Dispatchers.Default) {
+            val succeeded = mutableSetOf<Uuid>()
+            val skipped = mutableSetOf<Uuid>()
+            val failed = mutableSetOf<Uuid>()
+            val folder = (action as? DrawerBatchAction.CreateFolder)?.let {
+                Folder(assistantId = sourceAssistant, name = it.name.trim())
+            }
+            // Only the lightweight selection survives a page refresh. Read one full tree at a time.
+            initial.items.forEachIndexed { index, selected ->
+                currentCoroutineContext().ensureActive()
+                try {
+                    val outcome = if (selected.assistantId != sourceAssistant || selected.folderId != sourceFolder ||
+                        settingsStore.settingsFlow.value.getAssistantById(sourceAssistant)?.enabled != true ||
+                        chatService.drawerConversationBusy(selected.id)
+                    ) BatchOutcome.SKIPPED else applyBatchAction(selected, action, folder, succeeded.isEmpty())
+                    when (outcome) {
+                        BatchOutcome.SUCCEEDED -> succeeded += selected.id
+                        BatchOutcome.SKIPPED -> skipped += selected.id
+                        BatchOutcome.FAILED -> failed += selected.id
+                    }
+                } catch (e: CancellationException) {
+                    // An individual title job may be superseded while this batch remains active.
+                    currentCoroutineContext().ensureActive()
+                    skipped += selected.id
+                } catch (e: Exception) {
+                    when (e) {
+                        is MutationConflictException, is ConversationBusyException, is ConversationDirtyException ->
+                            skipped += selected.id
+                        else -> {
+                            failed += selected.id
+                            Log.w(TAG, "Batch operation failed for ${selected.id}: ${e.javaClass.simpleName}")
+                        }
+                    }
+                }
+                if (index < initial.items.lastIndex) _batch.value = initial.copy(completed = index + 1)
+            }
+            _batch.value = initial.copy(
+                completed = initial.total,
+                succeeded = succeeded,
+                skipped = skipped,
+                failed = failed,
+                running = false,
+            )
+        }
+        return true
+    }
+
+    private enum class BatchOutcome { SUCCEEDED, SKIPPED, FAILED }
+
+    private suspend fun applyBatchAction(
+        selected: Conversation,
+        action: DrawerBatchAction,
+        folder: Folder?,
+        firstMove: Boolean,
+    ): BatchOutcome {
+        val applied = when (action) {
+            DrawerBatchAction.Delete -> chatService.deleteDrawerConversation(selected)
+            DrawerBatchAction.RegenerateTitles -> return regenerateTitle(selected)
+            is DrawerBatchAction.MoveToFolder -> chatService.moveDrawerConversation(
+                selected, selected.assistantId, action.folderId,
+            )
+            is DrawerBatchAction.CreateFolder -> chatService.moveDrawerConversation(
+                selected, selected.assistantId, checkNotNull(folder).id, create = folder.takeIf { firstMove },
+            )
+            is DrawerBatchAction.MoveToAssistant -> action.assistantId != selected.assistantId &&
+                chatService.moveDrawerConversation(selected, action.assistantId, folderId = null)
+        }
+        return if (applied) BatchOutcome.SUCCEEDED else BatchOutcome.SKIPPED
+    }
+
+    private suspend fun regenerateTitle(selected: Conversation): BatchOutcome {
+        val current = conversationRepo.getConversationById(selected.id, seedBaseline = false) ?: return BatchOutcome.SKIPPED
+        if (!current.matchesDrawerSelection(selected) || current.messageNodes.isEmpty() ||
+            chatService.drawerConversationBusy(selected.id) || current.messageNodes.any { node ->
+                node.messages.any { message -> message.parts.any { it is UIMessagePart.Tool && it.isPending } }
+            }
+        ) return BatchOutcome.SKIPPED
+        if (chatService.generateTitle(selected.id, current, force = true, batch = true)) return BatchOutcome.SUCCEEDED
+        return if (chatService.drawerConversationBusy(selected.id) ||
+            conversationRepo.managedRow(selected.id)?.matchesDrawerSelection(selected) != true
+        ) BatchOutcome.SKIPPED else BatchOutcome.FAILED
+    }
 
     // 当前助手的文件夹列表（Room Flow，增删改自动刷新）
     val folders: StateFlow<List<Folder>> = assistantIdFlow

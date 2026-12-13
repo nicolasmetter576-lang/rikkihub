@@ -3,6 +3,8 @@ package me.rerere.ai.ui
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
@@ -71,13 +73,14 @@ private val CONTENT_FILTER_FINISH_REASONS = setOf(
     "model_armor",
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class UIMessage(
-    val id: Uuid = Uuid.random(),
+    @EncodeDefault val id: Uuid = Uuid.random(),
     val role: MessageRole,
     val parts: List<UIMessagePart>,
     val annotations: List<UIMessageAnnotation> = emptyList(),
-    val createdAt: LocalDateTime = Clock.System.now()
+    @EncodeDefault val createdAt: LocalDateTime = Clock.System.now()
         .toLocalDateTime(TimeZone.currentSystemDefault()),
     val finishedAt: LocalDateTime? = null,
     val modelId: Uuid? = null,

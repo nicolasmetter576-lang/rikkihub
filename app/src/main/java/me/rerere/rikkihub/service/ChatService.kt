@@ -18,7 +18,9 @@ import me.rerere.ai.provider.providers.deepseek.willInjectDeepSeekNativeTitle
 import me.rerere.rikkihub.data.ai.executeDeepSeekNativeTitle
 import me.rerere.rikkihub.data.ai.fallbackTruncatedTitle
 import me.rerere.rikkihub.data.ai.resolveDeepSeekTitleSource
+import me.rerere.rikkihub.data.ai.selectCliTitleMessages
 import me.rerere.rikkihub.data.ai.selectMessagesForDeepSeekTitle
+import me.rerere.rikkihub.data.ai.truncateByCodePoints
 import me.rerere.rikkihub.data.ai.wrapOrSelf
 import me.rerere.rikkihub.data.ai.UsageTag
 import me.rerere.rikkihub.data.ai.UsageSource
@@ -131,6 +133,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
@@ -170,6 +173,7 @@ import me.rerere.rikkihub.data.repository.BoardAwarenessSnapshot
 import me.rerere.rikkihub.data.ai.GenerationAttemptProtocolException
 import me.rerere.rikkihub.data.ai.GenerationChunk
 import me.rerere.rikkihub.data.ai.GenerationLoop
+import me.rerere.rikkihub.data.ai.StepMessages
 import me.rerere.rikkihub.data.ai.COLLABORATION_GRANT
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler
@@ -228,6 +232,7 @@ import me.rerere.rikkihub.data.assistive.assistiveAssistant
 import me.rerere.rikkihub.data.assistive.assistiveChatModel
 import me.rerere.rikkihub.data.repository.NoteRepository
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.datastore.DEFAULT_AUTO_MODEL_ID
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.findProvider
@@ -258,7 +263,7 @@ import me.rerere.rikkihub.data.model.fillModelSnapshots
 import me.rerere.rikkihub.data.model.insertContextCheckpoint
 import me.rerere.rikkihub.data.model.lastContextTokens
 import me.rerere.rikkihub.data.model.legacyMainPrompt
-import me.rerere.rikkihub.data.model.pendingToolCalls
+import me.rerere.rikkihub.data.model.addLocalFileUrls
 import me.rerere.rikkihub.data.model.localFileUrls
 import me.rerere.rikkihub.data.model.toMessageNode
 import me.rerere.rikkihub.data.mutation.ConversationVersion
@@ -274,6 +279,8 @@ import me.rerere.rikkihub.data.repository.decodeSettings
 import me.rerere.rikkihub.data.repository.toSnapshot
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.FolderRepository
+import me.rerere.rikkihub.data.repository.matchesDrawerSelection
+import me.rerere.rikkihub.data.model.Folder
 import me.rerere.rikkihub.data.repository.MemoryRepository
 import me.rerere.rikkihub.data.repository.memoryId
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -996,7 +1003,7 @@ class ChatService(
                     if (shouldPauseQueueOnGenerationFinished(cause)) {
                         session?.messageQueue?.pause()
                     }
-                    if (session?.state?.value?.pendingToolCalls?.isNotEmpty() == true) {
+                    if (session?.state?.value?.hasPendingApproval == true) {
                         session.messageQueue.failReplyWaiters(context.getString(R.string.chat_page_voice_tool_approval))
                     }
                     appScope.launch { dispatchNextQueuedMessage(id) }
@@ -1025,7 +1032,7 @@ class ChatService(
         if (!complete && (state.collaborationOverride != null ||
                 settingsStore.settingsFlow.value.getAssistantById(state.assistantId)?.collaboration != null)
         ) return
-        if (state.pendingToolCalls.isNotEmpty()) return
+        if (state.hasPendingApproval) return
         val reply = state.currentMessages.lastOrNull { it.id == replyId }?.takeIf { it.role == MessageRole.ASSISTANT } ?: return
         if (reply.parts.all { it is UIMessagePart.Reasoning }) return
         val job = session.getJob()
@@ -1055,7 +1062,7 @@ class ChatService(
     internal suspend fun boardStewardView(conversationId: Uuid): Conversation? {
         val session = sessions[conversationId]
         val conversation = session?.state?.value?.takeIf { it.messageNodes.isNotEmpty() }
-            ?: conversationRepo.getConversationById(conversationId)
+            ?: conversationRepo.getConversationById(conversationId, seedBaseline = false)
             ?: return null
         val streaming = session?.isGenerating == true && conversation.currentMessages.lastOrNull()?.role == MessageRole.ASSISTANT
         return if (streaming) conversation.copy(messageNodes = conversation.messageNodes.dropLast(1)) else conversation
@@ -1146,7 +1153,7 @@ class ChatService(
             initializeSession(session)
             synchronized(session) {
                 if (session.getJob() != null ||
-                    session.state.value.pendingToolCalls.isNotEmpty() ||
+                    session.state.value.hasPendingApproval ||
                     session.isCompressing
                 ) return@synchronized false
                 val last = session.state.value.currentMessages.lastOrNull()
@@ -1382,7 +1389,7 @@ class ChatService(
 
     /** 只读探针：session 未加载时返回 null，不创建占位 session。 */
     fun getConversationIfLoaded(conversationId: Uuid): Conversation? =
-        sessions[conversationId]?.state?.value
+        sessions[conversationId]?.takeIf { it.isInitialized }?.state?.value
 
     /**
      * 全部活跃 session 的本地附件 URL 只读快照（file:// URI 字符串集合）：
@@ -1391,16 +1398,16 @@ class ChatService(
      * 只暴露 URL 字符串，不泄漏 Session/Conversation 对象本身。
      * 供 Web 存储清理的引用保护 fail-closed 判定使用（抛异常时调用方按有引用处理）。
      */
-    fun referencedFileUrlsSnapshot(): Set<String> {
-        return sessions.values.flatMap { session ->
-            buildList {
-                session.state.value.messageNodes.forEach { node ->
-                    node.messages.forEach { addAll(it.parts.localFileUrls()) }
-                }
-                (session.messageQueue.state.value.messages + listOfNotNull(session.submittingMessage))
-                    .forEach { addAll(it.parts.localFileUrls()) }
-            }
-        }.toSet()
+    fun referencedFileUrlsSnapshot(): Set<String> = buildSet {
+        sessions.values.forEach { session ->
+            addLocalFileUrls(session.state.value)
+            addQueuedFileUrls(session)
+        }
+    }
+
+    private fun MutableSet<String>.addQueuedFileUrls(session: ConversationSession) {
+        session.messageQueue.state.value.messages.forEach { addLocalFileUrls(it.parts) }
+        session.submittingMessage?.let { addLocalFileUrls(it.parts) }
     }
 
     fun removeQueuedMessage(conversationId: Uuid, messageId: Uuid) {
@@ -1496,7 +1503,7 @@ class ChatService(
                     preview.policy == ContextJournal.policy(conversationId) &&
                     preview.specialistRevision == specialistRevision.get() && session.getJob() == null &&
                     session.messageQueue.state.value.messages.isEmpty() && !session.isCompressing &&
-                    current.pendingToolCalls.isEmpty()
+                    !current.hasPendingApproval
                 require(ready) { stale }
                 enqueueMessage(session, content, true, preview)
             }
@@ -1555,7 +1562,7 @@ class ChatService(
             check(!session.messageQueue.state.value.paused || session.messageQueue.state.value.messages.isEmpty()) {
                 context.getString(R.string.chat_page_voice_resume_queue)
             }
-            check(session.state.value.pendingToolCalls.isEmpty()) { context.getString(R.string.chat_page_voice_tools_before_resume) }
+            check(!session.state.value.hasPendingApproval) { context.getString(R.string.chat_page_voice_tools_before_resume) }
             if (session.messageQueue.state.value.messages.isEmpty()) session.messageQueue.resume()
             val override = session.modelOverrideId.takeIf { session.state.value.cliSession == null }
             try {
@@ -1582,7 +1589,7 @@ class ChatService(
             // 所以 sendQueuedMessage 拿到的 previousJob 恒为 null —— 新任务天生
             // 排在前任完整结束 (含 NonCancellable 协议清理) 之后; 该方法体内仍
             // 保留 previousJob?.join() 作为统一防御 (见 sendQueuedMessage 注释)。
-            if (session.getJob() != null || session.state.value.pendingToolCalls.isNotEmpty()) return null
+            if (session.getJob() != null || session.state.value.hasPendingApproval) return null
             // A running compression owns the history; sends wait in the queue until it ends.
             if (session.isCompressing) return null
             val peeked = session.messageQueue.peekNext() ?: return null
@@ -2436,6 +2443,7 @@ class ChatService(
             )
         }
         val policy = ContextJournal.policy(conversationId)
+        val dispatchCurrent = dispatchCurrentCheck(freshConversation, snapshotAssistant)
         val snapshot = chatToolFactory.createSnapshot(
             disabledTools = policy.disabledTools,
             settings = freshSettings,
@@ -2446,7 +2454,7 @@ class ChatService(
             conversationId = conversationId,
             workspaceCwdScoped = freshConversation.workspaceCwdScoped,
             conversation = freshConversation,
-            dispatchCurrent = { isDispatchCurrent(freshConversation, snapshotAssistant) },
+            dispatchCurrent = dispatchCurrent,
             texts = texts,
             globalTexts = globalTexts,
             readActiveMessages = { policy.project(getConversationFlow(conversationId).value).activeHistory() },
@@ -2483,7 +2491,7 @@ class ChatService(
             collaborationIdentities = snapshot.collaborationIdentities + additions.associate { it.tool.name to it::identity },
             isCurrent = {
                 snapshot.isCurrent() && specialistRevision.get() == revision &&
-                    isDispatchCurrent(freshConversation, snapshotAssistant) &&
+                    dispatchCurrent() &&
                     getConversationFlow(conversationId).value.collaborationOverride == freshConversation.collaborationOverride &&
                     settingsStore.settingsFlow.value.getAssistantById(assistantId)?.collaboration == snapshotAssistant.collaboration &&
                     boardRepository.cachedAwareness(conversationId.toString(), assistantId.toString()) == awareness
@@ -2491,13 +2499,22 @@ class ChatService(
         ))
     }
 
-    private fun isDispatchCurrent(conversation: Conversation, assistant: Assistant): Boolean {
-        val current = sessions[conversation.id]?.state?.value ?: return false
-        val actor = settingsStore.settingsFlow.value.getAssistantById(current.assistantId) ?: return false
-        return actor.id == assistant.id && actor.workspaceId == assistant.workspaceId &&
-            actor.subagents == assistant.subagents && current.subagents == conversation.subagents &&
-            current.specialistDispatch(actor) == conversation.specialistDispatch(assistant) &&
-            current.allowsGenericSubagent(actor) == conversation.allowsGenericSubagent(assistant)
+    // The CLI bridge keeps this check while idle. Do not capture the conversation's message tree.
+    private fun dispatchCurrentCheck(conversation: Conversation, assistant: Assistant): () -> Boolean {
+        val conversationId = conversation.id
+        val assistantId = assistant.id
+        val workspaceId = assistant.workspaceId
+        val assistantPolicy = assistant.subagents
+        val conversationPolicy = conversation.subagents
+        val specialist = conversation.specialistDispatch(assistant)
+        val generic = conversation.allowsGenericSubagent(assistant)
+        return check@{
+            val current = sessions[conversationId]?.state?.value ?: return@check false
+            val actor = settingsStore.settingsFlow.value.getAssistantById(current.assistantId) ?: return@check false
+            actor.id == assistantId && actor.workspaceId == workspaceId &&
+                actor.subagents == assistantPolicy && current.subagents == conversationPolicy &&
+                current.specialistDispatch(actor) == specialist && current.allowsGenericSubagent(actor) == generic
+        }
     }
 
     private fun collaborationModelProblem(assistant: Assistant, model: Model): CompanionEngine.StewardBackend.Unavailable? =
@@ -2708,16 +2725,19 @@ class ChatService(
             suspend fun runGenerationTurn() {
             val projected = policy.project(conversation.copy(messageNodes = requestNodes))
             val chatForTurn = projected.currentMessages
-            val originals = requestNodes.map { it.currentMessage }
+            val originals = if (projected.messageNodes === requestNodes) chatForTurn else requestNodes.map { it.currentMessage }
+            val originalIds = originals.mapTo(HashSet()) { it.id }
+            val activeReply = chatForTurn.lastOrNull()?.takeIf {
+                it.role == MessageRole.ASSISTANT && it === originals.lastOrNull() && it.id.toString() !in policy.corrections
+            }?.id
             // Projection controls model input only. Stream updates must retain the complete editable branch.
             fun toDisplay(messages: List<UIMessage>): List<UIMessage> {
-                if (projected.messageNodes === requestNodes) return messages
-                val activeReply = chatForTurn.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT && it === originals.lastOrNull() }?.id
-                val rows = messages.associateBy { it.id }
-                val oldIds = originals.mapTo(HashSet()) { it.id }
-                return originals.map { old ->
-                    if (old.id == activeReply && old.id.toString() !in policy.corrections) rows[old.id] ?: old else old
-                } + messages.filterNot { it.id in oldIds }
+                if (originals === chatForTurn) return messages
+                val updatedReply = activeReply?.let { id -> messages.lastOrNull { it.id == id } }
+                return buildList(originals.size + 1) {
+                    for (old in originals) add(if (updatedReply != null && old.id == activeReply) updatedReply else old)
+                    messages.filterNotTo(this) { it.id in originalIds }
+                }
             }
             // 审批后继续时接着上一条助手消息写，本轮回复就是它；否则等第一次输出
             session.replyMessageId.value = chatForTurn.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.id
@@ -2747,7 +2767,8 @@ class ChatService(
             val startingReply = chatForTurn.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
             val startedMidTurn = startingReply?.isMidTurnAfterToolExecution() == true
             // 世界书激活记录：生成开始前就有的消息不动，之后出现的回复补上记录（见 ActivationRecord）
-            val knownMessageIds = conversation.currentMessages.mapTo(HashSet()) { it.id }
+            val knownMessageIds = if (requestNodes === conversation.messageNodes) originalIds
+                else conversation.messageNodes.mapTo(HashSet()) { it.currentMessage.id }
             val activationRecord = ActivationRecord.encode(turn.activations)
             // claudelife：每次用户发起的生成（发送/重新生成/审批后继续）一个轮次号；
             // 保活因失败/上下文变化停止后，本轮次后续请求不再重建任务。
@@ -2793,7 +2814,7 @@ class ChatService(
                 persistToolCheckpoint = if (revision != null) null else { checkpointMessages ->
                     val tagged = ActivationRecord.attach(checkpointMessages, knownMessageIds, activationRecord)
                     val current = getConversationFlow(conversationId).value
-                    val merged = preserveMonotonicToolCheckpoints(current.currentMessages, toDisplay(tagged))
+                    val merged = current.mergeStreamedCheckpoints(toDisplay(tagged), originals, originalIds)
                     val updatedConv = current.updateCurrentMessages(merged)
                     updateConversation(conversationId, updatedConv, checkFileRefs = false)
                     session.withPersistence { persistConversationSnapshot(session.state.value) }
@@ -2880,6 +2901,7 @@ class ChatService(
                     // 回合中途落库：每一步结束、每多一个工具结果就存一次，进程被杀最多丢正在进行的这一步。
                     // 留下的未执行调用由下次发送/加载时的清理写成 unavailable，与中途停止一样。
                     var executedTools: Int? = null
+                    val replies = StreamedReplies(originals, originalIds)
                     generationFlow.collect { chunk ->
                         when (chunk) {
                             is GenerationChunk.Messages -> {
@@ -2888,12 +2910,15 @@ class ChatService(
                                     if (message.role == MessageRole.ASSISTANT && message.id !in knownMessageIds) revision.revision.attach(message) else message
                                 }
                                 val currentConv = getConversationFlow(conversationId).value
-                                val monotonicMessages = preserveMonotonicToolCheckpoints(currentConv.currentMessages, toDisplay(chunkMessages))
-                                val reply = monotonicMessages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
-                                if (revision == null) {
-                                    val updatedConversation = currentConv.updateCurrentMessages(monotonicMessages)
-                                    updateConversation(conversationId, updatedConversation, checkFileRefs = false)
-                                } else if (reply != null && reply.id !in knownMessageIds) {
+                                val displayed = toDisplay(chunkMessages)
+                                val reply = if (revision == null) {
+                                    val (updated, tail) = replies.update(currentConv, displayed)
+                                    updateConversation(conversationId, updated, checkFileRefs = false)
+                                    tail
+                                } else {
+                                    currentConv.mergeStreamedCheckpoints(displayed, originals, originalIds).lastOrNull()
+                                }?.takeIf { it.role == MessageRole.ASSISTANT }
+                                if (revision != null && reply != null && reply.id !in knownMessageIds) {
                                     session.updateState { revision.publish(it, reply) }
                                 }
                                 reply?.let {
@@ -3203,7 +3228,8 @@ class ChatService(
     }
 
     suspend fun resolveCliProfileMode(conversationId: Uuid): AgyProfileMode? {
-        val conversation = getConversationIfLoaded(conversationId) ?: conversationRepo.getConversationById(conversationId)
+        val conversation = getConversationIfLoaded(conversationId)
+            ?: conversationRepo.getConversationById(conversationId, seedBaseline = false)
         return conversation?.let { resolveCliProfileMode(it) }
     }
 
@@ -3553,7 +3579,7 @@ class ChatService(
         val profileStore = agyProfileStore ?: return null
         val policy = ContextJournal.policy(conversationId)
         val stored = sessions[conversationId]?.state?.value
-            ?: conversationRepo.getConversationById(conversationId)
+            ?: conversationRepo.getConversationById(conversationId, seedBaseline = false)
             ?: return null
         val conversation = policy.project(stored)
         val cli = conversation.cliSession ?: return null
@@ -3942,7 +3968,7 @@ class ChatService(
     ): AgyTranscriptStepDetail? {
         if (expectedSessionId.isBlank() || sourceStepIndex < 0) return null
         val conversation = sessions[conversationId]?.state?.value
-            ?: conversationRepo.getConversationById(conversationId)
+            ?: conversationRepo.getConversationById(conversationId, seedBaseline = false)
             ?: return null
         val cli = conversation.cliSession ?: return null
         if (cli.agentId != CliAgent.AGY) return null
@@ -4228,7 +4254,7 @@ class ChatService(
         }
         val agent = CliAgent.find(settings, cli.agentId)
             ?: throw IllegalStateException(context.getString(R.string.cli_error_agent_missing))
-        val allMessages = snapshot.currentMessages
+        val replyHistory = snapshot.messageNodes.toList()
         val checkpoint = conversation.messageNodes.lastOrNull { it.currentMessage.isContextCheckpoint }
             ?.takeIf { agent.id == CliAgent.AGY }
         val isolatedHistory = policy.excluded.isNotEmpty() || policy.corrections.isNotEmpty() || policy.invalidated.isNotEmpty() ||
@@ -4435,7 +4461,7 @@ class ChatService(
             if (revision != null) reply = revision.revision.attach(reply)
             session.replyMessageId.value = reply.id
             if (revision == null) {
-                updateConversation(conversationId, session.state.value.updateCurrentMessages(allMessages + reply), checkFileRefs = false)
+                session.updateState { it.updateStreamReply(replyHistory, reply) }
             } else {
                 session.updateState { revision.publish(it, reply) }
             }
@@ -4453,7 +4479,8 @@ class ChatService(
         var cause: Throwable? = null
         var started = false
         var prompted = false
-        var cliShouldRunDeepSeekTitle = false
+        var cliShouldGenerateTitle = false
+        var reportedTitle: String? = null
         var cliBoardEligible = false
         var completeCliReply = false
         val activeBookHistory = bookHistory ?: runCatching {
@@ -4574,6 +4601,7 @@ class ChatService(
                     workspace?.isSharedRuntime == true
                 val guardContext = if (isManagedAgy) {
                     val bookLang = workspace?.promptLanguage() ?: me.rerere.rikkihub.data.ai.tools.BookPromptLanguage.ZH
+                    val dispatchCurrent = dispatchCurrentCheck(conversation, assistant)
                     AgyGuardEvalContext(
                         workspaceId = workspaceId,
                         hostFilesDir = localFilesDir,
@@ -4592,7 +4620,7 @@ class ChatService(
                         isProjectionCurrent = preparedAgy.isProjectionCurrent,
                         nativeDispatchAllowed = {
                             allowNativeSubagents && "invoke_subagent" in baseBuiltinTools &&
-                                isDispatchCurrent(conversation, assistant)
+                                dispatchCurrent()
                         },
                         namedSubagentsOnly = !conversation.allowsGenericSubagent(assistant) ||
                             !assistant.subagents.followWorkspaceDefaults,
@@ -4932,17 +4960,18 @@ class ChatService(
                         )
                     }
                     val latestTitleSettings = settingsStore.settingsFlow.value
-                    val preferDeepSeekTitle = latestTitleSettings.enableAutoTitle &&
-                        latestTitleSettings.enableDeepSeekTitle &&
-                        result.stopReason == "end_turn" &&
-                        !failedInside &&
-                        !silentReply
-                    if (!preferDeepSeekTitle) {
+                    val titleEligible = latestTitleSettings.enableAutoTitle && result.stopReason == "end_turn" &&
+                        !failedInside && !silentReply
+                    if (agent.builtIn) {
+                        cliShouldGenerateTitle = titleEligible && revision == null && snapshot.title.isBlank()
+                        if (cliShouldGenerateTitle) reportedTitle = channel.runtime.value.title?.trim()?.takeIf { it.isNotEmpty() }
+                    } else if (titleEligible && latestTitleSettings.enableDeepSeekTitle) {
+                        cliShouldGenerateTitle = true
+                    } else {
                         channel.runtime.value.title?.takeIf { session.state.value.title.isBlank() }?.let { title ->
                             updateConversationState(conversationId) { it.copy(title = title) }
                         }
                     }
-                    cliShouldRunDeepSeekTitle = preferDeepSeekTitle
                 } finally {
                     activeBridge?.clearActiveTurnAndJoin()
                 }
@@ -5011,10 +5040,14 @@ class ChatService(
                     }
                 }
                 appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, agent.name, reply.toText().take(50).trim()))
-                if (cause == null && cliShouldRunDeepSeekTitle) {
+                if (cause == null && cliShouldGenerateTitle) {
                     val finalConversation = session.state.value
-                    if (finalConversation.title.isBlank()) {
-                        launchAutoTitleGeneration(conversationId, finalConversation)
+                    if (finalConversation.title.isBlank() && (!agent.builtIn ||
+                            finalConversation.generation == snapshot.generation &&
+                            finalConversation.cliSession?.agentId == agent.id &&
+                            finalConversation.messageNodes.lastOrNull()?.currentMessage?.id == finalReply.id)
+                    ) {
+                        launchAutoTitleGeneration(conversationId, finalConversation, reportedTitle)
                     }
                 }
             }
@@ -5419,43 +5452,82 @@ class ChatService(
 
     // ---- 生成标题 ----
 
+    private class TitleRequest(
+        val conversation: Conversation,
+        val force: Boolean = false,
+        val batch: Boolean = false,
+        val reportedTitle: String? = null,
+    ) {
+        val agent = conversation.cliSession?.let { cli -> CliAgent.BUILT_IN.firstOrNull { it.id == cli.agentId } }
+        val strict = batch || agent != null
+    }
+
     private fun launchAutoTitleGeneration(
         conversationId: Uuid,
         conversation: Conversation,
+        reportedTitle: String? = null,
     ) {
         appScope.launch {
-            generateTitle(conversationId, conversation, force = false)
+            generateTitle(conversationId, TitleRequest(conversation, reportedTitle = reportedTitle))
         }
     }
 
-    /**
-     * 条件写回标题：在持久化锁内确认会话未被删除重建、标题未被用户手动改写后，再通过 DAO
-     * `WHERE generation = :expectedGeneration AND title = :expectedTitle` 原子更新，防止并发覆盖手动改名。
-     */
+    private fun canApplyTitle(session: ConversationSession, request: TitleRequest): Boolean {
+        val expected = request.conversation
+        if (request.batch && (drawerConversationBusy(session.id) || expected.hasPendingApproval ||
+                settingsStore.settingsFlow.value.getAssistantById(expected.assistantId)?.enabled != true)
+        ) return false
+        if (!session.isInitialized) return true
+        val current = session.state.value
+        if (current.generation != expected.generation || current.title != expected.title) return false
+        if (!request.strict) return true
+        if (current.assistantId != expected.assistantId || current.cliSession?.agentId != expected.cliSession?.agentId ||
+            request.batch && !current.matchesDrawerSelection(expected)
+        ) return false
+        // 同一 CLI 分支继续聊天不应丢掉已在生成的标题；批处理只接受原始选中快照。
+        val nodes = current.messageNodes
+        val saved = expected.messageNodes
+        if (nodes.size < saved.size || request.batch && nodes.size != saved.size) return false
+        return nodes === saved || saved.indices.all { index ->
+            val a = nodes[index]
+            val b = saved[index]
+            a === b || a.id == b.id && a.selectIndex == b.selectIndex && a.currentMessage == b.currentMessage
+        }
+    }
+
+    /** 冷会话仅条件更新标题列，不为批量操作打开或保留整份消息树。 */
     private suspend fun commitGeneratedTitleIfUnchanged(
         conversationId: Uuid,
         expectedGeneration: Long,
         expectedTitle: String,
         newTitle: String,
         onlyWhenBlank: Boolean,
+        request: TitleRequest? = null,
     ): Boolean {
         val cleaned = newTitle.trim()
-        if (cleaned.isEmpty()) return false
+        if (cleaned.isEmpty() || onlyWhenBlank && expectedTitle.isNotBlank()) return false
         return withConversationSession(conversationId) { session ->
-            initializeSession(session)
-            session.withPersistence {
-                withContext(NonCancellable) {
+            session.withMetadataPersistence {
+                currentCoroutineContext().ensureActive()
+                if (request != null && !canApplyTitle(session, request)) return@withMetadataPersistence false
+                if (request == null && session.isInitialized) {
                     val current = session.state.value
-                    if (current.generation != expectedGeneration) return@withContext false
-                    if (onlyWhenBlank && current.title.isNotBlank()) return@withContext false
-                    if (current.title != expectedTitle) return@withContext false
+                    if (current.generation != expectedGeneration || current.title != expectedTitle) return@withMetadataPersistence false
+                }
+                if (request?.batch == true && cleaned == expectedTitle) {
+                    return@withMetadataPersistence conversationRepo.managedRow(conversationId)
+                        ?.matchesDrawerSelection(request.conversation) == true && !drawerConversationBusy(conversationId)
+                }
+                withContext(NonCancellable) {
                     val applied = conversationRepo.updateTitleIfUnchanged(
                         conversationId = conversationId,
                         expectedGeneration = expectedGeneration,
                         expectedTitle = expectedTitle,
                         title = cleaned,
+                        expectedRevision = request?.takeIf { it.batch || it.agent != null && !session.isInitialized }
+                            ?.conversation?.revision,
                     )
-                    if (applied) {
+                    if (applied && session.isInitialized) {
                         session.updateState { it.copy(title = cleaned) }
                         revalidateCacheWarm(conversationId)
                         adoptDurableVersion(conversationId)
@@ -5469,199 +5541,157 @@ class ChatService(
     suspend fun generateTitle(
         conversationId: Uuid,
         conversation: Conversation,
-        force: Boolean = false
-    ) {
-        val shouldGenerate = when {
-            force -> true
-            conversation.title.isBlank() -> true
-            else -> false
-        }
-        if (!shouldGenerate) return
+        force: Boolean = false,
+        batch: Boolean = false,
+    ): Boolean = generateTitle(conversationId, TitleRequest(conversation, force, batch))
 
-        val settings = settingsStore.settingsFlow.first()
-        // 关掉自动生成后只跳过对话结束时的自动调用，手动重新生成照常执行
-        if (!force && !settings.enableAutoTitle) return
+    private suspend fun generateTitle(conversationId: Uuid, request: TitleRequest): Boolean {
+        val conversation = request.conversation
+        if (conversation.id != conversationId || conversation.messageNodes.isEmpty() ||
+            !request.force && conversation.title.isNotBlank()
+        ) return false
+        val settings = settingsStore.settingsFlow.first { !it.init }
+        if (!request.force && !settings.enableAutoTitle) return false
 
-        val session = getOrCreateSession(conversationId)
-        val trackedJob = appScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-            addConversationReference(conversationId)
-            try {
-                generateTitleInternal(
-                    conversationId = conversationId,
-                    conversation = conversation,
-                    settings = settings,
-                    force = force,
-                )
-            } finally {
-                removeConversationReference(conversationId)
+        return withConversationSession(conversationId) { session ->
+            coroutineScope {
+                val tracked = async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                    try {
+                        if (!canApplyTitle(session, request)) return@async false
+                        val title = generateTitleInternal(request, settings) ?: return@async false
+                        currentCoroutineContext().ensureActive()
+                        if (!request.force && !settingsStore.settingsFlow.value.enableAutoTitle) return@async false
+                        commitGeneratedTitleIfUnchanged(
+                            conversationId = conversationId,
+                            expectedGeneration = conversation.generation,
+                            expectedTitle = conversation.title,
+                            newTitle = title,
+                            onlyWhenBlank = !request.force,
+                            request = request,
+                        )
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (error: Throwable) {
+                        if (!request.batch) addError(
+                            error, conversationId, title = context.getString(R.string.error_title_generate_title),
+                            affectsReply = false,
+                        )
+                        false
+                    }
+                }
+                val registered = synchronized(session) {
+                    if (!session.registerTitleJob(tracked, replaceExisting = request.force && !request.batch)) false
+                    else tracked.start()
+                }
+                try {
+                    registered && tracked.await()
+                } catch (_: CancellationException) {
+                    // A newer manual request can supersede this job while its Web caller is still active.
+                    currentCoroutineContext().ensureActive()
+                    false
+                }
             }
-        }
-        if (!session.registerTitleJob(trackedJob, replaceExisting = force)) return
-        trackedJob.start()
-        try {
-            trackedJob.join()
-        } catch (cancel: CancellationException) {
-            trackedJob.cancel(cancel)
-            throw cancel
         }
     }
 
-    private suspend fun generateTitleInternal(
-        conversationId: Uuid,
-        conversation: Conversation,
-        settings: Settings,
-        force: Boolean,
-    ) {
-        val expectedTitle = conversation.title
-        val expectedGeneration = conversation.generation
-        if (settings.enableDeepSeekTitle) {
-            generateTitleWithDeepSeek(
-                conversationId = conversationId,
-                conversation = conversation,
-                settings = settings,
-                expectedGeneration = expectedGeneration,
-                expectedTitle = expectedTitle,
-                force = force,
-            )
-            return
+    private suspend fun generateTitleInternal(request: TitleRequest, settings: Settings): String? {
+        val conversation = request.conversation
+        val agent = request.agent
+        if (!settings.enableDeepSeekTitle && request.reportedTitle != null) return request.reportedTitle
+        val messages = if (agent == null) conversation.currentMessages else {
+            val policy = ContextJournal.policy(conversation.id)
+            selectCliTitleMessages(conversation, policy.excluded + policy.invalidated, agent.internalErrorMarker)
         }
+        if (messages.isEmpty()) return request.reportedTitle
+        if (settings.enableDeepSeekTitle) return generateTitleWithDeepSeek(request, settings, messages)
 
-        try {
+        val cliFallback = if (agent != null && conversation.title.isBlank()) fallbackTruncatedTitle(messages) else null
+        val fast = settings.findModelById(settings.fastModelId)?.takeIf {
+            agent == null || it.id != DEFAULT_AUTO_MODEL_ID && it.type == ModelType.CHAT && it.modelId.isNotBlank()
+        }
+        val owner = fast?.findProvider(settings.providers)?.takeIf { agent == null || it.enabled }
+        if (agent != null && owner == null && (!request.force || conversation.title.isBlank())) return cliFallback
+        return try {
             val (model, provider) = requireTitleGenerationTarget(
-                model = settings.findModelById(settings.fastModelId),
-                providerForModel = { it.findProvider(settings.providers) },
+                model = fast,
+                providerForModel = { owner },
                 missingModelMessage = context.getString(R.string.error_fast_model_not_found),
                 missingProviderMessage = context.getString(R.string.error_fast_model_provider_not_found),
             )
-
             val providerHandler = usageRecorder.wrapOrSelf(
                 providerManager.getProviderByType(provider),
-                UsageTag(UsageSource.TITLE, assistantId = conversation.assistantId, conversationId = conversationId),
+                UsageTag(UsageSource.TITLE, assistantId = conversation.assistantId, conversationId = conversation.id),
             )
+            val content = messages.takeLast(4).joinToString("\n\n") {
+                if (agent == null) it.summaryAsText(maxLength = 500)
+                else truncateByCodePoints("[${it.role.name}]: ${it.toText()}", 500)
+            }
             val result = providerHandler.generateText(
                 providerSetting = provider,
-                messages = listOf(
-                    UIMessage.user(
-                        prompt = settings.titlePrompt.applyPlaceholders(
-                            "locale" to Locale.getDefault().displayName,
-                            "content" to conversation.currentMessages
-                                .takeLast(4).joinToString("\n\n") { it.summaryAsText(maxLength = 500) })
-                    ),
-                ),
-                params = backgroundTextGenerationParams(model, conversationId, settings.fastModelReasoningLevel),
+                messages = listOf(UIMessage.user(prompt = settings.titlePrompt.applyPlaceholders(
+                    "locale" to Locale.getDefault().displayName,
+                    "content" to content,
+                ))),
+                params = backgroundTextGenerationParams(model, conversation.id, settings.fastModelReasoningLevel),
             )
-
             currentCoroutineContext().ensureActive()
-            val title = result.message.toText().trim()
-            commitGeneratedTitleIfUnchanged(
-                conversationId = conversationId,
-                expectedGeneration = expectedGeneration,
-                expectedTitle = expectedTitle,
-                newTitle = title,
-                onlyWhenBlank = !force,
-            )
+            result.message.toText().trim().ifEmpty { cliFallback }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Throwable) {
-            error.printStackTrace()
-            addError(
+            if (!request.batch) addError(
                 error = error,
-                conversationId = conversationId,
+                conversationId = conversation.id,
                 title = context.getString(R.string.error_title_generate_title),
                 solution = ChatErrorSolution.CheckFastModelSettings,
                 affectsReply = false,
             )
+            cliFallback
         }
     }
 
     private suspend fun generateTitleWithDeepSeek(
-        conversationId: Uuid,
-        conversation: Conversation,
+        request: TitleRequest,
         settings: Settings,
-        expectedGeneration: Long,
-        expectedTitle: String,
-        force: Boolean,
-    ) {
-        val selectedMessages = selectMessagesForDeepSeekTitle(conversation.currentMessages)
-        val fallbackTitle = fallbackTruncatedTitle(conversation.currentMessages)
-        if (selectedMessages.isEmpty()) {
-            if (fallbackTitle != null) {
-                commitGeneratedTitleIfUnchanged(
-                    conversationId = conversationId,
-                    expectedGeneration = expectedGeneration,
-                    expectedTitle = expectedTitle,
-                    newTitle = fallbackTitle,
-                    onlyWhenBlank = !force,
-                )
-            }
-            return
-        }
-
+        messages: List<UIMessage>,
+    ): String? {
+        val conversation = request.conversation
+        val selected = selectMessagesForDeepSeekTitle(messages)
+        val fallback = request.reportedTitle ?: fallbackTruncatedTitle(messages)
+        if (selected.isEmpty()) return fallback
         val source = resolveDeepSeekTitleSource(settings)
         if (source == null) {
-            addError(
+            if (!request.batch) addError(
                 error = IllegalStateException(context.getString(R.string.error_deepseek_title_key_not_found)),
-                conversationId = conversationId,
+                conversationId = conversation.id,
                 title = context.getString(R.string.error_title_generate_title),
                 solution = null,
                 affectsReply = false,
             )
-            if (!force || expectedTitle.isBlank()) {
-                fallbackTitle?.let {
-                    commitGeneratedTitleIfUnchanged(
-                        conversationId = conversationId,
-                        expectedGeneration = expectedGeneration,
-                        expectedTitle = expectedTitle,
-                        newTitle = it,
-                        onlyWhenBlank = !force,
-                    )
-                }
-            }
-            return
+            return fallback.takeIf { !request.force || conversation.title.isBlank() }
         }
-
         val outcome = executeDeepSeekNativeTitle(
             providerManager = providerManager,
             usageRecorder = usageRecorder,
             conversation = conversation,
             source = source,
-            messages = selectedMessages,
+            messages = selected,
         )
         currentCoroutineContext().ensureActive()
-
-        val generated = outcome.title?.trim()?.takeIf { it.isNotEmpty() }
-        if (generated != null) {
-            commitGeneratedTitleIfUnchanged(
-                conversationId = conversationId,
-                expectedGeneration = expectedGeneration,
-                expectedTitle = expectedTitle,
-                newTitle = generated,
-                onlyWhenBlank = !force,
-            )
-            return
-        }
-
+        outcome.title?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
         val failure = outcome.failure
-        if (failure != null && outcome.isCredentialOrBillingFailure) {
+        if (failure != null && outcome.isCredentialOrBillingFailure && !request.batch) {
             addError(
                 error = failure,
-                conversationId = conversationId,
+                conversationId = conversation.id,
                 title = context.getString(R.string.error_title_generate_title),
                 solution = null,
                 affectsReply = false,
             )
-            if (force && expectedTitle.isNotBlank()) return
         }
-
-        // 未返回标题（拒答/超时/端点异常等）直接截字兜底，不回退快速模型
-        fallbackTitle?.let {
-            commitGeneratedTitleIfUnchanged(
-                conversationId = conversationId,
-                expectedGeneration = expectedGeneration,
-                expectedTitle = expectedTitle,
-                newTitle = it,
-                onlyWhenBlank = !force,
-            )
+        // 显式选择 DeepSeek 后不再补发其他模型。凭据失败时保留旧标题。
+        return fallback.takeUnless {
+            request.force && conversation.title.isNotBlank() && (outcome.isCredentialOrBillingFailure || request.agent != null)
         }
     }
 
@@ -7007,7 +7037,7 @@ class ChatService(
 
     private suspend fun loadConversationReadOnly(conversationId: Uuid): Conversation? {
         sessions[conversationId]?.takeIf { it.isInitialized }?.state?.value?.let { return it }
-        return conversationRepo.getConversationById(conversationId)
+        return conversationRepo.getConversationById(conversationId, seedBaseline = false)
     }
 
     /** 列出当前会话的全部压缩/清空检查点记录（旧在前），并一并返回当前是否允许执行「清空上下文」。 */
@@ -7662,7 +7692,7 @@ class ChatService(
             Conversation(id = assistantId, assistantId = assistantId, messageNodes = emptyList())
         } else {
             sessions[conversationId]?.takeIf { it.isInitialized }?.state?.value
-                ?: conversationRepo.getConversationById(conversationId)
+                ?: conversationRepo.getConversationById(conversationId, seedBaseline = false)
                 ?: throw MutationConflictException("Conversation no longer exists")
         }
         if (source.assistantId != assistantId) throw MutationConflictException("Conversation owner changed")
@@ -7819,6 +7849,120 @@ class ChatService(
         persist = { conversationRepo.updateConversationFolderId(conversationId, it.folderId) },
     )
 
+    internal fun drawerConversationBusy(id: Uuid): Boolean {
+        val key = id.toString()
+        val companionCompression = boardSteward?.compressStates?.value?.get(key)?.status
+        return sessions[id]?.getJob() != null || managementBusyReason(id) != null ||
+            conversationRepo.isDirtyConversation(id) || acpSessionManager?.isRunning(id) == true ||
+            specialistApprovals.pending.value.any { it.conversationId == key } ||
+            boardSteward?.running?.value?.contains(key) == true ||
+            companionCompression == CompressStatus.RUNNING || companionCompression == CompressStatus.AWAITING_REVIEW
+    }
+
+    private suspend fun withDrawerSelection(
+        selected: Conversation,
+        change: suspend (ConversationSession, Conversation, () -> Boolean) -> Boolean,
+    ): Boolean = withConversationSession(selected.id) { session ->
+        session.withMetadataPersistence {
+            val initialized = session.isInitialized
+            val before = session.state.value
+            val current = if (initialized) before else {
+                conversationRepo.managedRow(selected.id) ?: return@withMetadataPersistence false
+            }
+            fun stillCurrent() = session.isInitialized == initialized && session.state.value === before &&
+                settingsStore.settingsFlow.value.getAssistantById(selected.assistantId)?.enabled == true &&
+                !drawerConversationBusy(selected.id)
+            if (!current.matchesDrawerSelection(selected) || !stillCurrent() ||
+                !initialized && conversationRepo.hasStoredPendingApprovals(selected.id)
+            ) return@withMetadataPersistence false
+            change(session, current, ::stillCurrent)
+        }
+    }
+
+    internal suspend fun deleteDrawerConversation(selected: Conversation): Boolean =
+        withDrawerSelection(selected) { session, current, stillCurrent ->
+            val full = if (session.isInitialized) current else {
+                conversationRepo.getConversationById(selected.id, seedBaseline = false) ?: return@withDrawerSelection false
+            }
+            if (!full.matchesDrawerSelection(selected) || !stillCurrent()) {
+                return@withDrawerSelection false
+            }
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) {
+                conversationRepo.deleteConversation(
+                    full, ConversationVersion(0, selected.generation, selected.revision),
+                ) { row -> row.matchesDrawerSelection(selected) && stillCurrent() }
+            }
+            true
+        }
+
+    internal suspend fun moveDrawerConversation(
+        selected: Conversation,
+        assistantId: Uuid,
+        folderId: Uuid?,
+        create: Folder? = null,
+    ): Boolean {
+        val id = selected.id
+        val changingOwner = assistantId != selected.assistantId
+        if (!changingOwner && selected.folderId == folderId) return false
+        val settings = settingsStore.settingsFlow.value
+        val source = settings.getAssistantById(selected.assistantId) ?: return false
+        val destination = settings.getAssistantById(assistantId)?.takeIf { it.enabled } ?: return false
+        val workspaceChanged = source.workspaceId != destination.workspaceId
+        val remote = if (changingOwner && destination.workspaceId != null) {
+            workspaceRepository.getById(destination.workspaceId.toString())?.remoteEnabled ?: return false
+        } else false
+
+        var oldCli: AcpSession? = null
+        suspend fun move() = withDrawerSelection(selected) { session, current, stillCurrent ->
+            if (workspaceChanged || remote && current.cliSession != null) oldCli = acpSessionManager?.liveSession(id)
+            val target = if (changingOwner) {
+                applyMoveConversationToAssistant(current, assistantId, workspaceChanged, destination.workspaceId, remote)
+            } else current.copy(folderId = folderId)
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) {
+                val revision = conversationRepo.moveDrawerConversation(current, target, workspaceChanged, create) {
+                    val workspaceMatches = !changingOwner || destination.workspaceId == null ||
+                        workspaceRepository.getById(destination.workspaceId.toString())?.remoteEnabled == remote
+                    val latest = settingsStore.settingsFlow.value
+                    val owner = latest.getAssistantById(assistantId)
+                    workspaceMatches && stillCurrent() && owner?.enabled == true &&
+                        owner.workspaceId == destination.workspaceId &&
+                        latest.getAssistantById(selected.assistantId)?.workspaceId == source.workspaceId
+                }
+                if (session.isInitialized) {
+                    session.updateState { previous ->
+                        previous.copy(
+                            assistantId = target.assistantId,
+                            folderId = target.folderId,
+                            workspaceCwd = if (workspaceChanged) target.workspaceCwd else previous.workspaceCwd,
+                            workspaceCwdScoped = if (workspaceChanged) target.workspaceCwdScoped else previous.workspaceCwdScoped,
+                            cliSession = if (workspaceChanged || remote) target.cliSession else previous.cliSession,
+                            revision = revision,
+                        )
+                    }
+                    revalidateCacheWarm(id)
+                }
+            }
+            true
+        }
+
+        if (!changingOwner) return move()
+        val steward = boardSteward
+        var moved = false
+        // Serialize admission with material delivery, without cancelling a companion turn.
+        if (steward == null) moved = move() else steward.changeContext(id) { moved = move() }
+        if (moved && !drawerConversationBusy(id)) oldCli?.let { expected ->
+            try {
+                acpSessionManager?.retireIdleImmediate(expected)
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Moved conversation $id but could not retire its previous idle CLI", e)
+            }
+        }
+        return moved
+    }
+
     suspend fun updateConversationInjections(
         conversationId: Uuid,
         modeInjectionIds: Set<Uuid>,
@@ -7925,10 +8069,11 @@ class ChatService(
                 session.withPersistence {
                     val current = session.state.value
                     requireExpected(current, expected)
-                    val files = current.files.map { it.toString() }
-                    val byPath = files.mapNotNull { url ->
-                        me.rerere.rikkihub.data.files.extractUploadRelativePath(url)?.let { it to url }
-                    }.toMap()
+                    val byPath = buildMap {
+                        current.localFileUrls().forEach { url ->
+                            extractUploadRelativePath(url)?.let { put(it, url) }
+                        }
+                    }
                     val deleted = conversationRepo.softDeleteConversation(conversationId,
                         ConversationVersion(0, current.generation, current.revision), operationId,
                         retainRelativePaths = byPath.keys.toList(), retainSourceUrls = byPath)
@@ -8053,15 +8198,14 @@ class ChatService(
     }
 
     private fun checkFilesDelete(newConversation: Conversation, oldConversation: Conversation) {
-        val session = sessions[newConversation.id]
-        val queuedFiles = (session?.messageQueue?.state?.value?.messages.orEmpty() +
-                listOfNotNull(session?.submittingMessage))
-            .flatMap { it.parts }.localFileUrls().map { it.toUri() }
-        val newFiles = newConversation.files + queuedFiles
-        val oldFiles = oldConversation.files
-        val deletedFiles = oldFiles.filter { file ->
-            newFiles.none { it == file }
+        if (newConversation.messageNodes === oldConversation.messageNodes) return
+        val previous = oldConversation.localFileUrls()
+        if (previous.isEmpty()) return
+        val retained = buildSet {
+            addLocalFileUrls(newConversation)
+            sessions[newConversation.id]?.let { addQueuedFileUrls(it) }
         }
+        val deletedFiles = previous.mapNotNull { url -> if (url in retained) null else url.toUri() }
         if (deletedFiles.isNotEmpty()) {
             filesManager.deleteChatFiles(deletedFiles)
             Log.w(TAG, "checkFilesDelete: $deletedFiles")
@@ -8614,9 +8758,65 @@ internal fun awaitingToolBatchMessageId(currentMessages: List<UIMessage>): Uuid?
     return if (awaiting) last.id else null
 }
 
-/**
- * 单调合并：防止后到达的旧预览帧擦除已经同步落盘的 `startedAt`、`codemode_run_id` 与 `codemode_approval_grant`。
- */
+/** A single collector can reuse a checked prefix while both immutable histories are unchanged. */
+private class StreamedReplies(
+    private val originals: List<UIMessage>,
+    private val originalIds: Set<Uuid>,
+) {
+    private var checkedMessages: List<UIMessage>? = null
+    private var checkedNodes: List<MessageNode>? = null
+
+    fun update(current: Conversation, incoming: List<UIMessage>): Pair<Conversation, UIMessage?> {
+        val nodes = current.messageNodes
+        val last = nodes.lastOrNull()
+        if (incoming is StepMessages && incoming.reply.role == MessageRole.ASSISTANT &&
+            last?.messages?.size == 1 && last.selectIndex == 0
+        ) {
+            val history = current.replyHistory
+            val checked = history != null && history === checkedNodes && incoming.history === checkedMessages
+            if (current.matchesStreamPrefix(incoming, originals, originalIds, checked)) {
+                val prefix = history ?: nodes.dropLast(1)
+                checkedNodes = prefix
+                checkedMessages = incoming.history
+                val reply = incoming.reply.withToolCheckpointsFrom(last.currentMessage)
+                return current.updateStreamReply(prefix, reply) to reply
+            }
+        }
+        val merged = current.mergeStreamedCheckpoints(incoming, originals, originalIds)
+        return current.updateCurrentMessages(merged) to merged.lastOrNull()
+    }
+}
+
+private fun Conversation.matchesStreamPrefix(
+    incoming: List<UIMessage>,
+    originals: List<UIMessage>,
+    originalIds: Set<Uuid>,
+    checked: Boolean,
+): Boolean {
+    val tail = incoming.last()
+    val history = (incoming as? StepMessages)?.history ?: incoming
+    return messageNodes.size == incoming.size && incoming.lastIndex <= originals.size &&
+        originalIds.size == originals.size && messageNodes.last().currentMessage.id == tail.id &&
+        (tail.id !in originalIds || originals.getOrNull(incoming.lastIndex)?.id == tail.id) &&
+        (checked || (0 until incoming.lastIndex).all { i ->
+            history[i] === originals[i] && messageNodes[i].currentMessage === originals[i]
+        })
+}
+
+private fun Conversation.mergeStreamedCheckpoints(
+    incoming: List<UIMessage>,
+    originals: List<UIMessage>,
+    originalIds: Set<Uuid>,
+): List<UIMessage> {
+    val tail = incoming.lastOrNull() ?: return incoming
+    if (!matchesStreamPrefix(incoming, originals, originalIds, checked = false)) {
+        return preserveMonotonicToolCheckpoints(currentMessages, incoming)
+    }
+    val merged = tail.withToolCheckpointsFrom(messageNodes.last().currentMessage)
+    if (merged === tail) return incoming
+    return incoming.toMutableList().also { it[it.lastIndex] = merged }
+}
+
 internal fun preserveMonotonicToolCheckpoints(
     existing: List<UIMessage>,
     incoming: List<UIMessage>,
@@ -8624,38 +8824,35 @@ internal fun preserveMonotonicToolCheckpoints(
     if (existing.isEmpty() || incoming.isEmpty()) return incoming
     val existingById = existing.associateBy { it.id }
     return incoming.map { msg ->
-        val prev = existingById[msg.id] ?: return@map msg
-        var changed = false
-        val mergedParts = msg.parts.mapIndexed { idx, part ->
-            val prevTool = prev.parts.getOrNull(idx) as? UIMessagePart.Tool
-            if (part is UIMessagePart.Tool && prevTool != null && prevTool.toolCallId == part.toolCallId) {
-                var next = part
-                if (next.startedAt == null && prevTool.startedAt != null) {
-                    next = next.copy(startedAt = prevTool.startedAt)
-                    changed = true
-                }
-                val prevMeta = prevTool.metadata
-                if (prevMeta != null) {
-                    val curMeta = next.metadata.orEmpty()
-                    val preservedKeys = buildMap {
-                        listOf("codemode_run_id", "codemode_approval_grant", COLLABORATION_GRANT).forEach { key ->
-                            if (key !in curMeta && key in prevMeta) {
-                                put(key, prevMeta[key]!!)
-                            }
-                        }
-                    }
-                    if (preservedKeys.isNotEmpty()) {
-                        next = next.copy(metadata = JsonObject(curMeta + preservedKeys))
-                        changed = true
-                    }
-                }
-                next
-            } else {
-                part
-            }
-        }
-        if (changed) msg.copy(parts = mergedParts) else msg
+        existingById[msg.id]?.let { msg.withToolCheckpointsFrom(it) } ?: msg
     }
+}
+
+private val TOOL_CHECKPOINT_KEYS = listOf("codemode_run_id", "codemode_approval_grant", COLLABORATION_GRANT)
+
+/** 迟到的预览帧不能擦除已同步落盘的执行时间、运行标识与授权。 */
+private fun UIMessage.withToolCheckpointsFrom(previous: UIMessage): UIMessage {
+    if (this === previous) return this
+    var mergedParts: MutableList<UIMessagePart>? = null
+    for (i in parts.indices) {
+        val tool = parts[i] as? UIMessagePart.Tool ?: continue
+        val prev = previous.parts.getOrNull(i) as? UIMessagePart.Tool ?: continue
+        if (tool === prev || tool.toolCallId != prev.toolCallId) continue
+        val startedAt = tool.startedAt ?: prev.startedAt
+        val metadata = tool.metadata
+        val prevMeta = prev.metadata
+        val mergedMeta = if (prevMeta != null && TOOL_CHECKPOINT_KEYS.any { it in prevMeta && it !in metadata.orEmpty() }) {
+            JsonObject(buildMap {
+                putAll(metadata.orEmpty())
+                for (key in TOOL_CHECKPOINT_KEYS) prevMeta[key]?.let { putIfAbsent(key, it) }
+            })
+        } else metadata
+        if (startedAt != tool.startedAt || mergedMeta !== metadata) {
+            if (mergedParts == null) mergedParts = parts.toMutableList()
+            mergedParts[i] = tool.copy(startedAt = startedAt, metadata = mergedMeta)
+        }
+    }
+    return if (mergedParts == null) this else copy(parts = mergedParts)
 }
 
 /**

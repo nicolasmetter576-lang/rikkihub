@@ -27,6 +27,7 @@ import me.rerere.rikkihub.data.board.FileBoardAssetSource
 import me.rerere.rikkihub.data.board.MapEditSaveRequest
 import me.rerere.rikkihub.data.board.apply
 import me.rerere.rikkihub.data.db.dao.BoardDAO
+import me.rerere.rikkihub.data.db.dao.BoardHistoryRow
 import me.rerere.rikkihub.data.db.dao.BoardRevisionRefRow
 import me.rerere.rikkihub.data.db.entity.BoardAssistantBindingEntity
 import me.rerere.rikkihub.data.db.entity.BoardBlobEntity
@@ -581,8 +582,11 @@ class ChatBoardPhase3BridgeTest {
             revisions.values.filter { it.boardId == boardId && it.conversationId == conversationId }
                 .sortedBy { it.createdAt }
                 .map { BoardRevisionRefRow(it.id, it.conversationId, it.anchorMessageId, it.createdAt) }
-        override fun observeHistory(boardId: String, limit: Int): Flow<List<BoardRevisionEntity>> =
-            tick.map { revisions.values.filter { it.boardId == boardId }.sortedByDescending { it.createdAt }.take(limit) }
+        override fun observeHistory(boardId: String, limit: Int): Flow<List<BoardHistoryRow>> =
+            tick.map {
+                revisions.values.filter { it.boardId == boardId }.sortedByDescending { it.createdAt }.take(limit)
+                    .map { BoardHistoryRow(it.id, it.conversationId, it.createdAt, it.source, it.note) }
+            }
         override suspend fun insertBlobs(blobs: List<BoardBlobEntity>) { blobs.forEach { this.blobs[it.boardId to it.hash] = it } }
         override suspend fun getBlobs(boardId: String, hashes: List<String>): List<BoardBlobEntity> =
             hashes.mapNotNull { blobs[boardId to it] }

@@ -170,7 +170,7 @@ fun Route.promptPolishRoutes(
             val (text, conversationId) = parsePromptPolishRequest(body)
             val settings = settingsStore.settingsFlow.value
             val context: List<UIMessage> = if (settings.promptPolish.includeContext && conversationId != null) {
-                conversationRepo.getConversationById(conversationId)?.currentMessages.orEmpty()
+                conversationRepo.getConversationById(conversationId, seedBaseline = false)?.currentMessages.orEmpty()
             } else {
                 emptyList()
             }

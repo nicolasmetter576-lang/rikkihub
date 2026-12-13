@@ -11,6 +11,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -33,8 +34,11 @@ import me.rerere.ai.util.CredentialLogTag
 import me.rerere.ai.util.CredentialPool
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.PooledCredential
+import me.rerere.ai.util.StreamingJsonRequestBody
 import me.rerere.ai.util.apiKeyCandidates
 import me.rerere.ai.util.configureReferHeaders
+import me.rerere.ai.util.encodeBase64Streaming
+import me.rerere.ai.util.encodeToBase64Streaming
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
@@ -49,8 +53,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
-import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
+import java.io.IOException
 
 private const val TAG = "OpenAIProvider"
 
@@ -403,13 +406,14 @@ class OpenAIProvider(
         items.forEach { emit(it) }
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
     private suspend fun editImageWithInputReferences(
         providerSetting: ProviderSetting.OpenAI,
         params: ImageEditParams,
         credential: PooledCredential<String>,
     ): List<ImageGenerationItem> = withContext(Dispatchers.IO) {
-        val requestBody = json.encodeToString(
+        val requestBody = StreamingJsonRequestBody(
+            json,
+            JsonObject.serializer(),
             buildJsonObject {
                 put("model", params.model.modelId)
                 put("prompt", params.prompt)
@@ -428,14 +432,17 @@ class OpenAIProvider(
                             putJsonObject("image_url") {
                                 put(
                                     "url",
-                                    "data:${imageFile.imageMediaType()};base64,${Base64.encode(imageFile.readBytes())}"
+                                    imageFile.encodeToBase64Streaming("data:${imageFile.imageMediaType()};base64,")
                                 )
                             }
                         }
                     }
                 }
-            }.mergeCustomBody(params.customBody)
+            }.mergeCustomBody(params.customBody),
+            mediaType = "application/json; charset=utf-8".toMediaType(),
         )
+        // Validate custom JSON here so encoding errors stay with the caller. OkHttp reuses the cached length.
+        requestBody.contentLength()
 
         val request = Request.Builder()
             .url("${providerSetting.baseUrl}/images/generations")
@@ -443,7 +450,7 @@ class OpenAIProvider(
             .addHeader("Authorization", "Bearer ${credential.value}")
             .addHeader("Content-Type", "application/json")
             .tag(CredentialLogTag::class.java, CredentialLogTag(credential.displayLabel))
-            .post(requestBody.toRequestBody("application/json".toMediaType()))
+            .post(requestBody)
             .configureReferHeaders(providerSetting.baseUrl)
             .build()
 
@@ -480,7 +487,6 @@ class OpenAIProvider(
         }
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
     private suspend fun downloadImageAsBase64(url: String): ImageGenerationItem {
         val request = Request.Builder()
             .url(url)
@@ -494,7 +500,15 @@ class OpenAIProvider(
 
             val body = response.body
             val mimeType = body.contentType()?.toString() ?: "image/png"
-            val base64 = Base64.encode(body.bytes())
+            // Keep ResponseBody.bytes() length checks without retaining a second copy of the whole image.
+            val expected = body.contentLength()
+            if (expected > Int.MAX_VALUE) throw IOException("Cannot buffer entire body for content length: $expected")
+            val base64 = encodeBase64Streaming("", expected) { output ->
+                val actual = body.byteStream().use { it.copyTo(output) }
+                if (expected != -1L && actual != expected) {
+                    throw IOException("Content-Length ($expected) and stream length ($actual) disagree")
+                }
+            }
 
             return ImageGenerationItem(
                 data = base64,

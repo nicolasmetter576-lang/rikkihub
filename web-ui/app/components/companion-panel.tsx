@@ -258,7 +258,7 @@ export function CompanionReports({ messageId, generating }: { messageId: string;
   return (
     <>
       {!c.open && c.data.activity?.state.anchor === messageId && <CompanionProgress c={c} activity={c.data.activity} />}
-      {c.data.reports.filter((report) => report.anchor === messageId).map((report) => (
+      {c.reportsByAnchor.get(messageId)?.map((report) => (
         <ReportCard key={report.id} report={report} c={c} generating={generating} />
       ))}
     </>

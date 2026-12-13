@@ -8,6 +8,7 @@ import android.media.AudioManager
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.Lifecycle
@@ -52,8 +53,9 @@ fun rememberVoiceModeStarter(vm: ChatVM, settings: Settings): () -> Unit {
     PermissionManager(permission)
     val voice = vm.voiceSession
     // 只关心是否激活（partial transcript 等高频变化不重组整页）
-    val voiceActive by voice.state.map { it.isActive }.distinctUntilChanged()
-        .collectAsStateWithLifecycle(false)
+    val voiceActive by remember(voice) {
+        voice.state.map { it.isActive }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(false)
     val provider = settings.getSelectedASRProvider()
     val lifecycleOwner = LocalLifecycleOwner.current
 

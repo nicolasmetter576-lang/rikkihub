@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import me.rerere.rikkihub.data.db.dao.BoardDAO
+import me.rerere.rikkihub.data.db.dao.BoardHistoryRow
 import me.rerere.rikkihub.data.db.dao.BoardRevisionRefRow
 import me.rerere.rikkihub.data.db.dao.BoardStewardDAO
 import me.rerere.rikkihub.data.db.entity.BoardAssistantBindingEntity
@@ -64,8 +65,9 @@ internal class InMemoryBoardDAO : BoardDAO {
     override suspend fun getRevisionRefs(boardId: String, conversationId: String) =
         revisions.values.filter { it.boardId == boardId && it.conversationId == conversationId }
             .map { BoardRevisionRefRow(it.id, it.conversationId, it.anchorMessageId, it.createdAt) }
-    override fun observeHistory(boardId: String, limit: Int): Flow<List<BoardRevisionEntity>> =
-        MutableStateFlow(revisions.values.filter { it.boardId == boardId }.sortedByDescending { it.createdAt }.take(limit))
+    override fun observeHistory(boardId: String, limit: Int): Flow<List<BoardHistoryRow>> =
+        MutableStateFlow(revisions.values.filter { it.boardId == boardId }.sortedByDescending { it.createdAt }.take(limit)
+            .map { BoardHistoryRow(it.id, it.conversationId, it.createdAt, it.source, it.note) })
     override suspend fun getAllRevisions(boardId: String) = revisions.values.filter { it.boardId == boardId }.sortedBy { it.createdAt }
     override suspend fun insertRevision(revision: BoardRevisionEntity) {
         // Ensure strictly increasing createdAt in fast tests so resolveBoardRevision picks the latest revision deterministically

@@ -8,6 +8,7 @@ import androidx.paging.map
 import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -18,6 +19,7 @@ import me.rerere.rikkihub.data.db.entity.MediaCreationNodeEntity
 import me.rerere.rikkihub.data.db.entity.MediaCreationRecordEntity
 import me.rerere.rikkihub.data.db.entity.MediaCreationSessionEntity
 import me.rerere.rikkihub.data.files.FileFolders
+import me.rerere.rikkihub.data.model.MediaCreationAsset
 import me.rerere.rikkihub.data.model.MediaCreationDraft
 import me.rerere.rikkihub.data.model.MediaCreationNode
 import me.rerere.rikkihub.data.model.MediaCreationOutput
@@ -25,6 +27,7 @@ import me.rerere.rikkihub.data.model.MediaCreationParams
 import me.rerere.rikkihub.data.model.MediaCreationRecord
 import me.rerere.rikkihub.data.model.MediaCreationSession
 import me.rerere.rikkihub.data.model.MediaCreationStatus
+import me.rerere.rikkihub.data.model.deriveMediaCreationTitle
 import java.io.File
 import java.time.Instant
 import kotlin.uuid.Uuid
@@ -34,8 +37,8 @@ import kotlin.uuid.Uuid
  *
  * 时间线由「项」组成，每一项下面是一条或多条记录（版本），其中一条被选中显示。
  *
- * 文件按归属存放：`media_creation/{会话}/{记录}/` 下是一条记录自己的输入和输出，`media_creation/{会话}/draft/`
- * 下是草稿里还没有提交的素材，从相册选进来的和选用已有产出时复制过来的都在这里。删除记录或会话时连同目录一起删除。
+ * 会话内的 `{记录}/` 存放输出和旧版本输入，`draft/` 存放尚未提交的草稿文件。
+ * 新输入放在 `input-{记录}/`，后续版本可引用它，独立于任一版本的输出目录。
  */
 class MediaCreationRepository(
     private val context: Context,
@@ -94,13 +97,23 @@ class MediaCreationRepository(
 
     suspend fun renameSession(id: Uuid, title: String) = dao.renameSession(id.toString(), title)
 
-    suspend fun saveDraft(id: Uuid, draft: MediaCreationDraft) =
-        dao.updateDraft(id.toString(), json.encodeToString(draft))
+    /** 其他窗口可能已经改写过草稿。只返回本次真正从持久草稿释放的素材。 */
+    suspend fun saveDraft(id: Uuid, draft: MediaCreationDraft): Set<String> = database.withTransaction {
+        val previous = dao.getSession(id.toString()) ?: return@withTransaction emptySet()
+        dao.updateDraft(previous.id, json.encodeToString(draft))
+        val old = decodeOrDefault(previous.draft, MediaCreationDraft())
+        old.assets.mapTo(HashSet()) { it.path } - draft.assets.map { it.path }
+    }
 
-    suspend fun updateSession(id: Uuid, transform: (MediaCreationSession) -> MediaCreationSession) {
-        database.withTransaction {
-            val session = dao.getSession(id.toString())?.toSession() ?: return@withTransaction
-            dao.updateSession(transform(session).toEntity())
+    /** 清理前必须完整读到所有引用，不能把损坏的素材或草稿 JSON 当作空列表。 */
+    internal suspend fun referencedInputs(sessionId: Uuid): Set<String>? {
+        val session = dao.getSession(sessionId.toString()) ?: return null
+        val draft = json.decodeFromString<MediaCreationDraft>(session.draft)
+        return buildSet {
+            draft.assets.mapTo(this) { it.path }
+            for (inputs in dao.getSessionInputs(session.id)) {
+                json.decodeFromString<List<MediaCreationAsset>>(inputs).mapTo(this) { it.path }
+            }
         }
     }
 
@@ -133,12 +146,21 @@ class MediaCreationRepository(
     /** 一项的所有版本，按创建顺序。 */
     suspend fun getVersionIds(nodeId: Uuid): List<Uuid> = dao.getVersionIds(nodeId.toString()).map { Uuid.parse(it) }
 
-    /** 从时间线上删除一项，连同它的所有版本和文件。 */
-    suspend fun deleteNode(sessionId: Uuid, nodeId: Uuid) {
-        // 版本随这一项级联删除，目录要自己清理
-        val versions = getVersionIds(nodeId)
-        dao.deleteNode(nodeId.toString())
-        withContext(Dispatchers.IO) { versions.forEach { recordDir(sessionId, it).deleteRecursively() } }
+    /** 调用方持有会话输入锁，并已确认 [versions] 上的任务全部退出。 */
+    suspend fun deleteNode(sessionId: Uuid, nodeId: Uuid, versions: List<Uuid>): Set<String> {
+        val removedInputs = database.withTransaction {
+            val inputs = dao.getNodeInputs(sessionId.toString(), nodeId.toString())
+            dao.deleteNode(nodeId.toString())
+            inputs
+        }
+        return withContext(Dispatchers.IO) {
+            versions.forEach { recordDir(sessionId, it).deleteRecursively() }
+            buildSet {
+                for (inputs in removedInputs) {
+                    decodeOrDefault<List<MediaCreationAsset>>(inputs, emptyList()).mapTo(this) { it.path }
+                }
+            }
+        }
     }
 
     /**
@@ -154,6 +176,9 @@ class MediaCreationRepository(
     // ---- 记录 ----
 
     suspend fun getRecord(id: Uuid): MediaCreationRecord? = dao.getRecord(id.toString())?.toRecord()
+
+    internal fun observeRecord(id: Uuid): Flow<MediaCreationRecord?> =
+        dao.observeRecord(id.toString()).distinctUntilChanged().map { it?.toRecord() }
 
     suspend fun getRecordsOfSession(sessionId: Uuid): List<MediaCreationRecord> =
         dao.getRecordsOfSession(sessionId.toString()).map { it.toRecord() }
@@ -189,6 +214,12 @@ class MediaCreationRepository(
             dao.insertRecord(entity)
             dao.selectRecord(entity.nodeId, entity.id)
         }
+        dao.getSession(entity.sessionId)?.let { session ->
+            dao.updateSession(session.copy(
+                title = session.title.ifBlank { deriveMediaCreationTitle(record.prompt) },
+                updateAt = System.currentTimeMillis(),
+            ))
+        }
     }
 
     /**
@@ -198,9 +229,13 @@ class MediaCreationRepository(
         id: Uuid,
         transform: (MediaCreationRecord) -> MediaCreationRecord,
     ): MediaCreationRecord? = database.withTransaction {
-        val current = dao.getRecord(id.toString())?.toRecord() ?: return@withTransaction null
+        val stored = dao.getRecord(id.toString()) ?: return@withTransaction null
+        val current = stored.toRecord()
         val updated = transform(current)
-        if (updated != current) dao.updateRecord(updated.copy(updateAt = Instant.now()).toEntity())
+        if (updated != current) {
+            val entity = updated.copy(updateAt = Instant.now()).toEntity()
+            dao.updateRecord(if (updated.inputs === current.inputs) entity.copy(inputs = stored.inputs) else entity)
+        }
         updated
     }
 

@@ -1225,9 +1225,10 @@ class SettingsStore private constructor(
     private fun Settings.withCreatorAssistant(): Settings =
         if (assistants.any { CreatorAssistantDefinition.isCreator(it.id) }) {
             val upgraded = assistants.mapPreservingIdentity { assistant ->
+                if (!CreatorAssistantDefinition.isCreator(assistant.id)) return@mapPreservingIdentity assistant
                 // 只有还是单个 main 条目（用户没拆开排版过）才按旧默认文本整体替换
                 val onlyMain = assistant.promptPreset.layout().entries.count { it.marker != true && it.identifier != "jailbreak" } <= 1
-                if (!CreatorAssistantDefinition.isCreator(assistant.id) || !onlyMain) {
+                if (!onlyMain) {
                     assistant
                 } else {
                     val currentMain = assistant.mainPromptText

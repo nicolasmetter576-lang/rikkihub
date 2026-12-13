@@ -86,8 +86,8 @@ android {
         applicationId = if (coexist) "me.rerere.rikkihub.subagent" else "me.rerere.rikkihub"
         minSdk = 26
         targetSdk = 37
-        versionCode = 338
-        versionName = "2.113.1"
+        versionCode = 339
+        versionName = "2.114.0"
 
         // 各变体应用名：共存包 RikkiTomo / 发布包 RikkiRana / debug RikkiUmi
         manifestPlaceholders["appName"] = "Rikkihub"
@@ -193,19 +193,6 @@ android {
             optimization {
                 enable = true
             }
-            packaging {
-                resources {
-                    excludes += setOf(
-                        "META-INF/*.version",
-                        "META-INF/INDEX.LIST",
-                        "META-INF/LICENSE*",
-                        // jtokkit 自带四个编码表，只用 cl100k_base；其余三个约 +1.1 MB（压缩后）
-                        "com/knuddels/jtokkit/o200k_base.tiktoken",
-                        "com/knuddels/jtokkit/p50k_base.tiktoken",
-                        "com/knuddels/jtokkit/r50k_base.tiktoken",
-                    )
-                }
-            }
         }
         debug {
             applicationIdSuffix = ".debug"
@@ -229,6 +216,8 @@ android {
     }
     androidResources {
         generateLocaleConfig = true
+        // scripts/simple packs the main dictionary into libsimple. The other files are read at runtime.
+        ignoreAssetsPatterns += "jieba.dict.utf8"
         // Keep only the languages the app itself translates; locales that dependencies (AndroidX, GMS, ...) ship are dropped
         localeFilters += listOf("en", "de", "ja", "ko", "ko-rKR", "ru", "zh", "zh-rTW")
     }
@@ -238,6 +227,14 @@ android {
     }
     packaging {
         resources {
+            excludes += setOf(
+                "META-INF/*.version",
+                "META-INF/INDEX.LIST",
+                "META-INF/LICENSE*",
+                "com/knuddels/jtokkit/o200k_base.tiktoken",
+                "com/knuddels/jtokkit/p50k_base.tiktoken",
+                "com/knuddels/jtokkit/r50k_base.tiktoken",
+            )
             // Netty modules carry distinct diagnostic version keys in one shared resource.
             merges += "META-INF/io.netty.versions.properties"
         }
@@ -265,6 +262,17 @@ android {
 composeCompiler {
     stabilityConfigurationFiles.add(
         project.layout.projectDirectory.file("compose_compiler_config.conf")
+    )
+}
+
+androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
+    variant.packaging.resources.excludes.addAll(
+        // :tavern packs cl100k_base into rikkihub-cl100k.bpe during the build.
+        "com/knuddels/jtokkit/cl100k_base.tiktoken",
+        // R8 removes PicnicEngine and the only readers of these three LowMC tables.
+        "org/bouncycastle/pqc/crypto/picnic/lowmcL1.bin.properties",
+        "org/bouncycastle/pqc/crypto/picnic/lowmcL3.bin.properties",
+        "org/bouncycastle/pqc/crypto/picnic/lowmcL5.bin.properties",
     )
 }
 

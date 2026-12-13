@@ -100,6 +100,15 @@ interface MessageNodeDAO {
     )
     suspend fun getCodemodeReferencingMessages(conversationIds: List<String>): List<String>
 
+    // 只取首个引用附近的原文，避免为冷启动预筛加载整个大节点。片段外的引用由逐文件查询兜底。
+    @Query(
+        "SELECT mn.rowid AS rowId, substr(mn.messages, instr(mn.messages, '/codemode_runs/'), 4096) AS messages " +
+            "FROM message_node mn JOIN conversationentity c ON c.id = mn.conversation_id " +
+            "WHERE c.deleted_at IS NULL AND mn.rowid > :afterRowId AND instr(mn.messages, '/codemode_runs/') > 0 " +
+            "ORDER BY mn.rowid ASC LIMIT :limit"
+    )
+    suspend fun getActiveCodemodeReferenceSnippets(afterRowId: Long, limit: Int): List<ActiveMessageNodeRow>
+
     // 消息节点数（重新生成的分支不另算）
     @Query("SELECT COUNT(*) FROM message_node")
     suspend fun countAll(): Int

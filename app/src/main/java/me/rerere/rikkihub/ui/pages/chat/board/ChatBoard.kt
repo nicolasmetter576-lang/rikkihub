@@ -865,8 +865,10 @@ class ChatBoard(
         layout.copy(local = layout.local + (panelId to JsonObject(next)))
     }
 
-    fun restore(revision: BoardRevisionEntity) {
-        write { repository.restore(revision, conversation().id.toString(), tailAnchor()) }
+    fun restore(revisionId: String) {
+        val id = conversation().id.toString()
+        val anchor = tailAnchor()
+        write { repository.restore(revisionId, id, anchor) }
     }
 
     fun syncHere() {
@@ -1042,10 +1044,6 @@ private const val STALE_DELAY_MS = 2_000L
 private const val UPDATE_REQUEST = "请检查看板是否跟上了主会话的最新内容，需要的话派维护会话更新。"
 private const val DESIGN_REQUEST = "请为这个对话设计看板，先问清楚用户想要什么。"
 
-/** The conversation up to its last reply, what a writer run is for. */
-private fun Conversation.replyPath(): List<UIMessage> =
-    currentMessages.subList(0, currentMessages.indexOfLast { it.role == MessageRole.ASSISTANT } + 1)
-
 private data class LoadedBoardView(
     val conversationId: String,
     val assistantId: String,
@@ -1069,7 +1067,8 @@ fun rememberChatBoard(
                 repository.observeView(
                     conversationId = conversationId,
                     assistantId = assistantId,
-                    pathMessageIds = snapshotFlow { conversation.value.currentMessages.map { it.id.toString() } },
+                    pathMessageIds = snapshotFlow { conversation.value.messageNodes.map { it.currentMessage.id } }
+                        .map { ids -> ids.map { it.toString() } },
                 )
                     .map { LoadedBoardView(conversationId, assistantId, it, loaded = true) }
                     .onStart { emit(LoadedBoardView(conversationId, assistantId, null, loaded = false)) }
@@ -1125,7 +1124,15 @@ fun rememberChatBoard(
     val assistant = LocalSettings.current.getAssistantById(conversation.value.assistantId)
     val selectedMode = rememberUpdatedState((conversation.value.collaborationOverride ?: assistant?.collaboration)?.mode)
     val solo = assistant?.let { conversation.value.resolveCollaboration(it, view?.settings).mode == CollaborationMode.SOLO } == true
-    val replyPath = conversation.value.replyPath()
+    val replyPath = if (view == null || view.board.locked || updatingState.value || generating.value) {
+        emptyList()
+    } else {
+        val current = conversation.value
+        remember(current.messageNodes) {
+            val messages = current.currentMessages
+            messages.subList(0, messages.indexOfLast { it.role == MessageRole.ASSISTANT } + 1)
+        }
+    }
     val reply = replyPath.lastOrNull()
     val staleState = produceState(false, view?.board?.id, view?.board?.locked, replyPath, stewardRow, updatingState.value, generating.value, solo) {
         value = false

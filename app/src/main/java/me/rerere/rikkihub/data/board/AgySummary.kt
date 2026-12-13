@@ -108,7 +108,7 @@ internal class AgySummary(
             if (currentTarget(conversation) != target) {
                 throw CompressRejectedException(CompressErrorCodes.CONVERSATION_CHANGED, status.accessChanged)
             }
-            var response = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
+            val transcript = AcpParts.Transcript()
             val attemptedTool = AtomicBoolean()
             val (result, model) = withTimeoutOrNull(timeout * 1000L) {
                 host.isolatedTurn(
@@ -130,7 +130,7 @@ internal class AgySummary(
                 ) { event ->
                     when ((event["sessionUpdate"] as? JsonPrimitive)?.content) {
                         "tool_call", "tool_call_update", "plan" -> attemptedTool.set(true)
-                        else -> response = AcpParts.fold(response, event)
+                        else -> synchronized(transcript) { transcript.ingest(event) }
                     }
                 }
             } ?: throw CompressionTimeoutException(timeout)
@@ -154,6 +154,7 @@ internal class AgySummary(
             if (selectedModel != model.modelId) {
                 throw CompressRejectedException(CompressErrorCodes.CONVERSATION_CHANGED, status.summaryOptions)
             }
+            val response = synchronized(transcript) { transcript.snapshot() }
             if (!completedAgyTurn(result, response)) {
                 throw CompressRejectedException(CompressErrorCodes.SUMMARY_INCOMPLETE, status.summaryIncomplete)
             }

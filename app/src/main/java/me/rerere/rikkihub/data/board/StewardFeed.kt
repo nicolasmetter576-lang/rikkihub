@@ -53,7 +53,8 @@ object StewardFeed {
         firstFeedFits: (String) -> Boolean = { true },
     ): Feed {
         val bodies = renderPath(path)
-        val nowPath = path.mapIndexed { index, message -> FedMessage(message.id.toString(), fingerprint(message, bodies[index])) }
+        val digest = MessageDigest.getInstance("SHA-256")
+        val nowPath = path.mapIndexed { index, message -> FedMessage(message.id.toString(), digest.fingerprint(message, bodies[index])) }
         val sources = mutableListOf<String>()
         fun pieces(from: Int): List<String> {
             sources.clear()
@@ -68,7 +69,8 @@ object StewardFeed {
             while (from < path.size - 1 && !firstFeedFits(pieces(from).joinToString(SEPARATOR))) from++
             listOfNotNull("此前还有 $from 条消息未提供。".takeIf { from > 0 }) + pieces(from)
         } else {
-            val same = nowPath.zip(fedPath).takeWhile { (now, fed) -> now == fed }.size
+            var same = 0
+            while (same < nowPath.size && same < fedPath.size && nowPath[same] == fedPath[same]) same++
             when {
                 same == fedPath.size -> pieces(same)
                 same == path.size -> listOf("主会话删除了第 ${same + 1} 条起的消息，现在共 $same 条。")
@@ -162,8 +164,10 @@ object StewardFeed {
      * Fingerprinted path for [path], matching what [feed] stores in `board_steward.fed_path`.
      */
     fun fedPathOf(path: List<UIMessage>): List<FedMessage> {
-        val bodies = renderPath(path)
-        return path.mapIndexed { index, message -> FedMessage(message.id.toString(), fingerprint(message, bodies[index])) }
+        val digest = MessageDigest.getInstance("SHA-256")
+        return path.mapIndexed { index, message ->
+            FedMessage(message.id.toString(), digest.fingerprint(message, render(message, path.getOrNull(index + 1))))
+        }
     }
 
     /**
@@ -172,28 +176,30 @@ object StewardFeed {
      */
     fun isPathFed(fedPath: List<FedMessage>?, path: List<UIMessage>): Boolean {
         if (fedPath == null || path.isEmpty() || fedPath.size < path.size) return false
-        val current = fedPathOf(path)
-        return current.indices.all { fedPath[it] == current[it] }
+        val digest = MessageDigest.getInstance("SHA-256")
+        return path.indices.all { index ->
+            val message = path[index]
+            val fed = fedPath[index]
+            fed.id == message.id.toString() && fed.hash == digest.fingerprint(message, render(message, path.getOrNull(index + 1)))
+        }
     }
 
     /** Whether the last message of [path] carries any content visible to the steward (respecting synthetic & `!command` filters). */
-    fun hasVisibleTail(path: List<UIMessage>): Boolean = renderPath(path).lastOrNull()?.isNotEmpty() == true
+    fun hasVisibleTail(path: List<UIMessage>): Boolean = path.lastOrNull()?.let { render(it, null).isNotEmpty() } == true
 
     /**
      * Each message of [path] as the steward reads it; empty for what it never sees. `!command` exchanges stay out as
      * in [me.rerere.rikkihub.data.cli.CliPrompts.transcript]: they never reached the main model.
      */
-    internal fun renderPath(path: List<UIMessage>): List<String> {
-        fun isLocalCommand(message: UIMessage?) =
-            message != null && message.parts.isNotEmpty() && message.parts.all(AcpParts::isLocalCommand)
-        return path.mapIndexed { index, message ->
-            if (message.isSynthetic || isLocalCommand(message) || isLocalCommand(path.getOrNull(index + 1))) "" else render(message)
-        }
-    }
+    internal fun renderPath(path: List<UIMessage>): List<String> =
+        path.mapIndexed { index, message -> render(message, path.getOrNull(index + 1)) }
 
     @Suppress("DEPRECATION")
-    private fun render(message: UIMessage): String {
-        val lines = message.parts.mapNotNull { part ->
+    private fun render(message: UIMessage, next: UIMessage?): String {
+        fun isLocalCommand(item: UIMessage?) =
+            item != null && item.parts.isNotEmpty() && item.parts.all(AcpParts::isLocalCommand)
+        if (message.isSynthetic || isLocalCommand(message) || isLocalCommand(next)) return ""
+        val lines = message.parts.mapNotNullTo(ArrayList(message.parts.size)) { part ->
             when (part) {
                 is UIMessagePart.Text -> message.displayTextOf(part).takeIf { it.isNotBlank() }
                 is UIMessagePart.Tool -> renderTool(part)
@@ -211,8 +217,8 @@ object StewardFeed {
                 is UIMessagePart.Reasoning, UIMessagePart.Search -> null
             }
         }
-        val dice = if (message.role == MessageRole.USER) BoardDiceBridge.turnSummary(message) else null
-        return (lines + listOfNotNull(dice)).joinToString("\n")
+        if (message.role == MessageRole.USER) BoardDiceBridge.turnSummary(message)?.let(lines::add)
+        return lines.singleOrNull() ?: lines.joinToString("\n")
     }
 
     private fun renderTool(part: UIMessagePart.Tool): String = buildString {
@@ -253,10 +259,11 @@ object StewardFeed {
         }
     }
 
-    private fun fingerprint(message: UIMessage, body: String): String {
+    private fun MessageDigest.fingerprint(message: UIMessage, body: String): String {
         val kind = if (message.isContextCheckpoint) "CHECKPOINT" else message.role.name
-        return MessageDigest.getInstance("SHA-256").digest("$kind\n$body".toByteArray())
-            .toHexString(0, 8)
+        update(kind.toByteArray())
+        update('\n'.code.toByte())
+        return digest(body.toByteArray()).toHexString(0, 8)
     }
 
     /**

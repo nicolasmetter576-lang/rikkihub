@@ -55,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -121,7 +122,6 @@ import me.rerere.rikkihub.data.board.BoardWorker
 import me.rerere.rikkihub.data.board.listAvailableBoardImageGenModels
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.getAssistantById
-import me.rerere.rikkihub.data.db.entity.BoardRevisionEntity
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.BoardView
 import me.rerere.rikkihub.data.repository.boardKind
@@ -564,7 +564,7 @@ fun BoardSheets(board: ChatBoard, onOpenSteward: () -> Unit = {}, onOpenCollabor
             onLaunchHtmlExport = { title, payload -> launchHtmlExport(title, view, payload) },
             onLaunchPngExport = { title, payload -> launchPngExport(title, view, payload) },
         )
-        BoardSheet.HISTORY -> BoardHistorySheet(board, view)
+        BoardSheet.HISTORY -> key(view.board.id) { BoardHistorySheet(board, view) }
         BoardSheet.EDIT -> BoardEditSheet(board, view, onLaunchExport = launchExport)
         BoardSheet.LOG -> BoardLogSheet(board, view)
         BoardSheet.SWITCH -> Unit
@@ -1316,8 +1316,9 @@ private fun BoardLogSheet(board: ChatBoard, view: BoardView) {
 @Composable
 private fun BoardHistorySheet(board: ChatBoard, view: BoardView) {
     val repository: BoardRepository = koinInject()
-    val history by repository.observeHistory(view.board.id).collectAsState(initial = emptyList())
-    var restoreTarget by remember { mutableStateOf<BoardRevisionEntity?>(null) }
+    val history by remember(repository, view.board.id) { repository.observeHistory(view.board.id) }
+        .collectAsState(initial = emptyList())
+    var restoreTarget by remember { mutableStateOf<String?>(null) }
     val conversationId = view.revision?.conversationId
     ModalBottomSheet(onDismissRequest = { board.sheet = null }) {
         SheetTitle(stringResource(R.string.board_history))
@@ -1333,7 +1334,7 @@ private fun BoardHistorySheet(board: ChatBoard, view: BoardView) {
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .clickable { restoreTarget = revision }
+                        .clickable { restoreTarget = revision.id }
                         .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {

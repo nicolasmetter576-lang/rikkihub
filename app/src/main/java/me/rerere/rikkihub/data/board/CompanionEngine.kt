@@ -2378,56 +2378,14 @@ class CompanionEngine(
         assistantId: Uuid,
         rows: List<BoardStewardMessageEntity>,
     ): Pair<Conversation, Map<Uuid, Long>> {
-        val regulars = rows.filter { it.kind != KIND_CHECKPOINT }.sortedBy { it.seq }
-        val checkpoints = rows.filter { it.kind == KIND_CHECKPOINT }.sortedWith(
-            compareBy<BoardStewardMessageEntity> { it.cutSeq ?: Long.MAX_VALUE }.thenBy { it.seq },
-        )
-        val nodes = mutableListOf<MessageNode>()
         val nodeToSeq = HashMap<Uuid, Long>(rows.size)
-        var cpIdx = 0
-        fun emitCheckpoint(cp: BoardStewardMessageEntity) {
-            val raw = decode(cp.message) ?: UIMessage(role = MessageRole.USER, parts = emptyList())
-            val msg = if (raw.isContextCheckpoint) {
-                raw
-            } else if (raw.toText().isBlank()) {
-                raw.copy(
-                    role = MessageRole.USER,
-                    parts = emptyList(),
-                    isContextCheckpoint = true,
-                    checkpointMeta = ContextCheckpointMetadata(kind = ContextCheckpointKind.CLEAR),
-                )
-            } else {
-                raw.copy(
-                    role = MessageRole.USER,
-                    isContextCheckpoint = true,
-                    checkpointMeta = ContextCheckpointMetadata(kind = ContextCheckpointKind.MANUAL),
-                )
-            }
-            nodes += MessageNode(id = msg.id, messages = listOf(msg), selectIndex = 0)
-            nodeToSeq[msg.id] = cp.seq
-        }
-        for (row in regulars) {
-            while (cpIdx < checkpoints.size && (checkpoints[cpIdx].cutSeq ?: Long.MAX_VALUE) <= row.seq) {
-                emitCheckpoint(checkpoints[cpIdx++])
-            }
-            val raw = decode(row.message) ?: continue
-            val first = raw.parts.firstOrNull() as? UIMessagePart.Text
-            val msg = if (row.kind == KIND_FEED && first != null && first.metadata == null) {
-                val legacy = first.copy(metadata = buildJsonObject { put("context_legacy_feed", true) })
-                raw.copy(parts = listOf(legacy) + raw.parts.drop(1))
-            } else raw
-            nodes += MessageNode(id = msg.id, messages = listOf(msg), selectIndex = 0)
-            nodeToSeq[msg.id] = row.seq
-        }
-        while (cpIdx < checkpoints.size) {
-            emitCheckpoint(checkpoints[cpIdx++])
-        }
+        val nodes = historyNodes(rows) { row, message -> nodeToSeq[message.id] = row.seq }
         return Conversation(id = conversationId, assistantId = assistantId, messageNodes = nodes) to nodeToSeq
     }
 
     /** Convenience overload returning only the virtual [Conversation] for UI sheets and context bar. */
     fun virtualConversation(conversationId: Uuid, assistantId: Uuid, rows: List<BoardStewardMessageEntity>): Conversation =
-        toVirtualConversation(conversationId, assistantId, rows).first
+        Conversation(id = conversationId, assistantId = assistantId, messageNodes = historyNodes(rows))
 
     private suspend fun maybeAutoCompressApiSteward(
         conversationId: Uuid,
@@ -3233,8 +3191,6 @@ class CompanionEngine(
         return messages
     }
 
-    private fun decode(json: String) = runCatching { JsonInstant.decodeFromString(UIMessage.serializer(), json) }.getOrNull()
-
     private fun decodeFedPath(json: String) =
         runCatching { JsonInstant.decodeFromString(ListSerializer(StewardFeed.FedMessage.serializer()), json) }.getOrNull()
 
@@ -3329,6 +3285,59 @@ class CompanionEngine(
         const val STATUS_FAILED = "FAILED"
         const val STATUS_STOPPED = "STOPPED"
         const val STATUS_INTERRUPTED = "INTERRUPTED"
+
+        private fun decode(json: String) = runCatching { JsonInstant.decodeFromString(UIMessage.serializer(), json) }.getOrNull()
+
+        /** Decode once in logical order. Only the virtual conversation needs the legacy feed marker. */
+        internal fun historyNodes(
+            rows: List<BoardStewardMessageEntity>,
+            onMessage: (BoardStewardMessageEntity, UIMessage) -> Unit = { _, _ -> },
+        ): List<MessageNode> {
+            val regulars = rows.filter { it.kind != KIND_CHECKPOINT }.sortedBy { it.seq }
+            val checkpoints = rows.filter { it.kind == KIND_CHECKPOINT }.sortedWith(
+                compareBy<BoardStewardMessageEntity> { it.cutSeq ?: Long.MAX_VALUE }.thenBy { it.seq },
+            )
+            val nodes = ArrayList<MessageNode>(rows.size)
+            var cpIdx = 0
+            fun emitCheckpoint(cp: BoardStewardMessageEntity) {
+                val raw = decode(cp.message) ?: UIMessage(role = MessageRole.USER, parts = emptyList())
+                val msg = if (raw.isContextCheckpoint) {
+                    raw
+                } else if (raw.toText().isBlank()) {
+                    raw.copy(
+                        role = MessageRole.USER,
+                        parts = emptyList(),
+                        isContextCheckpoint = true,
+                        checkpointMeta = ContextCheckpointMetadata(kind = ContextCheckpointKind.CLEAR),
+                    )
+                } else {
+                    raw.copy(
+                        role = MessageRole.USER,
+                        isContextCheckpoint = true,
+                        checkpointMeta = ContextCheckpointMetadata(kind = ContextCheckpointKind.MANUAL),
+                    )
+                }
+                nodes += MessageNode(id = msg.id, messages = listOf(msg), selectIndex = 0)
+                onMessage(cp, msg)
+            }
+            for (row in regulars) {
+                while (cpIdx < checkpoints.size && (checkpoints[cpIdx].cutSeq ?: Long.MAX_VALUE) <= row.seq) {
+                    emitCheckpoint(checkpoints[cpIdx++])
+                }
+                val raw = decode(row.message) ?: continue
+                val first = raw.parts.firstOrNull() as? UIMessagePart.Text
+                val msg = if (row.kind == KIND_FEED && first != null && first.metadata == null) {
+                    val legacy = first.copy(metadata = buildJsonObject { put("context_legacy_feed", true) })
+                    raw.copy(parts = listOf(legacy) + raw.parts.drop(1))
+                } else raw
+                nodes += MessageNode(id = msg.id, messages = listOf(msg), selectIndex = 0)
+                onMessage(row, raw)
+            }
+            while (cpIdx < checkpoints.size) {
+                emitCheckpoint(checkpoints[cpIdx++])
+            }
+            return nodes
+        }
 
         private val ERROR_METADATA = buildJsonObject { put("steward_error", true) }
         private const val STOPPED_CALL = "（总管被停止，这次调用没有结果）"

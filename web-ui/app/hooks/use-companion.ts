@@ -141,6 +141,15 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
     }
   }, [id, anchor, generating, refresh, collaboration.data]);
   const data = query.data;
+  const reportsByAnchor = React.useMemo(() => {
+    const groups = new Map<string, CompanionReport[]>();
+    for (const report of data?.reports ?? []) {
+      const group = groups.get(report.anchor);
+      if (group) group.push(report);
+      else groups.set(report.anchor, [report]);
+    }
+    return groups;
+  }, [data?.reports]);
   const role = !data ? t("companion.title") : data.mode === "SOLO" ? t("companion.board") : data.mode === "FUSION"
     ? data.specialist || t("companion.assistant") : t("companion.steward");
   const target = React.useRef<{ id?: string; identity?: string }>({});
@@ -304,7 +313,7 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
     if (sameRecipient()) setOpen(true);
   };
 
-  return { id, path, data, open, setOpen, role, submit, sendDraft, busy, reviewCompact, updatedAt: query.dataUpdatedAt,
+  return { id, path, data, reportsByAnchor, open, setOpen, role, submit, sendDraft, busy, reviewCompact, updatedAt: query.dataUpdatedAt,
     inboxFocus, locateInboxItem, setInboxFocus,
     materialTarget, setMaterialTarget, openMaterials: () => {
       if (!sameRecipient() || !data || data.mode === "SOLO") return;

@@ -492,6 +492,14 @@
   <string name="chat_page_nickname_placeholder">ニックネームを入力してください</string>
   <string name="chat_page_no_conversations">会話がありません</string>
   <string name="chat_page_regenerate_title">タイトルを再生成</string>
+  <string name="chat_batch_select_loaded">読み込み済みを選択</string>
+  <string name="chat_batch_delete_confirm">選択した %1$d 件のチャットを削除しますか？処理中または変更されたチャットはスキップします。</string>
+  <string name="chat_batch_titles_confirm">選択した %1$d 件のチャットのタイトルを再生成しますか？チャットごとにモデルへのリクエストが発生し、料金がかかる場合があります。処理中または変更されたチャットはスキップします。</string>
+  <string name="chat_batch_move_confirm">選択した %1$d 件のチャットを「%2$s」に移動しますか？ワークスペースが変わると CLI セッションはリセットされます。移動先に対応するローカル環境がない場合やリモート環境を使う場合、履歴を保持したまま通常のチャットに切り替わることがあります。処理中または変更されたチャットはスキップします。</string>
+  <string name="chat_batch_create_move">作成して移動</string>
+  <string name="chat_batch_no_target">他に有効なアシスタントがありません。</string>
+  <string name="chat_batch_result">成功 %1$d 件 · スキップ %2$d 件 · 失敗 %3$d 件</string>
+  <string name="chat_batch_review">未完了のチャットは選択されたままです。処理中または変更されたチャットはスキップします。変更されたチャットは選択し直してから再試行してください。</string>
   <string name="chat_page_save">保存</string>
   <string name="chat_page_scroll_to_bottom">一番下へスクロール</string>
   <string name="chat_page_search_chats">チャットを検索</string>

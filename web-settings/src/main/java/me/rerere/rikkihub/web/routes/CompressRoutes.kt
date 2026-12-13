@@ -686,7 +686,8 @@ fun Route.compressRoutes(
     route("/conversations/{id}/compression") {
         get {
             val id = parseConversationId(call.parameters["id"])
-            val conversation = conversationRepo.getConversationById(id) ?: throw NotFoundException("Conversation not found")
+            val conversation = conversationRepo.getConversationById(id, seedBaseline = false)
+                ?: throw NotFoundException("Conversation not found")
             call.respond(conversation.compression.toDto())
         }
         put {

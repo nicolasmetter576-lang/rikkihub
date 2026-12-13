@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,7 +18,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -36,15 +36,16 @@ import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.MEDIA_CREATION_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.MediaCreationFiles
 import me.rerere.rikkihub.data.remote.RemoteFileStore
 import me.rerere.rikkihub.data.model.MediaCreationAsset
+import me.rerere.rikkihub.data.model.MediaCreationDraft
 import me.rerere.rikkihub.data.model.MediaCreationOutput
 import me.rerere.rikkihub.data.model.MediaCreationParams
 import me.rerere.rikkihub.data.model.MediaCreationRecord
 import me.rerere.rikkihub.data.model.MediaCreationStatus
 import me.rerere.rikkihub.data.model.buildMediaGenerationRequest
-import me.rerere.rikkihub.data.model.deriveMediaCreationTitle
 import me.rerere.rikkihub.data.model.supportedBy
 import me.rerere.rikkihub.data.repository.MediaCreationRepository
 import me.rerere.rikkihub.utils.sendNotification
@@ -52,6 +53,8 @@ import okhttp3.Headers.Companion.toHeaders
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration
@@ -65,7 +68,7 @@ private const val TAG = "MediaCreationService"
 
 /**
  * 一次提交的内容。[assets] 可以指向任何已有的本地文件（草稿里的素材、别的记录的输入或输出），
- * 提交时会复制一份到新记录自己的目录下。
+ * 只有同一项先前已经保存的输入可以直接复用，其他素材在提交时复制。
  *
  * [nodeId] 非空时新记录成为时间线上那一项的新版本，否则另起一项。
  */
@@ -77,6 +80,7 @@ data class MediaCreationSubmission(
     val prompt: String,
     val params: MediaCreationParams,
     val assets: List<MediaCreationAsset>,
+    val inputRecordId: Uuid? = null,
 )
 
 /**
@@ -96,27 +100,44 @@ class MediaCreationService(
     private val okHttpClient: OkHttpClient,
 ) {
     private val jobs = ConcurrentHashMap<Uuid, Job>()
-    private val sessionDraftMutexes = ConcurrentHashMap<Uuid, Mutex>()
+    // 记录提交可挂起等待 Room。草稿此时仍能清理，两把锁互不嵌套。
+    private class SessionLocks {
+        val draft = Mutex()
+        val inputs = Mutex()
+    }
+    private val sessionLocks = ConcurrentHashMap<Uuid, SessionLocks>()
     private val draftLock = Any()
     private val submittingDrafts = HashMap<Uuid, Pair<Uuid, Set<String>>>()
     private val activeVmDrafts = HashMap<Uuid, Pair<Uuid, Set<String>>>()
     private val pendingCleanupDrafts = HashMap<Uuid, MutableSet<String>>()
+    private val deferredInputs = HashMap<Uuid, MutableSet<String>>()
     private val preparingSubmits = HashMap<Uuid, MutableSet<Job>>()
     private val deletingSessions = HashSet<Uuid>()
 
-    private fun draftMutex(sessionId: Uuid): Mutex =
-        sessionDraftMutexes.computeIfAbsent(sessionId) { Mutex() }
+    private fun locks(sessionId: Uuid) = sessionLocks.computeIfAbsent(sessionId) { SessionLocks() }
 
     internal fun isSessionDraftPath(sessionId: Uuid, path: String): Boolean {
         val prefix = repository.relativePath(repository.draftDir(sessionId)) + File.separator
         return path.startsWith(prefix)
     }
 
+    internal fun isSessionInputPath(sessionId: Uuid, path: String): Boolean {
+        val prefix = "${FileFolders.MEDIA_CREATION}/$sessionId/input-"
+        return path.startsWith(prefix) && INPUT_PATH.matches(path.substring(prefix.length))
+    }
+
     suspend fun <T> withDraftCopyLock(sessionId: Uuid, block: suspend () -> T): T =
-        draftMutex(sessionId).withLock { block() }
+        locks(sessionId).draft.withLock { block() }
+
+    internal suspend fun openDraft(sessionId: Uuid, vmToken: Uuid): MediaCreationDraft? =
+        locks(sessionId).inputs.withLock {
+            val draft = repository.getSession(sessionId)?.draft ?: return@withLock null
+            updateActiveDraftPaths(sessionId, vmToken, draft.assets.mapTo(HashSet()) { it.path })
+            draft
+        }
 
     fun updateActiveDraftPaths(sessionId: Uuid, vmToken: Uuid, paths: Set<String>) {
-        val draftPaths = paths.filterTo(HashSet()) { isSessionDraftPath(sessionId, it) }
+        val draftPaths = paths.filterTo(HashSet()) { isSessionDraftPath(sessionId, it) || isSessionInputPath(sessionId, it) }
         synchronized(draftLock) {
             if (draftPaths.isEmpty()) {
                 activeVmDrafts.remove(vmToken)
@@ -124,18 +145,30 @@ class MediaCreationService(
                 activeVmDrafts[vmToken] = sessionId to draftPaths
             }
         }
+        resumeInputSweep(sessionId)
     }
 
     fun clearActiveDraftPaths(vmToken: Uuid) {
-        synchronized(draftLock) {
-            activeVmDrafts.remove(vmToken)
+        val removed = synchronized(draftLock) { activeVmDrafts.remove(vmToken) } ?: return
+        resumeInputSweep(removed.first)
+    }
+
+    private fun resumeInputSweep(sessionId: Uuid) {
+        val released = synchronized(draftLock) {
+            if (sessionId in deletingSessions) return
+            val pending = deferredInputs[sessionId] ?: return
+            val ready = pending.filterNotTo(HashSet()) { isDraftPathProtectedLocked(sessionId, it) }
+            pending.removeAll(ready)
+            if (pending.isEmpty()) deferredInputs.remove(sessionId)
+            ready
         }
+        if (released.isNotEmpty()) appScope.launch { pruneUnusedInputs(sessionId, released) }
     }
 
     /** 在共享草稿锁与保护表下扫描会话草稿目录，删除未被引用的残留文件（正在提交或活跃 VM 选用的跳过）。 */
     suspend fun pruneUnusedDraftFiles(sessionId: Uuid, keepPaths: Set<String>) {
         withContext(Dispatchers.IO) {
-            draftMutex(sessionId).withLock {
+            locks(sessionId).draft.withLock {
                 val expectedParent = repository.draftDir(sessionId)
                 val files = expectedParent.listFiles() ?: return@withLock
                 for (file in files) {
@@ -151,6 +184,43 @@ class MediaCreationService(
         }
     }
 
+    internal suspend fun saveDraft(sessionId: Uuid, draft: MediaCreationDraft) {
+        val released = locks(sessionId).inputs.withLock { repository.saveDraft(sessionId, draft) }
+        pruneUnusedInputs(sessionId, released)
+    }
+
+    /** 恢复时附件与数据库可分开安装。只回收本次明确释放的输入，不扫其他版本或快照的文件。 */
+    private suspend fun pruneUnusedInputs(sessionId: Uuid, released: Set<String>) {
+        if (released.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            val candidates = released.filter { isSessionInputPath(sessionId, it) }
+            if (candidates.isEmpty()) return@withContext
+            locks(sessionId).inputs.withLock {
+                try {
+                    val used = repository.referencedInputs(sessionId) ?: return@withLock
+                    val root = context.filesDir.canonicalFile
+                    for (path in candidates) {
+                        if (path in used) continue
+                        val file = repository.resolve(path)
+                        if (file.canonicalFile != File(root, path)) continue
+                        if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
+                        synchronized(draftLock) {
+                            if (isDraftPathProtectedLocked(sessionId, path)) {
+                                deferredInputs.getOrPut(sessionId) { HashSet() }.add(path)
+                            } else if (file.delete()) {
+                                file.parentFile?.delete()
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Cannot verify media input references: ${e.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
     /** 清理已从草稿移除的文件；若仍有提交任务正在读取该路径，记入待清理队列待提交收尾后复核删除。 */
     fun cleanupRemovedDraftFiles(sessionId: Uuid, candidatePaths: Set<String>) {
         val draftCandidates = candidatePaths.filterTo(HashSet()) { isSessionDraftPath(sessionId, it) }
@@ -161,7 +231,7 @@ class MediaCreationService(
     }
 
     private suspend fun cleanupDraftPathsNow(sessionId: Uuid, draftCandidates: Set<String>) {
-        draftMutex(sessionId).withLock {
+        locks(sessionId).draft.withLock {
             val expectedParent = repository.draftDir(sessionId)
             for (path in draftCandidates) {
                 val file = repository.resolve(path)
@@ -201,45 +271,48 @@ class MediaCreationService(
     suspend fun submit(submission: MediaCreationSubmission): MediaCreationRecord {
         val draftPaths = submission.assets.asSequence()
             .map { it.path }
-            .filter { isSessionDraftPath(submission.sessionId, it) }
+            .filter { isSessionDraftPath(submission.sessionId, it) || isSessionInputPath(submission.sessionId, it) }
             .toSet()
         val submitToken = Uuid.random()
-        val deferred = appScope.async(start = CoroutineStart.LAZY) {
+        val deferred = appScope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val capabilities = submission.provider.capabilities(submission.model.kind)
                 ?: error(context.getString(R.string.media_creation_error_kind_unsupported, submission.provider.name))
             val recordId = Uuid.random()
             val assets = submission.assets.supportedBy(capabilities)
-            val record = MediaCreationRecord(
-                id = recordId,
-                sessionId = submission.sessionId,
-                nodeId = submission.nodeId ?: Uuid.random(),
-                providerId = submission.provider.id,
-                providerName = submission.provider.name,
-                modelId = submission.model.modelId,
-                kind = submission.model.kind,
-                prompt = submission.prompt.trim(),
-                params = submission.params.supportedBy(capabilities),
-                inputs = copyInputs(submission.sessionId, recordId, assets),
-            )
-            // 先登记任务再写入记录：恢复逻辑把「进行中但没有任务」的记录当作被中断，不能让它看到这个空档
-            val job = register(record.id, record.sessionId)
-                ?: error(context.getString(R.string.media_creation_error_task_exists))
-            try {
-                repository.insertRecord(record)
-                repository.updateSession(record.sessionId) { session ->
-                    session.copy(
-                        title = session.title.ifBlank { deriveMediaCreationTitle(record.prompt) },
-                        updateAt = Instant.now(),
+            locks(submission.sessionId).inputs.withLock {
+                val directory = File(repository.sessionDir(submission.sessionId), "input-$recordId")
+                try {
+                    val record = MediaCreationRecord(
+                        id = recordId,
+                        sessionId = submission.sessionId,
+                        nodeId = submission.nodeId ?: Uuid.random(),
+                        providerId = submission.provider.id,
+                        providerName = submission.provider.name,
+                        modelId = submission.model.modelId,
+                        kind = submission.model.kind,
+                        prompt = submission.prompt.trim(),
+                        params = submission.params.supportedBy(capabilities),
+                        inputs = copyInputs(submission, directory, assets),
                     )
+                    // 先登记任务，避免恢复逻辑把刚写入的记录当作被中断。
+                    val job = register(record.id, record.sessionId)
+                        ?: error(context.getString(R.string.media_creation_error_task_exists))
+                    try {
+                        repository.insertRecord(record)
+                    } catch (e: Throwable) {
+                        job.cancel()
+                        throw e
+                    }
+                    job.start()
+                    record
+                } catch (e: Throwable) {
+                    // 取消可与事务提交同时发生。只回滚本次创建、且未登记的输入。
+                    withContext(NonCancellable) {
+                        if (directory.exists() && repository.getRecord(recordId) == null) directory.deleteRecursively()
+                    }
+                    throw e
                 }
-            } catch (e: Throwable) {
-                jobs.remove(record.id, job)
-                job.cancel()
-                withContext(Dispatchers.IO) { repository.recordDir(record.sessionId, record.id).deleteRecursively() }
-                throw e
             }
-            job.start()
-            record
         }
         val accepted = synchronized(draftLock) {
             if (submission.sessionId in deletingSessions) {
@@ -282,6 +355,7 @@ class MediaCreationService(
                     cleanupDraftPathsNow(submission.sessionId, readyCleanup)
                 }
             }
+            resumeInputSweep(submission.sessionId)
         }
         deferred.start()
         return deferred.await()
@@ -292,30 +366,40 @@ class MediaCreationService(
      */
     suspend fun retry(recordId: Uuid) = inAppScope {
         val sessionId = repository.getRecord(recordId)?.sessionId ?: return@inAppScope
-        // 和 submit 一样先登记任务，再把记录改成进行中
-        val job = register(recordId, sessionId) ?: return@inAppScope
-        var started = false
-        try {
-            val record = repository.updateRecord(recordId) { record ->
-                if (record.status == MediaCreationStatus.SUCCEEDED) {
-                    record
-                } else {
-                    record.copy(
+        locks(sessionId).inputs.withLock {
+            if (synchronized(draftLock) { sessionId in deletingSessions }) return@withLock
+            val job = register(recordId, sessionId) ?: return@withLock
+            var started = false
+            try {
+                val record = repository.updateRecord(recordId) { record ->
+                    if (record.status == MediaCreationStatus.SUCCEEDED) record else record.copy(
                         status = if (record.taskId != null) MediaCreationStatus.RUNNING else MediaCreationStatus.PREPARING,
                         error = null,
                         outputs = emptyList(),
                     )
                 }
+                if (record != null && record.status != MediaCreationStatus.SUCCEEDED) started = job.start()
+            } finally {
+                if (!started) job.cancel()
             }
-            if (record != null && record.status != MediaCreationStatus.SUCCEEDED) {
-                job.start()
-                started = true
+        }
+    }
+
+    // 登记和最终操作都持有 inputs。等待上传/下载退出时放锁，回来后既复核版本，也复核同一版本的新任务。
+    private suspend fun <T> afterJobsStopped(
+        sessionId: Uuid,
+        recordIds: suspend () -> List<Uuid>,
+        commit: suspend (List<Uuid>) -> T,
+    ): T {
+        val inputs = locks(sessionId).inputs
+        while (true) {
+            val pending = inputs.withLock {
+                val ids = recordIds()
+                val running = ids.mapNotNull { jobs[it] }
+                if (running.isEmpty()) return commit(ids)
+                running
             }
-        } finally {
-            if (!started) {
-                jobs.remove(recordId, job)
-                job.cancel()
-            }
+            pending.forEach { it.cancelAndJoin() }
         }
     }
 
@@ -323,42 +407,53 @@ class MediaCreationService(
      * 停止等待一条记录。已经提交给服务端的任务无法撤回，[MediaCreationRecord.taskId] 会保留，之后可以重试接着查询。
      */
     suspend fun cancel(recordId: Uuid) = inAppScope {
-        jobs[recordId]?.cancelAndJoin()
-        repository.updateRecord(recordId) { record ->
-            if (record.status.isActive) record.copy(status = MediaCreationStatus.CANCELLED) else record
+        val sessionId = repository.getRecord(recordId)?.sessionId ?: return@inAppScope null
+        afterJobsStopped(sessionId, { listOf(recordId) }) {
+            repository.updateRecord(recordId) { record ->
+                if (record.status.isActive) record.copy(status = MediaCreationStatus.CANCELLED) else record
+            }
         }
     }
 
     suspend fun deleteRecord(recordId: Uuid) = inAppScope {
-        jobs[recordId]?.cancelAndJoin()
-        repository.getRecord(recordId)?.let { repository.deleteRecord(it) }
+        val record = repository.getRecord(recordId) ?: return@inAppScope
+        afterJobsStopped(record.sessionId, { listOf(recordId) }) {
+            repository.deleteRecord(record)
+        }
+        pruneUnusedInputs(record.sessionId, record.inputs.mapTo(HashSet()) { it.path })
     }
 
     /** 删除时间线上的若干项，连同它们的所有版本，返回删掉的记录。 */
     suspend fun deleteNodes(sessionId: Uuid, nodeIds: Collection<Uuid>): List<Uuid> = inAppScope {
-        nodeIds.flatMap { nodeId ->
-            val versions = repository.getVersionIds(nodeId)
-            versions.forEach { jobs[it]?.cancelAndJoin() }
-            repository.deleteNode(sessionId, nodeId)
-            versions
+        val removed = mutableListOf<Uuid>()
+        val released = HashSet<String>()
+        for (nodeId in nodeIds) {
+            afterJobsStopped(sessionId, { repository.getVersionIds(nodeId) }) { versions ->
+                released += repository.deleteNode(sessionId, nodeId, versions)
+                removed += versions
+            }
         }
+        pruneUnusedInputs(sessionId, released)
+        removed
     }
 
-    suspend fun deleteSession(sessionId: Uuid) = inAppScope {
+    suspend fun deleteSession(sessionId: Uuid) = inAppScope<Unit> {
         val pendingSubmits = synchronized(draftLock) {
-            deletingSessions.add(sessionId)
+            if (!deletingSessions.add(sessionId)) return@inAppScope
             preparingSubmits[sessionId]?.toList().orEmpty()
         }
         try {
             pendingSubmits.forEach { it.cancelAndJoin() }
-            repository.getRecordsOfSession(sessionId).forEach { jobs[it.id]?.cancelAndJoin() }
-            repository.deleteSession(sessionId)
+            afterJobsStopped(sessionId, { repository.getRecordsOfSession(sessionId).map { it.id } }) {
+                repository.deleteSession(sessionId)
+            }
+            sessionLocks.remove(sessionId)
         } finally {
             synchronized(draftLock) {
                 deletingSessions.remove(sessionId)
                 pendingCleanupDrafts.remove(sessionId)
+                deferredInputs.remove(sessionId)
             }
-            sessionDraftMutexes.remove(sessionId)
         }
     }
 
@@ -368,16 +463,21 @@ class MediaCreationService(
     fun resumePending() {
         appScope.launch {
             runCatching {
-                repository.getActiveRecords().forEach { record ->
-                    if (jobs.containsKey(record.id)) return@forEach
-                    if (record.taskId != null) {
-                        register(record.id, record.sessionId)?.start()
-                    } else {
-                        repository.updateRecord(record.id) {
-                            it.copy(
-                                status = MediaCreationStatus.FAILED,
-                                error = context.getString(R.string.media_creation_error_interrupted),
-                            )
+                repository.getActiveRecords().forEach { pending ->
+                    locks(pending.sessionId).inputs.withLock {
+                        if (jobs.containsKey(pending.id) || synchronized(draftLock) { pending.sessionId in deletingSessions }) {
+                            return@withLock
+                        }
+                        val record = repository.getRecord(pending.id)?.takeIf { it.status.isActive } ?: return@withLock
+                        if (record.taskId != null) {
+                            register(record.id, record.sessionId)?.start()
+                        } else {
+                            repository.updateRecord(record.id) {
+                                it.copy(
+                                    status = MediaCreationStatus.FAILED,
+                                    error = context.getString(R.string.media_creation_error_interrupted),
+                                )
+                            }
                         }
                     }
                 }
@@ -394,7 +494,6 @@ class MediaCreationService(
             try {
                 run(recordId)
             } finally {
-                jobs.remove(recordId, coroutineContext.job)
                 if (foreground) MediaCreationForegroundService.release(context, recordId)
             }
         }
@@ -402,6 +501,8 @@ class MediaCreationService(
             job.cancel()
             return null
         }
+        // A lazy job can be cancelled before its body (and its finally block) ever runs.
+        job.invokeOnCompletion { jobs.remove(recordId, job) }
         return job
     }
 
@@ -523,24 +624,31 @@ class MediaCreationService(
     }
 
     private suspend fun copyInputs(
-        sessionId: Uuid,
-        recordId: Uuid,
+        submission: MediaCreationSubmission,
+        directory: File,
         assets: List<MediaCreationAsset>,
-    ): List<MediaCreationAsset> = withContext(Dispatchers.IO) {
-        if (assets.isEmpty()) return@withContext emptyList()
-        val dir = repository.recordDir(sessionId, recordId)
-        try {
-            dir.mkdirs()
-            assets.mapIndexed { index, asset ->
-                val source = repository.resolve(asset.path)
-                check(source.isFile) { context.getString(R.string.media_creation_error_asset_missing) }
-                val target = File(dir, "in_$index.${source.extension.ifEmpty { "bin" }}")
-                source.copyTo(target, overwrite = true)
+    ): List<MediaCreationAsset> {
+        if (assets.isEmpty()) return emptyList()
+        val previous = submission.inputRecordId?.let { repository.getRecord(it) }
+            ?.takeIf { it.sessionId == submission.sessionId && it.nodeId == submission.nodeId }
+        return assets.mapIndexed { index, asset ->
+            currentCoroutineContext().ensureActive()
+            val source = repository.resolve(asset.path)
+            check(source.isFile) { context.getString(R.string.media_creation_error_asset_missing) }
+            val name = "in_$index.${source.extension.ifEmpty { "bin" }}"
+            // 上传时文件名对服务商可见。只有原槽位、同会话登记的只读副本才能复用。
+            if (previous?.inputs?.getOrNull(index)?.path == asset.path && source.name == name &&
+                isSessionInputPath(submission.sessionId, asset.path) &&
+                source.canonicalFile == File(context.filesDir.canonicalFile, asset.path)
+            ) {
+                asset
+            } else {
+                val target = File(directory, name)
+                val partial = File(directory, name + MediaCreationFiles.PARTIAL_SUFFIX)
+                source.copyTo(partial)
+                check(partial.renameTo(target)) { context.getString(R.string.media_creation_error_save_failed) }
                 asset.copy(path = repository.relativePath(target))
             }
-        } catch (e: Throwable) {
-            dir.deleteRecursively()
-            throw e
         }
     }
 
@@ -683,6 +791,7 @@ class MediaCreationService(
     private suspend fun <T> inAppScope(block: suspend () -> T): T = appScope.async { block() }.await()
 
     companion object {
+        private val INPUT_PATH = Regex("""[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/in_[0-9]+\.[a-zA-Z0-9]+""")
         private const val OUTPUT_PREFIX = "out_"
         private const val DOWNLOAD_ATTEMPTS = 3
         private const val MAX_QUERY_FAILURES = 20

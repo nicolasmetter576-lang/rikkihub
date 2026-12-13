@@ -494,6 +494,14 @@
   <string name="chat_page_nickname_placeholder">Please enter nickname</string>
   <string name="chat_page_no_conversations">No conversations</string>
   <string name="chat_page_regenerate_title">Regenerate title</string>
+  <string name="chat_batch_select_loaded">Select loaded chats</string>
+  <string name="chat_batch_delete_confirm">Delete the selected chats (%1$d)? Busy or changed chats will be skipped.</string>
+  <string name="chat_batch_titles_confirm">Regenerate titles for the selected chats (%1$d)? Each chat may require a separate model request and incur charges. Busy or changed chats will be skipped.</string>
+  <string name="chat_batch_move_confirm">Move the selected chats (%1$d) to “%2$s”? Changing workspaces resets CLI sessions. Without a compatible local workspace or with a remote one, chats may switch to regular chat and keep their history. Busy or changed chats will be skipped.</string>
+  <string name="chat_batch_create_move">Create and move</string>
+  <string name="chat_batch_no_target">No other assistants are enabled.</string>
+  <string name="chat_batch_result">Completed %1$d · Skipped %2$d · Failed %3$d</string>
+  <string name="chat_batch_review">Unfinished chats remain selected. Busy or changed chats are skipped. Reselect changed chats before retrying.</string>
   <string name="chat_page_save">Save</string>
   <string name="chat_page_scroll_to_bottom">Scroll to bottom</string>
   <string name="chat_page_search_chats">Search Chats</string>

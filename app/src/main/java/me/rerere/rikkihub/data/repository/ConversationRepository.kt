@@ -34,17 +34,21 @@ import me.rerere.rikkihub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkihub.data.db.entity.AttachmentRetentionEntity
 import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.db.entity.MessageNodeEntity
+import me.rerere.rikkihub.data.db.entity.MessageNodeJson
 import me.rerere.rikkihub.data.db.entity.OperationReceiptEntity
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.Folder
+import me.rerere.rikkihub.data.model.localFileUrls
 import me.rerere.rikkihub.data.model.SubagentPolicy
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.mutation.ConversationVersion
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.utils.JsonInstant
 import java.io.File
+import java.lang.ref.WeakReference
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
@@ -64,13 +68,29 @@ class ConversationRepository(
         const val RETENTION_TTL_MILLIS: Long = 24L * 60 * 60 * 1000
         private const val SQL_IN_CHUNK = 500
         private const val MAX_PERSISTED_BASELINES = 8
+        private const val NODE_BATCH_ROWS = 64
+        private const val NODE_BATCH_CHARS = 512 * 1024
     }
 
-    private class PersistedNodeSig(
+    // 会话关闭后只保留增量写入和日志回收所需的信息，不让基线持有整棵消息树。
+    private data class PersistedNodeSig(
         val nodeIndex: Int,
         val selectIndex: Int,
-        val messages: List<UIMessage>,
-    )
+        val messages: WeakReference<List<UIMessage>>,
+        val codemodeLogs: Set<String>,
+    ) {
+        constructor(
+            nodeIndex: Int,
+            selectIndex: Int,
+            messages: List<UIMessage>,
+            stored: List<UIMessage> = messages,
+        ) : this(
+            nodeIndex, selectIndex, WeakReference(messages),
+            if (stored.any { it.hasPart<UIMessagePart.Tool>() }) {
+                CodemodeRunLogStore.extractFileNamesFromMessages(stored).ifEmpty { emptySet() }
+            } else emptySet(),
+        )
+    }
 
     private class PersistedConversationBaseline(
         val generation: Long,
@@ -137,19 +157,6 @@ class ConversationRepository(
         }
     }
 
-    private fun buildNodeSigMap(nodes: List<MessageNode>): Map<String, PersistedNodeSig> {
-        if (nodes.isEmpty()) return emptyMap()
-        val map = LinkedHashMap<String, PersistedNodeSig>(nodes.size * 2)
-        nodes.forEachIndexed { index, node ->
-            map[node.id.toString()] = PersistedNodeSig(
-                nodeIndex = index,
-                selectIndex = node.selectIndex,
-                messages = node.messages,
-            )
-        }
-        return map
-    }
-
     private val _deletedConversationIds = kotlinx.coroutines.flow.MutableSharedFlow<Uuid>(
         extraBufferCapacity = 64,
         onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
@@ -173,6 +180,14 @@ class ConversationRepository(
     fun isDirtyConversation(conversationId: Uuid): Boolean =
         conversationId.toString() in dirtyConversationIds
 
+    // Check all candidates, not only the selected branch. Only decode rows containing the serialized state.
+    internal suspend fun hasStoredPendingApprovals(id: Uuid): Boolean =
+        messageNodeDAO.findNodesContaining(id.toString(), "\"pending\"").any { node ->
+            JsonInstant.decodeFromString<List<UIMessage>>(node.messages).any { message ->
+                message.parts.any { it is UIMessagePart.Tool && it.isPending }
+            }
+        }
+
     /**
      * 这些回复现在在不在（逐处审阅归档用）：当前分支、别的候选、会话在回收站里、没了。
      * 只解码含它们 id 的节点，不读整段对话。
@@ -194,19 +209,24 @@ class ConversationRepository(
         }
     }
 
-    private fun encodeBoundedNodeMessages(messages: List<UIMessage>): String =
-        CodemodeRunLogStore.enforceNodeUtf8Budget(filesManager.filesDir(), messages).second
+    // 每批只限制暂存的 JSON，所有批次仍在调用者的同一个事务中。
+    private class NodeBatch(private val insert: suspend (List<MessageNodeEntity>) -> Unit) {
+        private val rows = ArrayList<MessageNodeEntity>()
+        private var chars = 0
 
-    private fun nodeEntities(conversationId: String, nodes: List<MessageNode>): List<MessageNodeEntity> =
-        nodes.mapIndexed { index, node ->
-            MessageNodeEntity(
-                id = node.id.toString(),
-                conversationId = conversationId,
-                nodeIndex = index,
-                messages = encodeBoundedNodeMessages(node.messages),
-                selectIndex = node.selectIndex,
-            )
+        suspend fun add(row: MessageNodeEntity) {
+            rows.add(row)
+            chars += row.messages.length
+            if (rows.size >= NODE_BATCH_ROWS || chars >= NODE_BATCH_CHARS) flush()
         }
+
+        suspend fun flush() {
+            if (rows.isEmpty()) return
+            insert(rows)
+            rows.clear()
+            chars = 0
+        }
+    }
 
     /** 当前内存态对应的持久版本断言（调用方在事务外读取一次即可）。 */
     suspend fun currentVersion(conversationId: Uuid): ConversationVersion? =
@@ -370,15 +390,9 @@ class ConversationRepository(
     suspend fun countConversationsByAssistant(): List<me.rerere.rikkihub.data.db.dao.ConversationAssistantCount> =
         conversationDAO.countByAssistant()
 
-    suspend fun getRecentConversations(assistantId: Uuid, limit: Int = 10): List<Conversation> {
-        return conversationDAO.getRecentConversationsOfAssistant(
-            assistantId = assistantId.toString(),
-            limit = limit
-        ).map { entity ->
-            val nodes = loadMessageNodes(entity.id)
-            conversationEntityToConversation(entity, nodes)
-        }
-    }
+    suspend fun getRecentConversationSummaries(assistantId: Uuid, limit: Int = 10): List<Conversation> =
+        conversationDAO.getRecentConversationsOfAssistant(assistantId.toString(), limit)
+            .map(::conversationSummaryToConversation)
 
     suspend fun getConversationTitlesOfAssistant(assistantId: Uuid): Set<String> =
         conversationDAO.getTitlesOfAssistant(assistantId.toString()).toSet()
@@ -571,13 +585,10 @@ class ConversationRepository(
         }
     }
 
-    suspend fun getConversationById(uuid: Uuid): Conversation? {
-        val entity = conversationDAO.getConversationById(uuid.toString())
-        return if (entity != null) {
-            val nodes = loadMessageNodes(entity.id)
-            conversationEntityToConversation(entity, nodes)
-        } else null
-    }
+    suspend fun getConversationById(uuid: Uuid, seedBaseline: Boolean = true): Conversation? =
+        conversationDAO.getConversationById(uuid.toString())?.let { entity ->
+            conversationEntityToConversation(entity, loadMessageNodes(entity.id, seedBaseline))
+        }
 
     suspend fun existsConversationById(uuid: Uuid): Boolean {
         return conversationDAO.existsById(uuid.toString())
@@ -621,15 +632,17 @@ class ConversationRepository(
         try {
             database.withTransaction {
                 val existing = conversationDAO.getConversationByIdIncludingDeleted(id)
-                if (existing?.deletedAt != null) {
+                val generation = if (existing?.deletedAt != null) {
                     replaced = true
                     candidateLogs = collectSubagentLogNames(listOf(id))
                     candidateCodemodeLogs = collectCodemodeLogNames(listOf(id))
                     conversationDAO.delete(existing)
                     messageFtsManager.deleteConversationSync(id)
                     favoriteDAO.deleteOrphanNodeFavorites()
-                }
-                insertConversation(conversation.copy(messageNodes = importedNodes))
+                    // An import can reuse the original id, creation time and title while a title request is in flight.
+                    existing.generation + 1
+                } else conversation.generation
+                insertConversation(conversation.copy(messageNodes = importedNodes, generation = generation))
             }
             if (replaced) me.rerere.rikkihub.service.ContextJournal.purgeReplacement(id)
         } finally {
@@ -651,7 +664,7 @@ class ConversationRepository(
     /** Full tree including a tombstoned row (management read projection only). */
     suspend fun managedTree(conversationId: Uuid): Conversation? =
         conversationDAO.getConversationByIdIncludingDeleted(conversationId.toString())
-            ?.let { conversationEntityToConversation(it, loadMessageNodes(it.id, seedBaseline = it.deletedAt == null)) }
+            ?.let { conversationEntityToConversation(it, loadMessageNodes(it.id, seedBaseline = false)) }
 
     /** Conversation page for the creator's read tools (all assistants except [excludedAssistantId]). */
     suspend fun managedConversationPage(excludedAssistantId: Uuid, filter: String, offset: Int, limit: Int) =
@@ -723,9 +736,11 @@ class ConversationRepository(
                 val existing = conversationDAO.getConversationByIdIncludingDeleted(conversationId)
                 val durableGeneration: Long
                 if (existing == null) {
-                    conversationDAO.insert(conversationToConversationEntity(conversation).copy(revision = 1))
                     newRevision = 1
-                    durableGeneration = 0L
+                    durableGeneration = conversation.generation
+                    conversationDAO.insert(
+                        conversationToConversationEntity(conversation).copy(revision = newRevision, generation = durableGeneration)
+                    )
                 } else {
                     if (existing.deletedAt != null) {
                         throw MutationConflictException(
@@ -773,31 +788,68 @@ class ConversationRepository(
                         signatures[node.id.toString()] != nodeSignature(node)
                     }
                     if (changed.isNotEmpty()) {
-                        messageNodeDAO.upsertChangedNodes(nodeEntities(conversationId, changed))
+                        val batch = NodeBatch(messageNodeDAO::upsertChangedNodes)
+                        changed.forEachIndexed { index, node ->
+                            val (_, json) = CodemodeRunLogStore.enforceNodeUtf8Budget(filesManager.filesDir(), node.messages)
+                            batch.add(MessageNodeEntity(node.id.toString(), conversationId, index, json, node.selectIndex))
+                        }
+                        batch.flush()
                         changed.forEach { signatures[it.id.toString()] = nodeSignature(it) }
                         messageFtsManager.indexConversationSync(conversation)
                     } else {
                         Log.d(TAG, "dirty conversation $conversationId: no node changes to persist")
                     }
                 } else if (existing == null) {
-                    if (conversation.messageNodes.isNotEmpty()) {
-                        saveMessageNodes(conversationId, conversation.messageNodes)
-                    }
+                    val nodes = saveMessageNodes(conversationId, conversation.messageNodes)
                     val nextFts = messageFtsManager.insertNewConversationSync(conversation)
                     nextBaseline = PersistedConversationBaseline(
                         generation = durableGeneration,
-                        nodes = buildNodeSigMap(conversation.messageNodes),
+                        nodes = nodes,
                         ftsByNode = nextFts,
                     )
                 } else if (prevBaseline != null && prevBaseline.generation == existing.generation) {
-                    val currentNodeIds = HashSet<String>(conversation.messageNodes.size * 2)
-                    conversation.messageNodes.forEach { currentNodeIds.add(it.id.toString()) }
-                    val removedNodeIds = prevBaseline.nodes.keys.filter { it !in currentNodeIds }
+                    val nextNodes = LinkedHashMap<String, PersistedNodeSig>(conversation.messageNodes.size * 2)
+                    val batch = NodeBatch(messageNodeDAO::insertAll)
+                    val contentUpsertNodes = mutableListOf<MessageNode>()
+                    val metaOnlyUpdates = mutableListOf<Triple<String, Int, Int>>()
+
+                    conversation.messageNodes.forEachIndexed { index, node ->
+                        val nodeId = node.id.toString()
+                        val prev = prevBaseline.nodes[nodeId]
+                        // 另一个读者仍可能持有等值副本。弱引用失效不能让未改动的旧大节点重新走写入预算。
+                        val previousMessages = prev?.let { signature ->
+                            signature.messages.get() ?: messageNodeDAO.getNodeById(conversationId, nodeId)
+                                ?.let { JsonInstant.decodeFromString<List<UIMessage>>(it.messages) }
+                        }
+                        if (prev != null && (previousMessages === node.messages || previousMessages == node.messages)) {
+                            val moved = prev.nodeIndex != index || prev.selectIndex != node.selectIndex
+                            if (moved) metaOnlyUpdates.add(Triple(nodeId, index, node.selectIndex))
+                            nextNodes[nodeId] = if (!moved && previousMessages === node.messages) {
+                                prev
+                            } else {
+                                prev.copy(
+                                    nodeIndex = index,
+                                    selectIndex = node.selectIndex,
+                                    messages = WeakReference(node.messages),
+                                )
+                            }
+                        } else {
+                            val (stored, json) = CodemodeRunLogStore.enforceNodeUtf8Budget(filesManager.filesDir(), node.messages)
+                            val next = PersistedNodeSig(index, node.selectIndex, node.messages, stored)
+                            if (prev != null && prev.codemodeLogs.isNotEmpty()) {
+                                detachedCodemodeLogs.addAll(prev.codemodeLogs - next.codemodeLogs)
+                            }
+                            nextNodes[nodeId] = next
+                            batch.add(MessageNodeEntity(nodeId, conversationId, index, json, node.selectIndex))
+                            contentUpsertNodes.add(node)
+                        }
+                    }
+                    batch.flush()
+
+                    val removedNodeIds = prevBaseline.nodes.keys.filter { it !in nextNodes }
                     if (removedNodeIds.isNotEmpty()) {
                         for (removedId in removedNodeIds) {
-                            prevBaseline.nodes[removedId]?.messages?.let {
-                                detachedCodemodeLogs.addAll(CodemodeRunLogStore.extractFileNamesFromMessages(it))
-                            }
+                            detachedCodemodeLogs.addAll(prevBaseline.nodes.getValue(removedId).codemodeLogs)
                         }
                         removedNodeIds.chunked(SQL_IN_CHUNK).forEach { chunk ->
                             messageNodeDAO.deleteByIds(conversationId, chunk)
@@ -808,41 +860,6 @@ class ConversationRepository(
                             .forEach { chunk -> favoriteDAO.deleteByRefKeys(chunk) }
                     }
 
-                    val contentUpsertEntities = mutableListOf<MessageNodeEntity>()
-                    val contentUpsertNodes = mutableListOf<MessageNode>()
-                    val metaOnlyUpdates = mutableListOf<Triple<String, Int, Int>>()
-
-                    conversation.messageNodes.forEachIndexed { index, node ->
-                        val nodeId = node.id.toString()
-                        val prev = prevBaseline.nodes[nodeId]
-                        val sameMessages = prev != null &&
-                            (prev.messages === node.messages || prev.messages == node.messages)
-                        if (!sameMessages) {
-                            if (prev != null) {
-                                val oldRefs = CodemodeRunLogStore.extractFileNamesFromMessages(prev.messages)
-                                if (oldRefs.isNotEmpty()) {
-                                    val newRefs = CodemodeRunLogStore.extractFileNamesFromMessages(node.messages)
-                                    detachedCodemodeLogs.addAll(oldRefs - newRefs)
-                                }
-                            }
-                            contentUpsertEntities.add(
-                                MessageNodeEntity(
-                                    id = nodeId,
-                                    conversationId = conversationId,
-                                    nodeIndex = index,
-                                    messages = encodeBoundedNodeMessages(node.messages),
-                                    selectIndex = node.selectIndex,
-                                )
-                            )
-                            contentUpsertNodes.add(node)
-                        } else if (prev.nodeIndex != index || prev.selectIndex != node.selectIndex) {
-                            metaOnlyUpdates.add(Triple(nodeId, index, node.selectIndex))
-                        }
-                    }
-
-                    if (contentUpsertEntities.isNotEmpty()) {
-                        messageNodeDAO.insertAll(contentUpsertEntities)
-                    }
                     for ((nodeId, nodeIndex, selectIndex) in metaOnlyUpdates) {
                         messageNodeDAO.updatePositionAndSelection(conversationId, nodeId, nodeIndex, selectIndex)
                     }
@@ -852,23 +869,21 @@ class ConversationRepository(
                         changedNodes = contentUpsertNodes,
                         removedNodeIds = removedNodeIds,
                         currentFtsByNode = prevBaseline.ftsByNode,
-                        validNodeIds = currentNodeIds,
+                        validNodeIds = nextNodes.keys,
                     )
                     nextBaseline = PersistedConversationBaseline(
                         generation = durableGeneration,
-                        nodes = buildNodeSigMap(conversation.messageNodes),
+                        nodes = nextNodes,
                         ftsByNode = nextFts,
                     )
                 } else {
                     messageNodeDAO.deleteByConversation(conversationId)
-                    if (conversation.messageNodes.isNotEmpty()) {
-                        saveMessageNodes(conversationId, conversation.messageNodes)
-                    }
+                    val nodes = saveMessageNodes(conversationId, conversation.messageNodes)
                     deleteFavoritesOfRemovedNodes(conversationId, conversation.messageNodes)
                     val nextFts = messageFtsManager.indexConversationSync(conversation)
                     nextBaseline = PersistedConversationBaseline(
                         generation = durableGeneration,
-                        nodes = buildNodeSigMap(conversation.messageNodes),
+                        nodes = nodes,
                         ftsByNode = nextFts,
                     )
                 }
@@ -903,6 +918,7 @@ class ConversationRepository(
         retentionTtlMillis: Long = RETENTION_TTL_MILLIS,
         retainRelativePaths: List<String> = emptyList(),
         retainSourceUrls: Map<String, String> = emptyMap(),
+        canDelete: ((Conversation) -> Boolean)? = null,
     ): Conversation = run {
         val id = conversationId.toString()
         val (_, mySeq) = beginBaselineWrite(id)
@@ -921,6 +937,9 @@ class ConversationRepository(
                         "conversation $id soft-delete CAS failed (expected rev=${expected.revision}/gen=${expected.generation}, " +
                             "actual rev=${existing.revision}/gen=${existing.generation})"
                     )
+                }
+                if (canDelete != null && !canDelete(conversationEntityToConversation(existing, emptyList()))) {
+                    throw MutationConflictException("Conversation $id changed or is no longer idle")
                 }
                 val now = System.currentTimeMillis()
                 check(
@@ -1201,40 +1220,69 @@ class ConversationRepository(
         if (dirtyConversationIds.isNotEmpty()) return
         val dir = CodemodeRunLogStore.runsDir(filesManager.filesDir())
         if (!dir.isDirectory) return
-        val candidates = dir.listFiles()
-            ?.filter { it.isFile && CodemodeRunLogStore.isValidLogFileName(it.name) }
-            ?.mapTo(LinkedHashSet()) { it.name }
-            .orEmpty()
-        if (candidates.isNotEmpty()) {
-            cleanupOrphanCodemodeLogs(candidates)
+        val candidates = dir.listFiles()?.mapNotNullTo(LinkedHashSet()) { file ->
+            file.name.takeIf {
+                file.isFile && CodemodeRunLogStore.isValidLogFileName(it) &&
+                    it.substringBefore('.') !in CodemodeRunLogStore.activeRunIds
+            }
+        } ?: return
+        // 只排除原文中确实命中的文件。未命中、片段不完整或预筛失败时仍逐个查库确认。
+        if (candidates.size >= 8) {
+            val pageSize = minOf(64, candidates.size)
+            var after = 0L
+            try {
+                while (candidates.isNotEmpty()) {
+                    val rows = messageNodeDAO.getActiveCodemodeReferenceSnippets(after, pageSize)
+                    for (row in rows) {
+                        for (name in CodemodeRunLogStore.extractFileNamesFromRawJson(row.messages)) {
+                            if (name in candidates && row.messages.contains("/${FileFolders.CODEMODE_RUNS}/$name")) {
+                                candidates.remove(name)
+                            }
+                        }
+                    }
+                    if (rows.size < pageSize) break
+                    after = rows.last().rowId
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Codemode reference scan failed, checking remaining files individually", e)
+            }
         }
+        if (dirtyConversationIds.isEmpty()) cleanupOrphanCodemodeLogs(candidates)
     }
 
     /**
      * 会话删除：**不再即时删文件**——转 tombstone + 附件保留租约；
      * 到期由 [retentionSweep] 复查引用后统一删盘。删除事件仍即时广播（保活/UI）。
      */
-    suspend fun deleteConversation(conversation: Conversation) {
+    suspend fun deleteConversation(
+        conversation: Conversation,
+        expected: ConversationVersion? = null,
+        canDelete: ((Conversation) -> Boolean)? = null,
+    ) {
         // 获取完整的 Conversation（包含 messageNodes）以收集保留附件清单
         val fullConversation = if (conversation.messageNodes.isEmpty()) {
-            getConversationById(conversation.id) ?: conversation
+            getConversationById(conversation.id, seedBaseline = false) ?: conversation
         } else {
             conversation
         }
-        val retained = fullConversation.files.mapNotNull { uri ->
-            me.rerere.rikkihub.data.files.extractUploadRelativePath(uri.toString())
+        val sources = buildMap {
+            for (url in fullConversation.localFileUrls()) {
+                val path = me.rerere.rikkihub.data.files.extractUploadRelativePath(url) ?: continue
+                put(path, url)
+            }
         }
-        val sources = fullConversation.files.mapNotNull { uri ->
-            me.rerere.rikkihub.data.files.extractUploadRelativePath(uri.toString())
-                ?.let { it to uri.toString() }
-        }.toMap()
         try {
             softDeleteConversation(
                 conversationId = conversation.id,
-                retainRelativePaths = retained,
+                expected = expected,
+                retainRelativePaths = sources.keys.toList(),
                 retainSourceUrls = sources,
+                canDelete = canDelete,
             )
         } catch (e: MutationConflictException) {
+            if (expected != null) throw e
             // 幂等：行不存在/已是 tombstone 均视为已删除，不重复报错。
             if (e.message?.contains("already deleted") == true ||
                 e.message?.contains("not found") == true
@@ -1426,11 +1474,13 @@ class ConversationRepository(
         expectedGeneration: Long,
         expectedTitle: String,
         title: String,
+        expectedRevision: Long? = null,
     ): Boolean = conversationDAO.updateTitleIfUnchanged(
         id = conversationId.toString(),
         expectedGeneration = expectedGeneration,
         expectedTitle = expectedTitle,
         title = title,
+        expectedRevision = expectedRevision,
     ) == 1
 
     /**
@@ -1479,11 +1529,7 @@ class ConversationRepository(
                 val prevSig = prevBaseline.nodes[targetNodeId]
                 if (prevSig != null) {
                     val updatedNodes = LinkedHashMap(prevBaseline.nodes)
-                    updatedNodes[targetNodeId] = PersistedNodeSig(
-                        nodeIndex = prevSig.nodeIndex,
-                        selectIndex = index,
-                        messages = prevSig.messages,
-                    )
+                    updatedNodes[targetNodeId] = prevSig.copy(selectIndex = index)
                     nextBaseline = PersistedConversationBaseline(
                         generation = prevBaseline.generation,
                         nodes = updatedNodes,
@@ -1505,6 +1551,55 @@ class ConversationRepository(
             id = conversationId.toString(),
             folderId = folderId?.toString() ?: ""
         )
+    }
+
+    /** Recheck ownership in the same Room transaction as the move and optional first folder insert. */
+    internal suspend fun moveDrawerConversation(
+        current: Conversation,
+        target: Conversation,
+        resetWorkspace: Boolean,
+        create: Folder?,
+        canMove: suspend () -> Boolean,
+    ): Long = database.withTransaction {
+        val id = current.id.toString()
+        val row = conversationDAO.getConversationById(id)
+        if (row == null || !conversationEntityToConversation(row, emptyList()).matchesDrawerSelection(current)) {
+            throw MutationConflictException("Conversation $id changed")
+        }
+        if (current.assistantId == target.assistantId) {
+            val folderId = target.folderId
+            if (folderId != null) {
+                val folders = database.folderDao()
+                val existing = folders.getFolderById(folderId.toString())
+                if (create != null) {
+                    if (existing != null || create.id != folderId || create.assistantId != current.assistantId) {
+                        throw MutationConflictException("Folder $folderId changed")
+                    }
+                    folders.insert(create.toEntity())
+                } else if (existing?.assistantId != row.assistantId) {
+                    throw MutationConflictException("Folder $folderId is unavailable")
+                }
+            }
+            if (!canMove()) throw MutationConflictException("Conversation $id changed")
+            updateConversationFolderId(current.id, folderId)
+        } else {
+            // Unreadable CLI state and undelivered material must not silently change recipient.
+            if ((row.cliSession.isNotEmpty() && current.cliSession == null) ||
+                conversationDAO.hasCompanionInbox(id) || !canMove()
+            ) {
+                throw MutationConflictException("Conversation $id cannot change recipient")
+            }
+            updateConversationAssistantAndCli(
+                conversationId = current.id,
+                assistantId = target.assistantId,
+                resetWorkspaceFields = resetWorkspace,
+                workspaceCwd = target.workspaceCwd,
+                workspaceCwdScoped = target.workspaceCwdScoped,
+                cliSession = target.cliSession,
+                updateCliSession = resetWorkspace || target.cliSession != current.cliSession,
+            )
+        }
+        checkNotNull(conversationDAO.getConversationById(id)).revision
     }
 
     // Keep the previous plain config readable. A policy alone must not opt old boards into Trine.
@@ -1590,6 +1685,8 @@ class ConversationRepository(
             messageNodes = emptyList(),
             folderId = entity.folderId.ifEmpty { null }?.let { Uuid.parse(it) },
             characterId = entity.characterId.ifEmpty { null }?.let { runCatching { Uuid.parse(it) }.getOrNull() },
+            revision = entity.revision,
+            generation = entity.generation,
         )
     }
 
@@ -1602,20 +1699,22 @@ class ConversationRepository(
             .mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }
             .toSet()
 
-        val (seqBefore, hadInFlight) = if (seedBaseline) {
+        val (seqBefore, hadInFlight, cached) = if (seedBaseline) {
             synchronized(baselineLock) {
-                mutationSeq to ((inFlightWrites[conversationId] ?: 0) > 0)
+                Triple(mutationSeq, (inFlightWrites[conversationId] ?: 0) > 0, persistedBaselines[conversationId])
             }
         } else {
-            0L to true
+            Triple(0L, true, null)
         }
 
         var baselineGeneration: Long? = null
-        val rawBaselineNodes = if (seedBaseline) LinkedHashMap<String, PersistedNodeSig>() else null
+        val rawBaselineNodes = if (!hadInFlight && (cached == null || cached.nodes.values.any { it.messages.get() == null })) {
+            LinkedHashMap<String, PersistedNodeSig>()
+        } else null
         var skippedAnyRow = false
 
         val nodes = database.withTransaction {
-            if (seedBaseline) {
+            if (rawBaselineNodes != null) {
                 baselineGeneration = conversationDAO.getConversationById(conversationId)?.generation
             }
             val loaded = mutableListOf<MessageNode>()
@@ -1718,13 +1817,13 @@ class ConversationRepository(
                         !hadInFlight &&
                         (inFlightWrites[conversationId] ?: 0) == 0 &&
                         seqBefore >= lastGlobalClearSeq &&
-                        conversationId !in persistedBaselines &&
+                        persistedBaselines[conversationId] === cached &&
                         (lastWriteSeq[conversationId] ?: 0L) <= seqBefore
                     ) {
                         persistedBaselines[conversationId] = PersistedConversationBaseline(
                             generation = gen,
                             nodes = sigMap,
-                            ftsByNode = null,
+                            ftsByNode = cached?.takeIf { it.generation == gen }?.ftsByNode,
                         )
                     }
                 }
@@ -1734,17 +1833,21 @@ class ConversationRepository(
         return nodes
     }
 
-    private suspend fun saveMessageNodes(conversationId: String, nodes: List<MessageNode>) {
-        val entities = nodes.mapIndexed { index, node ->
-            MessageNodeEntity(
-                id = node.id.toString(),
-                conversationId = conversationId,
-                nodeIndex = index,
-                messages = JsonInstant.encodeToString(node.messages),
-                selectIndex = node.selectIndex
-            )
+    private suspend fun saveMessageNodes(
+        conversationId: String,
+        nodes: List<MessageNode>,
+    ): Map<String, PersistedNodeSig> {
+        if (nodes.isEmpty()) return emptyMap()
+        val signatures = LinkedHashMap<String, PersistedNodeSig>(nodes.size * 2)
+        val batch = NodeBatch(messageNodeDAO::insertAll)
+        nodes.forEachIndexed { index, node ->
+            val id = node.id.toString()
+            val json = MessageNodeJson.encodeToString(node.messages)
+            batch.add(MessageNodeEntity(id, conversationId, index, json, node.selectIndex))
+            signatures[id] = PersistedNodeSig(index, node.selectIndex, node.messages)
         }
-        messageNodeDAO.insertAll(entities)
+        batch.flush()
+        return signatures
     }
 }
 
@@ -1760,7 +1863,14 @@ data class LightConversationEntity(
     val updateAt: Long,
     val folderId: String = "",
     val characterId: String = "",
+    val revision: Long = 0,
+    val generation: Long = 0,
 )
+
+internal fun Conversation.matchesDrawerSelection(selected: Conversation): Boolean =
+    id == selected.id && deletedAt == null && generation == selected.generation && revision == selected.revision &&
+        assistantId == selected.assistantId && folderId == selected.folderId && title == selected.title &&
+        createAt.toEpochMilli() == selected.createAt.toEpochMilli()
 
 data class ConversationPageResult(
     val items: List<Conversation>,

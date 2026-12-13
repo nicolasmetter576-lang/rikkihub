@@ -284,7 +284,8 @@ fun Route.tavernConversationRoutes(settingsStore: SettingsStore, chatService: Ch
     route("/conversations/{id}/tavern") {
         get {
             val id = parseConversationId(call.parameters["id"])
-            val conversation = conversationRepo.getConversationById(id) ?: throw NotFoundException("Conversation not found")
+            val conversation = conversationRepo.getConversationById(id, seedBaseline = false)
+                ?: throw NotFoundException("Conversation not found")
             val settings = settingsStore.settingsFlow.value
             val metadata = conversation.tavernMetadata
             call.respond(buildJsonObject {

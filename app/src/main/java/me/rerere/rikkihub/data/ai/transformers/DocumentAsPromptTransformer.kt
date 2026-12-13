@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai.transformers
 
+import androidx.collection.LruCache
 import androidx.core.net.toFile
 import androidx.core.net.toUri
 import kotlinx.coroutines.CancellationException
@@ -7,9 +8,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.common.cache.CacheEntry
-import me.rerere.common.cache.CacheStore
-import me.rerere.common.cache.LruCache
 import me.rerere.document.DocxParser
 import me.rerere.document.EpubParser
 import me.rerere.document.LegacyOfficeFormat
@@ -21,14 +19,15 @@ import me.rerere.rikkihub.data.workspace.resolveCliGuestPath
 import me.rerere.rikkihub.data.workspace.workspacePath
 import java.io.DataInputStream
 import java.io.File
+import java.io.InputStreamReader
 import kotlin.uuid.Uuid
 
 object DocumentAsPromptTransformer : InputMessageTransformer {
-    // 解析结果按 (url, mime, mtime, size) 缓存：同一次生成多次重试、分支重发不必重复解析 PDF/Office 文档。
-    private val parseCache = LruCache<String, String>(
-        capacity = 32,
-        store = NoopCacheStore,
-    )
+    // 小文档仍可缓存 32 份，大文档按正文长度计费，最多保留约 8 MiB UTF-16 文本。
+    private const val MAX_CACHE_CHARS = 4 * 1024 * 1024
+    private val parseCache = object : LruCache<String, String>(MAX_CACHE_CHARS) {
+        override fun sizeOf(key: String, value: String) = maxOf(value.length, MAX_CACHE_CHARS / 32)
+    }
 
     internal fun forMessage(messageId: Uuid, onUnavailable: (String) -> Unit): InputMessageTransformer =
         object : InputMessageTransformer {
@@ -60,7 +59,11 @@ object DocumentAsPromptTransformer : InputMessageTransformer {
         onUnavailable: (UIMessage, UIMessagePart.Document, String?) -> Unit,
     ): List<UIMessage> = withContext(Dispatchers.IO) {
         val exposeUpload = ctx.workspaceCapabilities?.let { "/upload" in it.exposedTargets } ?: ctx.exposeUpload
-        messages.map { message ->
+        var updated: MutableList<UIMessage>? = null
+        messages.forEachIndexed { index, message ->
+            if (message.parts.none { it is UIMessagePart.Document || (it is UIMessagePart.Image && it.workspacePath != null) }) {
+                return@forEachIndexed
+            }
             val parts = message.parts.toMutableList()
             message.parts.filterIsInstance<UIMessagePart.Document>().forEach { document ->
                 var unavailable = false
@@ -86,8 +89,10 @@ object DocumentAsPromptTransformer : InputMessageTransformer {
             message.parts.filterIsInstance<UIMessagePart.Image>().mapNotNull { it.workspacePath }.forEach { path ->
                 parts.add(0, UIMessagePart.Text("<UploadFile kind=\"image\" path=\"$path\" />"))
             }
-            message.copy(parts = parts)
+            val result = updated ?: messages.toMutableList().also { updated = it }
+            result[index] = message.copy(parts = parts)
         }
+        updated ?: messages
     }
 
     // 上传文件保存在 filesDir/upload 下, 默认工作区通过 proot 挂载到 /upload。
@@ -104,16 +109,19 @@ object DocumentAsPromptTransformer : InputMessageTransformer {
 
     internal fun readDocumentContent(
         document: UIMessagePart.Document,
+        maxChars: Int = Int.MAX_VALUE,
         onUnavailable: (String) -> Unit = {},
     ): String {
+        val limit = maxChars.coerceAtLeast(0)
         val file = runCatching { document.url.toUri().toFile() }.getOrNull()
         if (file == null || !file.isFile) {
             onUnavailable(document.fileName)
-            return "[ERROR, file not found: ${document.fileName}]"
+            return boundDocumentText("[ERROR, file not found: ${document.fileName}]", limit)
         }
         val mime = document.mime.substringBefore(';').trim().lowercase()
         val cacheKey = "${document.url}#$mime:${file.lastModified()}:${file.length()}"
-        parseCache.get(cacheKey)?.let { return it }
+        parseCache.get(cacheKey)?.let { return boundDocumentText(it, limit) }
+        var omitted = 0L
         val content = try {
             val header = if (file.length() >= 8) DataInputStream(file.inputStream()).use { it.readLong() } else 0L
             when {
@@ -125,6 +133,25 @@ object DocumentAsPromptTransformer : InputMessageTransformer {
                 header ushr 32 == 0x504B0304L ||
                     mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> XlsxParser.parse(file)
                 // Android may label plain CSV as Excel. Accept valid text independently of its MIME.
+                limit < Int.MAX_VALUE -> {
+                    // 校验完整文件，保留与 String.take 相同的 UTF-16 位置和省略字数。
+                    val prefix = StringBuilder(minOf(limit, DEFAULT_BUFFER_SIZE))
+                    val buffer = CharArray(DEFAULT_BUFFER_SIZE)
+                    var binary = false
+                    InputStreamReader(file.inputStream(), Charsets.UTF_8.newDecoder()).use { reader ->
+                        while (true) {
+                            val count = reader.read(buffer)
+                            if (count < 0) break
+                            for (i in 0 until count) {
+                                if (buffer[i] == '\u0000') binary = true
+                            }
+                            val keep = minOf(count, limit - prefix.length)
+                            prefix.append(buffer, 0, keep)
+                            omitted += count - keep
+                        }
+                    }
+                    if (binary) null else prefix.toString()
+                }
                 else -> file.readBytes().decodeToString(throwOnInvalidSequence = true).takeUnless { '\u0000' in it }
             }
         } catch (e: CancellationException) {
@@ -134,21 +161,15 @@ object DocumentAsPromptTransformer : InputMessageTransformer {
         }
         if (content == null) {
             onUnavailable(document.fileName)
-            return "[ERROR, document text unavailable: ${document.fileName}. Use the original file if accessible.]"
+            return boundDocumentText(
+                "[ERROR, document text unavailable: ${document.fileName}. Use the original file if accessible.]",
+                limit,
+            )
         }
-        parseCache.put(cacheKey, content)
-        return content
+        if (omitted == 0L && content.length <= MAX_CACHE_CHARS) parseCache.put(cacheKey, content)
+        return boundDocumentText(content, limit, content.length + omitted)
     }
 
-}
-
-private object NoopCacheStore : CacheStore<String, String> {
-    override fun loadEntry(key: String): CacheEntry<String>? = null
-    override fun saveEntry(key: String, entry: CacheEntry<String>) = Unit
-    override fun remove(key: String) = Unit
-    override fun clear() = Unit
-    override fun loadAllEntries(): Map<String, CacheEntry<String>> = emptyMap()
-    override fun keys(): Set<String> = emptySet()
 }
 
 /** 读取文档文本并限制最大字符数（复用 [DocumentAsPromptTransformer] 的解析与缓存）。 */
@@ -157,12 +178,12 @@ internal suspend fun readBoundedDocumentText(
     maxChars: Int = 32_000,
     onUnavailable: (String) -> Unit = {},
 ): String = withContext(Dispatchers.IO) {
-    boundDocumentText(DocumentAsPromptTransformer.readDocumentContent(document, onUnavailable), maxChars)
+    DocumentAsPromptTransformer.readDocumentContent(document, maxChars, onUnavailable)
 }
 
-internal fun boundDocumentText(text: String, maxChars: Int = 32_000): String {
+internal fun boundDocumentText(text: String, maxChars: Int = 32_000, totalChars: Long = text.length.toLong()): String {
     val limit = maxChars.coerceAtLeast(0)
-    if (text.length <= limit) return text
-    val omitted = text.length - limit
+    if (totalChars <= limit) return text
+    val omitted = totalChars - limit
     return "${text.take(limit)}\n\n[truncated: $omitted more characters omitted]"
 }

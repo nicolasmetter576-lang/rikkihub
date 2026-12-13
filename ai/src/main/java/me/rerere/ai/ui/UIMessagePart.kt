@@ -1,5 +1,7 @@
 package me.rerere.ai.ui
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -118,12 +120,13 @@ sealed class UIMessagePart {
         override var metadata: JsonObject? = null
     ) : UIMessagePart()
 
+    @OptIn(ExperimentalSerializationApi::class)
     @Serializable
     @SerialName("reasoning")
     data class Reasoning(
         val reasoning: String,
-        val createdAt: Instant = Clock.System.now(),
-        val finishedAt: Instant? = Clock.System.now(),
+        @EncodeDefault val createdAt: Instant = Clock.System.now(),
+        @EncodeDefault val finishedAt: Instant? = Clock.System.now(),
         override var metadata: JsonObject? = null,
         val reasoningType: ReasoningType = ReasoningType.REASONING_TEXT,
     ) : UIMessagePart()

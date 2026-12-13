@@ -182,7 +182,7 @@ internal fun contextMeter(
 ): ContextMeter {
     val policy = ContextJournal.policy(conversation.id, role)
     val companion = role == "companion"
-    val lastReply = conversation.currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
+    val lastReply = conversation.messageNodes.lastOrNull { it.currentMessage.role == MessageRole.ASSISTANT }?.currentMessage
     val reported = if (companion && (agy || model == null || lastReply?.modelId != model.id)) null
         else conversation.lastContextTokens()
     if (agy) {

@@ -200,7 +200,10 @@ export function CompressDialog({
   const [editingCarried, setEditingCarried] = React.useState<CarriedOriginalPreviewDto | null>(null);
   const [estimate, setEstimate] = React.useState<CompressEstimateDto | null>(null);
   const [showPreview, setShowPreview] = React.useState(false);
-  const nothingKey = compressBlockedKey(nodes, keepRecent, fromOriginal);
+  const nothingKey = React.useMemo(
+    () => compressBlockedKey(nodes, keepRecent, fromOriginal),
+    [nodes, keepRecent, fromOriginal],
+  );
 
   React.useEffect(() => {
     if (!open) return;

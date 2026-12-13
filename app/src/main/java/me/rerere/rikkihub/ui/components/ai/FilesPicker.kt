@@ -3,7 +3,6 @@ package me.rerere.rikkihub.ui.components.ai
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import me.rerere.hugeicons.stroke.File02
-import me.rerere.hugeicons.stroke.Message02
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkihub.ui.pages.assistant.detail.PromptEntrySwitches
 import androidx.annotation.StringRes
@@ -18,7 +17,6 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
-import me.rerere.hugeicons.stroke.AiSearch02
 import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
 import me.rerere.rikkihub.ui.theme.amoledOutline
 import androidx.compose.foundation.clickable
@@ -89,7 +87,6 @@ import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Package01
-import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Settings02
 import me.rerere.hugeicons.stroke.Video01
 import kotlinx.coroutines.Dispatchers
@@ -99,7 +96,6 @@ import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.service.ContextMeter
 import me.rerere.rikkihub.service.contextUsage
 import me.rerere.rikkihub.ui.context.LocalToaster
-import me.rerere.rikkihub.utils.formatNumber
 import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.getCurrentChatModel
@@ -109,12 +105,8 @@ import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.ui.components.ui.ExtensionSelector
-import me.rerere.rikkihub.ui.components.ui.permission.PermissionCamera
-import me.rerere.rikkihub.ui.components.ui.permission.PermissionManager
-import me.rerere.rikkihub.ui.components.ui.permission.rememberPermissionState
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalSettings
-import me.rerere.rikkihub.ui.hooks.ChatInputState
 import androidx.compose.material3.CircularProgressIndicator
 import me.rerere.ai.provider.ModelAbility
 import org.koin.compose.koinInject
@@ -130,24 +122,19 @@ import androidx.compose.material3.DropdownMenuItem
 internal fun FilesPicker(
     conversation: Conversation,
     assistant: Assistant,
-    state: ChatInputState,
     mcpManager: McpManager,
     onOpenCompressDialog: () -> Unit,
     onUpdateAssistant: (Assistant) -> Unit,
     onUpdateConversation: (Conversation) -> Unit,
-    onShowInjectionSheetChange: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     onTakePic: () -> Unit,
-    onPickImage: () -> Unit,
+    onPickImage: (() -> Unit)?,
     onPickVideo: () -> Unit,
     onPickAudio: () -> Unit,
     onSketch: () -> Unit,
-    onOpenNotes: () -> Unit,
     onStartVoiceMode: (() -> Unit)? = null,
     onToggleCacheKeepAlive: (Boolean) -> Unit = {},
     onToggleQubagu: (Boolean) -> Unit = {},
-    onToggleSearch: (() -> Unit)? = null,
-    onOpenSearch: (() -> Unit)? = null,
     onOpenContextBreakdown: (() -> Unit)? = null,
     onOpenContextRecords: (() -> Unit)? = null,
     onClearContext: (() -> Unit)? = null,
@@ -170,7 +157,6 @@ internal fun FilesPicker(
     val workspaces by workspaceRepository.listFlow().collectAsStateWithLifecycle(initialValue = emptyList())
     var showTavernSheet by rememberSaveable { mutableStateOf(false) }
     var showReasoningPicker by rememberSaveable { mutableStateOf(false) }
-    var showPromptSheet by rememberSaveable { mutableStateOf(false) }
     val toaster = LocalToaster.current
     val noQubaguRules = stringResource(R.string.qubagu_no_rules)
     val isCliSession = conversation.cliSession != null
@@ -182,8 +168,6 @@ internal fun FilesPicker(
             .padding(bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // 上传文件在输入栏工具条上已有按钮，这里不再重复
-        val searchMode = currentSearchMode(assistant.enableWebSearch, chatModel)
         val contextUsage = meter.used?.let { used -> meter.window?.takeIf { it > 0 }?.let { used.toFloat() / it } }
         if (showContextControls && onOpenContextBreakdown != null) {
             val estimate by produceState<Int?>(null, meter, contextConversation.messageNodes) {
@@ -307,26 +291,11 @@ internal fun FilesPicker(
                     }
                 } else {
                     add(AttachmentAction(HugeIcons.Camera01, R.string.take_picture, onTakePic))
-                    add(AttachmentAction(HugeIcons.Image02, R.string.photo, onPickImage))
+                    onPickImage?.let { add(AttachmentAction(HugeIcons.Image02, R.string.photo, it)) }
                     add(AttachmentAction(HugeIcons.PaintBoard, R.string.sketch, onSketch))
-                    add(AttachmentAction(HugeIcons.File02, R.string.notes, onOpenNotes))
                     if (provider != null && provider is ProviderSetting.Google && !isCliSession) {
                         add(AttachmentAction(HugeIcons.Video01, R.string.video, onPickVideo))
                         add(AttachmentAction(HugeIcons.MusicNote03, R.string.audio, onPickAudio))
-                    }
-                    // 网络搜索：点按开关，长按打开搜索设置面板
-                    if (onToggleSearch != null) {
-                        add(
-                            AttachmentAction(
-                                icon = if (searchMode == SearchMode.BUILT_IN) HugeIcons.AiSearch02 else HugeIcons.Search01,
-                                label = R.string.use_web_search,
-                                onClick = onToggleSearch,
-                                onLongClick = onOpenSearch,
-                                longClickLabel = R.string.search_picker_title,
-                                checked = searchMode != SearchMode.OFF,
-                                testTag = "chat_more_search",
-                            )
-                        )
                     }
                     if (chatModel?.abilities?.contains(ModelAbility.REASONING) == true && !isCliSession) {
                         add(AttachmentAction(
@@ -334,18 +303,6 @@ internal fun FilesPicker(
                             { showReasoningPicker = true }, testTag = "chat_more_reasoning",
                         ))
                     }
-                    // 提示词：点按打开当前助手的提示词开关面板，长按进当前助手主页
-                    add(AttachmentAction(
-                        icon = HugeIcons.Message02,
-                        label = R.string.assistant_page_tab_prompt,
-                        onClick = { showPromptSheet = true },
-                        onLongClick = {
-                            onDismiss()
-                            navController.navigate(Screen.AssistantDetail(assistant.id.toString()))
-                        },
-                        longClickLabel = R.string.chat_more_open_assistant_settings,
-                        testTag = "chat_more_prompt",
-                    ))
                     // 看板：无看板开创建面板，已有看板开看板设置页
                     onOpenCollaboration?.let {
                         add(AttachmentAction(HugeIcons.Bot, R.string.collab_title, it, testTag = "chat_more_collaboration"))
@@ -418,34 +375,6 @@ internal fun FilesPicker(
                 onDismissRequest = { showReasoningPicker = false },
                 onUpdateReasoningLevel = { onUpdateAssistant(assistant.copy(reasoningLevel = it)) },
             )
-        }
-
-        if (showPromptSheet) {
-            AssistantSwitchSheet(
-                title = R.string.assistant_page_tab_prompt,
-                onOpenSettings = {
-                    showPromptSheet = false
-                    onDismiss()
-                    navController.navigate(Screen.AssistantPrompt(assistant.id.toString()))
-                },
-                onDismiss = { showPromptSheet = false },
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (isCliSession) {
-                        Text(
-                            text = stringResource(R.string.cli_prompt_entries_scope_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                        )
-                    }
-                    PromptEntrySwitches(
-                        assistant = assistant,
-                        onUpdate = onUpdateAssistant,
-                        isCliSession = isCliSession,
-                    )
-                }
-            }
         }
 
         if (showTavernSheet) {
@@ -686,8 +615,8 @@ internal fun InjectionQuickConfigSheet(
     settings: Settings,
     onUpdateAssistant: (Assistant) -> Unit,
     onUpdateConversation: (Conversation) -> Unit,
+    scopeLabel: String?,
     onDismiss: () -> Unit,
-    onDismissAll: () -> Unit,
 ) {
     val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
     val navController = LocalNavController.current
@@ -702,6 +631,7 @@ internal fun InjectionQuickConfigSheet(
                 .fillMaxHeight(0.75f)
                 .padding(horizontal = 16.dp),
         ) {
+            scopeLabel?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
             ExtensionSelector(
                 assistant = assistant,
                 settings = settings,
@@ -710,15 +640,15 @@ internal fun InjectionQuickConfigSheet(
                 onUpdateConversation = onUpdateConversation,
                 modifier = Modifier.weight(1f),
                 onNavigateToQuickMessages = {
-                    onDismissAll()
+                    onDismiss()
                     navController.navigate(Screen.QuickMessages)
                 },
                 onNavigateToPrompts = { tab ->
-                    onDismissAll()
+                    onDismiss()
                     navController.navigate(Screen.Prompts(tab = tab))
                 },
                 onNavigateToSkills = {
-                    onDismissAll()
+                    onDismiss()
                     navController.navigate(Screen.Skills)
                 })
 
@@ -727,14 +657,14 @@ internal fun InjectionQuickConfigSheet(
     }
 }
 
-/** 「+」面板里改当前助手某组开关的面板：标题行右侧的按钮进助手对应的完整设置页。 */
 @Composable
-private fun AssistantSwitchSheet(
-    @StringRes title: Int,
-    onOpenSettings: () -> Unit,
+internal fun AssistantSwitchSheet(
+    assistant: Assistant,
+    isCliSession: Boolean,
+    onUpdateAssistant: (Assistant) -> Unit,
     onDismiss: () -> Unit,
-    content: @Composable () -> Unit,
 ) {
+    val navController = LocalNavController.current
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
@@ -749,7 +679,7 @@ private fun AssistantSwitchSheet(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = stringResource(title),
+                    text = stringResource(R.string.assistant_page_tab_prompt),
                     style = MaterialTheme.typography.titleMedium.copy(
                         fontSize = 15.5.sp,
                         lineHeight = 20.sp,
@@ -757,7 +687,13 @@ private fun AssistantSwitchSheet(
                     ),
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = onOpenSettings, modifier = Modifier.size(36.dp)) {
+                IconButton(
+                    onClick = {
+                        onDismiss()
+                        navController.navigate(Screen.AssistantPrompt(assistant.id.toString()))
+                    },
+                    modifier = Modifier.size(36.dp),
+                ) {
                     Icon(
                         HugeIcons.Settings03,
                         contentDescription = stringResource(R.string.chat_more_open_assistant_settings),
@@ -765,7 +701,19 @@ private fun AssistantSwitchSheet(
                     )
                 }
             }
-            content()
+            if (isCliSession) {
+                Text(
+                    text = stringResource(R.string.cli_prompt_entries_scope_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            }
+            PromptEntrySwitches(
+                assistant = assistant,
+                onUpdate = onUpdateAssistant,
+                isCliSession = isCliSession,
+            )
         }
     }
 }
@@ -920,7 +868,7 @@ private fun AttachmentGridPreview() {
             AttachmentAction(HugeIcons.Camera01, R.string.take_picture, {}),
             AttachmentAction(HugeIcons.Image02, R.string.photo, {}),
             AttachmentAction(HugeIcons.PaintBoard, R.string.sketch, {}),
-            AttachmentAction(HugeIcons.Search01, R.string.use_web_search, {}, checked = true),
+            AttachmentAction(HugeIcons.DashboardSquare02, R.string.board_default_name, {}, checked = true),
             AttachmentAction(HugeIcons.Voice, R.string.chat_page_voice_title, {}),
         ),
         modifier = Modifier.padding(16.dp),
