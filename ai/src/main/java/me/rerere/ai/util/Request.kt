@@ -37,7 +37,7 @@ fun ProviderSetting.mergeCustomHeaders(headers: List<CustomHeader> = emptyList()
             !vertexAI -> setOf("x-goog-api-key")
             else -> emptySet()
         }
-        is ProviderSetting.Codex, is ProviderSetting.Devin, is ProviderSetting.Antigravity -> emptySet()
+        is ProviderSetting.Siwc, is ProviderSetting.Codex, is ProviderSetting.Devin, is ProviderSetting.Antigravity -> emptySet()
     }
     val names = headers.filter { it.name.isNotBlank() }.map { it.name.lowercase() }.toSet() + protocolNames
     return (customHeaders.filter { it.name.lowercase() !in names } + headers).toHeaders()

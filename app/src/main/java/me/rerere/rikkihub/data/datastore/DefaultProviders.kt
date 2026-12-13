@@ -15,6 +15,7 @@ import me.rerere.rikkihub.ui.components.richtext.MarkdownBlock
 import kotlin.uuid.Uuid
 
 val DEFAULT_AUTO_MODEL_ID = Uuid.parse("b7055fb4-39f9-4042-a88a-0d80ed76cf08")
+val DEFAULT_SIWC_PROVIDER_ID = Uuid.parse("1bb82342-e351-4b1d-8b14-ff36b5a5db54")
 val DEFAULT_CODEX_PROVIDER_ID = Uuid.parse("7ce7e322-b995-4b0c-9d48-42e08dcfcdda")
 val DEFAULT_DEVIN_PROVIDER_ID = Uuid.parse("19cdb024-3cd6-49d5-bcaf-c48dc48431b4")
 val DEFAULT_ANTIGRAVITY_PROVIDER_ID = Uuid.parse("3f9b2c71-6d4e-4a8b-9c15-7e2d0a6b8f43")
@@ -33,6 +34,7 @@ val DEFAULT_PROVIDERS = listOf(
         enabled = false,
         builtIn = true,
     ),
+    ProviderSetting.Siwc(id = DEFAULT_SIWC_PROVIDER_ID),
     ProviderSetting.Devin(
         id = DEFAULT_DEVIN_PROVIDER_ID,
         name = "Devin",

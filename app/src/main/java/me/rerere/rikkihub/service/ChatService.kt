@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.service
 
+import me.rerere.rikkihub.data.siwc.SiwcPermit
+import me.rerere.rikkihub.data.siwc.SiwcProvider
+import me.rerere.rikkihub.data.datastore.DEFAULT_SIWC_PROVIDER_ID
 import me.rerere.ai.ui.CodemodeApprovalGrant
 import me.rerere.ai.ui.CodemodeMetadata
 import me.rerere.ai.ui.canResumeUnexecuted
@@ -1424,9 +1427,10 @@ class ChatService(
     fun finishEditQueuedMessage(
         conversationId: Uuid,
         messageId: Uuid,
-        parts: List<UIMessagePart>? = null
+        parts: List<UIMessagePart>? = null,
+        siwcPermit: SiwcPermit? = null,
     ) {
-        sessions[conversationId]?.messageQueue?.finishEdit(messageId, parts)
+        sessions[conversationId]?.messageQueue?.finishEdit(messageId, parts, siwcPermit)
             ?.let(::cleanupQueuedAttachments)
         dispatchNextQueuedMessage(conversationId)
     }
@@ -1468,9 +1472,16 @@ class ChatService(
         }
     }
 
-    fun resumeMessageQueue(conversationId: Uuid) {
-        sessions[conversationId]?.messageQueue?.resume()
-        dispatchNextQueuedMessage(conversationId)
+    fun resumeMessageQueue(conversationId: Uuid, fromPhoneChat: Boolean = false) {
+        val session = sessions[conversationId] ?: return
+        synchronized(session) {
+            val queue = session.messageQueue
+            if (!fromPhoneChat && queue.state.value.messages.any { it.siwcPermit != null }) {
+                throw BadRequestException(context.getString(R.string.siwc_phone_only))
+            }
+            queue.resume()
+            dispatchNextQueuedMessage(conversationId)
+        }
     }
 
     internal data class PreviewTicket(
@@ -1487,7 +1498,14 @@ class ChatService(
 
     private val previews = LinkedHashMap<String, PreviewTicket>()
 
-    internal suspend fun sendPreview(conversationId: Uuid, content: List<UIMessagePart>, token: String) =
+    internal fun phoneChatPermit(model: Model?): SiwcPermit? {
+        if (model == null || model.findProvider(settingsStore.settingsFlow.value.providers, false) !is ProviderSetting.Siwc) return null
+        return (providerManager.getProvider("siwc") as SiwcProvider).accounts.permit(model)
+    }
+
+    internal suspend fun sendPreview(
+        conversationId: Uuid, content: List<UIMessagePart>, token: String, siwcPermit: SiwcPermit? = null,
+    ) =
         withConversationSession(conversationId) { session ->
             // initializeConversation also publishes an assistant selection, changing the settings revision.
             initializeSession(session)
@@ -1508,14 +1526,16 @@ class ChatService(
                     session.messageQueue.state.value.messages.isEmpty() && !session.isCompressing &&
                     !current.hasPendingApproval
                 require(ready) { stale }
-                enqueueMessage(session, content, true, preview)
+                enqueueMessage(session, content, true, preview, siwcPermit)
             }
         }
 
-    fun sendMessage(conversationId: Uuid, content: List<UIMessagePart>, answer: Boolean = true) {
+    fun sendMessage(
+        conversationId: Uuid, content: List<UIMessagePart>, answer: Boolean = true, siwcPermit: SiwcPermit? = null,
+    ) {
         if (content.isEmptyInputMessage()) return
         val session = getOrCreateSession(conversationId)
-        synchronized(session) { enqueueMessage(session, content, answer, null) }
+        synchronized(session) { enqueueMessage(session, content, answer, null, siwcPermit) }
     }
 
     private fun enqueueMessage(
@@ -1523,6 +1543,7 @@ class ChatService(
         content: List<UIMessagePart>,
         answer: Boolean,
         preview: PreviewTicket?,
+        siwcPermit: SiwcPermit?,
     ) {
         val override = session.modelOverrideId.takeIf { session.state.value.cliSession == null }
         try {
@@ -1533,7 +1554,7 @@ class ChatService(
         }
         val parts = collectAttachments(content)
         if (session.messageQueue.state.value.messages.isEmpty()) session.messageQueue.resume()
-        session.messageQueue.enqueue(QueuedMessage(parts = parts, answer = answer, modelOverrideId = override))
+        session.messageQueue.enqueue(QueuedMessage(parts = parts, answer = answer, modelOverrideId = override, siwcPermit = siwcPermit))
         dispatchNextQueuedMessage(session.id, preview)
     }
 
@@ -1588,7 +1609,7 @@ class ChatService(
         get() = runCatching { providerManager.getProvider("codex") as? CodexProvider }.getOrNull()
 
     private fun prepareCodexQueue(session: ConversationSession, next: QueuedMessage, preview: PreviewTicket?): Job? {
-        if (!next.answer || session.state.value.cliSession != null) return null
+        if (!next.answer || next.siwcPermit != null || session.state.value.cliSession != null) return null
         val settings = settingsStore.settingsFlow.value
         val assistant = settings.getAssistantById(session.state.value.assistantId) ?: settings.getCurrentAssistant()
         val model = settings.findModelById(next.modelOverrideId ?: assistant.chatModelId ?: settings.chatModelId)
@@ -1826,7 +1847,7 @@ class ChatService(
                 // 开始补全
                 if (answer) {
                     if (cli) handleCliMessageComplete(conversationId, previewTurn = preview?.turn, draft = content)
-                    else handleMessageComplete(conversationId, reusePreparedTurn = preview?.turn, draft = content)
+                    else handleMessageComplete(conversationId, reusePreparedTurn = preview?.turn, draft = content, siwcPermit = queued.siwcPermit)
                 }
                 if (!answer || cli) session.discardMessageRun(queued.runId)
 
@@ -1987,8 +2008,9 @@ class ChatService(
         conversationId: Uuid,
         message: UIMessage,
         regenerateAssistantMsg: Boolean = true,
+        siwcPermit: SiwcPermit? = null,
     ) = synchronized(getOrCreateSession(conversationId)) {
-        regenerateAtMessageLocked(getOrCreateSession(conversationId), message, regenerateAssistantMsg)
+        regenerateAtMessageLocked(getOrCreateSession(conversationId), message, regenerateAssistantMsg, siwcPermit = siwcPermit)
     }
 
     private fun regenerateAtMessageLocked(
@@ -1997,6 +2019,7 @@ class ChatService(
         regenerateAssistantMsg: Boolean = true,
         reusePreparedTurn: PreparedTurn? = null,
         dryRunTurnPreparation: Boolean = false,
+        siwcPermit: SiwcPermit? = null,
     ) {
         val conversationId = session.id
         requireNotCompressing(session)
@@ -2036,12 +2059,12 @@ class ChatService(
                     saveConversation(conversationId, conversation.copy(messageNodes = conversation.messageNodes.subList(0, keep)))
                     handleCliMessageComplete(conversationId, retry = keep < conversation.messageNodes.size)
                 } else if (message.role == MessageRole.USER) {
-                    regenerateAfterUserMessage(conversationId, conversation, message, reusePreparedTurn, dryRunTurnPreparation)
+                    regenerateAfterUserMessage(conversationId, conversation, message, reusePreparedTurn, dryRunTurnPreparation, siwcPermit)
                 } else {
                     if (regenerateAssistantMsg) {
                         val node = conversation.getMessageNodeByMessage(message)
                         val nodeIndex = conversation.messageNodes.indexOf(node)
-                        handleMessageComplete(conversationId, messageRange = 0..<nodeIndex, generationType = GenerationType.REGENERATE)
+                        handleMessageComplete(conversationId, messageRange = 0..<nodeIndex, generationType = GenerationType.REGENERATE, siwcPermit = siwcPermit)
                     } else {
                         saveConversation(conversationId, conversation)
                     }
@@ -2065,6 +2088,7 @@ class ChatService(
         message: UIMessage,
         reusePreparedTurn: PreparedTurn? = null,
         dryRunTurnPreparation: Boolean = false,
+        siwcPermit: SiwcPermit? = null,
     ) {
         val node = conversation.getMessageNodeByMessage(message)
         val indexAt = conversation.messageNodes.indexOf(node)
@@ -2074,7 +2098,7 @@ class ChatService(
             // 后面已有回复：新回复成为它的另一个分支，旧回复（含已执行的工具结果）留着
             handleMessageComplete(
                 conversationId, messageRange = 0..indexAt, generationType = GenerationType.REGENERATE,
-                reusePreparedTurn = reusePreparedTurn, dryRunTurnPreparation = dryRunTurnPreparation,
+                reusePreparedTurn = reusePreparedTurn, dryRunTurnPreparation = dryRunTurnPreparation, siwcPermit = siwcPermit,
             )
         } else {
             // 后面没有回复：截止到当前消息
@@ -2084,7 +2108,7 @@ class ChatService(
             saveConversation(conversationId, newConversation)
             handleMessageComplete(
                 conversationId, reusePreparedTurn = reusePreparedTurn,
-                dryRunTurnPreparation = dryRunTurnPreparation,
+                dryRunTurnPreparation = dryRunTurnPreparation, siwcPermit = siwcPermit,
             )
         }
     }
@@ -2284,6 +2308,7 @@ class ChatService(
         messageId: Uuid? = null,
         partIndex: Int? = null,
         expectedScriptSha256: String? = null,
+        siwcPermit: SiwcPermit? = null,
     ) = synchronized(getOrCreateSession(conversationId)) {
         val session = getOrCreateSession(conversationId)
         requireNotCompressing(session)
@@ -2409,7 +2434,7 @@ class ChatService(
 
                     if (!hasPendingTools) {
                         clearConversationErrors(conversationId)
-                        handleMessageComplete(conversationId)
+                        handleMessageComplete(conversationId, siwcPermit = siwcPermit)
                     }
 
                     _generationDoneFlow.emit(conversationId)
@@ -2647,6 +2672,7 @@ class ChatService(
         dryRunTurnPreparation: Boolean = false,
         revision: RevisionRequest? = null,
         draft: List<UIMessagePart>? = null,
+        siwcPermit: SiwcPermit? = null,
     ) {
         val session = getOrCreateSession(conversationId)
         val previousOverflow = synchronized(session) { session.lastOverflowFailure }
@@ -2683,6 +2709,12 @@ class ChatService(
             ?: modelOverrideId?.let { requireOverrideModel(settings, it) }
             ?: settings.findModelById(baseAssistant.chatModelId ?: settings.chatModelId)
             ?: throw IllegalStateException("No chat model selected")
+        val owner = baseModel.findProvider(settings.providers, checkOverwrite = false)
+        if (owner is ProviderSetting.Siwc || siwcPermit != null || baseModel.providerOverwrite is ProviderSetting.Siwc) {
+            check(owner is ProviderSetting.Siwc && owner.id == DEFAULT_SIWC_PROVIDER_ID && owner.enabled &&
+                baseModel.providerOverwrite == null && siwcPermit?.modelId == baseModel.id && siwcPermit.slug == baseModel.modelId
+            ) { context.getString(R.string.siwc_phone_only) }
+        }
         val codexSetting = baseModel.findProvider(settings.providers) as? ProviderSetting.Codex
         val selected = if (codexSetting == null) null else {
             session.codexTurn?.takeIf {
@@ -2881,7 +2913,9 @@ class ChatService(
             }
             // Hand off tool results before a following provider failure can cancel the stream.
             generationLoop.generateTextObserved(
-                usageTag = selected?.let { UsageTag(UsageSource.CHAT, assistant.id, conversationId, codexTurn = it) },
+                usageTag = if (selected != null || siwcPermit != null) {
+                    UsageTag(UsageSource.CHAT, assistant.id, conversationId, codexTurn = selected, siwcPermit = siwcPermit)
+                } else null,
                 promptTexts = runTexts,
                 settings = settings,
                 model = model,

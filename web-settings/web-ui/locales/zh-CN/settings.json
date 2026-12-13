@@ -1,4 +1,5 @@
 {
+  "siwcPhoneOnly": "请在手机上管理 ChatGPT (SIWC)，并从手机主聊天发送消息。",
   "codex": {
     "accounts": "Codex 账号",
     "access": "请用手机管理，或在 Web 设置中启用 HTTPS 和访问密码后登录。",
@@ -504,6 +505,7 @@
     "openai": "OpenAI",
     "google": "Google",
     "claude": "Claude",
+    "siwc": "ChatGPT (SIWC)",
     "codex": "Codex",
     "devin": "Devin",
     "antigravity": "Antigravity"

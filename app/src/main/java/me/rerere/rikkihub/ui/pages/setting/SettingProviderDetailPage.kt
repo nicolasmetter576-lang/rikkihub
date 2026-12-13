@@ -129,6 +129,7 @@ import me.rerere.rikkihub.ui.hooks.useEditState
 import me.rerere.rikkihub.ui.pages.assistant.detail.CustomBodies
 import me.rerere.rikkihub.ui.pages.assistant.detail.CustomHeaders
 import me.rerere.rikkihub.ui.pages.setting.components.CodexProviderConfigure
+import me.rerere.rikkihub.ui.pages.setting.components.SiwcProviderConfigure
 import me.rerere.rikkihub.ui.pages.setting.components.AntigravityProviderConfigure
 import me.rerere.rikkihub.ui.pages.setting.components.DevinProviderConfigure
 import me.rerere.rikkihub.ui.pages.setting.components.ProviderConfigure
@@ -201,7 +202,7 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
                     }
                 },
                 actions = {
-                    if (provider !is ProviderSetting.Codex && provider !is ProviderSetting.Devin &&
+                    if (provider !is ProviderSetting.Siwc && provider !is ProviderSetting.Codex && provider !is ProviderSetting.Devin &&
                         provider !is ProviderSetting.Antigravity
                     ) {
                         val shareSheetState = rememberShareSheetState()
@@ -251,6 +252,16 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
                 .padding(it)
                 .consumeWindowInsets(it)
         ) { page ->
+            if (provider is ProviderSetting.Siwc) {
+                SiwcProviderConfigure(provider, onEnable = { enabled ->
+                    vm.updateSettings { latest ->
+                        latest.copy(providers = latest.providers.map {
+                            if (it.id == provider.id && it is ProviderSetting.Siwc) it.copy(enabled = enabled) else it
+                        })
+                    }
+                }, showModels = page == 1)
+                return@HorizontalPager
+            }
             when (page) {
                 0 -> Column {
                     ProviderSpendLimitRow(provider)

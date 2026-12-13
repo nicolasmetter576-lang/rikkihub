@@ -113,6 +113,11 @@ fun StatsPage(vm: StatsVM = koinViewModel()) {
                 title = { Text(stringResource(R.string.stats_page_title)) },
                 navigationIcon = { BackButton() },
                 actions = {
+                    if (me.rerere.rikkihub.ui.context.LocalSettings.current.providers.any {
+                        it is me.rerere.ai.provider.ProviderSetting.Siwc && it.enabled
+                    }) {
+                        me.rerere.rikkihub.ui.pages.setting.components.SiwcUsageLink()
+                    }
                     TextButton(onClick = vm::refresh, enabled = !stats.isRefreshing) {
                         Text(stringResource(R.string.stats_refresh))
                     }

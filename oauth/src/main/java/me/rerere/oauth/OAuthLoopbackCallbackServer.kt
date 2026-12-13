@@ -28,6 +28,7 @@ data class OAuthCallback(
     val state: String,
     val error: String?,
     val errorDescription: String?,
+    val clientId: String? = null,
 )
 
 /**
@@ -41,6 +42,7 @@ class OAuthLoopbackCallbackServer(
     private val port: Int = 0,
     callbackPath: String = "/oauth/callback",
     private val redirectHost: String = "127.0.0.1",
+    private val returnMessage: String? = null,
 ) {
     private class CallbackRegistration {
         val result = CompletableDeferred<OAuthCallback>()
@@ -144,7 +146,10 @@ class OAuthLoopbackCallbackServer(
     private suspend fun handleCallback(call: ApplicationCall) {
         call.response.header(HttpHeaders.CacheControl, "no-store")
         val state = call.request.queryParameters["state"]
-        val registration = state?.let(callbacks::get)
+        val ambiguous = listOf("state", "client_id", "code", "error").any {
+            (call.request.queryParameters.getAll(it)?.size ?: 0) > 1
+        }
+        val registration = if (ambiguous) null else state?.let(callbacks::get)
         if (state.isNullOrBlank() || registration == null) {
             call.respondText(
                 text = invalidCallbackHtml(),
@@ -170,6 +175,7 @@ class OAuthLoopbackCallbackServer(
             state = state,
             error = error,
             errorDescription = call.request.queryParameters["error_description"],
+            clientId = call.request.queryParameters["client_id"],
         )
         val responseHtml = if (error == null) successHtml() else errorHtml()
         if (!registration.claimed.compareAndSet(false, true)) {
@@ -235,8 +241,8 @@ class OAuthLoopbackCallbackServer(
     private fun successHtml() = callbackPage(
         tone = "success",
         symbol = "&#10003;",
-        title = localizedString(R.string.oauth_callback_success_title, "Authorization complete"),
-        message = localizedString(
+        title = returnMessage ?: localizedString(R.string.oauth_callback_success_title, "Authorization complete"),
+        message = if (returnMessage != null) "" else localizedString(
             R.string.oauth_callback_success_message,
             "The account has been connected successfully.",
         ),

@@ -1,4 +1,5 @@
 {
+  "siwcPhoneOnly": "Manage ChatGPT (SIWC) and send messages from the mobile chat.",
   "codex": {
     "accounts": "Codex accounts",
     "access": "Manage on the phone or enable HTTPS and a password in Web settings and sign in.",
@@ -504,6 +505,7 @@
     "openai": "OpenAI",
     "google": "Google",
     "claude": "Claude",
+    "siwc": "ChatGPT (SIWC)",
     "codex": "Codex",
     "devin": "Devin",
     "antigravity": "Antigravity"

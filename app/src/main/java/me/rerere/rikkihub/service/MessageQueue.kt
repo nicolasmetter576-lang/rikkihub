@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.service
 
+import me.rerere.rikkihub.data.siwc.SiwcPermit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,6 +23,7 @@ data class QueuedMessage(
     val runId: Uuid = Uuid.random(),
     val modelOverrideId: Uuid? = null,
     val literalInput: Boolean = false,
+    val siwcPermit: SiwcPermit? = null,
     val postAction: AssistivePostAction = AssistivePostAction.NONE,
 )
 
@@ -109,13 +111,14 @@ class MessageQueue {
     }
 
     @Synchronized
-    fun finishEdit(id: Uuid, parts: List<UIMessagePart>? = null): QueuedMessage? {
+    fun finishEdit(id: Uuid, parts: List<UIMessagePart>? = null, siwcPermit: SiwcPermit? = null): QueuedMessage? {
         if (parts != null && parts.isEmptyInputMessage()) return null
         val previous = state.value.messages.find { it.id == id } ?: return null
         mutableState.value = state.value.copy(
             messages = state.value.messages.map {
                 if (it.id == id) it.copy(
                     parts = parts?.toList() ?: it.parts,
+                    siwcPermit = if (parts == null) it.siwcPermit else siwcPermit,
                     isEditing = false
                 ) else it
             },

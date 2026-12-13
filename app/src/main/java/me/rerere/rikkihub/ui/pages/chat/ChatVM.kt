@@ -219,9 +219,9 @@ class ChatVM(
     fun beginEditQueuedMessage(id: Uuid) = chatService.beginEditQueuedMessage(_conversationId, id)
 
     fun finishEditQueuedMessage(id: Uuid, parts: List<UIMessagePart>?) =
-        chatService.finishEditQueuedMessage(_conversationId, id, parts)
+        chatService.finishEditQueuedMessage(_conversationId, id, parts, chatService.phoneChatPermit(currentChatModel.value))
 
-    fun resumeMessageQueue() = chatService.resumeMessageQueue(_conversationId)
+    fun resumeMessageQueue() = chatService.resumeMessageQueue(_conversationId, fromPhoneChat = true)
 
     // 生成完成
     val generationDoneFlow: SharedFlow<Uuid> = chatService.generationDoneFlow
@@ -281,11 +281,12 @@ class ChatVM(
      * @param content 消息内容
      * @param answer 是否触发消息生成，如果为false，则仅添加消息到消息列表中
      */
-    fun handleMessageSend(content: List<UIMessagePart>,answer: Boolean = true) {
+    fun handleMessageSend(content: List<UIMessagePart>, answer: Boolean = true, fromBoard: Boolean = false) {
         if (content.isEmptyInputMessage()) return
         analytics.logEvent("ai_send_message", null)
 
-        chatService.sendMessage(_conversationId, content, answer)
+        val permit = if (fromBoard) null else chatService.phoneChatPermit(currentChatModel.value)
+        chatService.sendMessage(_conversationId, content, answer, permit)
     }
 
     fun handleMessageEdit(
@@ -411,7 +412,7 @@ class ChatVM(
         chatService.editContext(_conversationId, edit)
 
     internal suspend fun sendPreview(parts: List<UIMessagePart>, token: String) =
-        chatService.sendPreview(_conversationId, parts, token)
+        chatService.sendPreview(_conversationId, parts, token, chatService.phoneChatPermit(currentChatModel.value))
 
     suspend fun loadContextUsageBreakdown(draftParts: List<UIMessagePart>) =
         chatService.contextUsageBreakdown(_conversationId, draftParts)
@@ -429,7 +430,7 @@ class ChatVM(
         regenerateAssistantMsg: Boolean = true
     ) {
         analytics.logEvent("ai_regenerate_at_message", null)
-        runUnlessCompressing { chatService.regenerateAtMessage(_conversationId, message, regenerateAssistantMsg) }
+        runUnlessCompressing { chatService.regenerateAtMessage(_conversationId, message, regenerateAssistantMsg, chatService.phoneChatPermit(currentChatModel.value)) }
     }
 
     /** 重掷最新一条用户消息的骰子并重新生成回复。 */
@@ -451,7 +452,7 @@ class ChatVM(
         reason: String = ""
     ) {
         analytics.logEvent("ai_tool_approval", null)
-        runUnlessCompressing { chatService.handleToolApproval(_conversationId, toolCallId, approved, reason) }
+        runUnlessCompressing { chatService.handleToolApproval(_conversationId, toolCallId, approved, reason, siwcPermit = chatService.phoneChatPermit(currentChatModel.value)) }
     }
 
     fun handleToolAnswer(
@@ -459,7 +460,7 @@ class ChatVM(
         answer: String,
     ) {
         analytics.logEvent("ai_tool_answer", null)
-        runUnlessCompressing { chatService.handleToolApproval(_conversationId, toolCallId, approved = true, answer = answer) }
+        runUnlessCompressing { chatService.handleToolApproval(_conversationId, toolCallId, approved = true, answer = answer, siwcPermit = chatService.phoneChatPermit(currentChatModel.value)) }
     }
 
     fun stopGeneration() {

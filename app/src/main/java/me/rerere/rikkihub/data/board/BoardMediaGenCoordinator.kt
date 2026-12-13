@@ -911,7 +911,7 @@ private fun aiProviderBaseUrl(provider: ProviderSetting): String? = when (provid
     is ProviderSetting.OpenAI -> provider.baseUrl
     is ProviderSetting.Google -> provider.baseUrl
     is ProviderSetting.Claude -> provider.baseUrl
-    is ProviderSetting.Codex,
+    is ProviderSetting.Siwc, is ProviderSetting.Codex,
     is ProviderSetting.Devin,
     is ProviderSetting.Antigravity,
     -> null

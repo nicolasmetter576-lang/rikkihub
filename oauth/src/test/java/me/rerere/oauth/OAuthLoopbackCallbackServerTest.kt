@@ -19,6 +19,26 @@ class OAuthLoopbackCallbackServerTest {
     private val httpClient = OkHttpClient()
 
     @Test
+    fun `issued registration is unique and the callback does not claim verified sign in`() = runBlocking {
+        val server = OAuthLoopbackCallbackServer(callbackPath = "/auth/callback", returnMessage = "Return to app")
+        val session = server.openSession("pending")
+        try {
+            val url = "${session.redirectUri}?code=value&state=pending&client_id=issued"
+            execute("$url&client_id=another").use { assertEquals(400, it.code) }
+            execute("$url&state=pending").use { assertEquals(400, it.code) }
+            execute(url).use {
+                val html = it.body.string()
+                assertTrue(html.contains("Return to app"))
+                assertFalse(html.contains("issued"))
+                assertFalse(html.contains("connected successfully"))
+            }
+            assertEquals("issued", session.awaitCallback(5.seconds)?.clientId)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
     fun `callback is delivered only to matching state`() = runBlocking {
         val server = OAuthLoopbackCallbackServer()
         val session = server.openSession("expected-state")

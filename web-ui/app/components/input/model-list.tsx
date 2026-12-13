@@ -167,7 +167,7 @@ export function ModelList({
     }
 
     return settings.providers
-      .filter((provider) => provider.enabled)
+      .filter((provider) => provider.enabled && provider.type !== "siwc")
       .map((provider) => {
         const models = provider.models.filter((model) => {
           return model.type === "CHAT" && modelMatchesKeywords(model, searchKeywords);

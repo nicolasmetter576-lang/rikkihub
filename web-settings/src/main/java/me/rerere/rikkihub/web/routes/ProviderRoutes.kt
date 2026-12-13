@@ -148,6 +148,7 @@ fun Route.providerRoutes(
             settingsStore.update { current ->
                 val existing = current.providers.find { it.id == id }
                     ?: throw NotFoundException("Provider not found")
+                if (existing is ProviderSetting.Siwc) throw BadRequestException("Manage ChatGPT on the phone")
                 previous = existing
                 val next = mergeProvider(existing, draft)
                 merged = next
@@ -277,6 +278,7 @@ private suspend fun updateProvider(
     settingsStore.update { settings ->
         val existing = settings.providers.find { it.id == id }
             ?: throw NotFoundException("Provider not found")
+        if (existing is ProviderSetting.Siwc) throw BadRequestException("Manage ChatGPT on the phone")
         val next = transform(existing)
         updated = next
         settings.copy(

@@ -533,6 +533,37 @@ sealed class ProviderSetting {
     }
 
     @Serializable
+    @SerialName("siwc")
+    data class Siwc(
+        override val id: Uuid = Uuid.random(),
+        override val enabled: Boolean = false,
+        override val name: String = "ChatGPT (SIWC)",
+        override val models: List<Model> = emptyList(),
+        override val balanceOption: BalanceOption = BalanceOption(),
+        override val customHeaders: List<CustomHeader> = emptyList(),
+        @Transient override val builtIn: Boolean = true,
+        @Transient override val description: @Composable (() -> Unit) = {},
+        @Transient override val shortDescription: @Composable (() -> Unit) = {},
+    ) : ProviderSetting() {
+        override fun addModel(model: Model) = copy(models = models + model)
+        override fun editModel(model: Model) = copy(models = models.map { if (it.id == model.id) model else it })
+        override fun delModel(model: Model) = copy(models = models.filterNot { it.id == model.id })
+        override fun moveMove(from: Int, to: Int) = copy(models = models.toMutableList().apply { add(to, removeAt(from)) })
+
+        override fun copyProvider(
+            id: Uuid,
+            enabled: Boolean,
+            name: String,
+            models: List<Model>,
+            balanceOption: BalanceOption,
+            customHeaders: List<CustomHeader>,
+            builtIn: Boolean,
+            description: @Composable () -> Unit,
+            shortDescription: @Composable () -> Unit,
+        ) = copy(id, enabled, name, models, balanceOption, customHeaders, builtIn, description, shortDescription)
+    }
+
+    @Serializable
     @SerialName("devin")
     data class Devin(
         override val id: Uuid = Uuid.random(),

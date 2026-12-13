@@ -300,7 +300,8 @@ internal fun ChatInput(
     }
 
     val model = modelListState.currentModel
-    val codex = model?.findProvider(settings.providers) as? ProviderSetting.Codex
+    val modelProvider = model?.findProvider(settings.providers)
+    val codex = modelProvider as? ProviderSetting.Codex
     val codexAccounts = if (codex != null && codexDialog != null) {
         koinInject<CodexAccountRepository>().accounts.collectAsStateWithLifecycle().value
     } else emptyList()
@@ -318,6 +319,9 @@ internal fun ChatInput(
         collaborationButton = collaborationButton,
         readOnly = polishing,
         beforePanel = {
+            if (cliCapsule == null && modelProvider is ProviderSetting.Siwc) {
+                me.rerere.rikkihub.ui.pages.setting.components.SiwcUsageNotice(modelProvider.enabled)
+            }
             if (codexDialog != null && assistiveConversationId != null) {
                 CodexNotices(assistiveConversationId, codexDialog, modelListState::open)
             }

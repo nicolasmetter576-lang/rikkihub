@@ -31,6 +31,7 @@ export const DEFAULT_ASSISTANTS_IDS = [
 
 export const BUILTIN_PROVIDER_IDS = [
   "1eeea727-9ee5-4cae-93e6-6fb01a4d051e",
+  "1bb82342-e351-4b1d-8b14-ff36b5a5db54",
   "7ce7e322-b995-4b0c-9d48-42e08dcfcdda",
   "19cdb024-3cd6-49d5-bcaf-c48dc48431b4",
   "3f9b2c71-6d4e-4a8b-9c15-7e2d0a6b8f43",
@@ -138,6 +139,7 @@ export function getProviderType(provider: { type?: string } | null | undefined):
   switch (provider?.type) {
     case "google":
     case "claude":
+    case "siwc":
     case "codex":
     case "devin":
     case "antigravity":

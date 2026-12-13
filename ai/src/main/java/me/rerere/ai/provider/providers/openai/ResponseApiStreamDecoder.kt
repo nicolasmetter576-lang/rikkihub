@@ -25,7 +25,7 @@ import me.rerere.ai.util.parseErrorDetail
 import me.rerere.common.http.jsonObjectOrNull
 import java.io.IOException
 
-internal class ResponseApiStreamDecoder(
+class ResponseApiStreamDecoder(
     interruptedFinalAnswer: ((IOException) -> Exception)? = null,
 ) : StreamChunkDecoder {
     private val state = ResponseStreamState()
@@ -46,7 +46,7 @@ internal class ResponseApiStreamDecoder(
         return acceptPayload(payload)
     }
 
-    internal fun acceptPayload(payload: JsonObject): DecodeResult {
+    fun acceptPayload(payload: JsonObject): DecodeResult {
         if (state.finished) return DecodeResult(completed = true)
         val chunks = try {
             parseEvent(payload)

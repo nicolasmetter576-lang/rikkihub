@@ -31,6 +31,7 @@ import { toast } from "sonner";
 
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
 import { AssistantQuickConfigDialog } from "./assistant-quick-config";
+import { useCurrentModel } from "~/hooks/use-current-model";
 import { useCodexControls, CodexNotice } from "./codex-controls";
 import { ModelList } from "~/components/input/model-list";
 import { ReasoningPickerButton } from "~/components/input/reasoning-picker";
@@ -409,6 +410,9 @@ function ChatInputInner({
   );
   const { currentAssistant, settings } = useCurrentAssistant();
   const isCliSession = Boolean(conversation?.cliSession);
+  const { currentProvider } = useCurrentModel();
+  const { t: settingsText } = useTranslation("settings");
+  const phoneOnly = !isCliSession && currentProvider?.type === "siwc";
   const codex = useCodexControls(conversation?.id, isCliSession);
   const agy = !isEditing && conversation?.cliSession?.agentId === "builtin:agy";
   const compact = agy ? cliCompactInput(value) : null;
@@ -551,7 +555,7 @@ function ChatInputInner({
 
   // 与 App 一致：生成中有输入 → 发送（消息进入队列）；生成中无输入 → 停止
   const canStop = ready && Boolean(onStop) && isGenerating && isEmpty && !disabled;
-  const canSend = ready && !disabled && !isEmpty;
+  const canSend = ready && !disabled && !isEmpty && (!phoneOnly || isEditing);
   const canUpload = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canSwitchModel = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canUseQuickMessage = ready && !disabled && !uploading && !submitting && !polishing;
@@ -1071,6 +1075,7 @@ function ChatInputInner({
             </div>
           ) : null}
 
+          {phoneOnly && <p className="text-sm text-muted-foreground">{settingsText("siwcPhoneOnly")}</p>}
           {codex && <CodexNotice key={conversation?.id} controls={codex} />}
           {attachments.length > 0 ? (
             <div className="flex flex-wrap gap-2 px-2 pt-1">

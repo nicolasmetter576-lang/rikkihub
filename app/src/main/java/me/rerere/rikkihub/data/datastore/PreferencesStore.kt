@@ -1280,6 +1280,12 @@ class SettingsStore private constructor(
                         else provider.copy(models = models, apiKeys = apiKeys)
                     }
 
+                    is ProviderSetting.Siwc -> {
+                        val models = provider.models.distinctByPreservingIdentity { it.id }
+                        if (models === provider.models && provider.customHeaders.isEmpty()) provider
+                        else provider.copy(models = models, customHeaders = emptyList())
+                    }
+
                     is ProviderSetting.Codex -> {
                         val models = provider.models.distinctByPreservingIdentity { model -> model.id }
                         if (models === provider.models) provider else provider.copy(models = models)

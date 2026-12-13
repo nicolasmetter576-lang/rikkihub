@@ -64,6 +64,7 @@ class ProviderManager(
             is ProviderSetting.OpenAI -> getProvider("openai")
             is ProviderSetting.Google -> getProvider("google")
             is ProviderSetting.Claude -> getProvider("claude")
+            is ProviderSetting.Siwc -> getProvider("siwc")
             is ProviderSetting.Codex -> getProvider("codex")
             is ProviderSetting.Devin -> getProvider("devin")
             is ProviderSetting.Antigravity -> getProvider("antigravity")

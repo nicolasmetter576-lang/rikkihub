@@ -1325,10 +1325,11 @@ private fun ChatPageContent(
     val boardSend: (String) -> Unit = { text ->
         if (stewardViewActive) {
             sendToCompanion(text)
-        } else if (conversation.cliSession == null && currentChatModel == null) {
+        } else if (conversation.cliSession == null && (currentChatModel == null ||
+                currentChatModel.findProvider(setting.providers, false) is ProviderSetting.Siwc)) {
             inputState.setMessageText(text)
         } else {
-            vm.handleMessageSend(listOf(UIMessagePart.Text(text)))
+            vm.handleMessageSend(listOf(UIMessagePart.Text(text)), fromBoard = true)
             scope.launch {
                 delay(100.milliseconds)
                 chatListState.requestScrollToItem(conversation.messageNodes.size + 5)

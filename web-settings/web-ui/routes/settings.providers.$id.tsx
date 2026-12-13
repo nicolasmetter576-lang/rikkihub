@@ -91,7 +91,7 @@ type ProviderDraft = {
   apiKeys: ApiKeyDraftItem[];
   rotationStrategy: CredentialRotationStrategy;
   baseUrl: string;
-  type: "openai" | "google" | "claude" | "codex" | "devin" | "antigravity";
+  type: "openai" | "google" | "claude" | "codex" | "siwc" | "devin" | "antigravity";
   chatCompletionsPath: string;
   responsesPath: string;
   useResponseApi: boolean;
@@ -259,6 +259,9 @@ export default function SettingsProviderDetailPage() {
     return <p className="text-sm text-muted-foreground">{t("common.not_found")}</p>;
   }
 
+  if (draft.type === "siwc") {
+    return <p className="text-sm text-muted-foreground">{t("siwcPhoneOnly")}</p>;
+  }
   const type = draft.type;
   const builtinLocked = isBuiltInProvider(provider.id);
   const modelsDevPanel = (

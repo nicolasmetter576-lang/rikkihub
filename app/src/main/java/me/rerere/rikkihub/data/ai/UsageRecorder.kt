@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai
 
+import me.rerere.rikkihub.data.siwc.SiwcPermit
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -54,6 +55,7 @@ data class UsageTag(
     val conversationId: Uuid? = null,
     val codexOwner: Uuid? = conversationId,
     val codexTurn: CodexTurn? = null,
+    val siwcPermit: SiwcPermit? = null,
 )
 
 /**
@@ -61,6 +63,7 @@ data class UsageTag(
  * 不在记录器包装的调用里时没有这个元素，[reportUsageAccount] 什么也不做。
  */
 class UsageAccountSlot : AbstractCoroutineContextElement(Key) {
+    internal var siwcPermit: SiwcPermit? = null
     internal var codexTask: CodexTask? = null
 
     @Volatile
@@ -226,7 +229,10 @@ class UsageRecorder(
             params: TextGenerationParams,
         ): TextGenerationResult {
             spendGuard?.check(providerSetting)
-            val slot = UsageAccountSlot().also { it.codexTask = codex }
+            val slot = UsageAccountSlot().also {
+                it.codexTask = codex
+                it.siwcPermit = tag.siwcPermit
+            }
             val startedAt = clock()
             val result = withContext(slot) { delegate.generateText(providerSetting, messages, params) }
             (result.usage ?: TokenUsage().takeIf { slot.quotaReadings.isNotEmpty() })?.let {
@@ -243,7 +249,10 @@ class UsageRecorder(
         ): Flow<StreamChunk> {
             spendGuard?.check(providerSetting)
             return flow {
-                val slot = UsageAccountSlot().also { it.codexTask = codex }
+                val slot = UsageAccountSlot().also {
+                    it.codexTask = codex
+                    it.siwcPermit = tag.siwcPermit
+                }
                 val startedAt = clock()
                 val usage = UsageAccumulator()
                 try {

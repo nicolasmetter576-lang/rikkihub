@@ -54,7 +54,7 @@ fun ProviderConfigure(
             is ProviderSetting.OpenAI -> ProviderConfigureOpenAI(provider, onEdit)
             is ProviderSetting.Google -> ProviderConfigureGoogle(provider, onEdit)
             is ProviderSetting.Claude -> ProviderConfigureClaude(provider, onEdit)
-            is ProviderSetting.Codex -> Unit
+            is ProviderSetting.Siwc, is ProviderSetting.Codex -> Unit
             is ProviderSetting.Devin -> Unit
             is ProviderSetting.Antigravity -> Unit
         }
@@ -68,7 +68,7 @@ fun ProviderSetting.convertTo(type: KClass<out ProviderSetting>): ProviderSettin
         is ProviderSetting.OpenAI -> this.apiKey
         is ProviderSetting.Google -> this.apiKey
         is ProviderSetting.Claude -> this.apiKey
-        is ProviderSetting.Codex -> "" // OAuth, no API key
+        is ProviderSetting.Siwc, is ProviderSetting.Codex -> "" // OAuth, no API key
         is ProviderSetting.Devin -> "" // OAuth, no API key
         is ProviderSetting.Antigravity -> "" // OAuth, no API key
     }
@@ -88,7 +88,7 @@ fun ProviderSetting.convertTo(type: KClass<out ProviderSetting>): ProviderSettin
         is ProviderSetting.OpenAI -> this.baseUrl
         is ProviderSetting.Google -> this.baseUrl
         is ProviderSetting.Claude -> this.baseUrl
-        is ProviderSetting.Codex -> "" // OAuth, no base URL
+        is ProviderSetting.Siwc, is ProviderSetting.Codex -> "" // OAuth, no base URL
         is ProviderSetting.Devin -> "" // OAuth, no base URL
         is ProviderSetting.Antigravity -> "" // OAuth, no base URL
     }
@@ -130,7 +130,7 @@ internal fun ProviderSetting.defaultBaseUrlForReset(): String {
             is ProviderSetting.OpenAI -> if (defaultProvider is ProviderSetting.OpenAI) return defaultProvider.baseUrl
             is ProviderSetting.Google -> if (defaultProvider is ProviderSetting.Google) return defaultProvider.baseUrl
             is ProviderSetting.Claude -> if (defaultProvider is ProviderSetting.Claude) return defaultProvider.baseUrl
-            is ProviderSetting.Codex -> Unit
+            is ProviderSetting.Siwc, is ProviderSetting.Codex -> Unit
             is ProviderSetting.Devin -> Unit
             is ProviderSetting.Antigravity -> Unit
         }
@@ -139,7 +139,7 @@ internal fun ProviderSetting.defaultBaseUrlForReset(): String {
         is ProviderSetting.OpenAI -> ProviderSetting.OpenAI().baseUrl
         is ProviderSetting.Google -> ProviderSetting.Google().baseUrl
         is ProviderSetting.Claude -> ProviderSetting.Claude().baseUrl
-        is ProviderSetting.Codex -> "" // OAuth, no base URL
+        is ProviderSetting.Siwc, is ProviderSetting.Codex -> "" // OAuth, no base URL
         is ProviderSetting.Devin -> "" // OAuth, no base URL
         is ProviderSetting.Antigravity -> "" // OAuth, no base URL
     }
@@ -151,7 +151,7 @@ internal fun ProviderSetting.resetBaseUrlToDefault(): ProviderSetting {
         is ProviderSetting.OpenAI -> this.copy(baseUrl = defaultBaseUrl)
         is ProviderSetting.Google -> this.copy(baseUrl = defaultBaseUrl)
         is ProviderSetting.Claude -> this.copy(baseUrl = defaultBaseUrl)
-        is ProviderSetting.Codex -> this
+        is ProviderSetting.Siwc, is ProviderSetting.Codex -> this
         is ProviderSetting.Devin -> this
         is ProviderSetting.Antigravity -> this
     }
@@ -162,7 +162,7 @@ internal fun ProviderSetting.isUsingDefaultBaseUrl(): Boolean {
         is ProviderSetting.OpenAI -> this.baseUrl
         is ProviderSetting.Google -> this.baseUrl
         is ProviderSetting.Claude -> this.baseUrl
-        is ProviderSetting.Codex -> return true
+        is ProviderSetting.Siwc, is ProviderSetting.Codex -> return true
         is ProviderSetting.Devin -> return true
         is ProviderSetting.Antigravity -> return true
     }

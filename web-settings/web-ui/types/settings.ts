@@ -250,7 +250,7 @@ export interface ProviderModel {
   [key: string]: unknown;
 }
 
-export type ProviderType = "openai" | "google" | "claude" | "codex" | "devin" | "antigravity";
+export type ProviderType = "openai" | "google" | "claude" | "codex" | "siwc" | "devin" | "antigravity";
 export type ClaudePromptCacheTtl = "5m" | "1h";
 export type CredentialRotationStrategy = "round_robin" | "failover";
 
@@ -364,6 +364,7 @@ export type ProviderProfile =
   | OpenAIProviderProfile
   | GoogleProviderProfile
   | ClaudeProviderProfile
+  | (ProviderProfileBase & { type: "siwc" })
   | CodexProviderProfile
   | DevinProviderProfile
   | AntigravityProviderProfile;

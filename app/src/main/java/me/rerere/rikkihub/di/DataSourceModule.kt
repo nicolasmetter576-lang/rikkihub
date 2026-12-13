@@ -43,6 +43,8 @@ import me.rerere.rikkihub.data.codex.CodexSockets
 import me.rerere.rikkihub.data.codex.CodexCredentialStore
 import me.rerere.rikkihub.data.codex.CodexOAuthManager
 import me.rerere.rikkihub.data.codex.CodexProvider
+import me.rerere.rikkihub.data.siwc.SiwcAccounts
+import me.rerere.rikkihub.data.siwc.SiwcProvider
 import me.rerere.ai.provider.providers.antigravity.AntigravityChatApi
 import me.rerere.ai.provider.providers.devin.DevinChatApi
 import me.rerere.rikkihub.data.antigravity.AntigravityAccountRepository
@@ -410,6 +412,7 @@ val dataSourceModule = module {
         client.also { SearchService.init(it, get()) }
     }
 
+    single { SiwcAccounts.create(get(), get()) }
     single<OkHttpClient>(named("codex")) {
         // Derived from the main client so it inherits SettingsProxySelector and timeouts,
         // without the request/HTTP logging interceptors.
@@ -514,6 +517,7 @@ val dataSourceModule = module {
             context = get(),
             ccDisguiseConfigProvider = { settingsStore.settingsFlow.value.ccDisguiseConfig },
         ).also { pm ->
+            pm.registerProvider("siwc", SiwcProvider(get()))
             pm.registerProvider(
                 "codex",
                 CodexProvider(

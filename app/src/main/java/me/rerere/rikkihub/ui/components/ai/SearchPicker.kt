@@ -94,7 +94,7 @@ internal fun currentSearchMode(enableSearch: Boolean, model: Model?): SearchMode
 
 /** Google、Claude 和使用 Responses API 的 OpenAI Provider 支持内置搜索 */
 internal fun supportsBuiltInSearch(provider: ProviderSetting?): Boolean =
-    provider is ProviderSetting.Codex || provider is ProviderSetting.Google ||
+    provider is ProviderSetting.Siwc || provider is ProviderSetting.Codex || provider is ProviderSetting.Google ||
         provider is ProviderSetting.Claude ||
         provider is ProviderSetting.OpenAI && provider.useResponseApi
 
