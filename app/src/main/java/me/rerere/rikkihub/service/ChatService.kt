@@ -24,6 +24,9 @@ import me.rerere.rikkihub.data.ai.truncateByCodePoints
 import me.rerere.rikkihub.data.ai.wrapOrSelf
 import me.rerere.rikkihub.data.ai.UsageTag
 import me.rerere.rikkihub.data.ai.UsageSource
+import me.rerere.rikkihub.data.codex.CodexProvider
+import me.rerere.rikkihub.data.codex.CodexDialog
+import me.rerere.rikkihub.data.codex.CodexSelectionError
 import me.rerere.rikkihub.data.ai.UsageRecorder
 import me.rerere.rikkihub.data.workspace.WorkspaceFileSnapshotTransformer
 import me.rerere.rikkihub.data.workspace.withWorkspaceFileSnapshot
@@ -1470,7 +1473,7 @@ class ChatService(
         dispatchNextQueuedMessage(conversationId)
     }
 
-    private data class PreviewTicket(
+    internal data class PreviewTicket(
         val conversation: Conversation,
         val settings: Settings,
         val policy: ContextPolicy,
@@ -1581,6 +1584,69 @@ class ChatService(
         return reply
     }
 
+    private val codex: CodexProvider?
+        get() = runCatching { providerManager.getProvider("codex") as? CodexProvider }.getOrNull()
+
+    private fun prepareCodexQueue(session: ConversationSession, next: QueuedMessage, preview: PreviewTicket?): Job? {
+        if (!next.answer || session.state.value.cliSession != null) return null
+        val settings = settingsStore.settingsFlow.value
+        val assistant = settings.getAssistantById(session.state.value.assistantId) ?: settings.getCurrentAssistant()
+        val model = settings.findModelById(next.modelOverrideId ?: assistant.chatModelId ?: settings.chatModelId)
+            ?: return null
+        val setting = model.findProvider(settings.providers) as? ProviderSetting.Codex ?: return null
+        val provider = codex ?: return null
+        if (session.codexTurn?.let { it.id == next.runId.toString() && it.modelUuid == model.id.toString() } == true) return null
+
+        val job = startGenerationJob(session.id, keepAliveInBackground = false) {
+            try {
+                val turn = provider.prepare(setting, session.id.toString(), next.runId.toString(), model, next.parts)
+                synchronized(session) {
+                    if (session.messageQueue.peekNext() == next) {
+                        session.codexTurn = turn
+                        if (preview != null) session.codexPreview = preview
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                session.messageQueue.pause()
+                next.reply?.completeExceptionally(error)
+                addError(error, session.id, title = context.getString(R.string.error_title_send_message))
+            }
+        }
+        session.setJob(job)
+        return job
+    }
+
+    internal suspend fun resumeCodex(id: Uuid, key: String?, once: Boolean, normal: Boolean) {
+        val dialogs = codex?.sessions ?: error("Codex unavailable")
+        withConversationSession(id) { session ->
+            initializeSession(session)
+            requireIdle(session, id, allowQueued = true)
+            val updated = dialogs.edit(id.toString()) { dialog ->
+                val previous = dialog.turn?.takeIf { it.paused }
+                check(previous != null || dialog.conflict != null) { "No suspended Codex request" }
+                dialog.copy(
+                    account = if (key != null && !once) key else dialog.account,
+                    turn = previous?.copy(
+                        key = key ?: previous.key,
+                        pinned = key != null || previous.pinned,
+                        fast = !normal && previous.fast,
+                    ),
+                    normalOnce = normal,
+                    conflict = null,
+                )
+            }
+            synchronized(session) {
+                session.codexTurn = null
+                if (updated.turn?.paused == true) {
+                    requireIdle(session, id, allowQueued = true)
+                    continueGenerationLocked(session, null)
+                } else resumeMessageQueue(id)
+            }
+        }
+    }
+
     private fun dispatchNextQueuedMessage(conversationId: Uuid, preview: PreviewTicket? = null): Job? {
         val session = sessions[conversationId] ?: return null
         synchronized(session) {
@@ -1595,6 +1661,7 @@ class ChatService(
             val peeked = session.messageQueue.peekNext() ?: return null
             try {
                 peeked.modelOverrideId?.let { requireOverrideModel(settingsStore.settingsFlow.value, it) }
+                prepareCodexQueue(session, peeked, preview)?.let { return it }
                 if (peeked.answer && autoCompressLocked(session, peeked)) return null
             } catch (e: AssistiveBindingException) {
                 pauseForModelError(session, e)
@@ -1604,7 +1671,9 @@ class ChatService(
             invalidateOverflowRetryLocked(session, resetQuota = true)
             session.submittingMessage = next
             session.beginMessageRun(next)
-            return sendQueuedMessage(session, next, preview)
+            val pendingPreview = session.codexPreview
+            session.codexPreview = null
+            return sendQueuedMessage(session, next, preview ?: pendingPreview?.takeIf { session.codexTurn?.id == next.runId.toString() })
         }
     }
 
@@ -2419,6 +2488,7 @@ class ChatService(
         texts: PromptTexts,
         globalTexts: PromptTexts,
         requestAssistant: Assistant,
+        codexSearch: String? = null,
         requestEnd: Int? = null,
         preview: Conversation? = null,
     ): suspend () -> ChatToolSnapshot = lambda@{
@@ -2447,7 +2517,8 @@ class ChatService(
         val snapshot = chatToolFactory.createSnapshot(
             disabledTools = policy.disabledTools,
             settings = freshSettings,
-            assistant = snapshotAssistant,
+            assistant = if (codexSearch == null) snapshotAssistant
+                else snapshotAssistant.copy(enableWebSearch = codexSearch == "local"),
             model = model,
             workspaceCwd = freshConversation.workspaceCwd,
             workspace = null,
@@ -2602,11 +2673,31 @@ class ChatService(
         // prompt/记忆/展示名（workspaceId 剥掉）。
         val conversationAssistant = settings.getAssistantById(initialConversation.assistantId)
         val policy = ContextJournal.policy(conversationId)
-        val assistant = policy.assistant(conversationAssistant ?: settings.getCurrentAssistant().copy(workspaceId = null))
-        // 模型在 run 开始固定：快照刷新绝不暗换模型。
-        val model = modelOverrideId?.let { requireOverrideModel(settings, it) }
-            ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
+        val baseAssistant = policy.assistant(conversationAssistant ?: settings.getCurrentAssistant().copy(workspaceId = null))
+        val previous = if (draft == null && generationType != GenerationType.REGENERATE) {
+            codex?.sessions?.get(conversationId.toString())?.turn?.takeIf {
+                it.paused || it.awaitingApproval || dryRunTurnPreparation && session.codexTurn?.id == it.id
+            }
+        } else null
+        val baseModel = previous?.let { settings.findModelById(Uuid.parse(it.modelUuid)) }
+            ?: modelOverrideId?.let { requireOverrideModel(settings, it) }
+            ?: settings.findModelById(baseAssistant.chatModelId ?: settings.chatModelId)
             ?: throw IllegalStateException("No chat model selected")
+        val codexSetting = baseModel.findProvider(settings.providers) as? ProviderSetting.Codex
+        val selected = if (codexSetting == null) null else {
+            session.codexTurn?.takeIf {
+                runId != null && it.id == runId.toString() && it.modelUuid == baseModel.id.toString() && previous == null
+            } ?: codex?.prepare(
+                codexSetting, conversationId.toString(), previous?.id ?: Uuid.random().toString(), baseModel,
+                initialConversation.currentMessages.take((messageRange?.endInclusive ?: Int.MAX_VALUE - 1) + 1)
+                    .lastOrNull { it.role == MessageRole.USER }?.parts.orEmpty(), resume = previous != null,
+            )
+        }
+        session.codexTurn = selected
+        val assistant = selected?.search?.let { baseAssistant.copy(enableWebSearch = it == "local") } ?: baseAssistant
+        val model = selected?.let {
+            CodexDialog(search = it.search).modelFor(baseModel).copy(contextLength = it.contextLength)
+        } ?: baseModel
 
         val senderName = if (assistant.useAssistantAvatar) {
             assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
@@ -2693,6 +2784,7 @@ class ChatService(
                 texts = runTexts,
                 globalTexts = runGlobalTexts,
                 requestAssistant = assistant,
+                codexSearch = selected?.search,
                 requestEnd = messageRange?.endInclusive,
             )
 
@@ -2789,6 +2881,7 @@ class ChatService(
             }
             // Hand off tool results before a following provider failure can cancel the stream.
             generationLoop.generateTextObserved(
+                usageTag = selected?.let { UsageTag(UsageSource.CHAT, assistant.id, conversationId, codexTurn = it) },
                 promptTexts = runTexts,
                 settings = settings,
                 model = model,
@@ -3060,10 +3153,25 @@ class ChatService(
                 )
                 record
             }
+            if (selected != null && failure == null && !historicalRegenerate) {
+                codex?.sessions?.edit(conversationId.toString()) { dialog ->
+                    if (dialog.turn?.id != selected.id) dialog
+                    else dialog.copy(turn = selected.copy(paused = true),
+                        conflict = (it as? CodexSelectionError)?.reasons?.joinToString() ?: "interrupted")
+                }
+            }
             if (failure != null) scheduleOverflowRetry(session, failure)
             Logging.log(TAG, "handleMessageComplete: $it")
             Logging.log(TAG, it.stackTraceToString())
         }.onSuccess {
+            if (selected != null) {
+                codex?.sessions?.edit(conversationId.toString()) { dialog ->
+                    if (dialog.turn?.id != selected.id) dialog else
+                        dialog.copy(turn = selected.copy(
+                            awaitingApproval = generationEnd == GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL,
+                        ))
+                }
+            }
             if (revision != null) {
                 // A replacement draft is part of the same turn. Do not repeat title, suggestions or memory jobs.
                 if (!completeReply) addError(
@@ -6083,7 +6191,13 @@ class ChatService(
             session.compressSuggestion.value = null
             return false
         }
-        val budget = inputBudgetFor(conversation, settings, next.modelOverrideId) ?: return false
+        val selected = session.codexTurn?.takeIf { it.id == next.runId.toString() }
+        val budget = selected?.let {
+            settings.findModelById(Uuid.parse(it.modelUuid))?.let { model ->
+                compressionInputBudget(model.copy(contextLength = it.contextLength),
+                    settings.getAssistantById(conversation.assistantId)?.maxTokens)
+            }
+        } ?: inputBudgetFor(conversation, settings, next.modelOverrideId) ?: return false
         val pendingText = next.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
         val usage = conversation.contextUsage(pendingText)
         val percent = usagePercent(usage.tokens, budget) ?: return false
@@ -6567,6 +6681,12 @@ class ChatService(
         synchronized(session) {
             check(session.compressJob === job)
             session.rememberCliResult(final)
+            if (origin == CompressOrigin.AUTO && final.status != CompressStatus.SUCCEEDED &&
+                session.codexTurn?.pinned == true && session.messageQueue.peekNext()?.runId?.toString() == session.codexTurn?.id
+            ) {
+                session.messageQueue.pause()
+                session.autoCompressHistoryKey = null
+            }
             if (cliPlan?.hasFollowUp == true && final.status != CompressStatus.SUCCEEDED) session.messageQueue.pause()
             session.compressJob = null
             session.compressState.value = final
@@ -7036,6 +7156,7 @@ class ChatService(
             messageNodes = listOf(checkpointNode) + copiedTailNodes,
             existingTitles = existingTitles,
         )
+        codex?.sessions?.inherit(current.id.toString(), newConversation.id.toString())
         saveConversation(newConversation.id, newConversation)
         memoryConsolidationScheduler.onConversationForked(newConversation)
         return newConversation
@@ -8478,6 +8599,7 @@ class ChatService(
             remoteWorkspace = forkRemote,
         )
 
+        codex?.sessions?.inherit(conversationId.toString(), forkConversation.id.toString())
         saveConversation(forkConversation.id, forkConversation)
         boardRepository.copyForFork(
             sourceConversationId = conversationId.toString(),

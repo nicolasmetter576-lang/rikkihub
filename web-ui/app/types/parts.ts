@@ -27,6 +27,7 @@ export interface TextPart extends BaseMessagePart {
 }
 
 export interface ImagePart extends BaseMessagePart {
+  originalDetail?: boolean;
   type: "image";
   url: string;
 }

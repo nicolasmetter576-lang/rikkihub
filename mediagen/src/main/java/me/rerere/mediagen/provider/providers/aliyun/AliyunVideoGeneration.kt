@@ -70,6 +70,7 @@ internal class AliyunVideoGeneration(
                                 is MediaGenerationInput.Image -> {
                                     put(
                                         "type", when (input.role) {
+                                            ImageRole.MASK, ImageRole.MARKUP -> error("Edit layers are not video inputs")
                                             ImageRole.FIRST_FRAME -> "first_frame"
                                             ImageRole.LAST_FRAME -> "last_frame"
                                             ImageRole.REFERENCE -> "reference_image"

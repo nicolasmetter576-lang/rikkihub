@@ -523,12 +523,19 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
     }
 
     private fun resumeMemoryConsolidation() {
+        val codexSockets = get<me.rerere.rikkihub.data.codex.CodexSockets>()
+        val connectivity = getSystemService(android.net.ConnectivityManager::class.java)
+        connectivity.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) = codexSockets.clearIdle()
+            override fun onLost(network: android.net.Network) = codexSockets.clearIdle()
+        })
         var idleWalCheckpointJob: Job? = null
         // 应用被切走后进程随时可能被冻结，等不到空闲计时结束，这时直接开始整理
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             LifecycleEventObserver { _, event ->
                 when (event) {
                     Lifecycle.Event.ON_START -> {
+                        codexSockets.foreground(true)
                         idleWalCheckpointJob?.cancel()
                         idleWalCheckpointJob = null
                         get<AppScope>().launch(Dispatchers.IO) { get<ModelsDevUpdater>().refreshIfDue() }
@@ -540,6 +547,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                             .onAppForegroundChanged(true)
                     }
                     Lifecycle.Event.ON_STOP -> {
+                        codexSockets.foreground(false)
                         get<MemoryConsolidationScheduler>().onAppHidden()
                         get<me.rerere.rikkihub.data.cli.AcpSessionManager>()
                             .onAppBackgroundChanged(true)

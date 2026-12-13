@@ -29,6 +29,8 @@ internal class ResponseApiStreamDecoder(
     interruptedFinalAnswer: ((IOException) -> Exception)? = null,
 ) : StreamChunkDecoder {
     private val state = ResponseStreamState()
+    private val completedItems = mutableSetOf<String>()
+    private val previewIndexes = mutableMapOf<String, Int>()
     private val finalAnswer = interruptedFinalAnswer?.let(::FinalAnswerTracker)
 
     override fun accept(event: SseEvent): DecodeResult {
@@ -41,6 +43,11 @@ internal class ResponseApiStreamDecoder(
             state.abort()
             throw error
         }
+        return acceptPayload(payload)
+    }
+
+    internal fun acceptPayload(payload: JsonObject): DecodeResult {
+        if (state.finished) return DecodeResult(completed = true)
         val chunks = try {
             parseEvent(payload)
         } catch (e: Throwable) {
@@ -154,8 +161,14 @@ internal class ResponseApiStreamDecoder(
                     state.startText(textId ?: error("item_id not found"))
                 } else emptyList()
             }
-            "response.content_part.done", "response.output_text.done" ->
-                state.endText(textId ?: error("item_id not found"))
+            "response.content_part.done", "response.output_text.done" -> {
+                val part = payload["part"] as? JsonObject
+                if (chunkType == "response.content_part.done" && part?.stringField("type") != "output_text") {
+                    return emptyList()
+                }
+                val full = payload.stringField("text") ?: part?.stringField("text")
+                state.completeText(textId ?: error("item_id not found"), full)
+            }
             "response.reasoning_summary_part.added" -> state.startReasoning(
                 summaryReasoningId ?: error("item_id not found"),
                 state.reasoningMetadata[itemId],
@@ -163,7 +176,15 @@ internal class ResponseApiStreamDecoder(
             )
             "response.reasoning_summary_part.done",
             "response.reasoning_summary_text.done",
-            "response.reasoning_text.done" -> emptyList()
+            "response.reasoning_text.done" -> {
+                val summary = chunkType != "response.reasoning_text.done"
+                val key = (if (summary) summaryReasoningId else contentReasoningId) ?: return emptyList()
+                state.reasoningSnapshot(
+                    key, payload.stringField("text") ?: (payload["part"] as? JsonObject)?.stringField("text"),
+                    state.reasoningMetadata[itemId],
+                    if (summary) ReasoningType.SUMMARY_TEXT else ReasoningType.REASONING_TEXT,
+                )
+            }
             "response.output_item.added" -> {
                 val item = payload["item"]?.jsonObject ?: error("chunk item not found")
                 val type = item["type"]?.jsonPrimitive?.content ?: error("chunk type not found")
@@ -213,21 +234,7 @@ internal class ResponseApiStreamDecoder(
                 if (type == "function_call_output") return functionCallOutput(item)
                 val id = item["id"]?.jsonPrimitive?.content ?: error("chunk id not found")
                 return when (type) {
-                    "reasoning" -> {
-                        val metadata = OpenAIReasoningMetadata(
-                            reasoningId = id,
-                            encryptedContent = item["encrypted_content"]?.jsonPrimitive?.contentOrNull,
-                        ).toMetadata()
-                        state.reasoningMetadata[id] = metadata
-                        state.endReasoningItem(id, metadata)
-                    }
-                    "image_generation_call" -> buildList {
-                        addAll(state.startImage(id))
-                        item["result"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotEmpty)?.let {
-                            add(StreamChunk.ImageSnapshot(id, it))
-                        }
-                        addAll(state.endImage(id))
-                    }
+                    "message", "reasoning", "image_generation_call" -> recoverOutput(id, item)
                     else -> if (isOpenAIServerToolCall(type)) {
                         val tool = item.toOpenAIServerTool()
                         state.endServerTool(
@@ -258,19 +265,74 @@ internal class ResponseApiStreamDecoder(
             )
             "response.image_generation_call.partial_image" -> {
                 val requiredItemId = itemId ?: error("item_id not found")
-                buildList {
-                    addAll(state.startImage(requiredItemId))
-                    add(StreamChunk.ImageSnapshot(
-                        requiredItemId,
-                        payload["partial_image_b64"]?.jsonPrimitive?.contentOrNull ?: "",
-                    ))
+                if (requiredItemId in completedItems) return emptyList()
+                val data = payload.stringField("partial_image_b64")?.takeIf { it.isNotBlank() } ?: return emptyList()
+                val position = (payload["partial_image_index"] as? JsonPrimitive)?.intOrNull
+                if (position != null) {
+                    if (position <= (previewIndexes[requiredItemId] ?: -1)) return emptyList()
+                    previewIndexes[requiredItemId] = position
                 }
+                state.startImage(requiredItemId) + StreamChunk.ImageSnapshot(requiredItemId, data,
+                    mimeType = payload.imageMime(data))
             }
             "response.completed", "response.incomplete" -> parseTerminalResponse(payload)
             "response.failed" -> failWithResponseError(payload)
             "response.cancelled" -> failCancelledResponse(payload)
             "error" -> failWithError(payload)
             else -> parseServerToolStatusEvent(chunkType, itemId)
+        }
+    }
+
+    private fun recoverMessage(id: String, item: JsonObject): List<StreamChunk> = buildList {
+        (item["content"] as? JsonArray)?.forEachIndexed { index, value ->
+            val part = value as? JsonObject ?: return@forEachIndexed
+            val field = when (part.stringField("type")) {
+                "output_text" -> "text"
+                "refusal" -> "refusal"
+                else -> return@forEachIndexed
+            }
+            val key = "$id:text:$index"
+            addAll(state.completeText(key, part.stringField(field)))
+        }
+    }
+
+    private fun recoverReasoning(id: String, item: JsonObject): List<StreamChunk> {
+        val metadata = OpenAIReasoningMetadata(
+            reasoningId = id,
+            encryptedContent = item.stringField("encrypted_content"),
+        ).toMetadata()
+        state.reasoningMetadata[id] = metadata
+        return buildList {
+            for (field in listOf("summary", "content")) {
+                val summary = field == "summary"
+                val type = if (summary) ReasoningType.SUMMARY_TEXT else ReasoningType.REASONING_TEXT
+                (item[field] as? JsonArray)?.forEachIndexed { index, value ->
+                    val part = value as? JsonObject ?: return@forEachIndexed
+                    if (part.stringField("type") != if (summary) "summary_text" else "reasoning_text") return@forEachIndexed
+                    addAll(state.reasoningSnapshot(
+                        "$id:reasoning:$field:$index", part.stringField("text"), metadata, type,
+                    ))
+                }
+            }
+            addAll(state.endReasoningItem(id, metadata))
+        }
+    }
+
+    private fun recoverOutput(id: String, item: JsonObject): List<StreamChunk> {
+        if (id in completedItems) return emptyList()
+        if (item.stringField("type") == "image_generation_call" && item.stringField("result").isNullOrBlank()) {
+            if (item.stringField("status") in setOf("failed", "cancelled")) throw HttpException("Image generation failed")
+            return emptyList()
+        }
+        completedItems.add(id)
+        return when (item.stringField("type")) {
+            "message" -> if (finalAnswer == null) recoverMessage(id, item) else emptyList()
+            "reasoning" -> recoverReasoning(id, item)
+            "image_generation_call" -> {
+                val image = item.responseImage()
+                state.startImage(id) + StreamChunk.ImageSnapshot(id, image.second, mimeType = image.first) + state.endImage(id)
+            }
+            else -> emptyList()
         }
     }
 
@@ -288,6 +350,16 @@ internal class ResponseApiStreamDecoder(
 
         val conversationTitle = extractJsonTitleString(response?.get("title"))
         return buildList {
+            if (status == "completed") {
+                (response?.get("output") as? JsonArray)?.forEach { value ->
+                    val item = value as? JsonObject ?: return@forEach
+                    val id = item.stringField("id") ?: return@forEach
+                    if (item.stringField("type") in setOf("message", "reasoning", "image_generation_call")) {
+                        addAll(recoverOutput(id, item))
+                    }
+                }
+                check(state.imagesComplete()) { "Image generation ended without a final image" }
+            }
             parseResponsesUsage(response?.get("usage") as? JsonObject)?.let { add(StreamChunk.Usage(it)) }
             addAll(state.finish(
                 finishReason = finishReason,
@@ -359,7 +431,27 @@ internal class ResponseApiStreamDecoder(
         }
 
         fun startText(id: String) = if (openTextIds.add(id)) listOf(StreamChunk.TextStart(id)) else emptyList()
-        fun textDelta(id: String, text: String) = startText(id) + StreamChunk.TextDelta(id, text)
+        private val received = mutableMapOf<String, StringBuilder>()
+
+        // A final snapshot can complete a matching prefix, but cannot replace divergent deltas.
+        private fun suffix(id: String, full: String?): String? {
+            if (full.isNullOrEmpty()) return null
+            val prefix = received[id] ?: return full
+            if (full.length <= prefix.length || !full.startsWith(prefix)) return null
+            return full.drop(prefix.length)
+        }
+
+        fun textDelta(id: String, text: String): List<StreamChunk> {
+            received.getOrPut(id) { StringBuilder() }.append(text)
+            return startText(id) + StreamChunk.TextDelta(id, text)
+        }
+
+        fun completeText(id: String, full: String?): List<StreamChunk> =
+            (suffix(id, full)?.let { textDelta(id, it) } ?: emptyList()) + endText(id)
+
+        fun reasoningSnapshot(id: String, full: String?, metadata: JsonObject?, type: ReasoningType) =
+            suffix(id, full)?.let { reasoningDelta(id, it, metadata, type) }.orEmpty()
+
         fun endText(id: String) = if (openTextIds.remove(id)) listOf(StreamChunk.TextEnd(id)) else emptyList()
         fun startReasoning(id: String, metadata: JsonObject?, reasoningType: ReasoningType) =
             if (openReasoningIds.add(id)) {
@@ -372,8 +464,10 @@ internal class ResponseApiStreamDecoder(
             text: String,
             metadata: JsonObject?,
             reasoningType: ReasoningType,
-        ) = startReasoning(id, metadata, reasoningType) +
-            StreamChunk.ReasoningDelta(id, text, metadata, reasoningType)
+        ): List<StreamChunk> {
+            received.getOrPut(id) { StringBuilder() }.append(text)
+            return startReasoning(id, metadata, reasoningType) + StreamChunk.ReasoningDelta(id, text, metadata, reasoningType)
+        }
         fun endReasoning(id: String, metadata: JsonObject?) =
             if (openReasoningIds.remove(id)) listOf(StreamChunk.ReasoningEnd(id, metadata)) else emptyList()
 
@@ -387,6 +481,7 @@ internal class ResponseApiStreamDecoder(
             return startReasoning(id, metadata, ReasoningType.REASONING_TEXT) + endReasoning(id, metadata)
         }
 
+        fun imagesComplete() = openImageIds.isEmpty()
         fun startImage(id: String) = if (openImageIds.add(id)) listOf(StreamChunk.ImageStart(id)) else emptyList()
         fun endImage(id: String) = if (openImageIds.remove(id)) listOf(StreamChunk.ImageEnd(id)) else emptyList()
 
@@ -720,4 +815,25 @@ internal class ResponseApiStreamDecoder(
         var ended: Boolean = false,
         val emittedInput: StringBuilder = StringBuilder(),
     )
+}
+
+private fun JsonObject.stringField(name: String) = (get(name) as? JsonPrimitive)?.contentOrNull
+
+internal fun JsonObject.imageMime(data: String): String {
+    if (data.startsWith("data:image/")) return data.substringAfter("data:").substringBefore(';')
+    return when (stringField("output_format")?.lowercase()) {
+        "webp" -> "image/webp"
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        else -> when {
+            data.startsWith("UklGR") -> "image/webp"
+            data.startsWith("/9j/") -> "image/jpeg"
+            else -> "image/png"
+        }
+    }
+}
+
+internal fun JsonObject.responseImage(): Pair<String, String> {
+    val data = stringField("result")?.takeIf(String::isNotBlank) ?: throw HttpException("Missing generated image")
+    return imageMime(data) to data.substringAfter(";base64,")
 }

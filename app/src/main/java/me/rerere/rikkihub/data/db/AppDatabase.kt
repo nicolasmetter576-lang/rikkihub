@@ -68,11 +68,12 @@ import me.rerere.rikkihub.data.db.migrations.Migration_22_23
 import me.rerere.rikkihub.data.db.migrations.Migration_8_9
 import me.rerere.rikkihub.utils.JsonInstant
 
-internal const val APP_DATABASE_VERSION = 57
+internal const val APP_DATABASE_VERSION = 58
 
 @Database(
     entities = [
         ConversationEntity::class,
+        me.rerere.rikkihub.data.codex.CodexDialogEntity::class,
         MemoryFileEntity::class,
         GenMediaEntity::class,
         MessageNodeEntity::class,
@@ -159,10 +160,13 @@ internal const val APP_DATABASE_VERSION = 57
         AutoMigration(from = 54, to = 55),
         AutoMigration(from = 55, to = 56),
         AutoMigration(from = 56, to = 57),
+        AutoMigration(from = 57, to = 58),
     ]
 )
 @TypeConverters(TokenUsageConverter::class)
 abstract class AppDatabase : RoomDatabase() {
+    abstract fun codexDialogDao(): me.rerere.rikkihub.data.codex.CodexDialogDao
+
     abstract fun conversationDao(): ConversationDAO
 
     abstract fun memoryDao(): MemoryDAO

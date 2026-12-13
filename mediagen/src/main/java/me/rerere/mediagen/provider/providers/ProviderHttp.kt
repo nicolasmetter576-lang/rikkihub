@@ -15,6 +15,8 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.ResponseBody
 
 internal val mediaGenerationJson = Json {
     ignoreUnknownKeys = true
@@ -27,24 +29,32 @@ internal fun bearerRequest(url: String, apiKey: String): Request.Builder =
     Request.Builder().url(url).addHeader("Authorization", "Bearer $apiKey")
 
 // 响应体在 IO 线程读取，调用方可以直接从主线程协程发起请求
-internal suspend fun OkHttpClient.executeJson(request: Request, provider: String): JsonObject =
-    withContext(Dispatchers.IO) {
-        newCall(request).await().use { response ->
-            val text = response.body.string()
-            val body = runCatching { mediaGenerationJson.parseToJsonElement(text).jsonObject }
-                .getOrElse { JsonObject(emptyMap()) }
-            if (!response.isSuccessful) {
-                val error = body.obj("error")
-                throw MediaGenerationApiException(
-                    provider = provider,
-                    statusCode = response.code,
-                    code = error?.string("code") ?: body.string("code") ?: error?.string("type"),
-                    message = error?.string("message") ?: body.string("message") ?: text,
-                )
-            }
-            body
-        }
+internal suspend fun OkHttpClient.executeJson(
+    request: Request,
+    provider: String,
+    decode: (ResponseBody) -> JsonObject = { body ->
+        val text = body.string()
+        runCatching { mediaGenerationJson.parseToJsonElement(text).jsonObject }
+            .getOrElse { JsonObject(emptyMap()) }
+    },
+): JsonObject = withContext(Dispatchers.IO) {
+    newCall(request).await().use { response ->
+        if (!response.isSuccessful) throw response.mediaError(provider)
+        decode(response.body)
     }
+}
+
+internal fun Response.mediaError(provider: String): MediaGenerationApiException {
+    val text = body.string()
+    val root = runCatching { mediaGenerationJson.parseToJsonElement(text).jsonObject }.getOrNull()
+    val error = root?.obj("error")
+    return MediaGenerationApiException(
+        provider = provider,
+        statusCode = code,
+        code = error?.string("code") ?: root?.string("code") ?: error?.string("type"),
+        message = error?.string("message") ?: root?.string("message") ?: text,
+    )
+}
 
 internal fun Request.Builder.postJson(body: JsonObject): Request.Builder =
     post(

@@ -94,6 +94,7 @@ export interface ChartDto {
 }
 
 export interface MessageDto {
+  hasCodexDetails?: boolean;
   id: string;
   companionRevision?: {
     reportId: string;

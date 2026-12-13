@@ -632,6 +632,7 @@ private fun sourceLabel(source: String): String = when (runCatching { UsageSourc
     UsageSource.CLI -> stringResource(R.string.stats_source_cli)
     UsageSource.BOOK -> stringResource(R.string.workspace_mode_book)
     UsageSource.BOARD -> stringResource(R.string.board_default_name)
+    UsageSource.MEDIA_CREATION -> stringResource(R.string.media_creation_title)
     null -> source
 }
 

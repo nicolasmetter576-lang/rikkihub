@@ -94,6 +94,10 @@ import dev.chrisbanes.haze.blur.material3.Material3
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkihub.data.datastore.findProvider
+import me.rerere.rikkihub.data.codex.CodexDialog
+import me.rerere.rikkihub.data.codex.CodexAccountRepository
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.asr.ASRStatus
@@ -191,6 +195,7 @@ internal fun ChatInput(
     // CLI chats supply their own model capsule and omit prompt polishing.
     cliCapsule: (@Composable () -> Unit)? = null,
     assistiveConversationId: Uuid? = null,
+    codexDialog: CodexDialog? = null,
     materialTarget: String? = null,
     materialRecipient: String? = null,
     materialBusy: Boolean = false,
@@ -295,6 +300,14 @@ internal fun ChatInput(
     }
 
     val model = modelListState.currentModel
+    val codex = model?.findProvider(settings.providers) as? ProviderSetting.Codex
+    val codexAccounts = if (codex != null && codexDialog != null) {
+        koinInject<CodexAccountRepository>().accounts.collectAsStateWithLifecycle().value
+    } else emptyList()
+    val originalAllowed = codexAccounts.any { account ->
+        account.enabled && (codexDialog?.account == null || account.key == codexDialog.account) &&
+            account.models.any { it.slug == model?.modelId && it.original }
+    }
     ChatInputPanel(
         state = state,
         modifier = modifier,
@@ -305,6 +318,9 @@ internal fun ChatInput(
         collaborationButton = collaborationButton,
         readOnly = polishing,
         beforePanel = {
+            if (codexDialog != null && assistiveConversationId != null) {
+                CodexNotices(assistiveConversationId, codexDialog, modelListState::open)
+            }
             MessageQueuePanel(
                 state = messageQueue,
                 onRemove = onRemoveQueuedMessage,
@@ -318,7 +334,10 @@ internal fun ChatInput(
                 cliCapsule()
             } else {
                 ChatModelButton(
-                    label = model?.let { it.displayName.ifBlank { it.modelId } }
+                    label = model?.let {
+                        val label = it.displayName.ifBlank { it.modelId }
+                        if (codexDialog != null && it.id.toString() in codexDialog.fast) "Fast · $label" else label
+                    }
                         ?: stringResource(R.string.model_list_select_model),
                     onClick = modelListState::open,
                     onLongClick = { navController.navigate(Screen.SettingProvider) },
@@ -353,6 +372,7 @@ internal fun ChatInput(
             }
             if (state.messageContent.isNotEmpty()) {
                 MediaFileInputRow(
+                    originalAllowed = originalAllowed,
                     state = state,
                     materialTarget = materialTarget,
                     materialRecipient = materialRecipient,
@@ -417,6 +437,11 @@ internal fun ChatInput(
 
     ModelListSheet(
         state = modelListState,
+        header = {
+            if (codexDialog != null && model != null && codex != null && assistiveConversationId != null) {
+                CodexModelControls(assistiveConversationId, model, codex, codexDialog)
+            }
+        },
         onSelect = onUpdateChatModel,
     )
 }

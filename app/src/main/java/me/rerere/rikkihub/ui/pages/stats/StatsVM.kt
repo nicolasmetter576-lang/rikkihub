@@ -56,7 +56,7 @@ class StatsVM(
         viewModelScope.launch {
             combine(
                 usageRecordDAO.observeRevision(),
-                settingsStore.settingsFlow.map { it.providers }.distinctUntilChanged(),
+                settingsStore.settingsFlow.map { it.providers to it.mediaGenerationProviders }.distinctUntilChanged(),
             ) { _, _ -> Unit }.collect {
                 loadReport()
                 try {
@@ -113,7 +113,9 @@ class StatsVM(
             _stats.update { it.copy(isLoading = true, failed = false) }
             try {
                 val settings = settingsStore.settingsFlow.first { !it.init }
-                val report = statsService.report(range, settings.providers)
+                val report = statsService.report(
+                    range, settings.providers, mediaProviders = settings.mediaGenerationProviders,
+                )
                 _stats.update { it.copy(isLoading = false, failed = false, report = report) }
             } catch (error: CancellationException) {
                 throw error

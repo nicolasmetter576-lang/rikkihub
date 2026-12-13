@@ -6,6 +6,9 @@ import android.util.Log
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -130,6 +133,8 @@ class MediaCreationVM(
 
     val nodes: Flow<PagingData<MediaCreationNode>> = repository.observeNodes(sessionId).cachedIn(viewModelScope)
 
+    internal fun observePreview(id: Uuid) = service.observePreview(id)
+
     internal fun observeRecord(id: Uuid) = repository.observeRecord(id).flowOn(Dispatchers.Default)
 
     val selection: StateFlow<MediaCreationModelSelection?> =
@@ -163,6 +168,8 @@ class MediaCreationVM(
 
     // 输入区最近一次提交，还没有结果时不接受下一次
     private var generateJob: Job? = null
+    private var pendingImages by mutableIntStateOf(0)
+    val preparingImages: Boolean get() = pendingImages > 0
     private val vmDraftToken: Uuid = Uuid.random()
 
     init {
@@ -203,7 +210,10 @@ class MediaCreationVM(
         val draft = service.openDraft(sessionId, vmDraftToken) ?: return
         val providers = settingsStore.settingsFlow.first { !it.init }.mediaGenerationProviders
         val assets = withContext(Dispatchers.IO) {
-            draft.assets.filter { repository.resolve(it.path).isFile }
+            val first = draft.assets.firstOrNull { it.role == ImageRole.REFERENCE }
+            draft.assets.filter { repository.resolve(it.path).isFile }.map { asset ->
+                if (asset.role.isEditLayer && asset.sourcePath == null) asset.copy(sourcePath = first?.path) else asset
+            }
         }
         val keepPaths = assets.mapTo(HashSet()) { it.path }
         if (assets.size != draft.assets.size) service.updateActiveDraftPaths(sessionId, vmDraftToken, keepPaths)
@@ -244,22 +254,34 @@ class MediaCreationVM(
      * 切换模型。换了厂商或类型时参数的取值不再通用，恢复成默认；素材调整成新模型能接受的形态。
      */
     fun selectModel(provider: MediaGenerationProviderSetting, model: MediaGenerationModel) = updateDraft { draft ->
-        val capabilities = provider.capabilities(model.kind) ?: return@updateDraft draft
+        val capabilities = provider.capabilities(model.kind, model.modelId) ?: return@updateDraft draft
         val previous = currentSelection(draft)
         val sameShape = previous != null &&
             previous.provider::class == provider::class &&
             previous.model.kind == model.kind
         draft.copy(
             modelId = model.id,
-            params = if (sameShape) draft.params else MediaCreationParams(),
+            params = if (sameShape) draft.params.supportedBy(capabilities) else MediaCreationParams(),
             assets = draft.assets.supportedBy(capabilities),
         )
+    }
+
+    // 素材还在写入时不能提交，否则付费请求可能缺少参考图或编辑图层。
+    private fun prepareImages(block: suspend () -> Unit) {
+        viewModelScope.launch {
+            pendingImages++
+            try {
+                block()
+            } finally {
+                pendingImages--
+            }
+        }
     }
 
     /** 把相册里选的文件导入草稿。 */
     fun importAssets(uris: List<Uri>, type: MediaCreationAssetType, role: ImageRole) {
         if (draftState.value == null || uris.isEmpty()) return
-        viewModelScope.launch {
+        prepareImages {
             val dir = repository.draftDir(sessionId)
             val files = withContext(Dispatchers.IO) {
                 uris.mapNotNull { uri ->
@@ -285,28 +307,42 @@ class MediaCreationVM(
     }
 
     /**
-     * 把画板上画的图放进草稿。[replacing] 是画的时候垫在下面的那项素材，画好的图换掉它。
+     * 合成图替换底图；单独导出的蒙版或标注跟原图一起保留。
      */
-    fun addSketch(result: SketchResult, role: ImageRole, replacing: MediaCreationAsset? = null) {
+    fun addSketch(result: SketchResult, role: ImageRole, source: MediaCreationAsset?) {
         if (draftState.value == null) return
-        viewModelScope.launch {
+        prepareImages {
             val file = withContext(Dispatchers.IO) {
                 runCatching {
                     val dir = repository.draftDir(sessionId).apply { mkdirs() }
-                    File(dir, "${Uuid.random()}.${result.extension}").also { it.writeBytes(result.encode()) }
+                    File(dir, "${Uuid.random()}.${result.extension}").also { file ->
+                        if (role.isEditLayer) {
+                            MediaCreationFiles.saveEditLayer(result.bitmap, role, resolve(requireNotNull(source).path), file)
+                        } else {
+                            file.writeBytes(result.encode())
+                        }
+                    }
                 }.onFailure {
                     Log.e(TAG, "Failed to save sketch", it)
                 }.getOrNull()
             }
             if (file == null) {
                 _events.send(MediaCreationEvent.Error(context.getString(R.string.media_creation_page_asset_add_failed)))
-                return@launch
+                return@prepareImages
             }
-            val asset = MediaCreationAsset(repository.relativePath(file), MediaCreationAssetType.IMAGE, role)
+            val asset = MediaCreationAsset(
+                path = repository.relativePath(file),
+                role = role,
+                sourcePath = source?.path?.takeIf { role.isEditLayer },
+            )
             updateDraft { draft ->
-                // 原来那项在保存的这会儿被移走了的话，画好的图照常加进来
-                val assets = if (replacing != null && replacing in draft.assets) {
-                    draft.assets.map { if (it == replacing) asset else it }
+                val assets = if (role.isEditLayer) {
+                    if (draft.assets.firstOrNull { it.role == ImageRole.REFERENCE } != source ||
+                        currentSelection(draft)?.capabilities?.supportsImage26 != true
+                    ) return@updateDraft draft
+                    draft.assets.filterNot { it.role.isEditLayer } + asset
+                } else if (source != null && source in draft.assets) {
+                    draft.assets.map { if (it == source) asset else it }
                 } else {
                     draft.assets + asset
                 }
@@ -320,17 +356,27 @@ class MediaCreationVM(
 
     fun removeAsset(asset: MediaCreationAsset) = updateDraft { it.copy(assets = it.assets - asset) }
 
+    fun toggleMaskIsolation(mask: MediaCreationAsset) = updateDraft { draft ->
+        draft.copy(assets = draft.assets.map { if (it == mask) it.copy(isolateMask = !it.isolateMask) else it })
+    }
+
     fun setAssetRole(asset: MediaCreationAsset, role: ImageRole) = updateDraft { draft ->
         // 挪到末尾：同一个角色只留最后放进去的那张
-        draft.withAssets(draft.assets - asset + asset.copy(role = role))
+        val source = draft.assets.firstOrNull { it.role == ImageRole.REFERENCE && it != asset }
+        val updated = asset.copy(
+            role = role,
+            sourcePath = source?.path?.takeIf { role.isEditLayer },
+            isolateMask = role == ImageRole.MASK && asset.isolateMask,
+        )
+        draft.withAssets(draft.assets - asset + updated)
     }
 
     /**
      * 把一项产出作为图片素材放进输入区。当前模型不接受 [role] 时切换到能接受的模型（首帧、尾帧需要视频模型）。
      */
     fun useImage(output: MediaCreationOutput, role: ImageRole) {
-        viewModelScope.launch {
-            if (!ensureModel { role in it.imageRoles }) return@launch
+        prepareImages {
+            if (!ensureModel { role in it.imageRoles }) return@prepareImages
             addCopy(output.path, MediaCreationAssetType.IMAGE, role)
         }
     }
@@ -379,17 +425,25 @@ class MediaCreationVM(
      * 把一条记录的产出复制进草稿目录，返回副本的路径：产出可能来自别的会话，那条记录或会话被删除时草稿不受影响。
      * 副本的名字由来源决定，同一个文件再选一次得到的还是同一份。复制不了时返回 null。
      */
-    private suspend fun copyToDraft(path: String): String? = service.withDraftCopyLock(sessionId) {
-        withContext(Dispatchers.IO) {
-            val source = repository.resolve(path)
-            val target = File(repository.draftDir(sessionId), "${source.parentFile?.name}_${source.name}")
-            runCatching {
-                if (!target.isFile) source.copyTo(target)
-                repository.relativePath(target)
-            }.onFailure {
-                Log.e(TAG, "Failed to copy $path into the draft", it)
-                target.delete()
-            }.getOrNull()
+    private suspend fun copyToDraft(path: String): String? {
+        val source = repository.resolve(path)
+        val rasterize = currentSelection()?.capabilities?.supportsImage26 == true &&
+            source.extension.lowercase() in setOf("gif", "svg")
+        val name = "${source.parentFile?.name}_${source.name}" + if (rasterize) ".png" else ""
+        return service.withDraftCopyLock(sessionId) {
+            withContext(Dispatchers.IO) {
+                val target = File(repository.draftDir(sessionId), name)
+                runCatching {
+                    if (!target.isFile) {
+                        if (rasterize) MediaCreationFiles.rasterizeReference(context, source, target)
+                        else source.copyTo(target)
+                    }
+                    repository.relativePath(target)
+                }.onFailure {
+                    Log.e(TAG, "Failed to copy $path into the draft", it)
+                    target.delete()
+                }.getOrNull()
+            }
         }
     }
 
@@ -403,7 +457,11 @@ class MediaCreationVM(
     private fun MediaCreationDraft.withAssets(assets: List<MediaCreationAsset>): MediaCreationDraft {
         val capabilities = currentSelection(this)?.capabilities
         val supported = if (capabilities != null) assets.distinct().supportedBy(capabilities) else assets.distinct()
-        return copy(assets = supported.takeLast(MAX_ASSETS))
+        // 蒙版和标注不占 16 张参考图的名额，不能因追加图层挤掉首图。
+        val layer = supported.lastOrNull { it.role.isEditLayer }
+        if (layer == null) return copy(assets = supported.takeLast(MAX_ASSETS))
+        val references = supported.filterNot { it.role.isEditLayer }
+        return copy(assets = references.take(MAX_ASSETS) + layer)
     }
 
     private fun updateDraft(transform: (MediaCreationDraft) -> MediaCreationDraft) {
@@ -438,7 +496,7 @@ class MediaCreationVM(
         if (currentSelection()?.capabilities?.let(requirement) == true) return true
         val candidates = settingsStore.settingsFlow.value.mediaGenerationProviders.flatMap { provider ->
             provider.models.mapNotNull { model ->
-                provider.capabilities(model.kind)?.takeIf(requirement)
+                provider.capabilities(model.kind, model.modelId)?.takeIf(requirement)
                     ?.let { MediaCreationModelSelection(provider, model, it) }
             }
         }
@@ -458,7 +516,7 @@ class MediaCreationVM(
 
     /** 提交输入区的内容。提交成功后清空提示词和素材，模型和参数保留。 */
     fun generate() {
-        if (generateJob?.isActive == true) return
+        if (preparingImages || generateJob?.isActive == true) return
         syncPrompt()
         val submitted = draftState.value ?: return
         val selection = currentSelection(submitted)
@@ -500,7 +558,7 @@ class MediaCreationVM(
     /** 用同样的输入和参数再生成一次，作为同一项的新版本。 */
     fun rerun(record: MediaCreationRecord) {
         val provider = settingsStore.settingsFlow.value.mediaGenerationProviders.find { it.id == record.providerId }
-        val capabilities = provider?.capabilities(record.kind)
+        val capabilities = provider?.capabilities(record.kind, record.modelId)
         if (provider == null || capabilities == null) {
             _events.trySend(
                 MediaCreationEvent.Error(
@@ -532,6 +590,16 @@ class MediaCreationVM(
         if (capabilities.requiresRemoteInputs && submission.assets.isNotEmpty() && !remoteFileStore.isConfigured) {
             _events.trySend(MediaCreationEvent.UploadNotConfigured)
             return null
+        }
+        if (!capabilities.supportsImage26 && submission.params.image26 != null) {
+            _events.trySend(MediaCreationEvent.Error(context.getString(R.string.media_image26_model_changed)))
+            return null
+        }
+        if (capabilities.supportsImage26) {
+            submission.params.image26Error()?.let {
+                _events.trySend(MediaCreationEvent.Error(context.getString(it)))
+                return null
+            }
         }
         // 接口必填的参数没有设置时用默认值，记录里保存的就是实际下发的值
         val defaults = submission.provider.presets(submission.model.kind).defaults
@@ -566,7 +634,11 @@ class MediaCreationVM(
                 params = if (model != null) record.params else draft.params,
                 editingNodeId = record.nodeId,
                 inputRecordId = record.id,
-            ).withAssets(record.inputs)
+            ).withAssets(record.inputs.map { asset ->
+                if (asset.role.isEditLayer && asset.sourcePath == null) {
+                    asset.copy(sourcePath = record.inputs.firstOrNull { it.role == ImageRole.REFERENCE }?.path)
+                } else asset
+            })
         }
         promptState.setTextAndPlaceCursorAtEnd(record.prompt)
     }
@@ -667,7 +739,7 @@ private fun List<MediaGenerationProviderSetting>.findSelection(modelId: Uuid?): 
     if (modelId == null) return null
     forEach { provider ->
         val model = provider.models.find { it.id == modelId } ?: return@forEach
-        val capabilities = provider.capabilities(model.kind) ?: return@forEach
+        val capabilities = provider.capabilities(model.kind, model.modelId) ?: return@forEach
         return MediaCreationModelSelection(provider, model, capabilities)
     }
     return null

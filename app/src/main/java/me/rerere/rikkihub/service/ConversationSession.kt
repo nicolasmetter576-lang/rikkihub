@@ -222,6 +222,10 @@ class ConversationSession(
     )
 
     @Volatile
+    internal var codexTurn: me.rerere.rikkihub.data.codex.CodexTurn? = null
+    internal var codexPreview: ChatService.PreviewTicket? = null
+
+    @Volatile
     internal var activeMessageRun: MessageRun? = null
         private set
 

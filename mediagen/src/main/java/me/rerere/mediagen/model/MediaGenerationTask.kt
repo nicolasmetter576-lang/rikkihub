@@ -69,4 +69,6 @@ data class MediaGenerationUsage(
     val totalSeconds: Double? = null,
     val inputImageCount: Int? = null,
     val totalTokens: Long? = null,
+    val inputTokens: Long? = null,
+    val outputTokens: Long? = null,
 )

@@ -72,4 +72,13 @@ enum class ImageRole {
 
     @SerialName("reference")
     REFERENCE,
+
+    @SerialName("mask")
+    MASK,
+
+    @SerialName("markup")
+    MARKUP;
+
+    val isEditLayer: Boolean
+        get() = this == MASK || this == MARKUP
 }

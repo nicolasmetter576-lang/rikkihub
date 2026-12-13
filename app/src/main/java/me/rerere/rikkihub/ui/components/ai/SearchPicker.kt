@@ -94,7 +94,7 @@ internal fun currentSearchMode(enableSearch: Boolean, model: Model?): SearchMode
 
 /** Google、Claude 和使用 Responses API 的 OpenAI Provider 支持内置搜索 */
 internal fun supportsBuiltInSearch(provider: ProviderSetting?): Boolean =
-    provider is ProviderSetting.Google ||
+    provider is ProviderSetting.Codex || provider is ProviderSetting.Google ||
         provider is ProviderSetting.Claude ||
         provider is ProviderSetting.OpenAI && provider.useResponseApi
 
@@ -155,6 +155,7 @@ fun SearchPickerSheet(
     settings: Settings,
     model: Model?,
     onUpdateSearchMode: (SearchMode) -> Unit,
+    onRestoreDefault: (() -> Unit)? = null,
     onUpdateSearchService: (Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -163,6 +164,9 @@ fun SearchPickerSheet(
         sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
     ) {
         var selectingProvider by remember { mutableStateOf(false) }
+        if (onRestoreDefault != null) {
+            TextButton(onClick = onRestoreDefault) { Text(stringResource(R.string.tavern_note_use_default)) }
+        }
         // Handle the inner page first; the modes page leaves Back to the sheet.
         BackHandler(enabled = selectingProvider) {
             selectingProvider = false
@@ -278,7 +282,8 @@ private fun SearchPicker(
             )
             if (showModelSearch) {
                 SearchModeCard(
-                    title = stringResource(R.string.search_picker_model_title),
+                    title = if (model?.findProvider(settings.providers) is ProviderSetting.Codex) "Codex"
+                        else stringResource(R.string.search_picker_model_title),
                     description = stringResource(R.string.search_picker_model_description),
                     icon = HugeIcons.AiSearch02,
                     selected = hasBuiltInSearchEnabled,

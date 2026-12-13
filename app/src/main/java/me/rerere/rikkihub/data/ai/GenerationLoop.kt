@@ -103,6 +103,7 @@ import me.rerere.rikkihub.data.ai.tools.ToolExecutionConfig
 import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
 import me.rerere.rikkihub.data.ai.tools.withProviderWireToolRenames
 import me.rerere.rikkihub.data.codex.CodexProvider
+import me.rerere.rikkihub.data.codex.CodexTask
 import me.rerere.rikkihub.data.datastore.NetworkSetting
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.workspace.WorkspacePolicyCancellationException
@@ -642,6 +643,7 @@ class GenerationLoop(
             provider,
             usageTag ?: UsageTag(UsageSource.CHAT, assistantId = assistant.id, conversationId = conversationId),
         )
+        currentCoroutineContext()[CodexTask]?.job = currentCoroutineContext()[Job]
         val contextRun = currentCoroutineContext()[ContextRun]?.takeUnless { usageTag?.source == UsageSource.MEMORY }
         // Once per collected run (not per tool step, retry, or snapshot rebuild).
         // A real conversation keeps its original identity/priority; standalone manual
@@ -1298,6 +1300,10 @@ class GenerationLoop(
                                 startedAt = startedAt,
                             )
                         }
+                        if (provider is ProviderSetting.Codex && persistToolCheckpoint != null) {
+                            messagesLock.withLock { persistToolCheckpoint(messages) }
+                            currentCoroutineContext()[CodexTask]?.executedTool = true
+                        }
                         // 作品版本史按“轮”归属：子代理沿用父消息已标好的来源
                         val historySource = conversationId
                             ?.takeIf { BookHistory.currentSource() == null }
@@ -1501,7 +1507,12 @@ class GenerationLoop(
         notifyObserver(eventsObserver, endEvent)
         send(endEvent)
 
-    }.flowOn(Dispatchers.IO)
+    }.flowOn(Dispatchers.IO + CodexTask(
+        (usageTag?.codexOwner ?: conversationId)?.toString(),
+        usageTag?.source ?: UsageSource.CHAT,
+        conversationId?.toString(),
+        usageTag?.codexTurn,
+    ))
 
     private suspend fun <T : Any> withOptionalTimeout(timeoutSeconds: Int?, block: suspend () -> T): T {
         if (timeoutSeconds == null) return block()
@@ -1787,6 +1798,7 @@ class GenerationLoop(
     ): GenerationStepOutcome {
 
         var messages: List<UIMessage> = messages
+        val codexTask = currentCoroutineContext()[CodexTask].takeIf { provider is ProviderSetting.Codex }
         val requestInputs = ProviderRequestInputs(
             assistant = assistant,
             settings = settings,
@@ -1849,7 +1861,9 @@ class GenerationLoop(
                         stepTimeMillis = firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L,
                         hasCompleteUsage = hasCompleteUsage,
                         stepFinished = stepFinished,
-                    ).withModelSnapshot(model)
+                    ).withModelSnapshot(model).let { reply ->
+                        codexTask?.receipt?.let { reply.copy(codex = it) } ?: reply
+                    }
                 )
                 var retryCount = 0
                 var rateLimitRetries = 0
@@ -2175,7 +2189,7 @@ class GenerationLoop(
                 // 多步工具调用共用同一条助手消息：本步的文字/思考单独成段，不拼进上一步末尾
                 messages = stepStart.handleTextGenerationResult(result = result, model = model, newStep = true)
                 messages = messages.dropLast(1) + messages.last()
-                    .copy(usage = result.usage)
+                    .copy(usage = result.usage, codex = codexTask?.receipt)
                     .withStepStats(
                         stepBase, requestMillis,
                         hasCompleteUsage = result.hasCompleteUsage == true,

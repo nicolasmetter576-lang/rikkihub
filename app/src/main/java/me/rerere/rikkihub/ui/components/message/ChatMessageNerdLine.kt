@@ -77,7 +77,8 @@ fun ChatMessageNerdLine(
     val stats = remember(message) { message.nerdStats(usage) }
     // 模型快照不带上下文窗口，按 id 从设置里找，找不到或无 modelId 时回退到消息自带的 contextLength
     val contextLength = remember(settings.providers, message.modelId, message.contextLength) {
-        (message.modelId?.let { settings.findModelById(it) }?.contextLength?.takeIf { it > 0 }
+        message.contextLength?.takeIf { message.codex != null } ?:
+            (message.modelId?.let { settings.findModelById(it) }?.contextLength?.takeIf { it > 0 }
             ?: message.contextLength?.takeIf { it > 0 })
     }
     val tooltipState = rememberTooltipState(isPersistent = true)
@@ -89,6 +90,17 @@ fun ChatMessageNerdLine(
             RichTooltip(
                 title = { Text(stringResource(R.string.chat_message_usage_title)) },
             ) {
+                message.codex?.let { request ->
+                    val accounts = org.koin.compose.koinInject<me.rerere.rikkihub.data.codex.CodexAccountRepository>()
+                    val account = accounts.accounts.value.find { it.key == request.account }
+                    Text(account?.email?.ifBlank { account.name } ?: stringResource(R.string.codex_relink))
+                    Text(stringResource(R.string.codex_requested) + " · " + listOfNotNull(
+                        request.model, request.effort, "Fast".takeIf { request.fast }, request.transport, request.fallback,
+                    ).joinToString(" · "))
+                    Text(stringResource(R.string.codex_reported) + " · " + listOfNotNull(
+                        request.confirmedModel, request.confirmedTier,
+                    ).joinToString(" · ").ifBlank { "—" })
+                }
                 UsageDetails(
                     stats = stats,
                     contextLength = contextLength,

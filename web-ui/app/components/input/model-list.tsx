@@ -1,4 +1,5 @@
 import * as React from "react";
+import { AccountPicker } from "./codex-controls";
 
 import { Check, ChevronDown, Heart, LoaderCircle, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -20,6 +21,7 @@ import { Input } from "~/components/ui/input";
 import { ScrollArea } from "~/components/ui/scroll-area";
 
 export interface ModelListProps {
+  codex?: import("./codex-controls").CodexControls | null;
   disabled?: boolean;
   className?: string;
   onChanged?: (model: ProviderModel) => void;
@@ -129,6 +131,7 @@ function ModelOptionRow({
 }
 
 export function ModelList({
+  codex,
   disabled = false,
   className,
   onChanged,
@@ -338,7 +341,7 @@ export function ModelList({
             imageClassName="h-full w-full"
           />
           <span className="min-w-0 flex-1 truncate text-left">
-            {currentModelLabel}
+            {codex?.fast ? "Fast · " : null}{currentModelLabel}
           </span>
           <ChevronDown className="size-3.5 shrink-0" />
         </Button>
@@ -346,6 +349,7 @@ export function ModelList({
 
       <PopoverContent side="top" align={popoverAlign} sideOffset={8} className="w-[min(92vw,20rem)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto space-y-3 p-4">
         <PopoverTitle className="text-sm">{t("model_list.title")}</PopoverTitle>
+        {codex && <AccountPicker controls={codex} />}
 
         <div className="space-y-3">
           <div className="relative">

@@ -77,6 +77,7 @@ internal fun DraftAttachmentLeases(state: ChatInputState, filesManager: FilesMan
 @Composable
 internal fun MediaFileInputRow(
     state: ChatInputState,
+    originalAllowed: Boolean = false,
     materialTarget: String? = null,
     materialRecipient: String? = null,
     busy: Boolean = false,
@@ -170,6 +171,18 @@ internal fun MediaFileInputRow(
             initialPage = images.indexOf(start).coerceAtLeast(0),
             onDismissRequest = { previewing = null },
             actions = { page ->
+                val current = images.getOrNull(page)
+                if (current != null && (originalAllowed || current.originalDetail)) {
+                    androidx.compose.material3.FilterChip(
+                        selected = current.originalDetail,
+                        onClick = {
+                            val replacement = current.copy(originalDetail = !current.originalDetail)
+                            state.messageContent = state.messageContent.map { if (it === current) replacement else it }
+                            previewing = replacement
+                        },
+                        label = { Text(stringResource(R.string.codex_original), color = Color.White) },
+                    )
+                }
                 IconButton(
                     onClick = {
                         previewing = null

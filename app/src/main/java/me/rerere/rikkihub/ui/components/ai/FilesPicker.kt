@@ -148,6 +148,10 @@ internal fun FilesPicker(
     val settings = LocalSettings.current
     val chatModel = settings.getCurrentChatModel()
     val provider = chatModel?.findProvider(providers = settings.providers)
+    val codexAudio = if (provider is ProviderSetting.Codex) {
+        koinInject<me.rerere.rikkihub.data.codex.CodexAccountRepository>().accounts.collectAsStateWithLifecycle().value
+            .any { account -> account.enabled && account.models.any { it.slug == chatModel.modelId && it.audio } }
+    } else false
     val navController = LocalNavController.current
     val workspaceRepository: WorkspaceRepository = koinInject()
     val workspaces by workspaceRepository.listFlow().collectAsStateWithLifecycle(initialValue = emptyList())
@@ -262,6 +266,9 @@ internal fun FilesPicker(
                 } else {
                     add(AttachmentAction(HugeIcons.Camera01, R.string.take_picture, onTakePic))
                     add(AttachmentAction(HugeIcons.PaintBoard, R.string.sketch, onSketch))
+                    if (codexAudio && !isCliSession) {
+                        add(AttachmentAction(HugeIcons.MusicNote03, R.string.audio, onPickAudio))
+                    }
                     if (provider != null && provider is ProviderSetting.Google && !isCliSession) {
                         add(AttachmentAction(HugeIcons.Video01, R.string.video, onPickVideo))
                         add(AttachmentAction(HugeIcons.MusicNote03, R.string.audio, onPickAudio))

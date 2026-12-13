@@ -3,10 +3,17 @@ package me.rerere.rikkihub.data.files
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Rect
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import coil3.SingletonImageLoader
+import coil3.request.ImageRequest
+import coil3.request.allowHardware
+import coil3.toBitmap
+import me.rerere.mediagen.model.ImageRole
 import me.rerere.rikkihub.utils.ImageUtils
 import java.io.File
 import java.security.MessageDigest
@@ -49,6 +56,95 @@ object MediaCreationFiles {
             return File(dir, "${Uuid.random()}.$extension").also { file ->
                 file.outputStream().use { bitmap.compress(format, JPEG_QUALITY, it) }
             }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    /** 编辑接口只收静态位图。保留原产出，草稿使用 GIF 首帧或 SVG 的渲染副本。 */
+    suspend fun rasterizeReference(context: Context, source: File, target: File) {
+        val bitmap = if (source.extension.equals("gif", true)) {
+            checkNotNull(BitmapFactory.decodeFile(source.absolutePath))
+        } else {
+            val request = ImageRequest.Builder(context)
+                .data(source)
+                .size(2048, 2048)
+                .allowHardware(false)
+                .build()
+            checkNotNull(SingletonImageLoader.get(context).execute(request).image).toBitmap()
+        }
+        target.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+    }
+
+    /** 画板会缩小大图，提交的透明图层必须还原到原图的像素尺寸。 */
+    fun saveEditLayer(ink: Bitmap, role: ImageRole, source: File, target: File) {
+        val size = checkNotNull(imageInfo(source))
+        if (role == ImageRole.MASK) {
+            // 蒙版透明处才是要修改的区域。半透明笔刷也要涂出完全透明的像素。
+            val pixels = IntArray(ink.width)
+            for (y in 0 until ink.height) {
+                ink.getPixels(pixels, 0, ink.width, 0, y, ink.width, 1)
+                for (x in pixels.indices) pixels[x] = if (pixels[x] ushr 24 == 0) -1 else 0
+                ink.setPixels(pixels, 0, ink.width, 0, y, ink.width, 1)
+            }
+        }
+        val layer = Bitmap.createScaledBitmap(ink, size.width, size.height, role != ImageRole.MASK)
+        try {
+            target.outputStream().use { check(layer.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        } finally {
+            if (layer !== ink) layer.recycle()
+        }
+    }
+
+    fun maskOverlay(source: File, mask: File): Bitmap? {
+        val size = imageInfo(source) ?: return null
+        if (imageInfo(mask) != size) return null
+        val options = BitmapFactory.Options().apply {
+            inMutable = true
+            inSampleSize = 1
+            while (maxOf(size.width, size.height) / inSampleSize > 1024) inSampleSize *= 2
+        }
+        val base = BitmapFactory.decodeFile(source.path, options) ?: return null
+        val layer = BitmapFactory.decodeFile(mask.path, options) ?: run {
+            base.recycle()
+            return null
+        }
+        try {
+            val row = IntArray(layer.width)
+            for (y in 0 until layer.height) {
+                layer.getPixels(row, 0, row.size, 0, y, row.size, 1)
+                for (x in row.indices) {
+                    val opacity = (255 - (row[x] ushr 24)) * 2 / 3
+                    row[x] = (opacity shl 24) or 0xFF3050
+                }
+                layer.setPixels(row, 0, row.size, 0, y, row.size, 1)
+            }
+            Canvas(base).drawBitmap(layer, null, Rect(0, 0, base.width, base.height), null)
+            return base
+        } finally {
+            layer.recycle()
+        }
+    }
+
+    fun validEditLayer(source: File, overlay: File, role: ImageRole): Boolean {
+        val size = imageInfo(source) ?: return false
+        if (size.width.toLong() * size.height > 16_777_216 || !overlay.extension.equals("png", true) ||
+            overlay.length() > 50_000_000 || imageInfo(overlay) != size
+        ) return false
+        val bitmap = BitmapFactory.decodeFile(overlay.absolutePath) ?: return false
+        try {
+            if (!bitmap.hasAlpha()) return false
+            val row = IntArray(size.width)
+            var transparent = false
+            var marked = false
+            for (y in 0 until size.height) {
+                bitmap.getPixels(row, 0, size.width, 0, y, size.width, 1)
+                for (pixel in row) {
+                    if (pixel ushr 24 == 0) transparent = true else marked = true
+                }
+                if (transparent && (marked || role == ImageRole.MASK)) return true
+            }
+            return false
         } finally {
             bitmap.recycle()
         }

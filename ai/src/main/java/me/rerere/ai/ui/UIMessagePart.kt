@@ -94,7 +94,8 @@ sealed class UIMessagePart {
     @SerialName("image")
     data class Image(
         val url: String,
-        override var metadata: JsonObject? = null
+        override var metadata: JsonObject? = null,
+        val originalDetail: Boolean = false
     ) : UIMessagePart()
 
     @Serializable

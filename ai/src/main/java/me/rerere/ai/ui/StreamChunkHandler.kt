@@ -646,7 +646,7 @@ class StreamChunkHandler(private val model: Model? = null) {
                 materializeAllDirty()
                 val index = imagePartIndexes[chunk.id]
                 if (index == null || workingParts.getOrNull(index) !is UIMessagePart.Image) {
-                    val url = "data:image/png;base64,${chunk.data}"
+                    val url = "data:${chunk.mimeType ?: "image/png"};base64,${chunk.data}"
                     val newIndex = workingParts.size
                     workingParts.add(
                         UIMessagePart.Image(
@@ -660,7 +660,8 @@ class StreamChunkHandler(private val model: Model? = null) {
                     val image = workingParts[index] as UIMessagePart.Image
                     // Snapshot 是一张完整的可渲染图片，只替换 data URL 的数据部分；
                     // 与 ImageDelta 不同，它不会把数据追加到上一帧之后。
-                    val dataUrlPrefix = image.url.substringBefore(",").takeIf { it.startsWith("data:") }
+                    val dataUrlPrefix = chunk.mimeType?.let { "data:$it;base64" }
+                        ?: image.url.substringBefore(",").takeIf { it.startsWith("data:") }
                         ?: "data:image/png;base64"
                     val url = "$dataUrlPrefix,${chunk.data}"
                     imageBuffers[chunk.id] = StringBuilder(url)

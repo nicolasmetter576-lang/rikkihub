@@ -1049,6 +1049,7 @@ class ConversationIncrementalPersistTest {
             override fun usageRecordDao() = error("unused")
             override fun lanSyncDao() = error("unused")
             override fun boardDao() = error("unused")
+            override fun codexDialogDao(): me.rerere.rikkihub.data.codex.CodexDialogDao = error("unused")
             override fun boardStewardDao() = error("unused")
         }
 

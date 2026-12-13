@@ -15,7 +15,14 @@ data class CodexAccount(
     val enabled: Boolean = true,
     val tokenStatus: CodexTokenStatus = CodexTokenStatus.UNKNOWN,
     val usage: CodexUsageSnapshot? = null,
-)
+    val models: List<CodexCapability> = emptyList(),
+    val catalogAt: Long = 0,
+    val catalogFailed: Boolean = false,
+    val deniedModels: Set<String> = emptySet(),
+    val verifiedInputs: Set<String> = emptySet(),
+) {
+    val key: String get() = java.util.UUID.nameUUIDFromBytes(id.encodeToByteArray()).toString()
+}
 
 @Serializable
 enum class CodexTokenStatus {

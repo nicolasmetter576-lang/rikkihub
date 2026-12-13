@@ -313,6 +313,7 @@ class WebServerManager(
     private val envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
     private val localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
     private val lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
+    private val codexOAuth: me.rerere.rikkihub.data.codex.CodexOAuthManager? = null,
     private val modelsDevUpdater: me.rerere.rikkihub.data.ai.ModelsDevUpdater? = null,
 ) {
     companion object {
@@ -389,6 +390,7 @@ class WebServerManager(
                                 localConversion = localConversion,
                                 lanSync = lanSync,
                                 modelsDevUpdater = modelsDevUpdater,
+                                codexOAuth = codexOAuth,
                                 localhostOnly = localhostOnly,
                             )
                         }.start(wait = false)

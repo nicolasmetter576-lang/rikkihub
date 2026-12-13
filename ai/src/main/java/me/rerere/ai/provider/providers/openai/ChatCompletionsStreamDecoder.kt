@@ -247,7 +247,7 @@ internal class ChatCompletionsStreamDecoder(
                     val url = imageObject["image_url"]?.jsonObjectOrNull
                         ?.get("url")?.jsonPrimitive?.contentOrNull ?: return@forEach
                     require(url.startsWith("data:image")) { "Only data uri is supported" }
-                    add(UIMessagePart.Image(url.substringAfter("data:image/png;base64,")))
+                    add(UIMessagePart.Image(url))
                 }
             },
             annotations = parseAnnotations(payload["annotations"]?.jsonArrayOrNull ?: JsonArray(emptyList())),
@@ -326,6 +326,7 @@ internal class ChatCompletionsStreamDecoder(
         private var imageId: String? = null
 
         fun append(message: UIMessage, sourceId: String?): List<StreamChunk> = buildList {
+            var firstImage = true
             message.parts.forEach { part ->
                 when (part) {
                     is UIMessagePart.Text -> if (part.text.isNotEmpty()) {
@@ -344,8 +345,12 @@ internal class ChatCompletionsStreamDecoder(
                     }
                     is UIMessagePart.Image -> {
                         addAll(closeText()); addAll(closeReasoning())
+                        if (!firstImage) addAll(closeImage())
+                        firstImage = false
+                        val mime = part.url.substringAfter("data:").substringBefore(";base64,")
                         val id = imageId ?: nextId(sourceId, "image").also {
-                            imageId = it; add(StreamChunk.ImageStart(it, metadata = part.metadata))
+                            imageId = it
+                            add(StreamChunk.ImageStart(it, mimeType = mime, metadata = part.metadata))
                         }
                         add(StreamChunk.ImageDelta(id, part.url.substringAfter(";base64,", part.url), part.metadata))
                     }

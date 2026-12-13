@@ -23,6 +23,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -59,6 +60,8 @@ internal val ImageRole.label: String
         ImageRole.FIRST_FRAME -> stringResource(R.string.media_creation_role_first_frame)
         ImageRole.LAST_FRAME -> stringResource(R.string.media_creation_role_last_frame)
         ImageRole.REFERENCE -> stringResource(R.string.media_creation_role_reference)
+        ImageRole.MASK -> stringResource(R.string.media_image26_mask)
+        ImageRole.MARKUP -> stringResource(R.string.media_image26_markup)
     }
 
 internal val MediaCreationStatus.label: String
@@ -74,6 +77,41 @@ internal val MediaCreationStatus.label: String
 
 /** 时长的特殊取值：交给模型决定（智能时长）。 */
 internal const val AUTO_DURATION = -1
+
+internal fun MediaCreationParams.image26Error(): Int? {
+    if (count != null && count !in 1..10) return R.string.media_image26_count_error
+    if (image26?.compression?.let { it !in 0..100 } == true ||
+        image26?.frames?.let { it !in 2..16 } == true ||
+        image26?.frameDurationMs?.let { it !in 20..2000 } == true
+    ) return R.string.media_image26_range_error
+
+    val size = resolution ?: return null
+    if (size.equals("auto", ignoreCase = true)) return null
+    val width = size.substringBefore('x').toIntOrNull()
+    val height = size.substringAfter('x', "").toIntOrNull()
+    if (width == null || height == null || width <= 0 || height <= 0 || width % 16 != 0 || height % 16 != 0) {
+        return R.string.media_image26_multiple_error
+    }
+    // GIF 按所有帧的总像素计，具体预算由模型决定。
+    if (image26?.format == "gif") return null
+    if (width > 3840 || height > 3840 || width > height * 3 || height > width * 3 ||
+        width * height !in 655360..8294400
+    ) return R.string.media_image26_size_error
+    return null
+}
+
+@Composable
+internal fun image26Labels() = mapOf(
+    "none" to stringResource(R.string.reasoning_off),
+    "minimal" to stringResource(R.string.media_image26_minimal),
+    "low" to stringResource(R.string.media_image26_low),
+    "medium" to stringResource(R.string.media_image26_medium),
+    "high" to stringResource(R.string.media_image26_high),
+    "xhigh" to stringResource(R.string.media_image26_xhigh),
+    "max" to stringResource(R.string.media_image26_max),
+    "opaque" to stringResource(R.string.media_image26_opaque),
+    "transparent" to stringResource(R.string.media_image26_transparent),
+)
 
 /** 用户改过的参数，按「比例 · 分辨率 · 时长 · 数量」的顺序列出；都没改时为空。 */
 @Composable
@@ -118,7 +156,22 @@ internal fun MediaCreationParams.summary(kind: MediaKind): List<String> = listOf
         )
     },
     seed?.let { stringResource(R.string.media_creation_page_summary_seed, it) },
-)
+) + if (image26 == null) emptyList() else {
+    val labels = image26Labels()
+    listOfNotNull(
+        image26.quality?.let { "${stringResource(R.string.media_image26_quality)} ${labels[it]}" },
+        image26.complexity?.let { "${stringResource(R.string.media_image26_complexity)} ${labels[it]}" },
+        image26.format?.uppercase(),
+        image26.svgModel,
+        image26.svgEffort?.let { "${stringResource(R.string.media_image26_effort)} ${labels[it]}" },
+        image26.partialImages?.let { "${stringResource(R.string.media_image26_preview)} $it" },
+        image26.compression?.let { "$it%" },
+        image26.background?.let { labels[it] },
+        image26.frames?.let { stringResource(R.string.media_image26_frames_summary, it) },
+        image26.frameDurationMs?.let { "$it ms" },
+        image26.moderation?.let { "${stringResource(R.string.media_image26_moderation)} ${labels[it]}" },
+    )
+}
 
 /**
  * 各厂商常用的参数取值，只是输入时的快捷选项：模型之间的差异很大，实际能用哪些值以接口为准，
@@ -207,6 +260,8 @@ internal fun MediaThumbnail(
     modifier: Modifier = Modifier,
     poster: File? = null,
     playIconSize: Dp = 20.dp,
+    placeholder: Painter? = null,
+    onLoaded: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     Box(
@@ -230,6 +285,8 @@ internal fun MediaThumbnail(
         if (modelFile != null) {
             AsyncImage(
                 model = modelFile,
+                placeholder = placeholder,
+                onSuccess = { onLoaded?.invoke() },
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),

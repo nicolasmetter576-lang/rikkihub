@@ -152,6 +152,10 @@ internal fun DrawScope.drawSketch(state: SketchState, scale: Float, renderer: Ca
     state.background?.let {
         drawImage(image = it, dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()))
     }
+    drawInk(state, scale, renderer)
+}
+
+internal fun DrawScope.drawInk(state: SketchState, scale: Float, renderer: CanvasStrokeRenderer) {
     val steps = state.steps
     // 清空之前的笔画已经看不到了
     val first = steps.indexOfLast { it is SketchStep.Clear } + 1

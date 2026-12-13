@@ -569,6 +569,7 @@ val appModule = module {
             manager = get(),
             remoteFileStore = get(),
             okHttpClient = get(),
+            usageRecorder = get(),
         )
     }
 
@@ -621,6 +622,7 @@ val appModule = module {
             localConversion = get(),
             lanSync = get(),
             modelsDevUpdater = get(),
+            codexOAuth = get(),
         )
     }
 }

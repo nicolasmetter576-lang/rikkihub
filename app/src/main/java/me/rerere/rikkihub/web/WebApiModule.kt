@@ -98,6 +98,7 @@ fun Application.configureWebApi(
     lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
     localhostOnly: Boolean = false,
     modelsDevUpdater: ModelsDevUpdater? = null,
+    codexOAuth: me.rerere.rikkihub.data.codex.CodexOAuthManager? = null,
 ) {
     install(ContentNegotiation) {
         json(JsonInstant)
@@ -165,6 +166,9 @@ fun Application.configureWebApi(
                 authenticatedWebAuthRoutes(
                     security = security,
                     currentConfig = currentAuthConfig,
+                )
+                if (codexOAuth != null) codexRoutes(
+                    codexOAuth, currentAuthConfig, chatService, conversationRepo, providerManager,
                 )
                 installApiRoutes(
                     chatService = chatService,

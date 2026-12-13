@@ -402,7 +402,7 @@ class WorkspaceSubagentRunner(
                     // StepFinished/GenerationEnd, 与真实生产顺序一致。observer 只
                     // 做轻量统计 (synchronized 内存记账), 不做 IO。
                     eventsObserver = GenerationEventObserver(runStats::onChunk),
-                    usageTag = UsageTag(UsageSource.SUBAGENT, assistantId = parentAssistant.id),
+                    usageTag = UsageTag(UsageSource.SUBAGENT, assistantId = parentAssistant.id, codexOwner = ownerId),
                 ).collect { chunk ->
                     check(dispatchCurrent()) { "Subagent dispatch settings changed." }
                     when (chunk) {

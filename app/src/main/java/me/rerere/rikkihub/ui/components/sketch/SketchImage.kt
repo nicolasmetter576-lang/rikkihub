@@ -86,7 +86,7 @@ private fun Bitmap.upright(context: Context, uri: Uri): Bitmap {
 }
 
 /** 把画纸导出成图片。 */
-internal fun SketchState.toResult(): SketchResult {
+internal fun SketchState.toResult(inkOnly: Boolean = false): SketchResult {
     val background = background
     val scale = if (background != null) {
         background.width / paperSize.width
@@ -103,7 +103,7 @@ internal fun SketchState.toResult(): SketchResult {
         canvas = BitmapCanvas(bitmap),
         size = Size(width.toFloat(), height.toFloat()),
     ) {
-        drawSketch(this@toResult, scale, renderer)
+        if (inkOnly) drawInk(this@toResult, scale, renderer) else drawSketch(this@toResult, scale, renderer)
     }
-    return SketchResult(bitmap.asAndroidBitmap(), photo = background != null)
+    return SketchResult(bitmap.asAndroidBitmap(), photo = !inkOnly && background != null)
 }

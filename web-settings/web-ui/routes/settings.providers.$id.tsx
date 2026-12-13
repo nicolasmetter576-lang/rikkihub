@@ -1,6 +1,7 @@
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { CodexAccounts, useCodexAccounts } from "@overlay/components/settings/codex-accounts";
 import { ProviderSpendLimit } from "@overlay/components/settings/provider-spend-limit";
 import { useLocation, useNavigate, useParams } from "react-router";
 import { Plus, RefreshCw, Trash2 } from "lucide-react";
@@ -160,6 +161,7 @@ export default function SettingsProviderDetailPage() {
   );
   const locationProvider = (location.state as { provider?: ProviderProfile } | null)?.provider;
   const provider = storeProvider ?? (locationProvider?.id === id ? locationProvider : undefined);
+  const codex = useCodexAccounts(provider?.type === "codex");
 
   const [draft, setDraft] = React.useState<ProviderDraft | null>(null);
   const [saving, setSaving] = React.useState(false);
@@ -485,6 +487,7 @@ export default function SettingsProviderDetailPage() {
         }
       />
 
+      {type === "codex" && <CodexAccounts />}
       <ProviderSpendLimit providerId={provider.id} />
 
       <div className="flex flex-wrap gap-2">
@@ -717,6 +720,10 @@ export default function SettingsProviderDetailPage() {
                   <span className="truncate">
                     {getModelDisplayName(model.displayName, model.modelId)}
                   </span>
+                  {type === "codex" && codex.data?.allowed && <Badge variant="secondary">
+                    {(codex.data.accounts ?? []).filter((a) => a.available && a.models.some((m) => m.slug === model.modelId)).length}/
+                    {(codex.data.accounts ?? []).filter((a) => a.enabled).length} {t("codex.available")}
+                  </Badge>}
                   {alreadyImported ? <Badge variant="outline">{t("common.enabled")}</Badge> : null}
                 </label>
               );

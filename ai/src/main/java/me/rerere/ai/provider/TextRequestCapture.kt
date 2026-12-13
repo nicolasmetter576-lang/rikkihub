@@ -58,7 +58,7 @@ class TextRequestCapture(
             return tag.capture.exchange(chain, request, tag, body)
         }
 
-        internal fun Request.Builder.captureTextRequest(
+        fun Request.Builder.captureTextRequest(
             capture: TextRequestCapture?,
             protocol: String,
             projection: ((BufferedSink) -> Unit)? = null,

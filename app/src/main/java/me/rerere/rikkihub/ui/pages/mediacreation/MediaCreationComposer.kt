@@ -5,6 +5,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -44,7 +45,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
@@ -73,6 +73,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -82,6 +83,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -113,13 +115,18 @@ import me.rerere.mediagen.provider.MediaGenerationParameter
 import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import me.rerere.mediagen.provider.capabilities
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.files.MediaCreationFiles
 import me.rerere.rikkihub.data.model.MediaCreationAsset
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.data.model.MediaCreationAssetType
 import me.rerere.rikkihub.data.model.MediaCreationDraft
 import me.rerere.rikkihub.data.model.MediaCreationOutput
 import me.rerere.rikkihub.data.model.MediaCreationParams
 import me.rerere.rikkihub.data.model.canSubmit
 import me.rerere.rikkihub.data.model.mixesFramesWithReferences
+import me.rerere.rikkihub.data.model.supportedBy
 import me.rerere.rikkihub.data.model.withRequired
 import me.rerere.rikkihub.ui.components.ai.PickerHeader
 import me.rerere.rikkihub.ui.components.ui.FormItem
@@ -173,7 +180,16 @@ internal fun MediaCreationComposer(
 
     val capabilities = selection?.capabilities
     val hasContent = vm.promptState.text.isNotEmpty() || draft.assets.isNotEmpty()
-    val canSubmit = capabilities != null &&
+    val layer = draft.assets.firstOrNull { it.role.isEditLayer }
+    val source = draft.assets.firstOrNull { it.role == ImageRole.REFERENCE }
+    val layerError = when {
+        layer == null -> null
+        source == null || layer.sourcePath != source.path -> R.string.media_image26_rebind
+        layer.isolateMask && (draft.assets.size != 2 || (draft.params.count ?: 1) != 1 ||
+            draft.params.image26?.format !in listOf(null, "png", "webp")) -> R.string.media_image26_local_requirements
+        else -> null
+    }
+    val canSubmit = capabilities != null && !vm.preparingImages && layerError == null &&
         draft.copy(prompt = vm.promptState.text.toString()).canSubmit(capabilities)
 
     // 分槽位（首帧、尾帧）的模型一直显示素材行，槽位本身就是提示；只有参考素材的模型没放素材时把这一行
@@ -215,12 +231,22 @@ internal fun MediaCreationComposer(
                         onPick = { pickingRole = it },
                         onRemove = vm::removeAsset,
                         onSetRole = vm::setAssetRole,
-                        onDraw = { sketching = SketchRequest(role = it.role, asset = it) },
+                        onToggleIsolation = vm::toggleMaskIsolation,
+                        onDraw = { asset, role -> sketching = SketchRequest(role, asset) },
+                        gif = draft.params.image26?.format == "gif",
                         modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp),
                     )
                 }
             }
             if (capabilities != null && capabilities.acceptsAssets) {
+                if (layerError != null || layer?.isolateMask == true) {
+                    Text(
+                        text = stringResource(layerError ?: R.string.media_image26_local_hint),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (layerError == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 4.dp),
+                    )
+                }
                 if (draft.assets.mixesFramesWithReferences(capabilities)) {
                     Text(
                         text = stringResource(R.string.media_creation_page_frames_with_references),
@@ -324,6 +350,7 @@ internal fun MediaCreationComposer(
         ParamsSheet(
             selection = selection,
             params = draft.params,
+            hasMask = draft.assets.any { it.role == ImageRole.MASK },
             onParamsChange = vm::updateParams,
             onDismiss = { showParams = false },
         )
@@ -364,19 +391,26 @@ internal fun MediaCreationComposer(
     sketching?.let { request ->
         SketchDialog(
             image = request.asset?.let { vm.resolve(it.path).toUri() },
+            overlayInstruction = when (request.role) {
+                ImageRole.MASK -> stringResource(R.string.media_image26_draw_mask_hint)
+                ImageRole.MARKUP -> stringResource(R.string.media_image26_draw_markup_hint)
+                ImageRole.REFERENCE, ImageRole.FIRST_FRAME, ImageRole.LAST_FRAME -> null
+            },
             // 白纸默认用参数里选的比例，画出来的首帧、参考图和要生成的画面对得上
-            aspectRatio = if (selection != null && capabilities != null) {
-                draft.params
+            aspectRatio = when {
+                selection == null || capabilities == null -> null
+                capabilities.supportsImage26 -> draft.params.resolution
+                    ?.takeIf { draft.params.image26Error() == null }
+                    ?.let { parseAspectRatio(it.replace('x', ':')) }
+                else -> draft.params
                     .withRequired(capabilities, selection.provider.presets(selection.model.kind).defaults)
                     .aspectRatio
                     ?.let(::parseAspectRatio)
-            } else {
-                null
             },
             onDismiss = { sketching = null },
             onConfirm = { result ->
                 sketching = null
-                vm.addSketch(result, request.role, replacing = request.asset)
+                vm.addSketch(result, request.role, source = request.asset)
             },
         )
     }
@@ -504,8 +538,7 @@ private fun GenerateButton(enabled: Boolean, onClick: () -> Unit) {
 // ---- 素材 ----
 
 /**
- * 视频模型按用途分槽位：首帧、尾帧各一张，其后是任意数量的参考素材。图像模型只有参考图，
- * 这时添加入口在输入框左边，这一行只列出已经放进来的素材。
+ * 视频模型按用途分槽位。图像模型从输入框左侧添加素材，首张原图可以单独绘制编辑图层。
  */
 @Composable
 private fun AssetRow(
@@ -515,24 +548,94 @@ private fun AssetRow(
     onPick: (ImageRole) -> Unit,
     onRemove: (MediaCreationAsset) -> Unit,
     onSetRole: (MediaCreationAsset, ImageRole) -> Unit,
-    onDraw: (MediaCreationAsset) -> Unit,
+    onToggleIsolation: (MediaCreationAsset) -> Unit,
+    onDraw: (MediaCreationAsset, ImageRole) -> Unit,
+    gif: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val frameRoles = capabilities.frameRoles
     val showLabels = frameRoles.isNotEmpty()
+    val source = assets.firstOrNull { it.role == ImageRole.REFERENCE }
+    val layer = assets.firstOrNull { it.role.isEditLayer }
+    var inspect by remember(source, layer) { mutableStateOf(false) }
+    if (inspect && source != null && layer != null) {
+        val overlay by produceState<Result<android.graphics.Bitmap>?>(null, source, layer) {
+            value = withContext(Dispatchers.IO) {
+                runCatching { checkNotNull(MediaCreationFiles.maskOverlay(resolve(source.path), resolve(layer.path))) }
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { inspect = false },
+            title = { Text(stringResource(R.string.media_image26_check_mask)) },
+            text = {
+                if (overlay?.isFailure == true) Text(stringResource(R.string.media_image26_layer_error))
+                overlay?.getOrNull()?.let {
+                    Image(
+                        bitmap = it.asImageBitmap(),
+                        contentDescription = stringResource(R.string.media_image26_draw_mask_hint),
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { inspect = false }) { Text(stringResource(android.R.string.ok)) }
+            },
+        )
+    }
+    val layerRoles = capabilities.imageRoles.filter { it.isEditLayer && !(gif && it == ImageRole.MASK) }
 
     @Composable
     fun Tile(asset: MediaCreationAsset) {
         val isVideo = asset.type == MediaCreationAssetType.VIDEO
+        val file = resolve(asset.path)
+        val canAssignLayer = asset != source && (layer == null || layer == asset) && file.extension.equals("png", true)
         AssetTile(
-            file = resolve(asset.path),
+            file = file,
             isVideo = isVideo,
-            label = if (isVideo) stringResource(R.string.video) else asset.role.label.takeIf { showLabels },
-            // 图片可以在各个槽位之间挪动
-            roleOptions = if (isVideo) emptyList() else capabilities.imageRoles.filter { it != asset.role },
+            label = when {
+                isVideo -> stringResource(R.string.video)
+                asset.isolateMask -> stringResource(R.string.media_image26_local_badge)
+                showLabels || asset.role.isEditLayer -> asset.role.label
+                else -> null
+            },
+            layerActions = { close ->
+                if (asset.role.isEditLayer && source != null && asset.sourcePath != source.path) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.media_image26_use_first)) },
+                        onClick = {
+                            close()
+                            onSetRole(asset, asset.role)
+                        },
+                    )
+                } else if (asset.role == ImageRole.MASK && source != null) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(stringResource(if (asset.isolateMask) R.string.media_image26_whole else R.string.media_image26_only))
+                        },
+                        onClick = {
+                            close()
+                            onToggleIsolation(asset)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.media_image26_check_mask)) },
+                        onClick = {
+                            close()
+                            inspect = true
+                        },
+                    )
+                }
+            },
+            roleOptions = if (isVideo) emptyList() else capabilities.imageRoles.filter { role ->
+                role != asset.role && (!role.isEditLayer || (canAssignLayer && role in layerRoles))
+            },
             onSetRole = { onSetRole(asset, it) },
-            // 只有图片能垫在画板下面
-            onDraw = if (isVideo) null else ({ onDraw(asset) }),
+            drawRoles = when {
+                isVideo || asset.role.isEditLayer -> emptyList()
+                asset == source && layer == null -> layerRoles + asset.role
+                else -> listOf(asset.role)
+            },
+            onDraw = { onDraw(asset, it) },
             onRemove = { onRemove(asset) },
         )
     }
@@ -546,7 +649,7 @@ private fun AssetRow(
             if (asset != null) Tile(asset) else EmptyAssetTile(label = role.label, onClick = { onPick(role) })
         }
         assets
-            .filter { it.type == MediaCreationAssetType.VIDEO || it.role == ImageRole.REFERENCE }
+            .filter { it.type == MediaCreationAssetType.VIDEO || it.role !in frameRoles }
             .forEach { Tile(it) }
         if (showLabels && (ImageRole.REFERENCE in capabilities.imageRoles || capabilities.videoInput)) {
             EmptyAssetTile(label = ImageRole.REFERENCE.label, onClick = { onPick(ImageRole.REFERENCE) })
@@ -562,9 +665,11 @@ private fun AssetTile(
     file: File,
     isVideo: Boolean,
     label: String?,
+    layerActions: @Composable (() -> Unit) -> Unit,
     roleOptions: List<ImageRole>,
     onSetRole: (ImageRole) -> Unit,
-    onDraw: (() -> Unit)?,
+    drawRoles: List<ImageRole>,
+    onDraw: (ImageRole) -> Unit,
     onRemove: () -> Unit,
 ) {
     var showMenu by remember { mutableStateOf(false) }
@@ -576,7 +681,7 @@ private fun AssetTile(
             modifier = Modifier
                 .fillMaxSize()
                 .clip(AssetTileShape)
-                .clickable(enabled = roleOptions.isNotEmpty() || onDraw != null) { showMenu = true },
+                .clickable(enabled = roleOptions.isNotEmpty() || drawRoles.isNotEmpty()) { showMenu = true },
         )
         if (label != null) {
             Text(
@@ -610,12 +715,15 @@ private fun AssetTile(
             )
         }
         DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+            layerActions { showMenu = false }
             roleOptions.forEach { role ->
                 DropdownMenuItem(
                     text = {
                         Text(
                             stringResource(
                                 when (role) {
+                                    ImageRole.MASK -> R.string.media_image26_set_mask
+                                    ImageRole.MARKUP -> R.string.media_image26_set_markup
                                     ImageRole.FIRST_FRAME -> R.string.media_creation_page_set_as_first_frame
                                     ImageRole.LAST_FRAME -> R.string.media_creation_page_set_as_last_frame
                                     ImageRole.REFERENCE -> R.string.media_creation_page_set_as_reference
@@ -629,12 +737,17 @@ private fun AssetTile(
                     },
                 )
             }
-            if (onDraw != null) {
+            drawRoles.forEach { role ->
+                val label = when (role) {
+                    ImageRole.MASK -> R.string.media_image26_draw_mask
+                    ImageRole.MARKUP -> R.string.media_image26_draw_markup
+                    ImageRole.REFERENCE, ImageRole.FIRST_FRAME, ImageRole.LAST_FRAME -> R.string.sketch_draw_on_image
+                }
                 DropdownMenuItem(
-                    text = { Text(stringResource(R.string.sketch_draw_on_image)) },
+                    text = { Text(stringResource(label)) },
                     onClick = {
                         showMenu = false
-                        onDraw()
+                        onDraw(role)
                     },
                 )
             }
@@ -681,6 +794,8 @@ private fun AssetPickerSheet(
         Text(
             text = stringResource(
                 when (role) {
+                    ImageRole.MASK -> R.string.media_image26_mask
+                    ImageRole.MARKUP -> R.string.media_image26_markup
                     ImageRole.FIRST_FRAME -> R.string.media_creation_page_add_first_frame_asset
                     ImageRole.LAST_FRAME -> R.string.media_creation_page_add_last_frame_asset
                     ImageRole.REFERENCE -> R.string.media_creation_page_add_reference_asset
@@ -863,11 +978,12 @@ private fun ModelRow(
 private fun ParamsSheet(
     selection: MediaCreationModelSelection,
     params: MediaCreationParams,
+    hasMask: Boolean,
     onParamsChange: (MediaCreationParams) -> Unit,
     onDismiss: () -> Unit,
 ) {
     // 面板打开期间以本地状态为准，输入框不用等草稿绕一圈回来
-    var current by remember { mutableStateOf(params) }
+    var current by remember(selection) { mutableStateOf(params.supportedBy(selection.capabilities)) }
     fun update(value: MediaCreationParams) {
         current = value
         onParamsChange(value)
@@ -880,6 +996,10 @@ private fun ParamsSheet(
     val defaults = presets.defaults
 
     ComposerSheet(onDismiss = onDismiss) {
+        if (selection.capabilities.supportsImage26) {
+            Image26Params(selection.model.modelId, current, hasMask, ::update)
+            return@ComposerSheet
+        }
         // 改过的参数，和输入区按钮上显示的是同一份
         val changed = current.summary(kind)
         PickerHeader(
@@ -1210,7 +1330,6 @@ private fun ComposerSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        dragHandle = { BottomSheetDefaults.DragHandle() },
     ) {
         Column(
             modifier = Modifier

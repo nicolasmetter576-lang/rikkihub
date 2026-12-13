@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.web.routes
 
+import me.rerere.rikkihub.web.codexAdmin
+import me.rerere.rikkihub.web.WebAuthConfig
+import me.rerere.rikkihub.data.ai.UsageProviderKind
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
@@ -79,7 +82,9 @@ private const val MAX_LIMIT_USD = 1_000_000.0
  * 花费一律是美元。
  * 打开统计页时顺带刷新订阅类提供商的额度（离上次查询不满 3 分钟的账号跳过）。
  */
-fun Route.statsRoutes(settingsStore: SettingsStore, stats: WebUsageStats) {
+fun Route.statsRoutes(
+    settingsStore: SettingsStore, stats: WebUsageStats, authConfig: (() -> WebAuthConfig)? = null,
+) {
     route("/stats") {
         get {
             val range = UsageRange.parse(call.request.queryParameters["range"])
@@ -88,7 +93,11 @@ fun Route.statsRoutes(settingsStore: SettingsStore, stats: WebUsageStats) {
             }
             val settings = settingsStore.settingsFlow.value
             val report = stats.service.report(range, settings.providers)
-            call.respond(WebStatsResponse(report = report, overview = overview(settingsStore, stats)))
+            val visible = if (authConfig != null && call.codexAdmin(authConfig())) report else
+                report.copy(providers = report.providers.map {
+                    if (it.kind == UsageProviderKind.CODEX) it.copy(quotas = emptyList()) else it
+                })
+            call.respond(WebStatsResponse(report = visible, overview = overview(settingsStore, stats)))
         }
         route("/provider-limits/{id}") {
             get { call.respond(providerLimit(settingsStore, stats, call.parameters["id"].toUuid("providerId"))) }

@@ -73,6 +73,18 @@ private val CONTENT_FILTER_FINISH_REASONS = setOf(
     "model_armor",
 )
 
+@Serializable
+data class CodexReceipt(
+    val account: String,
+    val model: String,
+    val effort: String?,
+    val fast: Boolean,
+    val transport: String,
+    val fallback: String? = null,
+    val confirmedTier: String? = null,
+    val confirmedModel: String? = null,
+)
+
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class UIMessage(
@@ -113,6 +125,7 @@ data class UIMessage(
     // User messages sent by quick instructions keep their input literal and retain the chat binding after reload.
     val literalInput: Boolean = false,
     val chatModelOverrideId: Uuid? = null,
+    val codex: CodexReceipt? = null,
 ) {
     fun summaryAsText(maxLength: Int = Int.MAX_VALUE): String {
         val text = "[${role.name}]: " + parts.joinToString(separator = "\n") { part ->

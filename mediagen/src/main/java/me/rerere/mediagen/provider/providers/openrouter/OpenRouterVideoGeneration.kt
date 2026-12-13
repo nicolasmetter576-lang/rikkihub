@@ -64,6 +64,7 @@ internal class OpenRouterVideoGeneration(
                 is MediaGenerationInput.Image -> {
                     val part = imageUrlPart(input.url, input.extra)
                     val frameType = when (input.role) {
+                        ImageRole.MASK, ImageRole.MARKUP -> error("Edit layers are not video inputs")
                         ImageRole.FIRST_FRAME -> "first_frame"
                         ImageRole.LAST_FRAME -> "last_frame"
                         ImageRole.REFERENCE -> null

@@ -322,6 +322,7 @@ data class MessageDto(
      */
     val display: Map<Int, String>? = null,
     val companionRevision: me.rerere.rikkihub.data.board.CompanionRevision? = null,
+    val hasCodexDetails: Boolean = false,
 )
 
 @Serializable
@@ -532,18 +533,26 @@ private fun sanitizeToolPartsForWeb(parts: List<UIMessagePart>): List<UIMessageP
 fun UIMessage.toDto() = MessageDto(
     id = id.toString(),
     role = role.name,
-    parts = sanitizeToolPartsForWeb(parts),
+    parts = sanitizeToolPartsForWeb(parts).let { sanitized ->
+        if (codex == null) sanitized else sanitized.map { part ->
+            when (part) {
+                is UIMessagePart.Reasoning -> part.copy(metadata = null)
+                is UIMessagePart.ServerTool -> part.copy(metadata = null)
+                else -> part
+            }
+        }
+    },
     annotations = annotations,
     createdAt = createdAt.toString(),
     finishedAt = finishedAt?.toString(),
     modelId = modelId?.toString(),
     modelSnapshot = modelSnapshot,
     contextLength = contextLength,
-    usage = usage,
-    usageComplete = usageComplete,
+    usage = usage.takeIf { codex == null },
+    usageComplete = usageComplete.takeIf { codex == null },
     stopReason = stopReason,
     generationTimeMs = generationTimeMs,
-    lastUsage = lastUsage,
+    lastUsage = lastUsage.takeIf { codex == null },
     stepCount = stepCount,
     translation = translation,
     title = title,
@@ -551,4 +560,5 @@ fun UIMessage.toDto() = MessageDto(
     checkpointMeta = checkpointMeta,
     charts = WebChartProjection.chartsOf(this),
     companionRevision = me.rerere.rikkihub.data.board.CompanionRevision.of(this),
+    hasCodexDetails = codex != null,
 )

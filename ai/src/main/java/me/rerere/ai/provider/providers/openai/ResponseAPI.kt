@@ -68,6 +68,7 @@ import me.rerere.ai.util.apiKeyCandidates
 import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
+import me.rerere.ai.util.codexDataUrl
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.parseErrorDetail
@@ -101,6 +102,7 @@ class ResponseAPI(
     private val client: OkHttpClient,
     private val credentialPool: CredentialPool = CredentialPool(),
     private val interruptedFinalAnswer: ((IOException) -> Exception)? = null,
+    private val codexAccount: String? = null,
 ) : OpenAIImpl {
     override suspend fun generateText(
         providerSetting: ProviderSetting.OpenAI,
@@ -311,7 +313,7 @@ class ResponseAPI(
         // trySendBlocking + 无界 buffer, 保证 SSE 回调线程不会被背压丢弃 delta (#1295)
     }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 
-    internal fun buildRequestBody(
+    fun buildRequestBody(
         providerSetting: ProviderSetting.OpenAI,
         messages: List<UIMessage>,
         params: TextGenerationParams,
@@ -409,7 +411,7 @@ class ResponseAPI(
                             BuiltInTools.ImageGeneration -> {
                                 add(buildJsonObject {
                                     put("type", "image_generation")
-                                    put("model", "gpt-image-2.5-sunburst")
+                                    if (codexAccount == null) put("model", "gpt-image-2.5-sunburst")
                                 })
                             }
                         }
@@ -460,6 +462,9 @@ class ResponseAPI(
                     group.parts.forEach { part ->
                         when (part) {
                             is UIMessagePart.Reasoning -> {
+                                if (codexAccount != null && part.metadata?.get("codex_account")?.jsonPrimitive?.contentOrNull != codexAccount) {
+                                    return@forEach
+                                }
                                 val reasoningMetadata = part.metadataAs<OpenAIReasoningMetadata>()
                                 val reasoningId = reasoningMetadata?.reasoningId
                                 if (reasoningId != null && !emittedReasoningIds.add(reasoningId)) {
@@ -521,6 +526,12 @@ class ResponseAPI(
                             }
 
                             is UIMessagePart.Text -> {
+                                if (codexAccount != null && contentBuffer.isNotEmpty() &&
+                                    contentBuffer.last().metadata?.get("codex_item") != part.metadata?.get("codex_item")
+                                ) {
+                                    addContentItem(MessageRole.ASSISTANT, contentBuffer, sensitiveContent)
+                                    contentBuffer.clear()
+                                }
                                 contentBuffer.add(part)
                             }
 
@@ -529,7 +540,13 @@ class ResponseAPI(
                                     addContentItem(MessageRole.ASSISTANT, contentBuffer, sensitiveContent)
                                     contentBuffer.clear()
                                 }
-                                addServerToolItem(part)
+                                if (codexAccount == null || part.metadata?.get("codex_account")?.jsonPrimitive?.contentOrNull == codexAccount) {
+                                    addServerToolItem(part)
+                                } else if (part.output != null) {
+                                    addContentItem(MessageRole.ASSISTANT, listOf(UIMessagePart.Text(part.output.toString())), sensitiveContent)
+                                } else if (message.parts.none { it is UIMessagePart.Text && it.text.isNotBlank() }) {
+                                    error("Codex tool result unavailable for the selected account")
+                                }
                             }
 
                             else -> {}
@@ -568,7 +585,8 @@ class ResponseAPI(
                                                     put("type", "input_image")
                                                     put("image_url", encoded.base64)
                                                 }.onFailure {
-                                                    if (sensitiveContent || part.url.startsWith("data:")) {
+                                                    if (codexAccount != null) error("Unable to encode Codex image")
+                                        if (sensitiveContent || part.url.startsWith("data:")) {
                                                         Log.w(TAG, "encode tool result image failed (${it.javaClass.simpleName})")
                                                     } else {
                                                         Log.w(TAG, "encode tool result image failed: ${tool.toolCallId}", it)
@@ -629,7 +647,9 @@ class ResponseAPI(
     }
 
     private fun JsonArrayBuilder.addUserItems(message: UIMessage, sensitiveContent: Boolean) {
-        val contentParts = message.parts.filter { it is UIMessagePart.Text || it is UIMessagePart.Image }
+        val contentParts = message.parts.filter {
+            it is UIMessagePart.Text || it is UIMessagePart.Image || codexAccount != null && it is UIMessagePart.Audio
+        }
         if (contentParts.isNotEmpty()) {
             addContentItem(message.role, contentParts, sensitiveContent)
         }
@@ -645,7 +665,14 @@ class ResponseAPI(
         add(buildJsonObject {
             put("role", JsonPrimitive(role.name.lowercase()))
 
-            if (parts.isOnlyTextPart()) {
+            if (codexAccount != null && role == MessageRole.ASSISTANT) {
+                val phase = (parts.first().metadata?.get("phase") as? JsonPrimitive)?.contentOrNull
+                if (phase == "commentary" || phase == "final_answer") {
+                    put("type", "message")
+                    put("phase", phase)
+                }
+            }
+            if (parts.isOnlyTextPart() && parts.none { it is UIMessagePart.Audio }) {
                 put("content", (parts.first() as UIMessagePart.Text).text)
             } else {
                 putJsonArray("content") {
@@ -660,7 +687,9 @@ class ResponseAPI(
 
                             is UIMessagePart.Image -> {
                                 add(buildJsonObject {
-                                    part.encodeBase64().onSuccess { encodedImage ->
+                                    val preserve = codexAccount != null && part.originalDetail
+                                    if (preserve) put("detail", "original")
+                                    part.encodeBase64(preserve = preserve).onSuccess { encodedImage ->
                                         put("type", "input_image")
                                         put("image_url", encodedImage.base64)
                                     }.onFailure {
@@ -674,6 +703,11 @@ class ResponseAPI(
                                     }
                                 })
                             }
+
+                            is UIMessagePart.Audio -> add(buildJsonObject {
+                                put("type", "input_audio")
+                                put("audio_url", part.codexDataUrl())
+                            })
 
                             else -> {}
                         }
@@ -828,6 +862,11 @@ class ResponseAPI(
                         val tool = parts[index] as UIMessagePart.Tool
                         parts[index] = tool.copy(output = listOf(UIMessagePart.Text(output.functionCallOutputText())))
                     }
+                }
+
+                "image_generation_call" -> {
+                    val (mime, data) = output.responseImage()
+                    parts.add(UIMessagePart.Image("data:$mime;base64,$data"))
                 }
 
                 "message" -> {

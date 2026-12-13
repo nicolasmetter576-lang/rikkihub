@@ -48,9 +48,13 @@ sealed class SseEvent {
  * 将 OkHttp 的 EventSource 封装成 Kotlin Flow，提供响应式的 SSE 事件流
  * 
  * @param request HTTP 请求，用于建立 SSE 连接
+ * @param httpError 在响应关闭前解析 HTTP 错误，避免丢失服务端返回的具体原因。
  * @return Flow<SseEvent> 包含 SSE 事件的响应式流
  */
-fun OkHttpClient.sseFlow(request: Request): Flow<SseEvent> {
+fun OkHttpClient.sseFlow(
+    request: Request,
+    httpError: ((Response) -> Throwable)? = null,
+): Flow<SseEvent> {
     return callbackFlow {
         // 1. 创建 EventSourceListener
         // 监听 SSE 连接的各种事件并转换为 Flow 事件
@@ -75,9 +79,12 @@ fun OkHttpClient.sseFlow(request: Request): Flow<SseEvent> {
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 // 连接发生错误时触发
-                trySendBlocking(SseEvent.Failure(t, response))
-                response?.close() // 错误响应的 body 不再被消费方使用，生产侧释放连接资源
-                channel.close(t) // 以异常关闭 Flow 通道
+                val failure = if (httpError != null && response != null && !response.isSuccessful) {
+                    runCatching { httpError(response) }.getOrElse { it }
+                } else t
+                trySendBlocking(SseEvent.Failure(failure, response))
+                response?.close()
+                channel.close(failure) // 以异常关闭 Flow 通道
             }
         }
 

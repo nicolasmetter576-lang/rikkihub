@@ -58,6 +58,16 @@ sealed class MediaGenerationProviderSetting {
         override val supportedKinds: Set<MediaKind>
             get() = setOf(MediaKind.IMAGE)
 
+        val isOfficial: Boolean
+            get() = baseUrl.trimEnd('/').toHttpUrlOrNull() == OFFICIAL_ENDPOINT
+
+        fun supportsImage26(modelId: String?): Boolean = modelId in image26Models && isOfficial
+
+        companion object {
+            private val OFFICIAL_ENDPOINT = "https://api.openai.com/v1".toHttpUrlOrNull()
+            val image26Models = listOf("gpt-image-2.6-sunburst", "gpt-image-2.6-flare")
+        }
+
         override fun copyProvider(
             id: Uuid,
             name: String,

@@ -179,6 +179,17 @@ fun MediaGenerationProviderModelsConfigure(
                 }
             }
 
+            if (setting is MediaGenerationProviderSetting.OpenAI && setting.isOfficial) {
+                MediaGenerationProviderSetting.OpenAI.image26Models
+                    .filter { id -> models.none { it.modelId == id } }
+                    .forEach { id ->
+                        item(
+                            onClick = { updateModels(models + MediaGenerationModel(modelId = id, kind = MediaKind.IMAGE)) },
+                            headlineContent = { Text(id) },
+                            leadingContent = { CardGroupIcon(HugeIcons.Add01) },
+                        )
+                    }
+            }
             item(
                 onClick = if (kinds.isNotEmpty()) {
                     { updateModels(models + MediaGenerationModel(modelId = "", kind = kinds.first())) }

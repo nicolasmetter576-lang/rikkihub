@@ -57,6 +57,7 @@ import me.rerere.rikkihub.R
  * 全屏的画板：用手指或触控笔画一张草图，确认后得到一张图片。
  *
  * @param image 垫在下面的图片，在它上面圈画标注；为空时是一张白纸
+ * @param overlayInstruction 绘制独立图层时的提示。此时固定底图，只导出透明背景上的笔画。
  * @param aspectRatio 白纸的宽高比，为空时占满屏幕。之后还可以在画板里改
  */
 @Composable
@@ -65,6 +66,7 @@ fun SketchDialog(
     onConfirm: (SketchResult) -> Unit,
     image: Uri? = null,
     aspectRatio: Float? = null,
+    overlayInstruction: String? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -79,6 +81,7 @@ fun SketchDialog(
         } else {
             // 应用内的提示显示在画板这个窗口的下面，看不到，这里用系统的
             Toast.makeText(context, loadFailed, Toast.LENGTH_SHORT).show()
+            if (overlayInstruction != null) onDismiss()
         }
     }
     LaunchedEffect(image) {
@@ -127,20 +130,29 @@ fun SketchDialog(
                 SketchTopBar(
                     state = state,
                     onClose = { close() },
-                    onChooseImage = {
+                    onChooseImage = if (overlayInstruction != null) null else ({
                         imagePicker.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                         )
-                    },
-                    onConfirm = { onConfirm(state.toResult()) },
+                    }),
+                    onConfirm = { onConfirm(state.toResult(inkOnly = overlayInstruction != null)) },
                 )
+                if (overlayInstruction != null) {
+                    Text(
+                        text = overlayInstruction,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp),
                 ) {
-                    SketchCanvas(state = state, modifier = Modifier.fillMaxSize())
+                    if (overlayInstruction == null || state.background != null) {
+                        SketchCanvas(state = state, modifier = Modifier.fillMaxSize())
+                    }
                     // 浮在画纸上面而不是挤占它的位置：画纸的尺寸不能因为调色而变
                     if (state.pickingColor) {
                         SketchColorPicker(
@@ -189,7 +201,7 @@ fun SketchDialog(
 private fun SketchTopBar(
     state: SketchState,
     onClose: () -> Unit,
-    onChooseImage: () -> Unit,
+    onChooseImage: (() -> Unit)?,
     onConfirm: () -> Unit,
 ) {
     Row(
@@ -211,7 +223,7 @@ private fun SketchTopBar(
         IconButton(onClick = state::clear, enabled = !state.isBlank) {
             Icon(HugeIcons.Delete02, contentDescription = stringResource(R.string.sketch_dialog_clear))
         }
-        SketchPaperMenu(state = state, onChooseImage = onChooseImage)
+        if (onChooseImage != null) SketchPaperMenu(state = state, onChooseImage = onChooseImage)
         Spacer(Modifier.weight(1f))
         FilledIconButton(onClick = onConfirm, enabled = !state.isBlank) {
             Icon(HugeIcons.Tick02, contentDescription = stringResource(android.R.string.ok))

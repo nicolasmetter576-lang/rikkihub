@@ -1,6 +1,11 @@
 package me.rerere.rikkihub.data.model
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import me.rerere.mediagen.model.ImageRole
 import me.rerere.mediagen.model.MediaGenerationInput
 import me.rerere.mediagen.model.MediaGenerationRequest
@@ -56,6 +61,8 @@ data class MediaCreationAsset(
     val path: String,
     val type: MediaCreationAssetType = MediaCreationAssetType.IMAGE,
     val role: ImageRole = ImageRole.REFERENCE,
+    val sourcePath: String? = null,
+    val isolateMask: Boolean = false,
 )
 
 /**
@@ -71,7 +78,61 @@ data class MediaCreationParams(
     val watermark: Boolean? = null,
     val seed: Long? = null,
     val promptEnhancement: Boolean? = null,
-)
+    val image26: Image26? = null,
+) {
+    @Serializable
+    data class Image26(
+        val quality: String? = null,
+        val complexity: String? = null,
+        val background: String? = null,
+        val moderation: String? = null,
+        @SerialName("output_format") val format: String? = null,
+        @SerialName("output_compression") val compression: Int? = null,
+        @SerialName("frame_count") val frames: Int? = null,
+        @SerialName("frame_duration_ms") val frameDurationMs: Int? = null,
+        val partialImages: Int? = null,
+        val svgModel: String? = null,
+        val svgEffort: String? = null,
+    ) {
+        fun withFormat(value: String?) = copy(
+            format = value,
+            compression = compression.takeIf { value == "jpeg" || value == "webp" },
+            frames = frames.takeIf { value == "gif" },
+            frameDurationMs = frameDurationMs.takeIf { value == "gif" },
+            svgModel = svgModel.takeIf { value == "svg" },
+            svgEffort = svgEffort.takeIf { value == "svg" },
+            partialImages = partialImages.takeUnless { value == "gif" || value == "svg" },
+            background = background.takeUnless {
+                it == "transparent" && value != null && value != "png" && value != "webp"
+            },
+        )
+
+        fun parameters(): JsonObject = buildJsonObject {
+            quality?.let { put("quality", it) }
+            complexity?.let { put("complexity", it) }
+            background?.let { put("background", it) }
+            moderation?.let { put("moderation", it) }
+            format?.let { put("output_format", it) }
+            when (format) {
+                "jpeg", "webp" -> compression?.let { put("output_compression", it) }
+                "gif" -> {
+                    frames?.let { put("frame_count", it) }
+                    frameDurationMs?.let { put("frame_duration_ms", it) }
+                }
+                "svg" -> if (!svgModel.isNullOrBlank()) {
+                    putJsonObject("svg") {
+                        put("model", svgModel)
+                        svgEffort?.let { putJsonObject("reasoning") { put("effort", it) } }
+                    }
+                }
+            }
+            partialImages?.let {
+                put("stream", true)
+                put("partial_images", it)
+            }
+        }
+    }
+}
 
 /**
  * 一项已经落盘的产出，路径都相对于应用的 filesDir。
@@ -87,6 +148,11 @@ data class MediaCreationOutput(
     val posterPath: String? = null,
     /** 接口随视频返回的尾帧图。 */
     val lastFramePath: String? = null,
+    /** 整次请求的用量，只在首个产出上保存一次。 */
+    val requestTokens: Long? = null,
+    /** 局部编辑的未合成返回图。合成失败时与 path 相同。 */
+    val patchPath: String? = null,
+    val selectionCleared: Boolean = false,
 ) {
     val isVideo: Boolean
         get() = mimeType.startsWith("video/")
@@ -160,6 +226,7 @@ fun MediaCreationParams.supportedBy(capabilities: MediaGenerationCapabilities): 
     fun <T> T?.takeIfSupported(parameter: MediaGenerationParameter): T? =
         takeIf { parameter in capabilities.parameters }
     return MediaCreationParams(
+        image26 = image26.takeIf { capabilities.supportsImage26 },
         count = count.takeIfSupported(MediaGenerationParameter.COUNT),
         resolution = resolution?.takeIf(String::isNotBlank).takeIfSupported(MediaGenerationParameter.RESOLUTION),
         aspectRatio = aspectRatio?.takeIf(String::isNotBlank).takeIfSupported(MediaGenerationParameter.ASPECT_RATIO),
@@ -180,7 +247,8 @@ fun MediaCreationParams.withRequired(
 ): MediaCreationParams {
     fun <T> T?.orRequired(parameter: MediaGenerationParameter, default: T?): T? =
         this ?: default.takeIf { parameter in capabilities.requiredParameters }
-    return MediaCreationParams(
+    return copy(
+        image26 = image26.takeIf { capabilities.supportsImage26 },
         count = count.orRequired(MediaGenerationParameter.COUNT, defaults.count),
         resolution = resolution?.takeIf(String::isNotBlank)
             .orRequired(MediaGenerationParameter.RESOLUTION, defaults.resolution),
@@ -196,7 +264,7 @@ fun MediaCreationParams.withRequired(
 }
 
 /**
- * 把素材调整成 [capabilities] 能接受的形态：不支持的图片角色退回参考图，不接受的素材类型直接丢弃。
+ * 把素材调整成 [capabilities] 能接受的形态。首尾帧可以退回参考图，独立的编辑图层不能当作参考图。
  * 首帧和尾帧各自只保留最后放进去的一张。
  */
 fun List<MediaCreationAsset>.supportedBy(capabilities: MediaGenerationCapabilities): List<MediaCreationAsset> {
@@ -205,6 +273,7 @@ fun List<MediaCreationAsset>.supportedBy(capabilities: MediaGenerationCapabiliti
             MediaCreationAssetType.IMAGE -> when {
                 capabilities.imageRoles.isEmpty() -> null
                 asset.role in capabilities.imageRoles -> asset
+                asset.role.isEditLayer -> null
                 else -> asset.copy(role = ImageRole.REFERENCE)
             }
 
@@ -244,6 +313,7 @@ fun buildMediaGenerationRequest(
     assets: List<MediaCreationAsset>,
     inputUrls: List<String>,
     capabilities: MediaGenerationCapabilities,
+    onPartialImage: ((ByteArray) -> Unit)? = null,
 ): MediaGenerationRequest {
     require(assets.size == inputUrls.size) { "assets and inputUrls must have the same size" }
     val supported = params.supportedBy(capabilities)
@@ -255,6 +325,8 @@ fun buildMediaGenerationRequest(
                 MediaCreationAssetType.VIDEO -> MediaGenerationInput.Video(url = url)
             }
         },
+        extraParameters = supported.image26?.parameters() ?: JsonObject(emptyMap()),
+        onPartialImage = onPartialImage,
         count = supported.count,
         resolution = supported.resolution,
         aspectRatio = supported.aspectRatio,

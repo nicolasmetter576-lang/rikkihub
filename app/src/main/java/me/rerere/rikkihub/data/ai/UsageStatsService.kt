@@ -8,6 +8,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelPricing
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.deepseek.DEEPSEEK_TITLE_BUILTIN_PROVIDER_ID
+import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.db.dao.UsageGroupRow
 import me.rerere.rikkihub.data.db.dao.UsageRecordDAO
@@ -165,13 +166,14 @@ class UsageStatsService(
         range: UsageRange,
         providers: List<ProviderSetting>,
         cliAgents: List<CliAgent> = CliAgent.BUILT_IN,
+        mediaProviders: List<MediaGenerationProviderSetting> = emptyList(),
     ): UsageStatsReport {
         val zoneId = zone()
         val today = Instant.ofEpochMilli(clock()).atZone(zoneId).toLocalDate()
         val since = range.days?.let { today.minusDays(it - 1).atStartOfDay(zoneId).toInstant().toEpochMilli() } ?: 0L
         val monthly = range == UsageRange.ALL
         val rows = dao.getGroupedUsage(if (monthly) "%Y-%m" else "%Y-%m-%d", since)
-        val catalog = ProviderCatalog(providers, cliAgents)
+        val catalog = ProviderCatalog(providers, cliAgents, mediaProviders)
 
         val total = rows.fold(UsageAmount()) { acc, row -> acc + catalog.amountOf(row) }
         val trend = buildTrend(rows, catalog, range, today, monthly)
@@ -486,7 +488,9 @@ private fun UsageGroupRow.modelKey(): String = modelId ?: "name:${modelName.orEm
 private class ProviderCatalog(
     providers: List<ProviderSetting>,
     cliAgents: List<CliAgent> = CliAgent.BUILT_IN,
+    mediaProviders: List<MediaGenerationProviderSetting> = emptyList(),
 ) {
+    private val mediaNames = mediaProviders.associate { "media:${it.id}" to it.name }
     private val providersById = providers.associateBy { it.id.toString() }
     private val cliAgentNames = cliAgents.associate { it.id to it.name }
     private val models = providers.flatMap { provider -> provider.models.map { provider to it } }
@@ -529,6 +533,7 @@ private class ProviderCatalog(
     data class ProviderInfo(val id: String?, val name: String, val kind: UsageProviderKind)
 
     fun providerInfo(key: String): ProviderInfo {
+        mediaNames[key]?.let { return ProviderInfo(key, it, UsageProviderKind.OTHER) }
         if (key == UNKNOWN) return ProviderInfo(null, "", UsageProviderKind.UNKNOWN)
         if (key == DEEPSEEK_TITLE_BUILTIN_PROVIDER_ID) {
             return ProviderInfo(key, DEEPSEEK_TITLE_PROVIDER_DISPLAY_NAME, UsageProviderKind.OTHER)

@@ -18,7 +18,9 @@ import me.rerere.mediagen.provider.providers.bodyAsString
 import me.rerere.mediagen.provider.providers.fakeClient
 import me.rerere.mediagen.provider.providers.jsonResponse
 import me.rerere.mediagen.provider.providers.mediaGenerationJson
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -252,6 +254,60 @@ class OpenAIMediaGenerationProviderTest {
         assertEquals("billing_hard_limit_reached", error.code)
         assertEquals("Billing hard limit has been reached", error.message)
     }
+
+    @Test
+    fun streamingSkipsBadFramesAndDoesNotRegressToAnOlderPreview() = runBlocking {
+        val previews = mutableListOf<String>()
+        val events = """
+            event: image_generation.partial_image
+            data: {"partial_image_index":0,"b64_json":"***"}
+
+            data: {"type":"image_generation.partial_image","partial_image_index":1,"b64_json":"bmV3"}
+
+            data: {"type":"image_generation.partial_image","partial_image_index":0,"b64_json":"b2xk"}
+
+            event: image_generation.partial_image
+            data: {"partial_image_index":2,"b64_json":"bmV4dA=="}
+
+            data: {"type":"image_generation.completed","b64_json":"ZmluYWw=","output_format":"webp"}
+        """.trimIndent() + "\n\n"
+        val task = stream(events, previews).getOrThrow()
+        assertEquals(listOf("new", "next"), previews)
+        assertEquals("final", task.outputs.single().data!!.decodeToString())
+        assertEquals("image/webp", task.outputs.single().mimeType)
+        assertFalse("b64_json" in task.metadata)
+    }
+
+    @Test
+    fun finalImageWithoutAnyPreviewCompletesImmediately() = runBlocking {
+        val frames = mutableListOf<String>()
+        val task = stream("data: {\"type\":\"image_generation.completed\",\"b64_json\":\"b2s=\"}\n\n", frames)
+        assertEquals("ok", task.getOrThrow().outputs.single().data!!.decodeToString())
+        assertTrue(frames.isEmpty())
+    }
+
+    @Test
+    fun interruptedStreamDoesNotPromoteThePreviewToAFinalImage() = runBlocking {
+        val frames = mutableListOf<String>()
+        val task = stream("data: {\"type\":\"image_edit.partial_image\",\"b64_json\":\"b2s=\"}\n\n", frames)
+        assertEquals(listOf("ok"), frames)
+        assertTrue(task.exceptionOrNull() is java.io.IOException)
+    }
+
+    private suspend fun stream(events: String, frames: MutableList<String>) =
+        MediaGenerationManager(fakeClient { request ->
+            jsonResponse(request, "").newBuilder()
+                .body(events.toResponseBody("text/event-stream".toMediaType()))
+                .build()
+        }).create(
+            MediaGenerationProviderSetting.OpenAI(),
+            model.copy(modelId = "gpt-image-2.6-flare"),
+            MediaGenerationRequest(
+                prompt = "circle",
+                extraParameters = buildJsonObject { put("stream", true); put("partial_images", 3) },
+                onPartialImage = { frames += it.decodeToString() },
+            ),
+        )
 
     @Test
     fun synchronousProviderHasNoTaskToQuery() = runBlocking {

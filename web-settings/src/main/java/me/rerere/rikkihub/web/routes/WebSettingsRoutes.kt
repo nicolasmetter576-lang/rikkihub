@@ -77,7 +77,7 @@ fun Route.installWebSettingsRoutes(
     if (tavernRuntime != null) {
         qubaguRoutes(settingsStore, me.rerere.rikkihub.data.ai.qubagu.Qubagu(tavernRuntime.regexFactory), chatService, conversationRepo)
     }
-    if (usageStats != null) statsRoutes(settingsStore, usageStats)
+    if (usageStats != null) statsRoutes(settingsStore, usageStats, authConfigProvider)
     editorTypographyRoutes(settingsStore)
     if (editorFonts != null) fontRoutes(editorFonts, settingsStore)
     if (chatService != null) {

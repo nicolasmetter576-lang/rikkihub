@@ -40,4 +40,8 @@ internal class CodexCredentialStore(
 internal data class CodexAccountState(
     val accounts: List<CodexAccount> = emptyList(),
     val nextAccountIndex: Int = 0,
+    val taskIndex: Int = 0,
+    val transport: String = "auto",
+    val informed: Boolean = false,
+    val fastInformed: Boolean = false,
 )

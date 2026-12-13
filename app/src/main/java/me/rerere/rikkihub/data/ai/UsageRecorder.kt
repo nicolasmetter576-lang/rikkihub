@@ -15,6 +15,8 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.ui.StreamChunk
+import me.rerere.rikkihub.data.codex.CodexTask
+import me.rerere.rikkihub.data.codex.CodexTurn
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.db.dao.UsageRecordDAO
 import me.rerere.rikkihub.data.db.entity.UsageRecordEntity
@@ -42,6 +44,7 @@ enum class UsageSource {
     CLI,
     BOOK,
     BOARD,
+    MEDIA_CREATION,
 }
 
 /** 记录用量时附带的归属信息 */
@@ -49,6 +52,8 @@ data class UsageTag(
     val source: UsageSource,
     val assistantId: Uuid? = null,
     val conversationId: Uuid? = null,
+    val codexOwner: Uuid? = conversationId,
+    val codexTurn: CodexTurn? = null,
 )
 
 /**
@@ -56,6 +61,8 @@ data class UsageTag(
  * 不在记录器包装的调用里时没有这个元素，[reportUsageAccount] 什么也不做。
  */
 class UsageAccountSlot : AbstractCoroutineContextElement(Key) {
+    internal var codexTask: CodexTask? = null
+
     @Volatile
     var accountKey: String? = null
 
@@ -209,13 +216,17 @@ class UsageRecorder(
         private val delegate: Provider<T>,
         private val tag: UsageTag,
     ) : Provider<T> by delegate {
+        private val codex = if (delegate is me.rerere.rikkihub.data.codex.CodexProvider)
+            CodexTask(tag.codexOwner?.toString(), tag.source, tag.conversationId?.toString(), tag.codexTurn)
+        else null
+
         override suspend fun generateText(
             providerSetting: T,
             messages: List<UIMessage>,
             params: TextGenerationParams,
         ): TextGenerationResult {
             spendGuard?.check(providerSetting)
-            val slot = UsageAccountSlot()
+            val slot = UsageAccountSlot().also { it.codexTask = codex }
             val startedAt = clock()
             val result = withContext(slot) { delegate.generateText(providerSetting, messages, params) }
             (result.usage ?: TokenUsage().takeIf { slot.quotaReadings.isNotEmpty() })?.let {
@@ -232,7 +243,7 @@ class UsageRecorder(
         ): Flow<StreamChunk> {
             spendGuard?.check(providerSetting)
             return flow {
-                val slot = UsageAccountSlot()
+                val slot = UsageAccountSlot().also { it.codexTask = codex }
                 val startedAt = clock()
                 val usage = UsageAccumulator()
                 try {

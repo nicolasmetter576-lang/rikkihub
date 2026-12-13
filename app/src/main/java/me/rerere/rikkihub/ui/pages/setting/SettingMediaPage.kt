@@ -52,6 +52,7 @@ import me.rerere.hugeicons.stroke.Connect
 import me.rerere.hugeicons.stroke.Database02
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Image02
+import me.rerere.mediagen.model.MediaGenerationModel
 import me.rerere.mediagen.model.MediaKind
 import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import me.rerere.rikkihub.R
@@ -323,7 +324,12 @@ private fun AddMediaProviderButton(onAdd: (MediaGenerationProviderSetting) -> Un
     var showTypeSheet by remember { mutableStateOf(false) }
     val factories = remember {
         listOf<() -> MediaGenerationProviderSetting>(
-            { MediaGenerationProviderSetting.OpenAI() },
+            {
+                val provider = MediaGenerationProviderSetting.OpenAI()
+                provider.copy(models = MediaGenerationProviderSetting.OpenAI.image26Models.map {
+                    MediaGenerationModel(modelId = it, kind = MediaKind.IMAGE)
+                } + provider.models)
+            },
             { MediaGenerationProviderSetting.Aliyun() },
             { MediaGenerationProviderSetting.Volcengine() },
             { MediaGenerationProviderSetting.MiniMax() },

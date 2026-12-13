@@ -50,13 +50,24 @@ data class MediaGenerationCapabilities(
     val requiresPrompt: Boolean = false,
     /** 素材必须是公网地址；为 false 时图片输入可以直接传本地文件路径。 */
     val requiresRemoteInputs: Boolean = false,
+    val supportsImage26: Boolean = false,
 )
 
 /** 适配器没有实现 [kind] 时返回 null。 */
-fun MediaGenerationProviderSetting.capabilities(kind: MediaKind): MediaGenerationCapabilities? =
+fun MediaGenerationProviderSetting.capabilities(
+    kind: MediaKind,
+    modelId: String? = null,
+): MediaGenerationCapabilities? =
     when (this) {
         is MediaGenerationProviderSetting.OpenAI -> when (kind) {
-            MediaKind.IMAGE -> OPENAI_IMAGE
+            MediaKind.IMAGE -> if (supportsImage26(modelId)) {
+                OPENAI_IMAGE.copy(
+                    supportsImage26 = true,
+                    imageRoles = setOf(ImageRole.REFERENCE, ImageRole.MASK, ImageRole.MARKUP),
+                )
+            } else {
+                OPENAI_IMAGE
+            }
             MediaKind.VIDEO -> null
         }
 
@@ -81,9 +92,8 @@ fun MediaGenerationProviderSetting.capabilities(kind: MediaKind): MediaGeneratio
         }
     }
 
-// 图像接口不区分图片角色，统一当作参考图
 private val REFERENCE_ONLY = setOf(ImageRole.REFERENCE)
-private val ALL_IMAGE_ROLES = ImageRole.entries.toSet()
+private val VIDEO_IMAGE_ROLES = setOf(ImageRole.FIRST_FRAME, ImageRole.LAST_FRAME, ImageRole.REFERENCE)
 
 private val OPENAI_IMAGE = MediaGenerationCapabilities(
     parameters = setOf(MediaGenerationParameter.COUNT, MediaGenerationParameter.RESOLUTION),
@@ -113,7 +123,7 @@ private val ALIYUN_VIDEO = MediaGenerationCapabilities(
         MediaGenerationParameter.SEED,
         MediaGenerationParameter.PROMPT_ENHANCEMENT,
     ),
-    imageRoles = ALL_IMAGE_ROLES,
+    imageRoles = VIDEO_IMAGE_ROLES,
     videoInput = true,
     framesExcludeReferences = true,
     requiresRemoteInputs = true,
@@ -135,7 +145,7 @@ private val VOLCENGINE_VIDEO = MediaGenerationCapabilities(
         MediaGenerationParameter.WATERMARK,
         MediaGenerationParameter.SEED,
     ),
-    imageRoles = ALL_IMAGE_ROLES,
+    imageRoles = VIDEO_IMAGE_ROLES,
     videoInput = true,
     framesExcludeReferences = true,
     requiresRemoteInputs = true,
@@ -154,7 +164,7 @@ private val MINIMAX_VIDEO = MediaGenerationCapabilities(
         MediaGenerationParameter.ASPECT_RATIO,
         MediaGenerationParameter.DURATION,
     ),
-    imageRoles = ALL_IMAGE_ROLES,
+    imageRoles = VIDEO_IMAGE_ROLES,
     videoInput = true,
     framesExcludeReferences = true,
     requiresPrompt = true,
@@ -180,7 +190,7 @@ private val OPENROUTER_VIDEO = MediaGenerationCapabilities(
         MediaGenerationParameter.GENERATE_AUDIO,
         MediaGenerationParameter.SEED,
     ),
-    imageRoles = ALL_IMAGE_ROLES,
+    imageRoles = VIDEO_IMAGE_ROLES,
     videoInput = true,
     // 两者同时出现时接口不报错，但只按首尾帧生成，参考素材被忽略
     framesExcludeReferences = true,

@@ -306,11 +306,7 @@ private fun SettingProviderConfigPage(
         return
     }
     if (provider is ProviderSetting.Codex) {
-        CodexProviderConfigure(
-            provider = provider,
-            onEdit = onEdit,
-            onModelsRefreshed = onModelsRefreshed,
-        )
+        CodexProviderConfigure(provider, onEdit)
         return
     }
     var internalProvider by remember(provider) { mutableStateOf(provider) }
@@ -840,11 +836,12 @@ private fun AddModelButton(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ModelPicker(
+            codex = parentProvider is ProviderSetting.Codex,
             remoteModels = remoteModels,
             onRefresh = onRefresh,
             selectedModels = selectedModels,
             onModelSelected = { model ->
-                onAddModel(model.withKnownCapabilities())
+                onAddModel(if (parentProvider is ProviderSetting.Codex) model else model.withKnownCapabilities())
             },
             onModelDeselected = { model ->
                 onRemoveModel(model)
@@ -855,7 +852,7 @@ private fun AddModelButton(
                         models = parentProvider.models + it.filter { model ->
                             parentProvider.models.none { existing -> existing.modelId == model.modelId }
                         }.map { model ->
-                            model.withKnownCapabilities()
+                            if (parentProvider is ProviderSetting.Codex) model else model.withKnownCapabilities()
                         }
                     )
                 )
@@ -974,6 +971,7 @@ private fun AddModelButton(
 
 @Composable
 private fun ModelPicker(
+    codex: Boolean,
     remoteModels: RemoteModels,
     onRefresh: () -> Unit,
     selectedModels: List<Model>,
@@ -1101,13 +1099,14 @@ private fun ModelPicker(
                                         text = it.modelId,
                                         style = MaterialTheme.typography.titleSmall,
                                     )
+                                    if (codex) me.rerere.rikkihub.ui.components.ai.CodexAvailability(it.modelId)
 
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
                                         val modelMeta = remember(it, catalog.updatedAt) {
-                                            it.withKnownCapabilities()
+                                            if (codex) it else it.withKnownCapabilities()
                                         }
                                         ModelModalityTag(
                                             model = modelMeta,

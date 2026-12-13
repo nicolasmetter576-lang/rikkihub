@@ -1,4 +1,5 @@
 import * as React from "react";
+import { CodexDetail } from "../input/codex-controls";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 
@@ -855,6 +856,7 @@ export const ChatMessage = React.memo(
 
         <ChatMessageAnnotationsRow annotations={message.annotations} alignRight={isUser} />
 
+        {conversationId && message.hasCodexDetails && <CodexDetail conversation={conversationId} id={message.id} />}
         <ChatMessageNerdLineRow
           message={message}
           alignRight={isUser}

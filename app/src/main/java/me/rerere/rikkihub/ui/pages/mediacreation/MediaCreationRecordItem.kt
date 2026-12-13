@@ -1,6 +1,8 @@
 package me.rerere.rikkihub.ui.pages.mediacreation
 
+import android.util.Log
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,6 +40,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -48,6 +51,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -59,6 +65,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.BuildConfig
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
@@ -118,6 +125,19 @@ internal fun MediaCreationRecordItem(
     val record = node.record
     var preview by remember { mutableStateOf<MediaPreview?>(null) }
     val haptic = LocalHapticFeedback.current
+    var lastPreview by remember(record.id) { mutableStateOf<BitmapPainter?>(null) }
+    if (record.params.image26?.partialImages != null) {
+        LaunchedEffect(record.id, record.status.isActive) {
+            if (record.status.isActive) {
+                lastPreview = null
+                vm.observePreview(record.id).collect { bitmap ->
+                    if (bitmap != null) lastPreview = BitmapPainter(bitmap.asImageBitmap())
+                }
+            } else if (record.status != MediaCreationStatus.SUCCEEDED) {
+                lastPreview = null
+            }
+        }
+    }
 
     Card(
         modifier = modifier
@@ -154,9 +174,11 @@ internal fun MediaCreationRecordItem(
                     onPreview = { preview = it },
                 )
                 when {
-                    record.status.isActive -> RecordProgress(record)
+                    record.status.isActive -> RecordProgress(record, lastPreview)
                     record.status == MediaCreationStatus.SUCCEEDED -> RecordOutputs(
                         record = record,
+                        lastPreview = lastPreview,
+                        onLoaded = { lastPreview = null },
                         vm = vm,
                         onPreview = { preview = it },
                     )
@@ -258,8 +280,13 @@ private fun RecordInput(
         val time = remember(record.createAt) {
             record.createAt.atZone(ZoneId.systemDefault()).toLocalDateTime().toMessageTimeString()
         }
+        val mode = if (record.inputs.any { it.isolateMask }) stringResource(R.string.media_image26_only) else null
+        val usage = record.outputs.firstOrNull()?.requestTokens?.let {
+            stringResource(R.string.media_image26_usage, it)
+        }
         Text(
-            text = (listOf(record.modelId) + record.params.summary(record.kind) + time).joinToString(" · "),
+            text = (listOf(record.modelId) + record.params.summary(record.kind) + listOfNotNull(mode, usage, time))
+                .joinToString(" · "),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -303,7 +330,27 @@ private fun InputThumbnail(
 }
 
 @Composable
-private fun RecordProgress(record: MediaCreationRecord) {
+private fun RecordProgress(record: MediaCreationRecord, preview: BitmapPainter?) {
+    if (preview != null) {
+        val trace = remember(preview) {
+            var drawn = false
+            if (BuildConfig.DEBUG) Modifier.drawWithContent {
+                drawContent()
+                if (!drawn) {
+                    Log.d("MediaCreationService", "Preview ${record.id} drawn")
+                    drawn = true
+                }
+            } else Modifier
+        }
+        Image(
+            painter = preview,
+            contentDescription = stringResource(R.string.media_image26_preview),
+            modifier = Modifier
+                .sizeIn(maxWidth = SingleOutputMaxWidth, maxHeight = OutputMaxHeight)
+                .clip(RoundedCornerShape(12.dp))
+                .then(trace),
+        )
+    }
     // 当前阶段已经持续的时间
     val elapsed by produceState(initialValue = elapsedSeconds(record.updateAt), record.updateAt) {
         while (true) {
@@ -372,6 +419,8 @@ private const val OUTPUT_COLUMNS = 3
 @Composable
 private fun RecordOutputs(
     record: MediaCreationRecord,
+    lastPreview: BitmapPainter?,
+    onLoaded: () -> Unit,
     vm: MediaCreationVM,
     onPreview: (MediaPreview) -> Unit,
 ) {
@@ -380,10 +429,34 @@ private fun RecordOutputs(
         // 不铺满整行：横图受宽度限制，竖图受高度限制，免得一条记录占掉大半屏
         OutputTile(
             output = outputs.single(),
+            placeholder = lastPreview,
+            onLoaded = onLoaded,
             vm = vm,
             onPreview = onPreview,
             modifier = Modifier.sizeIn(maxWidth = SingleOutputMaxWidth, maxHeight = OutputMaxHeight),
         )
+        val output = outputs.single()
+        output.patchPath?.let { patch ->
+            val original = record.inputs.first { it.role == ImageRole.REFERENCE }
+            val warning = when {
+                patch == output.path -> R.string.media_image26_unmerged
+                output.selectionCleared -> R.string.media_image26_cleared
+                else -> null
+            }
+            if (warning != null) {
+                Text(stringResource(warning), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionChip(stringResource(R.string.media_image26_original), HugeIcons.ImageAdd01) {
+                    onPreview(MediaPreview(vm.resolve(original.path), false))
+                }
+                if (patch != output.path) {
+                    ActionChip(stringResource(R.string.media_image26_patch), HugeIcons.ImageAdd01) {
+                        onPreview(MediaPreview(vm.resolve(patch), false))
+                    }
+                }
+            }
+        }
     } else {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             outputs.chunked(OUTPUT_COLUMNS).forEach { row ->
@@ -420,6 +493,8 @@ private fun OutputTile(
     vm: MediaCreationVM,
     onPreview: (MediaPreview) -> Unit,
     modifier: Modifier = Modifier,
+    placeholder: BitmapPainter? = null,
+    onLoaded: (() -> Unit)? = null,
 ) {
     val file = remember(output.path) { vm.resolve(output.path) }
     Box(
@@ -432,6 +507,8 @@ private fun OutputTile(
             file = file,
             isVideo = output.isVideo,
             poster = output.posterPath?.let(vm::resolve),
+            placeholder = placeholder,
+            onLoaded = onLoaded,
             modifier = Modifier.fillMaxSize(),
         )
         output.durationSeconds?.takeIf { output.isVideo }?.let { duration ->

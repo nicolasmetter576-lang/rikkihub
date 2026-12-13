@@ -84,6 +84,7 @@ class MiniMaxMediaGenerationProvider(
                             put("image_url", buildJsonObject { put("url", input.url) })
                             put(
                                 "role", when (input.role) {
+                                    ImageRole.MASK, ImageRole.MARKUP -> error("Edit layers are not video inputs")
                                     ImageRole.FIRST_FRAME -> "first_frame"
                                     ImageRole.LAST_FRAME -> "last_frame"
                                     ImageRole.REFERENCE -> "reference_image"

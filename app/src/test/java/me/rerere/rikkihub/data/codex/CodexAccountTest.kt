@@ -154,6 +154,18 @@ class CodexAccountTest {
         )
     }
 
+    @Test
+    fun `refresh rejection can carry a nested revoked token code`() {
+        assertTrue(isCodexRefreshAuthenticationFailure(
+            400, """{"error":{"code":"refresh_token_invalidated"}}""", json,
+        ))
+    }
+
+    @Test
+    fun `max uses the actual max effort when available`() {
+        assertEquals("max", codexReasoningEffort(ReasoningLevel.MAX))
+    }
+
     private fun account(
         id: String,
         enabled: Boolean = true,

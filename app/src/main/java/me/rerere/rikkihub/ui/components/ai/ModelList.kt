@@ -326,6 +326,7 @@ fun ModelSelector(
 @Composable
 fun ModelListSheet(
     state: ModelListState,
+    header: (@Composable () -> Unit)? = null,
     onSelect: (Model) -> Unit,
 ) {
     if (!state.visible) return
@@ -356,6 +357,7 @@ fun ModelListSheet(
                 .imePadding(),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
+            header?.invoke()
             ModelList(
                 currentModel = state.modelId,
                 providers = state.filteredProviders,
@@ -984,6 +986,7 @@ private fun ModelItem(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (providerSetting is ProviderSetting.Codex) CodexAvailability(model.modelId)
 
                     FlowRow(
                         modifier = Modifier

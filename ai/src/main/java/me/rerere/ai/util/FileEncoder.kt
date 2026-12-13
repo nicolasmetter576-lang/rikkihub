@@ -57,7 +57,7 @@ fun File.encodeLocalImageBase64(): Result<EncodedImage> = runCatching {
     EncodedImage(base64 = encoded, mimeType = outputMimeType)
 }
 
-fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<EncodedImage> = runCatching {
+fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true, preserve: Boolean = false): Result<EncodedImage> = runCatching {
     when {
         this.url.startsWith("file://") -> {
             val filePath =
@@ -67,6 +67,9 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<Encoded
                 throw IllegalArgumentException("File does not exist: ${this.url}")
             }
             val mimeType = file.guessMimeType().getOrThrow()
+            if (preserve && mimeType in supportedTypes) {
+                return@runCatching EncodedImage(file.encodeToBase64Streaming(if (withPrefix) "data:$mimeType;base64," else ""), mimeType)
+            }
             // 统一进行压缩处理
             val (encoded, outputMimeType) = file.compressAndEncode(mimeType, withPrefix = withPrefix)
             EncodedImage(base64 = encoded, mimeType = outputMimeType)
@@ -119,6 +122,20 @@ fun UIMessagePart.Audio.encodeBase64(withPrefix: Boolean = true): Result<String>
 
         else -> throw IllegalArgumentException("Unsupported URL format: $url")
     }
+}
+
+internal fun UIMessagePart.Audio.codexDataUrl(): String {
+    if (url.startsWith("data:audio/") && ";base64," in url) return url
+    require(url.startsWith("file://")) { "Codex requires a local audio file" }
+    val file = File(checkNotNull(url.toUri().path))
+    val mime = when (file.extension.lowercase()) {
+        "mp3" -> "mpeg"
+        "mp4", "m4a" -> "mp4"
+        "opus", "ogg" -> "ogg"
+        "aac", "flac", "wav", "webm" -> file.extension.lowercase()
+        else -> error("Unsupported Codex audio format")
+    }
+    return file.encodeToBase64Streaming("data:audio/$mime;base64,")
 }
 
 internal fun File.compressAndEncode(

@@ -39,6 +39,7 @@ import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceTuiqiaoCache
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceZaizaoCache
 import me.rerere.rikkihub.data.ai.transformers.TemplateTransformer
 import me.rerere.rikkihub.data.codex.CodexAccountRepository
+import me.rerere.rikkihub.data.codex.CodexSockets
 import me.rerere.rikkihub.data.codex.CodexCredentialStore
 import me.rerere.rikkihub.data.codex.CodexOAuthManager
 import me.rerere.rikkihub.data.codex.CodexProvider
@@ -416,6 +417,19 @@ val dataSourceModule = module {
     }
 
     single {
+        val scope = get<AppScope>()
+        val accounts = get<CodexAccountRepository>()
+        val sockets = CodexSockets(get<OkHttpClient>(named("codex")).newBuilder()
+            .followRedirects(false).retryOnConnectionFailure(false).build(), scope)
+        scope.launch(kotlinx.coroutines.Dispatchers.Default) {
+            accounts.accounts.collect { sockets.accountsChanged(it) }
+        }
+        sockets
+    }
+
+    single { me.rerere.rikkihub.data.codex.CodexSessions(get<AppDatabase>().codexDialogDao()) }
+
+    single {
         CodexAccountRepository(
             store = CodexCredentialStore(context = get(), json = get()),
             client = get(named("codex")),
@@ -425,6 +439,10 @@ val dataSourceModule = module {
 
     single {
         CodexOAuthManager(
+            onConnected = {
+                val current = get<SettingsStore>().settingsFlow.value.providers.filterIsInstance<me.rerere.ai.provider.ProviderSetting.Codex>().first()
+                get<ProviderManager>().getProviderByType(current).listModels(current)
+            },
             context = get(),
             scope = get<AppScope>(),
             client = get(named("codex")),
@@ -501,6 +519,8 @@ val dataSourceModule = module {
                 CodexProvider(
                     client = get(named("codex")),
                     repository = codexRepository,
+                    sessions = get(),
+                    sockets = get(),
                     json = get(),
                     scope = get(),
                 )

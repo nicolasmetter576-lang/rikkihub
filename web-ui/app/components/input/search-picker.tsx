@@ -44,6 +44,7 @@ const SEARCH_SERVICE_LABELS: Record<string, string> = {
 };
 
 export interface SearchPickerButtonProps {
+  codex?: import("./codex-controls").CodexControls | null;
   disabled?: boolean;
   className?: string;
 }
@@ -99,7 +100,7 @@ function getServiceLabel(service: SearchServiceOption, t: TFunction): string {
   return SEARCH_SERVICE_LABELS[type] ?? type;
 }
 
-export function SearchPickerButton({ disabled = false, className }: SearchPickerButtonProps) {
+export function SearchPickerButton({ codex, disabled = false, className }: SearchPickerButtonProps) {
   const { t } = useTranslation("input");
   const { settings, currentAssistant } = useCurrentAssistant();
   const { currentModel } = useCurrentModel();
@@ -107,8 +108,9 @@ export function SearchPickerButton({ disabled = false, className }: SearchPicker
   const canUse = Boolean(settings && currentAssistant && !disabled);
   const { error, setError, popoverProps } = usePickerPopover(canUse);
 
-  const builtInSearchEnabled = hasBuiltInSearch(currentModel?.tools);
-  const searchEnabled = currentAssistant?.enableWebSearch ?? false;
+  const override = codex?.dialog.search;
+  const builtInSearchEnabled = override ? override === "native" : hasBuiltInSearch(currentModel?.tools);
+  const searchEnabled = override ? override === "local" : currentAssistant?.enableWebSearch ?? false;
   const currentService = settings?.searchServices?.[settings.searchServiceSelected] ?? null;
   const checked = searchEnabled || builtInSearchEnabled;
 
@@ -196,13 +198,15 @@ export function SearchPickerButton({ disabled = false, className }: SearchPicker
         <div className="space-y-3">
           <PickerErrorAlert error={error} />
 
-          {isGeminiModel(currentModel) ? (
+          {codex && override && <Button variant="ghost" size="sm"
+            onClick={() => codex.change({action: "default"})}>{codex.t("codex.reset")}</Button>}
+          {codex || isGeminiModel(currentModel) ? (
             <div className="flex items-center gap-3 py-1">
               <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted">
                 <Search className="size-4" />
               </div>
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-medium">{t("search.builtin_title")}</div>
+                <div className="text-sm font-medium">{codex ? "Codex" : t("search.builtin_title")}</div>
                 <div className="text-muted-foreground text-xs">{t("search.builtin_desc")}</div>
               </div>
               <Switch
@@ -210,7 +214,8 @@ export function SearchPickerButton({ disabled = false, className }: SearchPicker
                 disabled={disabled || loading}
                 onCheckedChange={(nextChecked) => {
                   if (!canUse || !currentModel) return;
-                  toggleBuiltInSearchMutation.mutate({ modelId: currentModel.id, enabled: nextChecked });
+                  if (codex?.enabled) codex.change({ action: nextChecked ? "native" : "off" });
+                  else toggleBuiltInSearchMutation.mutate({ modelId: currentModel.id, enabled: nextChecked });
                 }}
               />
             </div>
@@ -233,7 +238,8 @@ export function SearchPickerButton({ disabled = false, className }: SearchPicker
                   disabled={disabled || loading}
                   onCheckedChange={(nextChecked) => {
                     if (!canUse) return;
-                    toggleSearchEnabledMutation.mutate({ enabled: nextChecked });
+                    if (codex?.enabled) codex.change({ action: nextChecked ? "local" : "off" });
+                    else toggleSearchEnabledMutation.mutate({ enabled: nextChecked });
                   }}
                 />
               </div>

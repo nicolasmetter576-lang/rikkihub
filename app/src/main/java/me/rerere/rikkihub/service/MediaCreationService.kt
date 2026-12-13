@@ -2,6 +2,8 @@ package me.rerere.rikkihub.service
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.Lifecycle
@@ -18,11 +20,17 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import me.rerere.ai.core.TokenUsage
 import me.rerere.common.http.await
+import me.rerere.mediagen.model.ImageRole
 import me.rerere.mediagen.model.MediaGenerationModel
 import me.rerere.mediagen.model.MediaGenerationOutput
 import me.rerere.mediagen.model.MediaGenerationStatus
@@ -33,10 +41,14 @@ import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import me.rerere.mediagen.provider.capabilities
 import me.rerere.mediagen.provider.providers.MediaGenerationApiException
 import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.BuildConfig
 import me.rerere.rikkihub.MEDIA_CREATION_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.ai.UsageRecorder
+import me.rerere.rikkihub.data.ai.UsageSource
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FileFolders
+import me.rerere.rikkihub.data.files.MaskedEdit
 import me.rerere.rikkihub.data.files.MediaCreationFiles
 import me.rerere.rikkihub.data.remote.RemoteFileStore
 import me.rerere.rikkihub.data.model.MediaCreationAsset
@@ -62,7 +74,6 @@ import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.toJavaDuration
 import kotlin.uuid.Uuid
-import kotlinx.coroutines.flow.first
 
 private const val TAG = "MediaCreationService"
 
@@ -98,8 +109,14 @@ class MediaCreationService(
     private val manager: MediaGenerationManager,
     private val remoteFileStore: RemoteFileStore,
     private val okHttpClient: OkHttpClient,
+    private val usageRecorder: UsageRecorder? = null,
 ) {
     private val jobs = ConcurrentHashMap<Uuid, Job>()
+    // 只缓存运行中任务的最新预览，不把中间帧写入数据库或相册。
+    private val previews = MutableStateFlow<Map<Uuid, Bitmap>>(emptyMap())
+
+    internal fun observePreview(id: Uuid) = previews.map { it[id] }
+
     // 记录提交可挂起等待 Room。草稿此时仍能清理，两把锁互不嵌套。
     private class SessionLocks {
         val draft = Mutex()
@@ -275,8 +292,26 @@ class MediaCreationService(
             .toSet()
         val submitToken = Uuid.random()
         val deferred = appScope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
-            val capabilities = submission.provider.capabilities(submission.model.kind)
+            val capabilities = submission.provider.capabilities(submission.model.kind, submission.model.modelId)
                 ?: error(context.getString(R.string.media_creation_error_kind_unsupported, submission.provider.name))
+            submission.assets.firstOrNull { it.role.isEditLayer }?.let { layer ->
+                require(capabilities.supportsImage26) { context.getString(R.string.media_image26_model_changed) }
+                require(layer.role != ImageRole.MASK || submission.params.image26?.format != "gif") {
+                    context.getString(R.string.media_image26_gif_mask)
+                }
+                val source = submission.assets.firstOrNull { it.role == ImageRole.REFERENCE }
+                require(source != null && (layer.sourcePath == null || source.path == layer.sourcePath)) {
+                    context.getString(R.string.media_image26_rebind)
+                }
+                if (layer.isolateMask) {
+                    require(layer.role == ImageRole.MASK && submission.assets.size == 2 &&
+                        (submission.params.count ?: 1) == 1 && submission.params.image26?.format in listOf(null, "png", "webp")
+                    ) { context.getString(R.string.media_image26_local_requirements) }
+                }
+                require(MediaCreationFiles.validEditLayer(
+                    repository.resolve(source.path), repository.resolve(layer.path), layer.role,
+                )) { context.getString(R.string.media_image26_layer_error) }
+            }
             val recordId = Uuid.random()
             val assets = submission.assets.supportedBy(capabilities)
             locks(submission.sessionId).inputs.withLock {
@@ -469,6 +504,9 @@ class MediaCreationService(
                             return@withLock
                         }
                         val record = repository.getRecord(pending.id)?.takeIf { it.status.isActive } ?: return@withLock
+                        if (record.inputs.any { it.isolateMask }) {
+                            withContext(Dispatchers.IO) { File(context.cacheDir, "image-edit-${record.id}").deleteRecursively() }
+                        }
                         if (record.taskId != null) {
                             register(record.id, record.sessionId)?.start()
                         } else {
@@ -494,6 +532,7 @@ class MediaCreationService(
             try {
                 run(recordId)
             } finally {
+                if (recordId in previews.value) previews.update { it - recordId }
                 if (foreground) MediaCreationForegroundService.release(context, recordId)
             }
         }
@@ -527,10 +566,16 @@ class MediaCreationService(
             ?: error(context.getString(R.string.media_creation_error_provider_deleted, record.providerName))
         val model = MediaGenerationModel(modelId = record.modelId, kind = record.kind)
 
+        val edit = record.inputs.singleOrNull { it.isolateMask }?.let { mask ->
+            val source = record.inputs.single { it.role == ImageRole.REFERENCE }
+            withContext(Dispatchers.IO) {
+                MaskedEdit(repository.resolve(source.path), repository.resolve(mask.path), record.params.resolution)
+            }
+        }
         val task = if (record.taskId != null) {
             awaitTask(setting, model, record.id, record.taskId, since = record.updateAt)
         } else {
-            val created = create(setting, model, record)
+            val created = create(setting, model, record, edit)
             if (created.isTerminal) {
                 created
             } else {
@@ -554,7 +599,7 @@ class MediaCreationService(
         }
 
         repository.updateRecord(record.id) { it.copy(status = MediaCreationStatus.DOWNLOADING) }
-        val outputs = downloadOutputs(setting, record, task.outputs)
+        val outputs = downloadOutputs(setting, record, task, edit)
         repository.updateRecord(record.id) {
             if (outputs.isEmpty()) {
                 it.copy(
@@ -572,21 +617,85 @@ class MediaCreationService(
         setting: MediaGenerationProviderSetting,
         model: MediaGenerationModel,
         record: MediaCreationRecord,
+        edit: MaskedEdit?,
     ): MediaGenerationTask {
-        val capabilities = setting.capabilities(record.kind)
+        val capabilities = setting.capabilities(record.kind, record.modelId)
             ?: error(context.getString(R.string.media_creation_error_kind_unsupported, setting.name))
-        val inputUrls = if (capabilities.requiresRemoteInputs && record.inputs.isNotEmpty()) {
-            check(remoteFileStore.isConfigured) { context.getString(R.string.media_creation_error_upload_required) }
-            repository.updateRecord(record.id) { it.copy(status = MediaCreationStatus.PREPARING) }
-            record.inputs.map { remoteFileStore.upload(repository.resolve(it.path)).getOrThrow().url }
-        } else {
-            record.inputs.map { repository.resolve(it.path).absolutePath }
+        if (record.params.image26 != null || record.inputs.any { it.role.isEditLayer }) {
+            check(capabilities.supportsImage26) { context.getString(R.string.media_image26_model_changed) }
         }
-        repository.updateRecord(record.id) { it.copy(status = MediaCreationStatus.RUNNING) }
-        val request = buildMediaGenerationRequest(record.prompt, record.params, record.inputs, inputUrls, capabilities)
-        return manager.create(setting, model, request).getOrElse {
-            currentCoroutineContext().ensureActive()
-            throw it
+        val temp = edit?.let { File(context.cacheDir, "image-edit-${record.id}") }
+        try {
+            val assets = if (edit == null) record.inputs else record.inputs.sortedBy { it.role.isEditLayer }
+            val urls = when {
+                edit != null -> withContext(Dispatchers.IO) { edit.prepare(checkNotNull(temp)) }
+                capabilities.requiresRemoteInputs && assets.isNotEmpty() -> {
+                    check(remoteFileStore.isConfigured) { context.getString(R.string.media_creation_error_upload_required) }
+                    repository.updateRecord(record.id) { it.copy(status = MediaCreationStatus.PREPARING) }
+                    assets.map { remoteFileStore.upload(repository.resolve(it.path)).getOrThrow().url }
+                }
+                else -> assets.map { repository.resolve(it.path).absolutePath }
+            }
+            repository.updateRecord(record.id) { it.copy(status = MediaCreationStatus.RUNNING) }
+            val startedAt = System.currentTimeMillis()
+            val params = if (edit == null) record.params else record.params.copy(resolution = edit.size)
+            val request = buildMediaGenerationRequest(record.prompt, params, assets, urls, capabilities) { image ->
+                val preview = decodePreview(image, edit)
+                if (preview != null) {
+                    previews.update { it + (record.id to preview) }
+                    if (BuildConfig.DEBUG) Log.d(TAG, "Preview ${record.id} published after ${System.currentTimeMillis() - startedAt} ms")
+                }
+            }
+            val tracked = if (BuildConfig.DEBUG && params.image26?.partialImages != null) {
+                request.copy(onImageEvent = { event ->
+                    Log.d(TAG, "Preview ${record.id} ${System.currentTimeMillis() - startedAt} ms $event")
+                })
+            } else request
+            val task = manager.create(setting, model, tracked).getOrElse {
+                currentCoroutineContext().ensureActive()
+                throw it
+            }
+            val usage = task.usage
+            if (capabilities.supportsImage26 && usage != null) {
+                usageRecorder?.recordDirectUsage(
+                    source = UsageSource.MEDIA_CREATION,
+                    providerId = "media:${setting.id}",
+                    modelId = "media:${setting.id}:${model.modelId}",
+                    modelName = model.modelId,
+                    startedAt = startedAt,
+                    usageComplete = usage.inputTokens != null && usage.outputTokens != null && usage.totalTokens != null,
+                    usage = TokenUsage(
+                        promptTokens = usage.inputTokens?.toInt() ?: 0,
+                        completionTokens = usage.outputTokens?.toInt() ?: 0,
+                        totalTokens = usage.totalTokens?.toInt() ?: 0,
+                    ),
+                )
+            }
+            return task
+        } finally {
+            if (temp != null) withContext(NonCancellable + Dispatchers.IO) { temp.deleteRecursively() }
+        }
+    }
+
+    private fun decodePreview(data: ByteArray, edit: MaskedEdit?): Bitmap? {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(data, 0, data.size, options)
+        options.inJustDecodeBounds = false
+        options.inSampleSize = 1
+        while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > 768) {
+            options.inSampleSize *= 2
+        }
+        val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size, options) ?: return null
+        if (edit == null) return bitmap
+        return try {
+            edit.preview(bitmap)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not compose preview", e)
+            null
+        } finally {
+            bitmap.recycle()
         }
     }
 
@@ -631,7 +740,7 @@ class MediaCreationService(
         if (assets.isEmpty()) return emptyList()
         val previous = submission.inputRecordId?.let { repository.getRecord(it) }
             ?.takeIf { it.sessionId == submission.sessionId && it.nodeId == submission.nodeId }
-        return assets.mapIndexed { index, asset ->
+        val copied = assets.mapIndexed { index, asset ->
             currentCoroutineContext().ensureActive()
             val source = repository.resolve(asset.path)
             check(source.isFile) { context.getString(R.string.media_creation_error_asset_missing) }
@@ -650,18 +759,21 @@ class MediaCreationService(
                 asset.copy(path = repository.relativePath(target))
             }
         }
+        val source = copied.firstOrNull { it.role == ImageRole.REFERENCE }
+        return copied.map { if (it.role.isEditLayer) it.copy(sourcePath = source?.path) else it }
     }
 
     private suspend fun downloadOutputs(
         setting: MediaGenerationProviderSetting,
         record: MediaCreationRecord,
-        outputs: List<MediaGenerationOutput>,
+        task: MediaGenerationTask,
+        edit: MaskedEdit?,
     ): List<MediaCreationOutput> = withContext(Dispatchers.IO) {
         val dir = repository.recordDir(record.sessionId, record.id).apply { mkdirs() }
         // 清掉上一次没下完的残留
         dir.listFiles { file -> file.name.startsWith(OUTPUT_PREFIX) }?.forEach { it.delete() }
 
-        outputs.mapIndexedNotNull { index, output ->
+        task.outputs.mapIndexedNotNull { index, output ->
             val isVideo = output.mimeType.startsWith("video/")
             val file = File(dir, "$OUTPUT_PREFIX$index.${output.fileExtension()}")
             val data = output.data
@@ -691,12 +803,29 @@ class MediaCreationService(
                     lastFramePath = lastFrame?.let(repository::relativePath),
                 )
             } else {
-                val info = MediaCreationFiles.imageInfo(file)
+                var cleared = false
+                val merged = edit?.let {
+                    val target = File(dir, "${OUTPUT_PREFIX}${index}_merged.png")
+                    try {
+                        cleared = it.save(file, target)
+                        target
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        target.delete()
+                        Log.w(TAG, "Keeping the unmerged image", e)
+                        null
+                    }
+                }
+                val info = MediaCreationFiles.imageInfo(merged ?: file)
                 MediaCreationOutput(
-                    path = repository.relativePath(file),
-                    mimeType = output.mimeType,
-                    width = info?.width,
-                    height = info?.height,
+                    path = repository.relativePath(merged ?: file),
+                    patchPath = if (edit != null) repository.relativePath(file) else null,
+                    selectionCleared = cleared,
+                    mimeType = if (merged == null) output.mimeType else "image/png",
+                    width = info?.width ?: output.resolution?.substringBefore('x')?.toIntOrNull(),
+                    height = info?.height ?: output.resolution?.substringAfter('x', "")?.toIntOrNull(),
+                    requestTokens = task.usage?.totalTokens?.takeIf { index == 0 && task.provider == "openai" },
                 )
             }
         }

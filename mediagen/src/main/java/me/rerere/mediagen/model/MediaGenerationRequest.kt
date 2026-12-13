@@ -1,6 +1,7 @@
 package me.rerere.mediagen.model
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonObject
 
 /**
@@ -26,6 +27,8 @@ data class MediaGenerationRequest(
     val promptEnhancement: Boolean? = null,
     val callbackUrl: String? = null,
     val extraParameters: JsonObject = JsonObject(emptyMap()),
+    @Transient val onPartialImage: ((ByteArray) -> Unit)? = null,
+    @Transient val onImageEvent: ((String) -> Unit)? = null,
 ) {
     init {
         require(!prompt.isNullOrBlank() || inputs.isNotEmpty()) {

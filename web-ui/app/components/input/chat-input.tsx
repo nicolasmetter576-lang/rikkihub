@@ -31,6 +31,7 @@ import { toast } from "sonner";
 
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
 import { AssistantQuickConfigDialog } from "./assistant-quick-config";
+import { useCodexControls, CodexNotice } from "./codex-controls";
 import { ModelList } from "~/components/input/model-list";
 import { ReasoningPickerButton } from "~/components/input/reasoning-picker";
 import { SearchPickerButton } from "~/components/input/search-picker";
@@ -408,6 +409,7 @@ function ChatInputInner({
   );
   const { currentAssistant, settings } = useCurrentAssistant();
   const isCliSession = Boolean(conversation?.cliSession);
+  const codex = useCodexControls(conversation?.id, isCliSession);
   const agy = !isEditing && conversation?.cliSession?.agentId === "builtin:agy";
   const compact = agy ? cliCompactInput(value) : null;
   const appFollowUp = !!compact && cliSnapshot?.compactSupported && cliSnapshot.effectiveProfileMode !== "raw_agy";
@@ -1069,6 +1071,7 @@ function ChatInputInner({
             </div>
           ) : null}
 
+          {codex && <CodexNotice key={conversation?.id} controls={codex} />}
           {attachments.length > 0 ? (
             <div className="flex flex-wrap gap-2 px-2 pt-1">
               {attachments.map((part, index) => {
@@ -1088,6 +1091,17 @@ function ChatInputInner({
                       partIcon(part)
                     )}
                     <span className="truncate">{partLabel(part, t)}</span>
+                    {codex && part.type === "image" && draftKey && (codex.original || part.originalDetail) && (
+                      <button type="button" aria-pressed={!!part.originalDetail}
+                        className="shrink-0 text-xs aria-pressed:font-semibold aria-pressed:text-primary"
+                        onClick={() => useChatInputStore.setState(({ drafts }) => {
+                          const draft = drafts[draftKey];
+                          if (!draft || draft.parts[index] !== part) return {};
+                          const parts = draft.parts.slice();
+                          parts[index] = { ...part, originalDetail: !part.originalDetail };
+                          return { drafts: { ...drafts, [draftKey]: { ...draft, parts } } };
+                        })}>{part.originalDetail ? "✓ " : ""}{codex.t("codex.original")}</button>
+                    )}
                     <button
                       className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
                       onClick={async () => {
@@ -1343,7 +1357,7 @@ function ChatInputInner({
                   navigate(`/settings/assistants/${assistantId}`);
                 }}
               />
-              {!isCliSession ? <SearchPickerButton disabled={!canSwitchModel} /> : null}
+              {!isCliSession ? <SearchPickerButton codex={codex} disabled={!canSwitchModel} /> : null}
               {!isCliSession ? <McpPickerButton disabled={!canSwitchModel} /> : null}
               <ExtensionPickerButton
                 conversationId={conversation?.id ?? null}
@@ -1377,6 +1391,7 @@ function ChatInputInner({
             >
               {!isCliSession ? (
                 <ModelList
+                  codex={codex}
                   disabled={!canSwitchModel}
                   className={adaptiveToolbar ? "max-w-56 shrink" : "max-w-[120px] sm:max-w-56"}
                   popoverAlign={toolbarWrapped ? "start" : "end"}

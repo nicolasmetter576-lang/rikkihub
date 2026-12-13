@@ -126,6 +126,9 @@ import me.rerere.rikkihub.ui.components.richtext.LocalChatWorkspaceId
 import me.rerere.rikkihub.ui.components.creator.CreatorProposalsButton
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.getAssistantById
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkihub.data.codex.CodexSessions
+import me.rerere.rikkihub.data.codex.CodexDialog
 import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.rikkihub.data.datastore.getCurrentChatModel
@@ -806,11 +809,31 @@ private fun ChatPageContent(
     val assistantId = conversation.assistantId
     val searchEnabledMsg = stringResource(R.string.web_search_enabled)
     val searchDisabledMsg = stringResource(R.string.web_search_disabled)
-    val searchModel = setting.findModelById(assistant.chatModelId ?: setting.chatModelId)
+    val defaultSearchModel = setting.findModelById(assistant.chatModelId ?: setting.chatModelId)
+    val codexSessions = if (conversation.cliSession == null && defaultSearchModel?.findProvider(setting.providers) is ProviderSetting.Codex) {
+        koinInject<CodexSessions>()
+    } else null
+    val codexDialog = if (codexSessions != null) {
+        androidx.compose.runtime.key(conversation.id) {
+            remember(conversation.id) { codexSessions.observe(conversation.id.toString()) }
+                .collectAsStateWithLifecycle(initialValue = CodexDialog()).value
+        }
+    } else null
+    val searchModel = defaultSearchModel?.let { codexDialog?.modelFor(it) ?: it }
+    val effectiveSearch = codexDialog?.search?.let { it == "local" } ?: enableWebSearch
     val canToggleSearch = !stewardViewActive && conversation.cliSession == null
-    val searchMode = if (canToggleSearch) currentSearchMode(enableWebSearch, searchModel) else SearchMode.OFF
-    val onUpdateSearchMode: (SearchMode) -> Unit = { mode ->
+    val searchMode = if (canToggleSearch) currentSearchMode(effectiveSearch, searchModel) else SearchMode.OFF
+    val onUpdateSearchMode: (SearchMode) -> Unit = update@{ mode ->
         if (mode != SearchMode.OFF) lastSearchMode = mode.name
+        if (codexSessions != null) {
+            val search = when (mode) {
+                SearchMode.OFF -> "off"
+                SearchMode.BUILT_IN -> "native"
+                SearchMode.LOCAL -> "local"
+            }
+            scope.launch { codexSessions.edit(conversation.id.toString()) { it.copy(search = search) } }
+            return@update
+        }
         // 助手和模型都从最新的设置里取，不用界面手里的旧快照覆盖
         vm.updateSettings { latest ->
             val current = latest.getAssistantById(assistantId) ?: latest.getCurrentAssistant()
@@ -1491,6 +1514,7 @@ private fun ChatPageContent(
                         ChatInput(
                             collaborationButton = collaborationButton,
                             assistiveConversationId = conversation.id,
+                            codexDialog = codexDialog,
                             materialTarget = materialRecipient?.key,
                             materialRecipient = materialRecipient?.title,
                             materialBusy = routing,
@@ -2319,7 +2343,10 @@ private fun ChatPageContent(
         }
         if (showSearchSheet) {
             SearchPickerSheet(
-                enableSearch = enableWebSearch,
+                enableSearch = effectiveSearch,
+                onRestoreDefault = if (codexSessions != null && codexDialog?.search != null) ({
+                    scope.launch { codexSessions.edit(conversation.id.toString()) { it.copy(search = null) } }
+                }) else null,
                 settings = setting,
                 model = searchModel,
                 onUpdateSearchMode = onUpdateSearchMode,

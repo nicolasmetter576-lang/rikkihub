@@ -2,6 +2,9 @@ package me.rerere.rikkihub.data.codex
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonObject
@@ -73,4 +76,31 @@ private fun JsonObject.toUsageWindow(): CodexUsageWindow? {
         windowMinutes = windowSeconds?.div(60),
         resetsAt = this["reset_at"]?.jsonPrimitive?.longOrNull,
     )
+}
+
+internal fun parseCodexModels(root: JsonObject): List<CodexCapability> {
+    val models = root["models"] as? JsonArray ?: error("Invalid Codex model catalog")
+    return models.mapNotNull { value ->
+        val item = value as? JsonObject ?: return@mapNotNull null
+        fun text(key: String) = (item[key] as? JsonPrimitive)?.contentOrNull
+        fun flag(key: String) = (item[key] as? JsonPrimitive)?.booleanOrNull
+        fun values(key: String, field: String? = null) = (item[key] as? JsonArray)?.mapNotNull {
+            ((if (it is JsonObject && field != null) it[field] else it) as? JsonPrimitive)?.contentOrNull
+        }
+        val slug = text("slug")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val inputs = values("input_modalities")
+        CodexCapability(
+            slug, text("display_name") ?: slug,
+            efforts = values("supported_reasoning_levels", "effort").orEmpty(),
+            summary = flag("supports_reasoning_summary_parameter") ?: flag("supports_reasoning_summaries"),
+            context = text("context_window")?.toIntOrNull()?.takeIf { it > 0 },
+            fast = "priority" in values("service_tiers", "id").orEmpty() ||
+                "fast" in values("additional_speed_tiers").orEmpty(),
+            image = inputs == null || "image" in inputs,
+            audio = "audio" in inputs.orEmpty(),
+            original = flag("supports_image_detail_original") == true,
+            search = flag("supports_web_search") ?: text("web_search_tool_type")?.let { it != "disabled" },
+            listed = text("visibility") == "list",
+        )
+    }.distinctBy { it.slug }
 }

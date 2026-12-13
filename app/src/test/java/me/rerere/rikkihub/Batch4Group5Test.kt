@@ -393,6 +393,7 @@ class Batch4Group5Test {
         override fun usageRecordDao(): UsageRecordDAO = unusedProxy()
         override fun lanSyncDao(): LanSyncDAO = unusedProxy()
         override fun boardDao(): BoardDAO = unusedProxy()
+        override fun codexDialogDao(): me.rerere.rikkihub.data.codex.CodexDialogDao = error("unused")
         override fun boardStewardDao(): BoardStewardDAO = unusedProxy()
         override fun noteDao(): NoteDAO = unusedProxy()
     }
