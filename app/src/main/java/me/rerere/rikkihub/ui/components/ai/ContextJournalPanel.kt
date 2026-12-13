@@ -21,11 +21,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -46,10 +44,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,12 +71,10 @@ import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.service.ContextPage
 import me.rerere.rikkihub.service.ContextPreferences
 import me.rerere.rikkihub.service.ContextRecord
-import me.rerere.rikkihub.ui.components.richtext.withFindHighlight
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.SearchableText
 import me.rerere.rikkihub.ui.components.ui.Switch
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
-import me.rerere.rikkihub.ui.pages.extensions.workspace.WORKSPACE_FIND_LIMIT
-import me.rerere.rikkihub.ui.pages.extensions.workspace.workspaceFindMatches
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.utils.JsonInstantPretty
 import me.rerere.rikkihub.utils.generateUnifiedDiff
@@ -877,109 +869,20 @@ private fun JournalText(
         error -> Text(stringResource(R.string.journal_missing), color = MaterialTheme.colorScheme.error)
         identical -> Text(if (experimental) same else stringResource(R.string.journal_identical), style = MaterialTheme.typography.bodySmall)
         notice != null -> Text(notice.orEmpty(), style = MaterialTheme.typography.bodySmall)
-        else -> JournalContent(body.orEmpty(), find, loading = body == null) { find = it }
-    }
-}
-
-@Composable
-private fun JournalContent(body: String, query: String, loading: Boolean, onQuery: (String) -> Unit) {
-    val context = LocalContext.current
-    val state = rememberLazyListState()
-    var index by remember(body, query) { mutableIntStateOf(0) }
-    var matches by remember(body, query) { mutableStateOf(IntArray(0)) }
-    LaunchedEffect(body, query) {
-        if (query.isBlank()) return@LaunchedEffect
-        delay(150)
-        matches = withContext(Dispatchers.Default) { workspaceFindMatches(body, query, caseSensitive = false) }
-    }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        OutlinedTextField(
-            value = query, onValueChange = onQuery, singleLine = true,
-            placeholder = { Text(stringResource(R.string.workspace_find_hint), style = MaterialTheme.typography.bodySmall) },
-            textStyle = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.weight(1f).testTag("journal_find"),
-        )
-        if (query.isNotBlank()) {
-            Text(
-                if (matches.isEmpty()) stringResource(R.string.workspace_find_none)
-                else stringResource(R.string.workspace_find_count, index + 1, matches.size) +
-                    if (matches.size == WORKSPACE_FIND_LIMIT) "+" else "",
-                style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = AppSpacing.xs),
-            )
-            IconButton(onClick = { index = (index - 1).mod(matches.size) }, enabled = matches.isNotEmpty()) {
-                Icon(HugeIcons.ArrowUp01, stringResource(R.string.chat_find_previous), Modifier.size(20.dp))
-            }
-            IconButton(onClick = { index = (index + 1).mod(matches.size) }, enabled = matches.isNotEmpty()) {
-                Icon(HugeIcons.ArrowDown01, stringResource(R.string.chat_find_next), Modifier.size(20.dp))
-            }
-        }
-    }
-    if (loading) {
-        LinearProgressIndicator(Modifier.fillMaxWidth())
-        return
-    }
-    fun boundary(index: Int): Int {
-        val offset = (index * TEXT_CHARS).coerceAtMost(body.length)
-        return if (offset in 1 until body.length && body[offset].isLowSurrogate()) offset - 1 else offset
-    }
-    val hit = matches.getOrNull(index)
-    val target = if (hit == null) 0 else {
-        val page = hit / TEXT_CHARS
-        if (hit >= boundary(page + 1)) page + 1 else page
-    }
-    var lineTop by remember(body, hit) { mutableIntStateOf(0) }
-    LaunchedEffect(body, hit, lineTop) { state.scrollToItem(target, lineTop) }
-    val highlight = query.takeIf { it.isNotBlank() }?.let {
-        it to SpanStyle(background = MaterialTheme.colorScheme.tertiaryContainer, color = MaterialTheme.colorScheme.onTertiaryContainer)
-    }
-    val selectedStyle = SpanStyle(background = MaterialTheme.colorScheme.primary, color = MaterialTheme.colorScheme.onPrimary)
-    val count = ((body.length + TEXT_CHARS - 1) / TEXT_CHARS).coerceAtLeast(1)
-    LazyColumn(
-        Modifier.fillMaxWidth().fillMaxHeight().testTag("journal_text"),
-        state = state,
-        verticalArrangement = Arrangement.spacedBy(AppSpacing.xxs),
-    ) {
-        items(count) { i ->
-            val start = boundary(i)
-            val part = remember(i, body) { body.substring(start, boundary(i + 1)) }
-            var layout by remember(part) { mutableStateOf<TextLayoutResult?>(null) }
-            if (hit != null && i == target) {
-                LaunchedEffect(hit, layout) {
-                    val result = layout ?: return@LaunchedEffect
-                    lineTop = result.getLineTop(result.getLineForOffset(hit - start)).toInt()
-                }
-            }
-            if (count > 1) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "${i + 1} / $count" + if (body.length > COPY_ALL_CHARS) " · " + stringResource(R.string.journal_reconstruction_chunk_copy) else "",
-                        style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = { context.writeClipboardText(part) }, contentPadding = actionPadding) {
-                        Text(stringResource(R.string.copy), style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-            }
-            SelectionContainer {
+        else -> SearchableText(body, find, { find = it }, tagPrefix = "journal") { page, count, part ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    remember(part, highlight, hit, selectedStyle) {
-                        val marked = AnnotatedString(part).withFindHighlight(highlight)
-                        if (hit != null && hit < start + part.length && hit + query.length > start) {
-                            AnnotatedString.Builder(marked).apply {
-                                addStyle(selectedStyle, (hit - start).coerceAtLeast(0), (hit + query.length - start).coerceAtMost(part.length))
-                            }.toAnnotatedString()
-                        } else marked
-                    },
-                    fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.bodySmall,
-                    onTextLayout = { layout = it },
+                    "$page / $count" + if (body.orEmpty().length > COPY_ALL_CHARS) " · " + stringResource(R.string.journal_reconstruction_chunk_copy) else "",
+                    style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f),
                 )
+                TextButton(onClick = { context.writeClipboardText(part) }, contentPadding = actionPadding) {
+                    Text(stringResource(R.string.copy), style = MaterialTheme.typography.labelSmall)
+                }
             }
         }
     }
 }
 
-private const val TEXT_CHARS = 4096
 private const val COPY_ALL_CHARS = 200_000
 
 private fun compareSteps(before: String, after: String): String {

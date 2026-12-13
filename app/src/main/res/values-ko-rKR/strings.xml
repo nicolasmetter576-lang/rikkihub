@@ -1703,6 +1703,16 @@
   <string name="screenshot_projection_notification_title">화면을 캡처하는 중</string>
   <string name="screenshot_projection_notification_text">캡처 후 자동으로 종료됩니다</string>
   <string name="about_app_version">앱 버전</string>
+  <string name="about_project_source">프로젝트 소스 코드</string>
+  <string name="about_license_upstream_desc">%1$s 2.5.1을 기반으로 독립적으로 개발한 비공식 버전입니다.\n© re-ovo 및 %1$s 기여자 · AGPL-3.0</string>
+  <string name="about_project_license">앱 라이선스 및 저작자</string>
+  <string name="about_third_party_notices">제3자 고지</string>
+  <string name="about_license_ports">이식한 코드 및 참고 프로젝트</string>
+  <string name="about_license_assets">내장 구성 요소 및 리소스</string>
+  <string name="about_license_android">Android 의존 라이브러리</string>
+  <string name="about_license_web">웹 클라이언트 의존 라이브러리</string>
+  <string name="about_license_terms">라이선스 전문</string>
+  <string name="about_license_unavailable">이 버전에서 라이선스 본문을 찾을 수 없습니다.</string>
   <string name="about_open_source_licenses">오픈소스 라이선스</string>
   <string name="about_license_paddleocr_desc">오프라인 문자 인식 모델(PP-OCRv6) 및 처리 참조 · Apache License 2.0</string>
   <string name="about_license_onnxruntime_desc">온디바이스 신경망 추론 런타임 · MIT License</string>

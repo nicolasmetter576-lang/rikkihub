@@ -1703,6 +1703,16 @@
   <string name="screenshot_projection_notification_title">Захват экрана</string>
   <string name="screenshot_projection_notification_text">Автоматически остановится после захвата</string>
   <string name="about_app_version">Версия приложения</string>
+  <string name="about_project_source">Исходный код проекта</string>
+  <string name="about_license_upstream_desc">Неофициальная версия на основе %1$s 2.5.1. Развивается независимо.\n© re-ovo и участники проекта %1$s · AGPL-3.0</string>
+  <string name="about_project_license">Лицензия приложения и авторы</string>
+  <string name="about_third_party_notices">Сведения о сторонних компонентах</string>
+  <string name="about_license_ports">Перенесённый код и источники</string>
+  <string name="about_license_assets">Встроенные компоненты и ресурсы</string>
+  <string name="about_license_android">Библиотеки Android</string>
+  <string name="about_license_web">Библиотеки веб-клиента</string>
+  <string name="about_license_terms">Полные тексты лицензий</string>
+  <string name="about_license_unavailable">В этой сборке нет текста данной лицензии.</string>
   <string name="about_open_source_licenses">Открытые лицензии</string>
   <string name="about_license_paddleocr_desc">Модели офлайн OCR (PP-OCRv6) и эталонный конвейер · Apache License 2.0</string>
   <string name="about_license_onnxruntime_desc">Среда локального инференса нейросетей · MIT License</string>

@@ -1231,14 +1231,16 @@ private fun ChatPageContent(
             } else navController.navigate(Screen.SettingSearch)
         },
         onLongPressSearch = if (canToggleSearch) ({ showSearchSheet = true }) else null,
-        onPickImage = attachmentPickerActions.onPickImage,
+        onPickImage = if (stewardViewActive) {
+            { materialDraft.open(CompanionMaterialDraft.PickFiles(materialRecipient, "image/*")) }
+        } else attachmentPickerActions.onPickImage,
         onOpenPrompt = { showPromptSheet = true },
         onLongPressPrompt = if (stewardViewActive) null else {
             { navController.navigate(Screen.AssistantDetail(assistant.id.toString())) }
         },
         onOpenNotes = { showNotesSheet = true },
         onPickFile = if (stewardViewActive) {
-            { materialDraft.openFiles(materialRecipient) }
+            { materialDraft.open(CompanionMaterialDraft.PickFiles(materialRecipient, "*/*")) }
         } else attachmentPickerActions.onPickFile,
         onOpenExtensions = { showInjectionSheet = true },
     )
@@ -1866,7 +1868,6 @@ private fun ChatPageContent(
                     if (!materialDraft.hasContent()) materialDraft.destination = materialRecipient
                     materialDraft.visible = true
                 }) else null,
-                onPickImage = inputTools.onPickImage.takeUnless { inputTools.searchInHeader },
                 setting = setting,
                 conversation = conversation,
                 assistant = assistant,
@@ -1915,7 +1916,7 @@ private fun ChatPageContent(
                         if (stewardViewActive) {
                             when (paste) {
                                 is NotePaste.Text -> stewardInputState.insertTextAtSelection(paste.text)
-                                is NotePaste.Files -> materialDraft.addNotes(materialRecipient, paste)
+                                is NotePaste.Files -> materialDraft.open(CompanionMaterialDraft.AddNotes(materialRecipient, paste))
                             }
                         } else routeActivity.pasteNotes(targetId, paste)
                         showNotesSheet = false
@@ -2394,7 +2395,6 @@ private fun ChatPageContent(
 
 @Composable
 private fun ChatFilesPickerSheet(
-    onPickImage: (() -> Unit)?,
     setting: Settings,
     conversation: Conversation,
     assistant: Assistant,
@@ -2480,7 +2480,6 @@ private fun ChatFilesPickerSheet(
             hasBoard = hasBoard,
             onDismiss = onDismiss,
             onTakePic = attachmentPickerActions.onTakePicture,
-            onPickImage = onPickImage,
             onPickVideo = attachmentPickerActions.onPickVideo,
             onPickAudio = attachmentPickerActions.onPickAudio,
             onSketch = attachmentPickerActions.onSketch,

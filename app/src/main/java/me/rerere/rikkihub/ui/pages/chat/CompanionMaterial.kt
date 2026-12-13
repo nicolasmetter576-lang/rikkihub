@@ -81,7 +81,9 @@ internal class MaterialLimit(@androidx.annotation.StringRes val reason: Int, pri
 internal data class MaterialRecipient(val identity: String, val key: String, val title: String)
 
 internal class CompanionMaterialDraft(val scope: CoroutineScope) {
-    class Addition(val target: String?, val notes: NotePaste.Files?)
+    sealed class Addition(val recipient: MaterialRecipient?)
+    class PickFiles(recipient: MaterialRecipient?, val mime: String) : Addition(recipient)
+    class AddNotes(recipient: MaterialRecipient?, val paste: NotePaste.Files) : Addition(recipient)
 
     val input = ChatInputState()
     var instructions by mutableStateOf("")
@@ -95,15 +97,11 @@ internal class CompanionMaterialDraft(val scope: CoroutineScope) {
 
     fun hasContent() = !input.isEmpty() || instructions.isNotBlank()
 
-    fun openFiles(recipient: MaterialRecipient?) = open(recipient, null)
-
-    fun addNotes(recipient: MaterialRecipient?, paste: NotePaste.Files) = open(recipient, paste)
-
-    private fun open(recipient: MaterialRecipient?, notes: NotePaste.Files?) {
+    fun open(request: Addition) {
         if (busy || input.savingSketch || pickingDocuments || addition != null) return
-        if (!hasContent()) destination = recipient
+        if (!hasContent()) destination = request.recipient
         // A previous draft keeps its recipient until the user explicitly changes it in the sheet.
-        addition = Addition(recipient?.key, notes)
+        addition = request
         visible = true
     }
 
@@ -227,7 +225,7 @@ internal fun MaterialSheet(
     val selected = draft.destination
     val canSend = recipient != null && recipient.key == selected?.key
     val addition = draft.addition
-    val adding = addition != null && addition.target == selected?.key
+    val adding = addition != null && addition.recipient?.key == selected?.key
     val busy = draft.busy || input.savingSketch || draft.pickingDocuments || adding
     val workspace = workspaceImageContext(
         route.assistant.workspaceId?.toString(), route.conversation.workspaceCwd, route.conversation.workspaceCwdScoped,
@@ -325,7 +323,10 @@ internal fun MaterialSheet(
     LaunchedEffect(draft, addition, adding) {
         if (addition == null || !adding) return@LaunchedEffect
         draft.addition = null
-        if (addition.notes == null) pickDocuments("*/*") else attachNotes(addition.notes)
+        when (addition) {
+            is CompanionMaterialDraft.PickFiles -> pickDocuments(addition.mime)
+            is CompanionMaterialDraft.AddNotes -> attachNotes(addition.paste)
+        }
     }
     fun dismiss() {
         draft.addition = null
@@ -374,7 +375,7 @@ internal fun MaterialSheet(
                 if (recipient != null) TextButton(
                     enabled = !busy,
                     onClick = {
-                        if (draft.addition?.target != recipient.key) draft.addition = null
+                        if (draft.addition?.recipient?.key != recipient.key) draft.addition = null
                         draft.destination = recipient
                         draft.problem = null
                     },

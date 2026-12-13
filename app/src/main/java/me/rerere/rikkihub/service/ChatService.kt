@@ -4490,88 +4490,94 @@ class ChatService(
             conversationId, anchor = reply.id.toString(), source = "agy", dependencies = messages.map { it.id.toString() },
         ) else null
         val record = AgyTurnRecord(contextRun)
+
+        // Keep the isolated revision in its own coroutine state machine, away from the live CLI turn.
+        suspend fun runIsolatedRevision() {
+            val dynamic = CliTavernAdapter.buildDynamicLayer(
+                turn = preparedTurn,
+                alreadyInjectedHashes = emptyMap(),
+                userMessageCount = messages.count { it.role == MessageRole.USER && !it.isSynthetic },
+            )
+            val request = cliUserBlocks(userMessage, boardAware)
+            val uploads = listOf(filesManager.uploadDir())
+            val attachmentError = context.getString(R.string.revision_agy_attachment)
+            // The isolated session has no /workspace or /upload. Only the original local attachments are eligible.
+            val documents = withContext(Dispatchers.IO) {
+                request.parts.filterIsInstance<UIMessagePart.Document>().associate { part ->
+                    val file = checkNotNull(resolveSafeLocalFile(part.url, uploads)) { attachmentError }
+                    val content = readBoundedDocumentText(
+                        part.copy(url = android.net.Uri.fromFile(file).toString()),
+                        maxChars = agent.maxMessageBytes ?: Int.MAX_VALUE,
+                    )
+                    check(!content.startsWith("[ERROR,")) { attachmentError }
+                    part.url to content
+                }
+            }
+            val blocks = buildList {
+                dynamic.blockText?.let { add(cliContextBlock(it)) }
+                DiceRecord.systemBlocks(messages).forEach { add(cliContextBlock(it)) }
+                addAll(cliPromptBlocks(
+                    message = request.copy(parts = request.parts.map { part ->
+                        when (part) {
+                            is UIMessagePart.Document -> part.copy(metadata = null)
+                            is UIMessagePart.Image -> part.copy(metadata = null)
+                            else -> part
+                        }
+                    }),
+                    images = true,
+                    allowedImageDirs = uploads,
+                    readDocumentText = { documents.getValue(it.url) },
+                ))
+            }
+            check(blocks.count { it["type"] == JsonPrimitive("image") } ==
+                request.parts.count { it is UIMessagePart.Image }
+            ) { attachmentError }
+            val input = withContext(Dispatchers.Default) {
+                CliHistory.revisionInput(
+                    agent, prompt, blocks, checkNotNull(draftSlot), checkNotNull(revision).draft,
+                    transcript, userNotes, context.getString(R.string.revision_agy_limit),
+                )
+            }
+            var reads = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
+            val startTime = System.currentTimeMillis()
+            contextRun?.recordTurn(preparedTurn)
+            val (result, snapshot) = withContext(contextRun ?: kotlin.coroutines.EmptyCoroutineContext) {
+                checkNotNull(boardSteward).reviseWithAgy(conversation, input) { update ->
+                    started = true
+                    val event = (update["sessionUpdate"] as? JsonPrimitive)?.content
+                    if (input.tools.isNotEmpty() && (event == "tool_call" || event == "tool_call_update")) {
+                        // Validate retrieval calls before accepting the turn, without saving another copy of the draft.
+                        synchronized(lock) { reads = AcpParts.fold(reads, update) }
+                    } else publish { AcpParts.fold(it, update) }
+                }
+            }
+            val usage = result.tokenUsage()
+            if (usage != null) usageRecorder?.recordCliUsage(
+                agentId = agent.id, agentName = agent.name, modelName = snapshot.modelId,
+                conversationId = conversationId, usage = usage,
+            )
+            check(input.receivedRequiredPages()) { context.getString(R.string.revision_agy_unread) }
+            check(synchronized(lock) {
+                (reads.getTools().isEmpty() || completedAgyTurn(result, reads)) &&
+                    completedAgyTurn(result, reply) && reply.toText().isNotBlank()
+            }) {
+                collaborationStatus.revisionStopped
+            }
+            started = true
+            publish {
+                it.copy(
+                    usage = usage, lastUsage = usage, modelSnapshot = snapshot,
+                    generationTimeMs = (System.currentTimeMillis() - startTime).coerceAtLeast(0L),
+                )
+            }
+            cliBoardEligible = true
+            completeCliReply = true
+        }
+
         try {
             contextRun?.recordInput(original, draft)
             if (isolatedRevision) {
-                val dynamic = CliTavernAdapter.buildDynamicLayer(
-                    turn = preparedTurn,
-                    alreadyInjectedHashes = emptyMap(),
-                    userMessageCount = messages.count { it.role == MessageRole.USER && !it.isSynthetic },
-                )
-                val request = cliUserBlocks(userMessage, boardAware)
-                val uploads = listOf(filesManager.uploadDir())
-                val attachmentError = context.getString(R.string.revision_agy_attachment)
-                // The isolated session has no /workspace or /upload. Only the original local attachments are eligible.
-                val documents = withContext(Dispatchers.IO) {
-                    request.parts.filterIsInstance<UIMessagePart.Document>().associate { part ->
-                        val file = checkNotNull(resolveSafeLocalFile(part.url, uploads)) { attachmentError }
-                        val content = readBoundedDocumentText(
-                            part.copy(url = android.net.Uri.fromFile(file).toString()),
-                            maxChars = agent.maxMessageBytes ?: Int.MAX_VALUE,
-                        )
-                        check(!content.startsWith("[ERROR,")) { attachmentError }
-                        part.url to content
-                    }
-                }
-                val blocks = buildList {
-                    dynamic.blockText?.let { add(cliContextBlock(it)) }
-                    DiceRecord.systemBlocks(messages).forEach { add(cliContextBlock(it)) }
-                    addAll(cliPromptBlocks(
-                        message = request.copy(parts = request.parts.map { part ->
-                            when (part) {
-                                is UIMessagePart.Document -> part.copy(metadata = null)
-                                is UIMessagePart.Image -> part.copy(metadata = null)
-                                else -> part
-                            }
-                        }),
-                        images = true,
-                        allowedImageDirs = uploads,
-                        readDocumentText = { documents.getValue(it.url) },
-                    ))
-                }
-                check(blocks.count { it["type"] == JsonPrimitive("image") } ==
-                    request.parts.count { it is UIMessagePart.Image }
-                ) { attachmentError }
-                val input = withContext(Dispatchers.Default) {
-                    CliHistory.revisionInput(
-                        agent, prompt, blocks, checkNotNull(draftSlot), checkNotNull(revision).draft,
-                        transcript, userNotes, context.getString(R.string.revision_agy_limit),
-                    )
-                }
-                var reads = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
-                val startTime = System.currentTimeMillis()
-                contextRun?.recordTurn(preparedTurn)
-                val (result, snapshot) = withContext(contextRun ?: kotlin.coroutines.EmptyCoroutineContext) {
-                    checkNotNull(boardSteward).reviseWithAgy(conversation, input) { update ->
-                        started = true
-                        val event = (update["sessionUpdate"] as? JsonPrimitive)?.content
-                        if (input.tools.isNotEmpty() && (event == "tool_call" || event == "tool_call_update")) {
-                            // Validate retrieval calls before accepting the turn, without saving another copy of the draft.
-                            synchronized(lock) { reads = AcpParts.fold(reads, update) }
-                        } else publish { AcpParts.fold(it, update) }
-                    }
-                }
-                val usage = result.tokenUsage()
-                if (usage != null) usageRecorder?.recordCliUsage(
-                    agentId = agent.id, agentName = agent.name, modelName = snapshot.modelId,
-                    conversationId = conversationId, usage = usage,
-                )
-                check(input.receivedRequiredPages()) { context.getString(R.string.revision_agy_unread) }
-                check(synchronized(lock) {
-                    (reads.getTools().isEmpty() || completedAgyTurn(result, reads)) &&
-                        completedAgyTurn(result, reply) && reply.toText().isNotBlank()
-                }) {
-                    collaborationStatus.revisionStopped
-                }
-                started = true
-                publish {
-                    it.copy(
-                        usage = usage, lastUsage = usage, modelSnapshot = snapshot,
-                        generationTimeMs = (System.currentTimeMillis() - startTime).coerceAtLeast(0L),
-                    )
-                }
-                cliBoardEligible = true
-                completeCliReply = true
+                runIsolatedRevision()
                 return
             }
             val turnHistorySource = HistorySource.Ai(conversationId.toString(), reply.id.toString())

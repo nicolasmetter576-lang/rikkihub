@@ -121,6 +121,7 @@ function overlayBareModuleResolve(): Plugin {
 }
 
 export default defineConfig({
+  build: { license: { fileName: "web-licenses.json" } },
   plugins: [
     stripKatexLegacyFonts(),
     serveAndroidMermaidAsset(),

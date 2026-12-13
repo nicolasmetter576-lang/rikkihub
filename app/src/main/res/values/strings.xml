@@ -1746,8 +1746,21 @@
   <string name="screenshot_projection_notification_title">Capturing screen</string>
   <string name="screenshot_projection_notification_text">Stops automatically after capture</string>
   <string name="about_app_version">App Version</string>
+  <string name="about_project_source">Project source</string>
+  <string name="about_upstream_name" translatable="false">RikkaHub</string>
+  <string name="about_license_upstream_desc">Based on %1$s 2.5.1. This is an independently maintained, unofficial version.\n© re-ovo and %1$s contributors · AGPL-3.0</string>
+  <string name="about_project_license">App license and credits</string>
+  <string name="about_third_party_notices">Third-party notices</string>
+  <string name="about_license_ports">Adapted code and references</string>
+  <string name="about_license_assets">Bundled components and resources</string>
+  <string name="about_license_android">Android dependencies</string>
+  <string name="about_license_web">Web client dependencies</string>
+  <string name="about_license_terms">Full license texts</string>
+  <string name="about_license_unavailable">License text unavailable in this build.</string>
   <string name="about_open_source_licenses">Open-Source Licenses</string>
+  <string name="about_license_paddleocr_name" translatable="false">PaddleOCR (PP-OCRv6)</string>
   <string name="about_license_paddleocr_desc">Offline OCR models (PP-OCRv6) and pipeline reference · Apache License 2.0</string>
+  <string name="about_license_onnxruntime_name" translatable="false">ONNX Runtime</string>
   <string name="about_license_onnxruntime_desc">On-device neural network inference runtime · MIT License</string>
   <string name="floating_translate_settings_save_failed">Failed to save setting</string>
   <string name="floating_translate_no_models">No translation models available</string>

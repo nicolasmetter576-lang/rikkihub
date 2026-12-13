@@ -2799,6 +2799,16 @@
   <string name="screenshot_projection_notification_title">Bildschirm wird erfasst</string>
   <string name="screenshot_projection_notification_text">Stoppt nach der Aufnahme automatisch</string>
   <string name="about_app_version">App-Version</string>
+  <string name="about_project_source">Quellcode des Projekts</string>
+  <string name="about_license_upstream_desc">Diese inoffizielle Version basiert auf %1$s 2.5.1 und wird unabhängig gepflegt.\n© re-ovo und Mitwirkende von %1$s · AGPL-3.0</string>
+  <string name="about_project_license">App-Lizenz und Urheber</string>
+  <string name="about_third_party_notices">Hinweise zu Drittanbietern</string>
+  <string name="about_license_ports">Portierter Code und Referenzprojekte</string>
+  <string name="about_license_assets">Enthaltene Komponenten und Ressourcen</string>
+  <string name="about_license_android">Android-Bibliotheken</string>
+  <string name="about_license_web">Bibliotheken des Webclients</string>
+  <string name="about_license_terms">Vollständige Lizenztexte</string>
+  <string name="about_license_unavailable">Der Lizenztext ist in dieser Version nicht verfügbar.</string>
   <string name="about_open_source_licenses">Open-Source-Lizenzen</string>
   <string name="about_license_paddleocr_desc">Offline-OCR-Modelle (PP-OCRv6) und Referenz-Pipeline · Apache License 2.0</string>
   <string name="about_license_onnxruntime_desc">Lokale Inferenz-Laufzeit für neuronale Netze · MIT License</string>

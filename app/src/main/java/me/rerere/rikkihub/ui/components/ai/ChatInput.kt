@@ -77,8 +77,6 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
@@ -109,7 +107,6 @@ import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.Files02
 import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.Message02
-import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.Fullscreen
 import me.rerere.hugeicons.stroke.AiBeautify
@@ -158,9 +155,7 @@ internal data class ChatInputTools(
     val onOpenNotes: () -> Unit,
     val onPickFile: () -> Unit,
     val onOpenExtensions: () -> Unit,
-) {
-    val searchInHeader get() = searchMode != SearchMode.OFF
-}
+)
 
 @Composable
 internal fun ChatInput(
@@ -193,7 +188,7 @@ internal fun ChatInput(
     onUndoPolish: () -> Unit = {},
     onPolishTextChanged: (String) -> Unit = {},
     onOpenPolishSettings: () -> Unit = {},
-    // A CLI chat's own capsule; it replaces the model and search pickers, and polish (HTTP model features) goes away.
+    // CLI chats supply their own model capsule and omit prompt polishing.
     cliCapsule: (@Composable () -> Unit)? = null,
     assistiveConversationId: Uuid? = null,
     materialTarget: String? = null,
@@ -341,15 +336,6 @@ internal fun ChatInput(
             }
         },
         headerActions = {
-            if (tools.searchInHeader) {
-                SearchPickerButton(
-                    mode = tools.searchMode,
-                    settings = settings,
-                    modifier = Modifier.padding(start = AppSpacing.xxs).widthIn(max = 96.dp),
-                    onToggle = tools.onSearchClick,
-                    onLongClick = tools.onLongPressSearch,
-                )
-            }
             if (quickMessages.isNotEmpty()) {
                 QuickMessageButton(quickMessages, state, enabled = !polishing)
             }
@@ -453,7 +439,8 @@ internal fun ChatInputPanel(
     headerActions: (@Composable () -> Unit)? = null,
 ) {
     var isFullScreen by remember(state) { mutableStateOf(false) }
-    val blur = LocalSettings.current.displaySetting.enableBlurEffect
+    val settings = LocalSettings.current
+    val blur = settings.displaySetting.enableBlurEffect
     val containerShape = MaterialTheme.shapes.large
     Surface(
         color = Color.Transparent,
@@ -494,6 +481,12 @@ internal fun ChatInputPanel(
                     ) {
                         Box(Modifier.weight(1f)) { model() }
                         headerActions?.invoke()
+                        SearchPickerButton(
+                            mode = tools.searchMode,
+                            settings = settings,
+                            onClick = tools.onSearchClick,
+                            onLongClick = tools.onLongPressSearch,
+                        )
                         collaborationButton()
                         IconButton(
                             onClick = { isFullScreen = true },
@@ -516,19 +509,7 @@ internal fun ChatInputPanel(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         ToolbarIconButton(tools.onOpenTerminal, HugeIcons.ComputerTerminal01, stringResource(R.string.workspace_terminal))
-                        if (tools.searchInHeader) {
-                            ToolbarIconButton(tools.onPickImage, HugeIcons.Image02, stringResource(R.string.photo))
-                        } else {
-                            ToolbarIconButton(
-                                onClick = tools.onSearchClick,
-                                imageVector = HugeIcons.Search01,
-                                contentDescription = stringResource(R.string.use_web_search),
-                                onLongClick = tools.onLongPressSearch,
-                                onLongClickLabel = stringResource(R.string.search_picker_title),
-                                isSwitch = tools.onLongPressSearch != null,
-                                tag = "chat_more_search",
-                            )
-                        }
+                        ToolbarIconButton(tools.onPickImage, HugeIcons.Image02, stringResource(R.string.photo))
                         ToolbarIconButton(
                             onClick = tools.onOpenPrompt,
                             imageVector = HugeIcons.Message02,
@@ -711,7 +692,6 @@ private fun RowScope.ToolbarIconButton(
     contentDescription: String,
     onLongClick: (() -> Unit)? = null,
     onLongClickLabel: String? = null,
-    isSwitch: Boolean = false,
     tag: String? = null,
 ) {
     Box(
@@ -722,12 +702,11 @@ private fun RowScope.ToolbarIconButton(
             .then(if (tag != null) Modifier.testTag(tag) else Modifier)
             .clip(CircleShape)
             .combinedClickable(
-                role = if (isSwitch) Role.Switch else Role.Button,
+                role = Role.Button,
                 onClick = onClick,
                 onLongClick = onLongClick,
                 onLongClickLabel = onLongClickLabel.takeIf { onLongClick != null },
-            )
-            .then(if (isSwitch) Modifier.semantics { selected = false } else Modifier),
+            ),
     ) {
         Icon(
             imageVector,

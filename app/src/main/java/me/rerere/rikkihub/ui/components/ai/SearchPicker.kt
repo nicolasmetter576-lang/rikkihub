@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -113,51 +112,43 @@ internal fun nextSearchModeOnToggle(
     else -> SearchMode.LOCAL
 }
 
-/** 工具栏上的搜索按钮（只在搜索开着时显示）：点按开关，长按打开搜索设置面板。 */
 @Composable
 internal fun SearchPickerButton(
     mode: SearchMode,
     settings: Settings,
-    modifier: Modifier = Modifier,
-    onToggle: () -> Unit,
+    onClick: () -> Unit,
     onLongClick: (() -> Unit)?,
 ) {
-    val currentService = settings.searchServices.getOrNull(settings.searchServiceSelected)
-    val tint = MaterialTheme.colorScheme.primary
-    Row(
-        modifier = modifier
+    val active = mode != SearchMode.OFF
+    val colors = MaterialTheme.colorScheme
+    val label = stringResource(R.string.use_web_search)
+    val service = if (mode == SearchMode.LOCAL) {
+        settings.searchServices.getOrNull(settings.searchServiceSelected)?.displayName
+    } else null
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(width = 36.dp, height = 30.dp)
             .clip(CircleShape)
-            .background(tint.copy(alpha = 0.1f))
+            .background(if (active) colors.primary.copy(alpha = 0.1f) else Color.Transparent)
             .testTag("chat_toolbar_search")
             .combinedClickable(
-                onClick = onToggle,
+                onClick = onClick,
                 onLongClick = onLongClick,
-                onLongClickLabel = stringResource(R.string.search_picker_title),
-                role = Role.Switch,
+                onLongClickLabel = stringResource(R.string.search_picker_title).takeIf { onLongClick != null },
+                role = if (onLongClick != null) Role.Switch else Role.Button,
             )
-            .semantics { selected = mode != SearchMode.OFF }
-            .heightIn(min = 26.dp)
-            .padding(horizontal = AppSpacing.xs, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xxs),
+            .semantics { if (onLongClick != null) selected = active },
     ) {
         Icon(
             imageVector = if (mode == SearchMode.BUILT_IN) HugeIcons.AiSearch02 else HugeIcons.GlobalSearch,
-            contentDescription = if (mode == SearchMode.LOCAL) currentService?.displayName else null,
-            tint = tint,
-            modifier = Modifier.size(16.dp),
-        )
-        Text(
-            text = stringResource(R.string.search_ability_search),
-            style = MaterialTheme.typography.labelMedium,
-            color = tint,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            contentDescription = if (service == null) label else "$label · $service",
+            tint = if (active) colors.primary else colors.onSurfaceVariant,
+            modifier = Modifier.size(18.dp),
         )
     }
 }
 
-/** 输入框顶栏和底栏的网络搜索按钮共用此面板。 */
 @Composable
 fun SearchPickerSheet(
     enableSearch: Boolean,

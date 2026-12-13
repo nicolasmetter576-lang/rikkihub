@@ -84,7 +84,6 @@ import me.rerere.hugeicons.stroke.Codesandbox
 import me.rerere.hugeicons.stroke.Idea01
 import me.rerere.hugeicons.stroke.Fire
 import me.rerere.hugeicons.stroke.Folder01
-import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Package01
 import me.rerere.hugeicons.stroke.Settings02
@@ -128,7 +127,6 @@ internal fun FilesPicker(
     onUpdateConversation: (Conversation) -> Unit,
     onDismiss: () -> Unit,
     onTakePic: () -> Unit,
-    onPickImage: (() -> Unit)?,
     onPickVideo: () -> Unit,
     onPickAudio: () -> Unit,
     onSketch: () -> Unit,
@@ -291,7 +289,6 @@ internal fun FilesPicker(
                     }
                 } else {
                     add(AttachmentAction(HugeIcons.Camera01, R.string.take_picture, onTakePic))
-                    onPickImage?.let { add(AttachmentAction(HugeIcons.Image02, R.string.photo, it)) }
                     add(AttachmentAction(HugeIcons.PaintBoard, R.string.sketch, onSketch))
                     if (provider != null && provider is ProviderSetting.Google && !isCliSession) {
                         add(AttachmentAction(HugeIcons.Video01, R.string.video, onPickVideo))
@@ -866,7 +863,6 @@ private fun AttachmentGridPreview() {
     AttachmentGrid(
         actions = listOf(
             AttachmentAction(HugeIcons.Camera01, R.string.take_picture, {}),
-            AttachmentAction(HugeIcons.Image02, R.string.photo, {}),
             AttachmentAction(HugeIcons.PaintBoard, R.string.sketch, {}),
             AttachmentAction(HugeIcons.DashboardSquare02, R.string.board_default_name, {}, checked = true),
             AttachmentAction(HugeIcons.Voice, R.string.chat_page_voice_title, {}),

@@ -1703,6 +1703,16 @@
   <string name="screenshot_projection_notification_title">画面を取得しています</string>
   <string name="screenshot_projection_notification_text">取得後に自動終了します</string>
   <string name="about_app_version">アプリバージョン</string>
+  <string name="about_project_source">プロジェクトのソースコード</string>
+  <string name="about_license_upstream_desc">%1$s 2.5.1 をベースに独自に開発した非公式版です。\n© re-ovo および %1$s の貢献者 · AGPL-3.0</string>
+  <string name="about_project_license">アプリのライセンスとクレジット</string>
+  <string name="about_third_party_notices">サードパーティに関する表記</string>
+  <string name="about_license_ports">移植したコードと参考プロジェクト</string>
+  <string name="about_license_assets">同梱コンポーネントと素材</string>
+  <string name="about_license_android">Android の依存ライブラリ</string>
+  <string name="about_license_web">ウェブ版の依存ライブラリ</string>
+  <string name="about_license_terms">ライセンス全文</string>
+  <string name="about_license_unavailable">このバージョンではライセンスの本文を表示できません。</string>
   <string name="about_open_source_licenses">オープンソースライセンス</string>
   <string name="about_license_paddleocr_desc">オフライン文字認識モデル（PP-OCRv6）と前後処理参照・Apache License 2.0</string>
   <string name="about_license_onnxruntime_desc">オンデバイス推論ランタイム・MIT License</string>
