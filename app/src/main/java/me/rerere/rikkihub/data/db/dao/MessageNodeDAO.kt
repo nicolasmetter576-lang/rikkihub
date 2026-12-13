@@ -62,6 +62,9 @@ interface MessageNodeDAO {
     @Query("SELECT * FROM message_node WHERE id = :id AND conversation_id = :conversationId")
     suspend fun getNodeById(conversationId: String, id: String): MessageNodeEntity?
 
+    @Query("SELECT * FROM message_node WHERE id IN (:nodeIds)")
+    suspend fun getNodesByIds(nodeIds: List<String>): List<MessageNodeEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(nodes: List<MessageNodeEntity>)
 

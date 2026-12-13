@@ -10,14 +10,13 @@ import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
 import me.rerere.rikkihub.ui.theme.amoledOutline
 import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.ArrowDownDouble
 import me.rerere.hugeicons.stroke.ArrowUpDouble
-import me.rerere.hugeicons.stroke.CursorPointer01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Cancel01
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
@@ -53,8 +52,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -120,7 +117,6 @@ import me.rerere.rikkihub.ui.components.ui.ErrorCardsDisplay
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.ListSelectableItem
 import me.rerere.rikkihub.ui.components.ui.RabbitLoadingIndicator
-import me.rerere.rikkihub.ui.components.ui.Tooltip
 import me.rerere.rikkihub.ui.hooks.ImeLazyListAutoScroller
 import me.rerere.rikkihub.ui.theme.ChatFontProvider
 import me.rerere.rikkihub.utils.plus
@@ -369,9 +365,14 @@ private fun ChatListNormal(
     }
 
     // 聊天选择
-    val selectedItems = remember { mutableStateListOf<Uuid>() }
-    var selecting by remember { mutableStateOf(false) }
-    var showExportSheet by remember { mutableStateOf(false) }
+    val selectedItems = remember(conversation.id) { mutableStateListOf<Uuid>() }
+    var shareAnchor by remember(conversation.id) { mutableStateOf<Uuid?>(null) }
+    var selecting by remember(conversation.id) { mutableStateOf(false) }
+    var exportMessages by remember(conversation.id) { mutableStateOf(emptyList<UIMessage>()) }
+    BackHandler(enabled = selecting) {
+        selecting = false
+        selectedItems.clear()
+    }
 
     // 自动跟随键盘滚动
     ImeLazyListAutoScroller(lazyListState = state)
@@ -534,7 +535,7 @@ private fun ChatListNormal(
                 contentType = { _, _ -> "message" },
             ) { index, node ->
                 val nodeId = node.id
-                val handleSelectChange = remember(nodeId) {
+                val handleSelectChange = remember(conversation.id, nodeId) {
                     { _: Any ->
                         if (!selectedItems.contains(nodeId)) {
                             selectedItems.add(nodeId)
@@ -568,17 +569,12 @@ private fun ChatListNormal(
                                 }
                             }
                         }
-                        val handleItemShare = remember(nodeId) {
+                        val handleItemShare = remember(conversation.id, nodeId) {
                             {
                                 selecting = true
                                 selectedItems.clear()
-                                val nodes = conversationUpdated.messageNodes
-                                val endIdx = nodes.indexOfFirst { it.id == nodeId }
-                                if (endIdx >= 0) {
-                                    for (i in 0..endIdx) {
-                                        selectedItems.add(nodes[i].id)
-                                    }
-                                }
+                                shareAnchor = nodeId
+                                selectedItems += nodeId
                             }
                         }
                         val handleItemToggleFavorite = remember(node) { { latestOnToggleFavorite?.invoke(node); Unit } }
@@ -740,55 +736,47 @@ private fun ChatListNormal(
                     targetOffsetY = { it * 2 },
                 ),
             ) {
-                HorizontalFloatingToolbar(
-                    expanded = true,
-                ) {
-                    Tooltip(
-                        tooltip = {
-                            Text("Clear selection")
-                        }
+                Surface(shape = RoundedCornerShape(24.dp), tonalElevation = 6.dp, shadowElevation = 4.dp) {
+                    val nodes = conversation.messageNodes
+                    val anchor = nodes.indexOfFirst { it.id == shareAnchor }
+                    val selected = selectedItems.toHashSet()
+                    val messages = nodes.filter { it.id in selected }.map { it.currentMessage }
+                    LazyRow(
+                        verticalAlignment = Alignment.CenterVertically,
+                        contentPadding = PaddingValues(horizontal = 4.dp),
                     ) {
-                        IconButton(
-                            onClick = {
+                        item {
+                            IconButton(onClick = {
                                 selecting = false
                                 selectedItems.clear()
+                            }, modifier = Modifier.size(36.dp)) {
+                                Icon(HugeIcons.Cancel01, stringResource(R.string.cancel))
                             }
-                        ) {
-                            Icon(HugeIcons.Cancel01, null)
                         }
-                    }
-                    Tooltip(
-                        tooltip = {
-                            Text("Select all")
+                        item {
+                            Text(stringResource(R.string.share_count, messages.size),
+                                style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(end = 4.dp))
                         }
-                    ) {
-                        IconButton(
-                            onClick = {
-                                if (selectedItems.isNotEmpty()) {
-                                    selectedItems.clear()
-                                } else {
-                                    selectedItems.addAll(conversation.messageNodes.map { it.id })
-                                }
+                        item {
+                            ShareAction(R.string.share_through, enabled = anchor >= 0) {
+                                selectedItems.clear()
+                                nodes.take(anchor + 1).mapTo(selectedItems) { it.id }
                             }
-                        ) {
-                            Icon(HugeIcons.CursorPointer01, null)
                         }
-                    }
-                    Tooltip(
-                        tooltip = {
-                            Text("Confirm")
+                        item {
+                            ShareAction(R.string.history_page_select_all) {
+                                selectedItems.clear()
+                                nodes.mapTo(selectedItems) { it.id }
+                            }
                         }
-                    ) {
-                        FilledIconButton(
-                            onClick = {
+                        item {
+                            ShareAction(R.string.share_clear, enabled = messages.isNotEmpty()) { selectedItems.clear() }
+                        }
+                        item {
+                            ShareAction(R.string.export_title, enabled = messages.isNotEmpty()) {
                                 selecting = false
-                                val messages = conversation.messageNodes.filter { it.id in selectedItems }
-                                if (messages.isNotEmpty()) {
-                                    showExportSheet = true
-                                }
+                                exportMessages = messages
                             }
-                        ) {
-                            Icon(HugeIcons.Tick01, null)
                         }
                     }
                 }
@@ -796,14 +784,13 @@ private fun ChatListNormal(
 
             // 导出对话框
             ChatExportSheet(
-                visible = showExportSheet,
+                visible = exportMessages.isNotEmpty(),
                 onDismissRequest = {
-                    showExportSheet = false
+                    exportMessages = emptyList()
                     selectedItems.clear()
                 },
                 conversation = conversation,
-                selectedMessages = conversation.messageNodes.filter { it.id in selectedItems }
-                    .map { it.currentMessage }
+                selectedMessages = exportMessages
             )
 
             val captureProgress = LocalScrollCaptureInProgress.current
@@ -1250,4 +1237,15 @@ private fun BoxScope.MessageJumper(
             }
         }
     }
+}
+
+@Composable
+private fun ShareAction(label: Int, enabled: Boolean = true, onClick: () -> Unit) {
+    Text(
+        stringResource(label),
+        style = MaterialTheme.typography.labelLarge,
+        color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+        modifier = Modifier.clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 7.dp, vertical = 13.dp),
+    )
 }

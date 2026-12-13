@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.ChartColumn
 import me.rerere.hugeicons.stroke.Bot
 import me.rerere.hugeicons.stroke.DashboardSquare02
@@ -106,7 +107,6 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.ui.components.ui.ExtensionSelector
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalSettings
-import androidx.compose.material3.CircularProgressIndicator
 import me.rerere.ai.provider.ModelAbility
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
@@ -114,8 +114,6 @@ import me.rerere.hugeicons.stroke.PaintBoard
 import me.rerere.hugeicons.stroke.Clean
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.rikkihub.ui.components.ui.CompactListItem
-import me.rerere.rikkihub.ui.components.ui.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 
 @Composable
 internal fun FilesPicker(
@@ -166,7 +164,6 @@ internal fun FilesPicker(
             .padding(bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        val contextUsage = meter.used?.let { used -> meter.window?.takeIf { it > 0 }?.let { used.toFloat() / it } }
         if (showContextControls && onOpenContextBreakdown != null) {
             val estimate by produceState<Int?>(null, meter, contextConversation.messageNodes) {
                 if (meter.used == null && contextConversation.cliSession == null && !isStewardView) {
@@ -174,8 +171,40 @@ internal fun FilesPicker(
                 }
             }
             val displayed = if (meter.used == null && estimate != null) meter.copy(used = estimate, estimated = true) else meter
-            var showContextActionsMenu by remember { mutableStateOf(false) }
-            Box(modifier = Modifier.fillMaxWidth()) {
+            var showActions by remember { mutableStateOf(false) }
+            if (showActions) {
+                Surface(
+                    shape = RoundedCornerShape(CardGroupCorner),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.amoledOutline(RoundedCornerShape(CardGroupCorner)),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val actions = buildList {
+                            add(AttachmentAction(HugeIcons.Package01, R.string.chat_page_compress_context,
+                                onOpenCompressDialog, testTag = "menu_compress_context"))
+                            if (onOpenContextRecords != null) {
+                                add(AttachmentAction(HugeIcons.TransactionHistory, R.string.chat_page_context_records,
+                                    onOpenContextRecords, testTag = "menu_context_records"))
+                            }
+                            add(AttachmentAction(HugeIcons.ChartColumn, R.string.chat_page_context_usage_breakdown,
+                                onOpenContextBreakdown, testTag = "menu_context_breakdown"))
+                            if (onClearContext != null) {
+                                add(AttachmentAction(HugeIcons.Clean, R.string.chat_page_context_clear,
+                                    onClearContext, enabled = canClearContext, testTag = "menu_clear_context"))
+                            }
+                        }
+                        actions.forEach { action ->
+                            AttachmentTile(action, Modifier.weight(1f), onClick = {
+                                showActions = false
+                                action.onClick()
+                            })
+                        }
+                        IconButton(onClick = { showActions = false }, modifier = Modifier.size(36.dp)) {
+                            Icon(HugeIcons.Cancel01, stringResource(R.string.cancel), Modifier.size(18.dp))
+                        }
+                    }
+                }
+            } else {
                 Surface(
                     shape = RoundedCornerShape(CardGroupCorner),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -183,7 +212,7 @@ internal fun FilesPicker(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(CardGroupCorner))
                         .amoledOutline(RoundedCornerShape(CardGroupCorner))
-                        .clickable { showContextActionsMenu = true }
+                        .clickable { showActions = true }
                         .testTag("files_picker_context_breakdown"),
                 ) {
                     Row(
@@ -210,68 +239,11 @@ internal fun FilesPicker(
                         }
                     }
                 }
-                DropdownMenu(
-                    expanded = showContextActionsMenu,
-                    onDismissRequest = { showContextActionsMenu = false },
-                ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.chat_page_compress_context)) },
-                        leadingIcon = { Icon(HugeIcons.Package01, null, modifier = Modifier.size(18.dp)) },
-                        onClick = {
-                            showContextActionsMenu = false
-                            onOpenCompressDialog()
-                        },
-                        modifier = Modifier.testTag("menu_compress_context"),
-                    )
-                    if (onOpenContextRecords != null) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.chat_page_context_records)) },
-                            leadingIcon = { Icon(HugeIcons.TransactionHistory, null, modifier = Modifier.size(18.dp)) },
-                            onClick = {
-                                showContextActionsMenu = false
-                                onOpenContextRecords()
-                            },
-                            modifier = Modifier.testTag("menu_context_records"),
-                        )
-                    }
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.chat_page_context_usage_breakdown)) },
-                        leadingIcon = { Icon(HugeIcons.ChartColumn, null, modifier = Modifier.size(18.dp)) },
-                        onClick = {
-                            showContextActionsMenu = false
-                            onOpenContextBreakdown()
-                        },
-                        modifier = Modifier.testTag("menu_context_breakdown"),
-                    )
-                    if (onClearContext != null) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.chat_page_context_clear)) },
-                            leadingIcon = { Icon(HugeIcons.Clean, null, modifier = Modifier.size(18.dp)) },
-                            enabled = canClearContext,
-                            onClick = {
-                                showContextActionsMenu = false
-                                onClearContext()
-                            },
-                            modifier = Modifier.testTag("menu_clear_context"),
-                        )
-                    }
-                }
             }
         }
         AttachmentGrid(
             actions = buildList {
                 if (isStewardView) {
-                    if (showContextControls) {
-                        add(AttachmentAction(
-                            icon = HugeIcons.Package01,
-                            label = R.string.chat_page_compress_context,
-                            onClick = onOpenCompressDialog,
-                            onLongClick = onOpenContextBreakdown,
-                            longClickLabel = R.string.chat_page_context_usage_breakdown,
-                            progress = contextUsage,
-                            testTag = "chat_more_compress",
-                        ))
-                    }
                     onOpenCollaboration?.let {
                         add(AttachmentAction(HugeIcons.Bot, R.string.collab_title, it, testTag = "chat_more_collaboration"))
                     }
@@ -316,16 +288,6 @@ internal fun FilesPicker(
                             testTag = "chat_more_board",
                         ))
                     }
-                    // 压缩历史：圈出最近一次回复的上下文占用 / 会话模型的上下文窗口（压缩之后、新回复之前取不到）；CLI 对话的上下文在 CLI 自己那里
-                    if (showContextControls) add(AttachmentAction(
-                        icon = HugeIcons.Package01,
-                        label = R.string.chat_page_compress_context,
-                        onClick = onOpenCompressDialog,
-                        onLongClick = onOpenContextBreakdown,
-                        longClickLabel = R.string.chat_page_context_usage_breakdown,
-                        progress = contextUsage,
-                        testTag = "chat_more_compress",
-                    ))
                     if (!isCliSession) {
                         add(AttachmentAction(
                             icon = HugeIcons.Fire,
@@ -497,27 +459,6 @@ internal fun FilesPicker(
             }
         }
     }
-}
-
-/** 上下文用量环，接近上限时变色提醒压缩 */
-@Composable
-private fun ContextUsageRing(fraction: Float) {
-    val color = when {
-        fraction >= 0.9f -> MaterialTheme.colorScheme.error
-        fraction >= 0.7f -> MaterialTheme.colorScheme.tertiary
-        else -> MaterialTheme.colorScheme.primary
-    }
-    CircularProgressIndicator(
-        progress = { fraction.coerceIn(0f, 1f) },
-        modifier = Modifier
-            .size(24.dp)
-            .testTag("context_usage_ring"),
-        color = color,
-        strokeWidth = 2.5.dp,
-        // AMOLED 强劲模式下 surfaceContainerHighest 是纯黑，轨道改用描边色
-        trackColor = if (LocalAmoledStrong.current) MaterialTheme.colorScheme.outlineVariant
-        else MaterialTheme.colorScheme.surfaceContainerHighest,
-    )
 }
 
 @Composable
@@ -723,8 +664,7 @@ private class AttachmentAction(
     @StringRes val longClickLabel: Int? = null,
     // 不为空时是开关方块，开着时高亮
     val checked: Boolean? = null,
-    // 不为空时图标外画一圈占用比例（0..1）
-    val progress: Float? = null,
+    val enabled: Boolean = true,
     val testTag: String? = null,
 )
 
@@ -786,6 +726,7 @@ private fun AttachmentGrid(
 private fun AttachmentTile(
     action: AttachmentAction,
     modifier: Modifier = Modifier,
+    onClick: () -> Unit = action.onClick,
 ) {
     val strong = LocalAmoledStrong.current
     val checked = action.checked == true
@@ -800,6 +741,7 @@ private fun AttachmentTile(
     )
     val contentColor by animateColorAsState(
         when {
+            !action.enabled -> colorScheme.onSurface.copy(alpha = 0.38f)
             checked && strong -> colorScheme.primary
             checked -> colorScheme.onPrimaryContainer
             else -> colorScheme.onSurface
@@ -812,7 +754,8 @@ private fun AttachmentTile(
             .background(containerColor)
             .then(if (action.testTag != null) Modifier.testTag(action.testTag) else Modifier)
             .combinedClickable(
-                onClick = action.onClick,
+                enabled = action.enabled,
+                onClick = onClick,
                 onLongClick = action.onLongClick,
                 onLongClickLabel = longClickLabel,
                 role = if (action.checked != null) Role.Switch else Role.Button,
@@ -825,24 +768,12 @@ private fun AttachmentTile(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            if (action.progress == null) {
-                Icon(
-                    imageVector = action.icon,
-                    contentDescription = null,
-                    modifier = Modifier.size(22.dp),
-                    tint = contentColor,
-                )
-            } else {
-                Box(contentAlignment = Alignment.Center) {
-                    ContextUsageRing(fraction = action.progress)
-                    Icon(
-                        imageVector = action.icon,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                        tint = contentColor,
-                    )
-                }
-            }
+            Icon(
+                imageVector = action.icon,
+                contentDescription = null,
+                modifier = Modifier.size(22.dp),
+                tint = contentColor,
+            )
             Text(
                 text = stringResource(action.label),
                 color = contentColor,

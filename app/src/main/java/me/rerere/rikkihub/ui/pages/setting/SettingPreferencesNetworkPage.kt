@@ -395,7 +395,7 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                         trailingContent = {
                             Icon(HugeIcons.ArrowRight01, contentDescription = null)
                         },
-                        searchKey = R.string.setting_page_config,
+                        searchKey = R.string.setting_page_preferences_network_proxy,
                     )
                     item(
                         headlineContent = {

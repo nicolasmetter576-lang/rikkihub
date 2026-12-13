@@ -687,15 +687,32 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
         _awarenessUpdates.tryEmit(Unit)
     }
 
-    /** A conversation board unbound from its own conversation would be unreachable, so it is deleted. */
-    suspend fun unbindConversation(conversationId: String): Unit = writeLock.withLock {
-        val boardId = dao.getConversationBinding(conversationId)?.boardId ?: return@withLock
-        dao.deleteConversationBinding(conversationId)
+    suspend fun keepAndUnbind(conversationId: String, boardId: String, name: String?, instructions: String?): Unit = writeLock.withLock {
+        if (dao.getConversationBinding(conversationId)?.boardId != boardId) return@withLock
+        val board = dao.getBoard(boardId) ?: return@withLock
+        val saved = board.copy(
+            kind = BoardKind.PERSISTENT.name,
+            ownerConversationId = null,
+            name = name ?: board.name,
+            settings = if (instructions == null) board.settings else JsonInstant.encodeToString(
+                BoardSettings.serializer(), board.decodeSettings().copy(instructions = instructions),
+            ),
+        )
+        if (saved == board) dao.deleteConversationBinding(conversationId)
+        else dao.saveAndUnbind(saved.copy(updatedAt = System.currentTimeMillis()), conversationId)
         synchronized(awarenessLock) { convBindingCache[conversationId] = null }
-        val board = dao.getBoard(boardId)
-        if (board?.kind == BoardKind.CONVERSATION.name) {
+        _awarenessUpdates.tryEmit(Unit)
+    }
+
+    /** A conversation board unbound from its own conversation would be unreachable, so it is deleted. */
+    suspend fun unbindConversation(conversationId: String, expectedBoardId: String? = null): Unit = writeLock.withLock {
+        val boardId = dao.getConversationBinding(conversationId)?.boardId ?: return@withLock
+        if (expectedBoardId != null && boardId != expectedBoardId) return@withLock
+        if (dao.getBoard(boardId)?.kind == BoardKind.CONVERSATION.name) {
             deleteLocked(boardId)
         } else {
+            dao.deleteConversationBinding(conversationId)
+            synchronized(awarenessLock) { convBindingCache[conversationId] = null }
             _awarenessUpdates.tryEmit(Unit)
         }
     }

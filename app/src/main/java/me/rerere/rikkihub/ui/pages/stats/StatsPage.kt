@@ -64,6 +64,8 @@ import me.rerere.hugeicons.stroke.ChartColumn
 import me.rerere.hugeicons.stroke.Message01
 import me.rerere.hugeicons.stroke.Rocket01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.data.ai.QuotaEstimate
 import me.rerere.rikkihub.data.ai.UsageAmount
 import me.rerere.rikkihub.data.ai.UsageModelStat
@@ -564,7 +566,14 @@ private fun ModelsCard(report: UsageStatsReport, onDelete: (StatsDeletion) -> Un
 
 @Composable
 private fun ModelLine(model: UsageModelStat, showProvider: Boolean, onDelete: (() -> Unit)?) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    val navController = LocalNavController.current
+    val providerId = model.pricingProviderId
+    Row(
+        modifier = if (providerId == null) Modifier else Modifier.clickable {
+            navController.navigate(Screen.SettingProviderDetail(providerId, openModels = true))
+        },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = model.name.ifBlank { stringResource(R.string.stats_model_unknown) },

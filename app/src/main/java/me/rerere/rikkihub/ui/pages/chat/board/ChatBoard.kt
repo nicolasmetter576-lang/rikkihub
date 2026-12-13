@@ -924,17 +924,13 @@ class ChatBoard(
         scope.launch { templates.delete(id) }
     }
 
-    /** The pickers also switch boards: the board this chat had is let go first, as [unbind] does. */
+    /** The pickers also switch boards: the board this chat had is let go first, as [BoardRepository.unbindConversation] does. */
     fun bindPersistent(boardId: String) {
         val c = conversation().id.toString()
         write {
             repository.unbindConversation(c)
             repository.bindConversation(c, boardId)
         }
-    }
-
-    fun unbind() {
-        scope.launch { repository.unbindConversation(conversation().id.toString()) }
     }
 
     fun makePersistent() {

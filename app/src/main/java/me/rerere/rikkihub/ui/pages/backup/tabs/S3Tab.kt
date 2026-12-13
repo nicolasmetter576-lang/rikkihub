@@ -65,6 +65,7 @@ import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.backup.BackupPasswordResolution
 import me.rerere.rikkihub.ui.pages.backup.BackupVM
+import me.rerere.rikkihub.ui.pages.backup.WorkspaceBackupNotice
 import me.rerere.rikkihub.ui.pages.backup.components.BackupPasswordPromptDialog
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.utils.UiState
@@ -258,12 +259,13 @@ fun S3Tab(
                                     Text(
                                         when (item) {
                                             S3Config.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
-                                            S3Config.BackupItem.FILES -> stringResource(R.string.backup_page_files)
+                                            S3Config.BackupItem.FILES -> stringResource(R.string.backup_page_attachments)
                                         }
                                     )
                                 }
                             }
                         }
+                        WorkspaceBackupNotice()
                     },
                 )
             }

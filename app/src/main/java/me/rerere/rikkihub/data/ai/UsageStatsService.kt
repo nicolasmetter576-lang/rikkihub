@@ -3,6 +3,7 @@ package me.rerere.rikkihub.data.ai
 import kotlinx.coroutines.flow.Flow
 import kotlin.uuid.Uuid
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelPricing
 import me.rerere.ai.provider.ProviderSetting
@@ -73,6 +74,7 @@ data class UsageModelStat(
     val providerName: String?,
     val priced: Boolean,
     val amount: UsageAmount,
+    @Transient val pricingProviderId: String? = null,
 )
 
 @Serializable
@@ -546,13 +548,18 @@ private class ProviderCatalog(
         val model = owner?.second
         val name = model?.displayName?.ifBlank { null } ?: model?.modelId
             ?: group.firstNotNullOfOrNull { it.modelName } ?: ""
-        val providerName = providerInfo(providerKey(first)).name.ifBlank { null }
+        val providerId = providerKey(first)
+        val providerName = providerInfo(providerId).name.ifBlank { null }
+        val priced = group.all { amountOf(it).fullyPriced }
         return UsageModelStat(
             key = first.modelKey(),
             modelId = first.modelId,
             name = name,
             providerName = providerName,
-            priced = group.all { amountOf(it).fullyPriced },
+            priced = priced,
+            pricingProviderId = providerId.takeIf { id ->
+                !priced && id in providersById && group.all { !isCliRow(it) && providerKey(it) == id }
+            },
             amount = group.fold(UsageAmount()) { a, r -> a + amountOf(r) },
         )
     }

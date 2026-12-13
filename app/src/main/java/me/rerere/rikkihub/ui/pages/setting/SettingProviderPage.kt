@@ -15,7 +15,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -47,6 +46,7 @@ import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
@@ -76,8 +76,6 @@ import me.rerere.rikkihub.data.datastore.RECOMMENDED_PROVIDERS
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkihub.ui.components.ui.QRCodeScannerDialog
-import me.rerere.rikkihub.ui.components.ui.Tag
-import me.rerere.rikkihub.ui.components.ui.TagType
 import me.rerere.rikkihub.ui.components.ui.decodeProviderSetting
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
@@ -222,12 +220,20 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                             provider = provider,
                             shape = cardGroupItemShape(index, filteredProviders.size),
                             divider = index > 0,
+                            onEnabledChange = { enabled ->
+                                vm.updateSettings { latest ->
+                                    latest.copy(providers = latest.providers.map {
+                                        if (it.id == provider.id) it.copyProvider(enabled = enabled) else it
+                                    })
+                                }
+                            },
                             dragHandle = {
                                 val haptic = LocalHapticFeedback.current
                                 IconButton(
                                     onClick = {},
                                     enabled = searchQuery.isBlank(),
                                     modifier = Modifier
+                                        .size(36.dp)
                                         .longPressDraggableHandle(
                                             enabled = searchQuery.isBlank(),
                                             onDragStarted = {
@@ -614,6 +620,7 @@ private fun ProviderItem(
     shape: Shape,
     divider: Boolean,
     modifier: Modifier = Modifier,
+    onEnabledChange: (Boolean) -> Unit,
     dragHandle: @Composable () -> Unit,
     onClick: () -> Unit
 ) {
@@ -631,21 +638,21 @@ private fun ProviderItem(
     ) {
         if (divider) CardGroupDivider()
         Row(
-            modifier = Modifier.padding(AppSpacing.sm),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 3.dp, bottom = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             AutoAIIcon(
                 name = provider.name,
-                modifier = Modifier.size(40.dp)
+                modifier = Modifier.size(30.dp)
             )
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
                 Text(
                     text = provider.name,
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleSmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -654,23 +661,17 @@ private fun ProviderItem(
                         provider.shortDescription()
                     }
                 }
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Tag(type = if (provider.enabled) TagType.SUCCESS else TagType.WARNING) {
-                        Text(stringResource(if (provider.enabled) R.string.setting_provider_page_enabled else R.string.setting_provider_page_disabled))
-                    }
-                    Tag(type = TagType.INFO) {
-                        Text(
-                            stringResource(
-                                R.string.setting_provider_page_model_count,
-                                provider.models.size
-                            )
-                        )
-                    }
-                }
+                Text(
+                    text = stringResource(R.string.setting_provider_page_model_count, provider.models.size),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
+            Switch(
+                checked = provider.enabled,
+                onCheckedChange = onEnabledChange,
+                modifier = Modifier.scale(0.86f),
+            )
             dragHandle()
         }
     }

@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.collectAsLazyPagingItems
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -81,9 +82,9 @@ import me.rerere.hugeicons.stroke.FolderAdd
 import me.rerere.hugeicons.stroke.InLove
 import me.rerere.hugeicons.stroke.LanguageCircle
 import me.rerere.hugeicons.stroke.PencilEdit01
-import me.rerere.hugeicons.stroke.Search01
+import me.rerere.rikkihub.ui.pages.search.MessageSearchContent
+import me.rerere.rikkihub.ui.pages.search.SearchVM
 import me.rerere.hugeicons.stroke.Settings03
-import me.rerere.hugeicons.stroke.TransactionHistory
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.Settings
@@ -102,11 +103,12 @@ import me.rerere.rikkihub.ui.components.ui.UIAvatar
 import androidx.compose.ui.draw.clip
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.context.Navigator
+import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
-import me.rerere.rikkihub.ui.hooks.readBooleanPreference
 import me.rerere.rikkihub.utils.navigateToChatPage
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
+import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 import me.rerere.rikkihub.data.datastore.ConversationSortOrder
 import me.rerere.hugeicons.stroke.Tick01
@@ -114,12 +116,13 @@ import me.rerere.hugeicons.stroke.Sorting01
 import me.rerere.hugeicons.stroke.ImageToVideo
 import me.rerere.rikkihub.ui.theme.AppSpacing
 
-private class DrawerSelection(val assistantId: Uuid, val folderId: Uuid?) {
+private class DrawerSelection(val assistantId: Uuid, val filter: DrawerFilter) {
     var active by mutableStateOf(false)
+    var selectingAll by mutableStateOf(false)
     var needsReview by mutableStateOf(false)
     val items = mutableStateMapOf<Uuid, Conversation>()
 
-    fun accepts(item: Conversation) = item.assistantId == assistantId && item.folderId == folderId
+    fun accepts(item: Conversation) = item.assistantId == assistantId && filter.accepts(item)
 
     fun toggle(item: Conversation) {
         if (!accepts(item)) return
@@ -129,6 +132,7 @@ private class DrawerSelection(val assistantId: Uuid, val folderId: Uuid?) {
 
     fun clear() {
         active = false
+        selectingAll = false
         needsReview = false
         items.clear()
     }
@@ -158,9 +162,9 @@ fun ChatDrawerContent(
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
     // Keep Paging3 collection active at a stable composition site while the drawer is closed.
     val conversations = drawerVm.conversations.collectAsLazyPagingItems()
-    val folderId by drawerVm.selectedFolderId.collectAsStateWithLifecycle()
-    val selection = remember(settings.assistantId, folderId, currentId) {
-        DrawerSelection(settings.assistantId, folderId)
+    val filter by drawerVm.filter.collectAsStateWithLifecycle()
+    val selection = remember(settings.assistantId, filter, currentId) {
+        DrawerSelection(settings.assistantId, filter)
     }
     val batch by drawerVm.batch.collectAsStateWithLifecycle()
     val result = batch?.takeUnless { it.running }
@@ -186,6 +190,14 @@ fun ChatDrawerContent(
                     R.string.chat_batch_result, result.succeeded.size, result.skipped.size, result.failed.size,
                 ),
                 type = if (partial) ToastType.Warning else ToastType.Success,
+                duration = if (result.action == DrawerBatchAction.Delete) 6.seconds else 3.seconds,
+                action = if (result.action == DrawerBatchAction.Delete && result.succeeded.isNotEmpty()) {
+                    ToastAction(context.getString(R.string.history_page_undo)) {
+                        drawerVm.undoDelete(result) { failed ->
+                            toaster.show(context.getString(R.string.drawer_undo_failed, failed), ToastType.Warning)
+                        }
+                    }
+                } else null,
             )
             if (shouldNavigate) {
                 when (val action = result.action) {
@@ -239,7 +251,7 @@ private fun ChatDrawerBody(
     val repo = koinInject<ConversationRepository>()
 
     val folders by drawerVm.folders.collectAsStateWithLifecycle()
-    val selectedFolderId = selection.folderId
+    val selectedFolderId = (selection.filter as? DrawerFilter.Folder)?.id
     val memoryDreaming by drawerVm.memoryDreaming.collectAsStateWithLifecycle()
     val favouriteCharacters by drawerVm.favouriteCharacters.collectAsStateWithLifecycle()
     val conversationListState = rememberLazyListState(
@@ -277,8 +289,8 @@ private fun ChatDrawerBody(
         selection.clear()
     }
 
-    fun submit(action: DrawerBatchAction) {
-        if (drawerVm.runBatch(selection.items.values.toList(), action)) {
+    fun submit(action: DrawerBatchAction, items: List<Conversation> = selection.items.values.toList()) {
+        if (drawerVm.runBatch(items, action)) {
             dialog = null
             targetAssistant = null
         }
@@ -291,6 +303,18 @@ private fun ChatDrawerBody(
     var folderToRename by remember { mutableStateOf<Folder?>(null) }
     var folderToDelete by remember { mutableStateOf<Folder?>(null) }
 
+    var searching by remember(settings.assistantId) { mutableStateOf(false) }
+    if (searching) {
+        val searchVM = koinViewModel<SearchVM>()
+        val close = {
+            searchVM.onQueryChange("")
+            searching = false
+        }
+        BackHandler(onBack = close)
+        MessageSearchContent(searchVM, Modifier.padding(8.dp), onClose = close)
+        return
+    }
+
     Column(
         modifier = Modifier.padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -298,6 +322,18 @@ private fun ChatDrawerBody(
         if (batch != null) {
             BatchProgress(batch)
         } else if (selecting) {
+            if (selection.selectingAll) {
+                LaunchedEffect(selection) {
+                    try {
+                        val items = repo.getConversationsOfAssistant(selection.assistantId).first()
+                        if (selection.selectingAll) {
+                            items.filter(selection::accepts).forEach { selection.items.putIfAbsent(it.id, it) }
+                        }
+                    } finally {
+                        selection.selectingAll = false
+                    }
+                }
+            }
             SelectionHeader(selection, conversations)
         } else {
             BackupReminderCard(
@@ -305,10 +341,9 @@ private fun ChatDrawerBody(
                 onClick = { navController.navigate(Screen.Backup) },
             )
 
-            DrawerActions(navController = navController)
-
             DrawerCharacterEntry(
                 favourites = favouriteCharacters,
+                onSearch = { searching = true },
                 onOpenPicker = { showCharacterSheet = true },
                 onStartChat = { navigateToChatPage(navController, characterId = it.id) },
             )
@@ -322,8 +357,8 @@ private fun ChatDrawerBody(
             ) {
                 FolderBar(
                     folders = folders,
-                    selectedFolderId = selectedFolderId,
-                    onSelect = { drawerVm.selectFolder(it) },
+                    filter = selection.filter,
+                    onSelect = drawerVm::selectFilter,
                     onCreate = { dialog = DrawerDialog.NewFolder },
                     onRename = { folderToRename = it },
                     onDelete = { folderToDelete = it },
@@ -366,7 +401,7 @@ private fun ChatDrawerBody(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            enabled = !busy,
+            enabled = !busy && !selection.selectingAll,
             selectedIds = if (selecting) selection.items.keys else null,
             onStartSelection = if (busy) null else { item ->
                 if (selection.accepts(item)) {
@@ -380,15 +415,7 @@ private fun ChatDrawerBody(
             onRegenerateTitle = {
                 vm.generateTitle(it, true)
             },
-            onDelete = {
-                scope.launch {
-                    vm.deleteConversation(it).join()
-                    conversations.refresh()
-                    if (it.id == currentId) {
-                        navigateToChatPage(navController)
-                    }
-                }
-            },
+            onDelete = { drawerVm.runBatch(listOf(it), DrawerBatchAction.Delete) },
             onPin = {
                 vm.updatePinnedStatus(it)
             },
@@ -403,7 +430,7 @@ private fun ChatDrawerBody(
         )
 
         if (selecting && !busy) {
-            BatchActions(enabled = selection.items.isNotEmpty()) { dialog = it }
+            BatchActions(enabled = !selection.selectingAll && selection.items.isNotEmpty()) { dialog = it }
         } else if (!busy) {
             if (memoryDreaming) {
                 MemoryDreamingEntry(
@@ -422,14 +449,7 @@ private fun ChatDrawerBody(
                 AssistantPicker(
                     settings = settings,
                     onSelectAssistant = { assistant ->
-                        val updateJob = vm.updateSettings { latest -> latest.copy(assistantId = assistant.id) }
-                        scope.launch {
-                            updateJob.join()
-                            val id = if (context.readBooleanPreference("create_new_conversation_on_start", true)) {
-                                Uuid.random()
-                            } else {
-                                repo.getFirstConversationIdOfAssistant(assistant.id) ?: Uuid.random()
-                            }
+                        vm.switchAssistant(assistant.id) { id ->
                             navigateToChatPage(navigator = navController, chatId = id)
                         }
                     },
@@ -566,7 +586,8 @@ private fun ChatDrawerBody(
             dialog = null
             targetAssistant = null
         }
-        val count = selection.items.size
+        val targets = remember(selection, confirm) { selection.items.values.toList() }
+        val count = targets.size
         AlertDialog(
             onDismissRequest = ::dismiss,
             title = { Text(stringResource(confirm.label)) },
@@ -583,7 +604,7 @@ private fun ChatDrawerBody(
                 Text(message, modifier = Modifier.verticalScroll(rememberScrollState()))
             },
             confirmButton = {
-                TextButton(onClick = { submit(confirm) }, enabled = !busy && count > 0) {
+                TextButton(onClick = { submit(confirm, targets) }, enabled = !busy && count > 0) {
                     if (confirm == DrawerBatchAction.Delete) {
                         Text(stringResource(R.string.chat_page_delete), color = MaterialTheme.colorScheme.error)
                     } else {
@@ -641,11 +662,11 @@ private fun ChatDrawerBody(
                         )
                     }
                 }
-                if (!selecting || currentFolder != null) {
+                if (!selecting || currentFolder != null || selection.filter == DrawerFilter.All) {
                     item {
                         FolderDestination(
                             label = stringResource(R.string.chat_page_remove_from_folder),
-                            current = currentFolder == null,
+                            current = currentFolder == null && !selecting,
                             onClick = { moveToFolder(null) },
                         )
                     }
@@ -843,7 +864,7 @@ private fun SelectionHeader(
                     loaded.forEach { if (it.id !in selection.items) selection.items[it.id] = it }
                 }
             },
-            enabled = loaded.isNotEmpty() || allLoaded,
+            enabled = !selection.selectingAll && (loaded.isNotEmpty() || allLoaded),
             modifier = Modifier.weight(1.2f).testTag("drawer_select_loaded"),
         ) {
             Text(
@@ -854,6 +875,13 @@ private fun SelectionHeader(
                 autoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = 14.sp),
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        if (selection.selectingAll) {
+            ContainedLoadingIndicator(modifier = Modifier.size(32.dp))
+        } else {
+            TextButton(onClick = { selection.selectingAll = true }) {
+                Text(stringResource(R.string.history_page_select_all), maxLines = 1)
+            }
         }
         IconButton(
             onClick = selection::clear,
@@ -974,76 +1002,6 @@ private fun FolderDestination(
     }
 }
 
-@Composable
-private fun DrawerActions(navController: Navigator) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        // 搜索入口
-        Surface(
-            onClick = { navController.navigate(Screen.MessageSearch) },
-            modifier = Modifier.weight(1f),
-            shape = MaterialTheme.shapes.medium,
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.Search01,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = stringResource(R.string.chat_page_search_chats),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        // 历史记录入口
-        Surface(
-            onClick = { navController.navigate(Screen.History) },
-            modifier = Modifier.weight(1f),
-            shape = MaterialTheme.shapes.medium,
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.TransactionHistory,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = stringResource(R.string.chat_page_history),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
-}
-
 // 后台正在整理当前助手的记忆，点开是记忆页
 @Composable
 private fun MemoryDreamingEntry(onClick: () -> Unit) {
@@ -1109,8 +1067,8 @@ private fun DrawerAction(
 @Composable
 private fun FolderBar(
     folders: List<Folder>,
-    selectedFolderId: Uuid?,
-    onSelect: (Uuid?) -> Unit,
+    filter: DrawerFilter,
+    onSelect: (DrawerFilter) -> Unit,
     onCreate: () -> Unit,
     onRename: (Folder) -> Unit,
     onDelete: (Folder) -> Unit,
@@ -1124,10 +1082,20 @@ private fun FolderBar(
         item {
             FolderChip(
                 label = stringResource(R.string.chat_page_folder_default),
-                selected = selectedFolderId == null,
-                onClick = { onSelect(null) },
+                selected = filter == DrawerFilter.Folder(null),
+                onClick = { onSelect(DrawerFilter.Folder(null)) },
                 onLongClick = {},
             )
+        }
+        if (folders.isNotEmpty() || filter == DrawerFilter.All) {
+            item {
+                FolderChip(
+                    label = stringResource(R.string.drawer_all_chats),
+                    selected = filter == DrawerFilter.All,
+                    onClick = { onSelect(DrawerFilter.All) },
+                    onLongClick = {},
+                )
+            }
         }
         items(folders, key = { it.id }, contentType = { "folder_chip" }) { folder ->
             var menuExpanded by remember { mutableStateOf(false) }
@@ -1135,8 +1103,8 @@ private fun FolderBar(
                 FolderChip(
                     label = folder.name,
                     icon = HugeIcons.Folder01,
-                    selected = selectedFolderId == folder.id,
-                    onClick = { onSelect(folder.id) },
+                    selected = filter == DrawerFilter.Folder(folder.id),
+                    onClick = { onSelect(DrawerFilter.Folder(folder.id)) },
                     onLongClick = { menuExpanded = true },
                 )
                 DropdownMenu(

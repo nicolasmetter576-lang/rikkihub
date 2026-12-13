@@ -160,7 +160,7 @@ internal fun WorkspaceTuiqiaoSheet(
                 val found = items.filter { it.slot == slot.key }
                 found.forEach { item ->
                     TuiqiaoCandidateCard(item.candidate, slot.roleName, Modifier.testTag("tuiqiao-candidate-${index++}"),
-                        onClick = { onCopy(item.candidate) }, onLongClick = { onReplace(item.candidate) })
+                        onClick = { onCopy(item.candidate) }, onReplace = { onReplace(item.candidate) })
                 }
                 when {
                     slotState == WorkspaceTuiqiaoStatus.Loading && found.isEmpty() -> if (slot.roleName != null) {
@@ -213,9 +213,9 @@ private fun TuiqiaoRolePlaceholder(roleName: String?, error: String?, onRetry: (
 }
 
 @Composable
-private fun TuiqiaoRoleBadge(name: String) {
-    Surface(color = MaterialTheme.colorScheme.tertiaryContainer, shape = MaterialTheme.shapes.small) {
-        Text(name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onTertiaryContainer,
+private fun TuiqiaoRoleBadge(name: String, modifier: Modifier = Modifier) {
+    Surface(modifier = modifier, color = MaterialTheme.colorScheme.tertiaryContainer, shape = MaterialTheme.shapes.small) {
+        Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onTertiaryContainer,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
     }
 }
@@ -226,7 +226,7 @@ private fun TuiqiaoCandidateCard(
     roleName: String?,
     modifier: Modifier,
     onClick: () -> Unit,
-    onLongClick: () -> Unit,
+    onReplace: () -> Unit,
 ) {
     var expanded by remember(candidate) { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
@@ -237,28 +237,36 @@ private fun TuiqiaoCandidateCard(
             onClick = onClick,
             onLongClick = {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                onLongClick()
+                onReplace()
             },
         ),
     ) {
         Column(Modifier.padding(start = 12.dp, top = 10.dp, end = 4.dp, bottom = 6.dp)) {
             Text(candidate.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(end = 8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 32.dp)) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically) {
                 if (roleName != null) {
-                    TuiqiaoRoleBadge(roleName)
+                    TuiqiaoRoleBadge(roleName, Modifier.weight(1f, fill = false))
                 } else if (candidate.tone.isNotBlank()) {
-                    Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = MaterialTheme.shapes.small) {
+                    Surface(modifier = Modifier.weight(1f, fill = false), color = MaterialTheme.colorScheme.secondaryContainer, shape = MaterialTheme.shapes.small) {
                         Text(candidate.tone, style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
                     }
+                } else {
+                    Row(Modifier.weight(1f)) {}
                 }
-                Row(Modifier.weight(1f)) {}
-                if (candidate.why.isNotBlank()) {
-                    TextButton(onClick = { expanded = !expanded }) {
-                        Text(stringResource(R.string.tuiqiao_why), style = MaterialTheme.typography.labelSmall)
-                        Icon(if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01, contentDescription = null,
-                            modifier = Modifier.size(14.dp))
+                Row(horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                    if (candidate.why.isNotBlank()) {
+                        TextButton(onClick = { expanded = !expanded }) {
+                            Text(stringResource(R.string.tuiqiao_why), style = MaterialTheme.typography.labelSmall)
+                            Icon(if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01, contentDescription = null,
+                                modifier = Modifier.size(14.dp))
+                        }
+                    }
+                    TextButton(onClick = onReplace) {
+                        Text(stringResource(R.string.workspace_find_replace), style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }

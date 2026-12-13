@@ -5,11 +5,9 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -24,6 +22,7 @@ import okio.Buffer
 import okio.ForwardingSource
 import okio.buffer
 import java.io.File
+import java.time.LocalDate
 import java.util.concurrent.TimeUnit
 
 class ModelsDevUpdater(
@@ -60,24 +59,22 @@ class ModelsDevUpdater(
         return catalog
     }
 
-    internal suspend fun runUpdates() {
-        ModelRegistry.catalogSize
-        while (currentCoroutineContext().isActive) {
-            val last = state.value.updatedAt
-            val age = System.currentTimeMillis() - last
-            if (last > 0 && age in 0L until UPDATE_INTERVAL) {
-                delay(UPDATE_INTERVAL - age)
-            } else if (refresh().failed) {
-                delay(RETRY_INTERVAL)
-            }
-        }
-    }
+    internal suspend fun refreshIfDue() = refresh(automatic = true)
 
-    suspend fun refresh(): Status = withContext(Dispatchers.IO) {
+    suspend fun refresh(): Status = refresh(automatic = false)
+
+    private suspend fun refresh(automatic: Boolean): Status = withContext(Dispatchers.IO) {
         // Resolve the old lazy loader before publishing a new catalog or changing its status.
         ModelRegistry.catalogSize
         if (!updateLock.tryLock()) return@withContext updateLock.withLock { state.value }
         try {
+            if (automatic) {
+                val prefs = context.getSharedPreferences("models_dev", Context.MODE_PRIVATE)
+                val today = LocalDate.now().toEpochDay()
+                if (prefs.getLong("last_attempt_day", Long.MIN_VALUE) == today) return@withContext state.value
+                // 失败也记为当天已尝试，仍允许用户在设置中手动重试。
+                prefs.edit().putLong("last_attempt_day", today).apply()
+            }
             state.value = state.value.copy(refreshing = true, failed = false)
             val request = Request.Builder().url("https://models.dev/api.json")
                 .header("Accept", "application/json")
@@ -123,8 +120,6 @@ class ModelsDevUpdater(
 
     private companion object {
         const val TAG = "ModelsDevUpdater"
-        const val UPDATE_INTERVAL = 24L * 60 * 60 * 1000
-        const val RETRY_INTERVAL = 60L * 60 * 1000
         const val MAX_DOWNLOAD_BYTES = 32L * 1024 * 1024
         const val MAX_CACHE_BYTES = 16L * 1024 * 1024
     }

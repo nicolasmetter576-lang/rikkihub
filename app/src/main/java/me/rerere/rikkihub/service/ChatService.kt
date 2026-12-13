@@ -7885,6 +7885,20 @@ class ChatService(
         }
     }
 
+    internal suspend fun restoreConversation(
+        conversationId: Uuid,
+        expectedGeneration: Long,
+        operationId: String = "",
+    ): Conversation = withConversationSession(conversationId) { session ->
+        session.withMetadataPersistence {
+            withContext(NonCancellable) {
+                val restored = conversationRepo.restoreConversation(conversationId, expectedGeneration, operationId)
+                if (session.isInitialized) session.updateState { restored }
+                restored
+            }
+        }
+    }
+
     internal suspend fun deleteDrawerConversation(selected: Conversation): Boolean =
         withDrawerSelection(selected) { session, current, stillCurrent ->
             val full = if (session.isInitialized) current else {
@@ -8091,10 +8105,7 @@ class ChatService(
                     ?: throw MutationConflictException("conversation $conversationId not found")
                 if (expected != null && durable != expected)
                     throw MutationConflictException("conversation $conversationId restore baseline changed")
-                val restored = conversationRepo.restoreConversation(conversationId, durable.generation, operationId)
-                sessions[conversationId]?.let { session ->
-                    session.withPersistence { session.updateState { restored } }
-                }
+                val restored = restoreConversation(conversationId, durable.generation, operationId)
                 ConversationVersion(0, restored.generation, restored.revision)
             }
             else -> withConversationSession(conversationId) { session ->

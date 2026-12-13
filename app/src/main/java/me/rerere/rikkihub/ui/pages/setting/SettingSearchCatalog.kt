@@ -17,19 +17,31 @@ internal class SettingToggle(val get: (Settings) -> Boolean, val set: (Settings,
 private fun display(get: (DisplaySetting) -> Boolean, set: (DisplaySetting, Boolean) -> DisplaySetting) =
     SettingToggle({ get(it.displaySetting) }) { s, v -> s.copy(displaySetting = set(s.displaySetting, v)) }
 
+internal val settingSearchAliases = mapOf(
+    R.string.setting_page_providers to "API Key APIKey 密钥 金鑰 密鑰 接口 服务商 服務商 provider token base URL",
+    R.string.setting_page_default_model to "换模型 換模型 切换模型 切換模型 聊天模型 switch model",
+    R.string.setting_provider_page_catalog to "参考模型目录 參考模型目錄 模型价格 模型價格 pricing catalog",
+    R.string.setting_page_tts_service to "朗读 朗讀 TTS 语音合成 語音合成 text to speech",
+    R.string.setting_page_preferences_network_proxy to "代理 Proxy SOCKS HTTP 配置",
+    R.string.setting_page_preferences_theme to "主题设置 主題設定 配色 外观 外觀 夜间模式 夜間模式 dark mode theme",
+    R.string.setting_page_message_display_settings to "界面 聊天样式 聊天樣式 排版 UI",
+    R.string.setting_display_page_chat_font_family_title to "字体 字體 字型 换字体 換字體 font",
+    R.string.setting_display_page_font_size_title to "字号 字號 文字大小 font size",
+    R.string.setting_page_data_backup to "导出 導出 导入 匯入 恢复 還原 WebDAV S3 backup restore",
+    R.string.setting_page_chat_storage to "清理 附件 空间 空間 cleanup storage",
+    R.string.lan_sync_title to "局域网 區域網路 LAN sync",
+)
+
 internal val settingSearchItems = listOf(
     // SettingPreferencesThemePage
     SettingSearchItem(R.string.setting_page_color_mode, Screen.SettingPreferencesTheme),
     SettingSearchItem(R.string.setting_page_dynamic_color, Screen.SettingPreferencesTheme, SettingToggle({ it.dynamicColor }) { s, v -> s.copy(dynamicColor = v) }),
-    SettingSearchItem(R.string.setting_page_theme_setting, Screen.SettingPreferencesTheme),
     SettingSearchItem(R.string.setting_display_page_amoled_dark_mode_title, Screen.SettingPreferencesTheme),
     SettingSearchItem(R.string.setting_display_page_amoled_strong_title, Screen.SettingPreferencesTheme),
-    // SettingPreferencesUIPage
-    SettingSearchItem(R.string.setting_display_page_workspace_markdown_sizes_title, Screen.SettingPreferencesUI, display({ it.workspaceMarkdownHeadingSizes }) { d, v -> d.copy(workspaceMarkdownHeadingSizes = v) }),
-    SettingSearchItem(R.string.setting_display_page_code_block_auto_wrap_title, Screen.SettingPreferencesUI, display({ it.codeBlockAutoWrap }) { d, v -> d.copy(codeBlockAutoWrap = v) }),
-    SettingSearchItem(R.string.setting_display_page_code_block_auto_collapse_title, Screen.SettingPreferencesUI, display({ it.codeBlockAutoCollapse }) { d, v -> d.copy(codeBlockAutoCollapse = v) }),
-    SettingSearchItem(R.string.setting_display_page_show_line_numbers_title, Screen.SettingPreferencesUI, display({ it.showLineNumbers }) { d, v -> d.copy(showLineNumbers = v) }),
     // SettingMessageDisplayPage
+    SettingSearchItem(R.string.setting_display_page_code_block_auto_wrap_title, Screen.SettingMessageDisplay, display({ it.codeBlockAutoWrap }) { d, v -> d.copy(codeBlockAutoWrap = v) }),
+    SettingSearchItem(R.string.setting_display_page_code_block_auto_collapse_title, Screen.SettingMessageDisplay, display({ it.codeBlockAutoCollapse }) { d, v -> d.copy(codeBlockAutoCollapse = v) }),
+    SettingSearchItem(R.string.setting_display_page_show_line_numbers_title, Screen.SettingMessageDisplay, display({ it.showLineNumbers }) { d, v -> d.copy(showLineNumbers = v) }),
     SettingSearchItem(R.string.setting_display_page_chat_font_family_title, Screen.SettingMessageDisplay),
     SettingSearchItem(R.string.setting_display_page_custom_font_title, Screen.SettingMessageDisplay),
     SettingSearchItem(R.string.setting_display_page_font_size_title, Screen.SettingMessageDisplay),
@@ -71,9 +83,8 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.setting_display_page_tts_read_outside_brackets_title, Screen.SettingPreferencesGeneral, display({ it.ttsOnlyReadOutsideBrackets }) { d, v -> d.copy(ttsOnlyReadOutsideBrackets = v) }),
     SettingSearchItem(R.string.setting_display_page_auto_play_tts_title, Screen.SettingPreferencesGeneral, display({ it.autoPlayTTSAfterGeneration }) { d, v -> d.copy(autoPlayTTSAfterGeneration = v) }),
     SettingSearchItem(R.string.setting_display_page_voice_listen_while_replying_title, Screen.SettingPreferencesGeneral, display({ it.voiceModeListenWhileReplying }) { d, v -> d.copy(voiceModeListenWhileReplying = v) }),
-    // SettingPreferencesNotificationPage
-    SettingSearchItem(R.string.setting_display_page_notification_message_generated, Screen.SettingPreferencesNotification),
-    SettingSearchItem(R.string.setting_display_page_live_update_notification, Screen.SettingPreferencesNotification, display({ it.enableLiveUpdateNotification }) { d, v -> d.copy(enableLiveUpdateNotification = v) }),
+    SettingSearchItem(R.string.setting_display_page_notification_message_generated, Screen.SettingPreferencesGeneral),
+    SettingSearchItem(R.string.setting_display_page_live_update_notification, Screen.SettingPreferencesGeneral, display({ it.enableLiveUpdateNotification }) { d, v -> d.copy(enableLiveUpdateNotification = v) }),
     // SettingAssistiveBallPage
     SettingSearchItem(R.string.assistive_enabled, Screen.SettingAssistiveBall),
     SettingSearchItem(R.string.assistive_show_on_boot, Screen.SettingAssistiveBall, SettingToggle({ it.assistiveBall.showOnBoot }) { s, v -> s.copy(assistiveBall = s.assistiveBall.copy(showOnBoot = v)) }),
@@ -111,6 +122,7 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.privilege_watchdog, Screen.SettingRootPrivilege),
     SettingSearchItem(R.string.privilege_consumers, Screen.SettingRootPrivilege),
     // SettingPreferencesWorkspacePage
+    SettingSearchItem(R.string.setting_display_page_workspace_markdown_sizes_title, Screen.SettingPreferencesWorkspace, display({ it.workspaceMarkdownHeadingSizes }) { d, v -> d.copy(workspaceMarkdownHeadingSizes = v) }),
     SettingSearchItem(R.string.editor_typography_settings_desc, Screen.SettingPreferencesWorkspace),
     SettingSearchItem(R.string.setting_workspace_editor_auto_pair, Screen.SettingPreferencesWorkspace, display({ it.workspaceEditorAutoPair }) { d, v -> d.copy(workspaceEditorAutoPair = v) }),
     SettingSearchItem(R.string.setting_workspace_reader_mode, Screen.SettingPreferencesWorkspace),
@@ -121,7 +133,7 @@ internal val settingSearchItems = listOf(
     // SettingPreferencesNetworkPage
     SettingSearchItem(R.string.setting_page_preferences_network_auto_retry, Screen.SettingPreferencesNetwork, SettingToggle({ it.networkSetting.enableAutoRetry }) { s, v -> s.copy(networkSetting = s.networkSetting.copy(enableAutoRetry = v)) }),
     SettingSearchItem(R.string.setting_page_preferences_network_rate_limit_retry, Screen.SettingPreferencesNetwork, SettingToggle({ it.networkSetting.enableRateLimitRetry }) { s, v -> s.copy(networkSetting = s.networkSetting.copy(enableRateLimitRetry = v)) }),
-    SettingSearchItem(R.string.setting_page_config, Screen.SettingPreferencesNetwork),
+    SettingSearchItem(R.string.setting_page_preferences_network_proxy, Screen.SettingPreferencesNetwork),
     SettingSearchItem(R.string.setting_provider_page_test_connection, Screen.SettingPreferencesNetwork),
     // SettingLanSyncPage
     SettingSearchItem(R.string.lan_sync_enable, Screen.SettingLanSync),
@@ -130,6 +142,7 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.lan_sync_my_device_id, Screen.SettingLanSync),
     SettingSearchItem(R.string.lan_sync_add_device, Screen.SettingLanSync),
     // SettingModelPage
+    SettingSearchItem(R.string.setting_provider_page_catalog, Screen.SettingModels),
     SettingSearchItem(R.string.setting_model_page_enable_auto_title, Screen.SettingModels, SettingToggle({ it.enableAutoTitle }) { s, v -> s.copy(enableAutoTitle = v) }),
     SettingSearchItem(R.string.setting_model_page_enable_deepseek_title, Screen.SettingModels, SettingToggle({ it.enableDeepSeekTitle }) { s, v -> s.copy(enableDeepSeekTitle = v) }),
     SettingSearchItem(R.string.setting_model_page_enable_suggestion, Screen.SettingModels, SettingToggle({ it.enableSuggestion }) { s, v -> s.copy(enableSuggestion = v) }),

@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -40,6 +39,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,7 +82,6 @@ import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.CustomColors
-import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 import me.rerere.rikkihub.ui.theme.JetbrainsMono
 import me.rerere.rikkihub.ui.theme.extendColors
@@ -197,7 +197,6 @@ private fun CredentialStatusBadge(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ApiKeyPoolSection(
     provider: ProviderSetting,
@@ -214,13 +213,6 @@ internal fun ApiKeyPoolSection(
         credentialIds = entries.map { it.id },
     )
     val anyCooldown = snapshots.values.any { it.status != CredentialHealthStatus.HEALTHY }
-
-    val legacyMode = when (provider) {
-        is ProviderSetting.OpenAI -> provider.apiKeys.isEmpty() && entries.isNotEmpty()
-        is ProviderSetting.Google -> provider.apiKeys.isEmpty() && entries.isNotEmpty()
-        is ProviderSetting.Claude -> provider.apiKeys.isEmpty() && entries.isNotEmpty()
-        else -> false
-    }
 
     fun commitEntries(nextList: List<ApiKeyEntry>) {
         val updated: ProviderSetting = when (provider) {
@@ -247,87 +239,138 @@ internal fun ApiKeyPoolSection(
     var showBatchPasteDialog by remember { mutableStateOf(false) }
     var testingCredId by remember { mutableStateOf<String?>(null) }
 
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (entries.size > 1) {
-            RotationStrategySelector(
-                strategy = provider.rotationStrategyOrDefault(),
-                onSelect = ::updateStrategy,
-            )
+    fun testEntry(entry: ApiKeyEntry) {
+        testingCredId = entry.id
+        scope.launch {
+            val testEntry = entry.copy(enabled = true)
+            val isolated: ProviderSetting = when (provider) {
+                is ProviderSetting.OpenAI -> provider.copy(apiKey = "", apiKeys = listOf(testEntry))
+                is ProviderSetting.Google -> provider.copy(apiKey = "", apiKeys = listOf(testEntry), vertexAI = false, useServiceAccount = false)
+                is ProviderSetting.Claude -> provider.copy(apiKey = "", apiKeys = listOf(testEntry))
+                else -> provider
+            }
+            val secrets = (CreatorProviderTester.secretsOf(provider) + entry.key)
+                .filter { it.length >= 6 }
+                .distinct()
+                .sortedByDescending { it.length }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    withTimeout(CREDENTIAL_TEST_TIMEOUT_MS) {
+                        providerManager.getProviderByType(isolated).listModels(isolated)
+                    }
+                }
+            }
+            testingCredId = null
+            if (result.isSuccess) {
+                providerManager.credentialPool.resetCredential(provider.id.toString(), entry.id)
+                toaster.show(
+                    context.getString(R.string.setting_provider_page_cred_test_ok),
+                    type = ToastType.Success,
+                )
+            } else {
+                val err = result.exceptionOrNull()
+                val masked = CreatorProviderTester.mask(
+                    err?.message ?: err?.javaClass?.simpleName ?: "Unknown error",
+                    secrets,
+                )
+                toaster.show(
+                    context.getString(R.string.setting_provider_page_cred_test_failed, masked),
+                    type = ToastType.Error,
+                )
+            }
         }
+    }
 
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = stringResource(R.string.setting_provider_page_api_key_pool, enabledCount, entries.size),
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
             )
             if (anyCooldown) {
-                TextButton(
+                IconButton(
                     onClick = { providerManager.credentialPool.resetProvider(provider.id.toString()) },
+                    modifier = Modifier.size(36.dp),
                 ) {
-                    Icon(HugeIcons.Refresh03, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.size(4.dp))
-                    Text(stringResource(R.string.setting_provider_page_reset_cooldown))
+                    Icon(HugeIcons.Refresh03, stringResource(R.string.setting_provider_page_reset_cooldown))
                 }
             }
-        }
-
-        if (legacyMode) {
-            Text(
-                text = stringResource(R.string.setting_provider_page_legacy_single_hint),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            maxItemsInEachRow = 2,
-        ) {
-            OutlinedButton(
+            IconButton(
                 onClick = {
                     isCreatingNew = true
-                    editingEntry = ApiKeyEntry(id = Uuid.random().toString(), key = "", label = "", enabled = true)
+                    editingEntry = ApiKeyEntry()
                 },
-                modifier = Modifier.weight(1f),
-                shape = MaterialTheme.shapes.medium,
-                contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
+                modifier = Modifier.size(36.dp),
             ) {
-                Icon(HugeIcons.Add01, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.size(4.dp))
-                Text(stringResource(R.string.setting_provider_page_add_api_key))
+                Icon(HugeIcons.Add01, stringResource(R.string.setting_provider_page_add_api_key))
             }
-            OutlinedButton(
+            IconButton(
                 onClick = { showBatchPasteDialog = true },
-                modifier = Modifier.weight(1f),
-                shape = MaterialTheme.shapes.medium,
-                contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
+                modifier = Modifier.size(36.dp),
             ) {
-                Icon(HugeIcons.Copy01, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.size(4.dp))
-                Text(stringResource(R.string.setting_provider_page_batch_paste_keys))
+                Icon(HugeIcons.Copy01, stringResource(R.string.setting_provider_page_batch_paste_keys))
             }
         }
 
-        if (entries.isEmpty()) {
-            Card(
+        if (entries.size <= 1) {
+            val entry = entries.singleOrNull()
+            var keyVisible by remember(provider.id) { mutableStateOf(false) }
+            var clearedEntry by remember(provider.id) { mutableStateOf<ApiKeyEntry?>(null) }
+            OutlinedTextField(
+                value = entry?.key.orEmpty(),
+                onValueChange = { input ->
+                    val key = input.trim()
+                    if (key.isEmpty()) {
+                        // 全选清空再输入仍是编辑同一条，保留备注、禁用状态和凭据 ID。
+                        clearedEntry = entry?.copy(key = "")
+                        commitEntries(emptyList())
+                    } else {
+                        commitEntries(listOf((entry ?: clearedEntry ?: ApiKeyEntry()).copy(key = key)))
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
-                colors = CustomColors.cardColorsOnSurfaceContainer,
-                border = amoledOutlineBorder(),
-            ) {
-                Text(
-                    text = stringResource(R.string.setting_provider_page_cred_api_key_empty),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(12.dp),
-                )
+                label = { Text(entry?.label?.takeIf { it.isNotBlank() } ?: stringResource(R.string.setting_provider_page_api_key)) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                visualTransformation = if (keyVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { keyVisible = !keyVisible }, modifier = Modifier.size(36.dp)) {
+                            Icon(
+                                if (keyVisible) HugeIcons.ViewOff else HugeIcons.View,
+                                stringResource(
+                                    if (keyVisible) R.string.setting_provider_page_hide_key
+                                    else R.string.setting_provider_page_show_key
+                                ),
+                            )
+                        }
+                        if (entry != null) {
+                            IconButton(
+                                onClick = {
+                                    isCreatingNew = false
+                                    editingEntry = entry
+                                },
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(HugeIcons.Tools, stringResource(R.string.edit))
+                            }
+                        }
+                    }
+                },
+            )
+            if (entry != null && (!entry.enabled || anyCooldown)) {
+                CredentialStatusBadge(enabled = entry.enabled, snapshot = snapshots[entry.id])
             }
         } else {
+            RotationStrategySelector(
+                strategy = provider.rotationStrategyOrDefault(),
+                onSelect = ::updateStrategy,
+            )
             entries.forEachIndexed { index, entry ->
                 val snapshot = snapshots[entry.id]
                 val preview = maskApiKeyPreview(entry.key)
@@ -382,47 +425,7 @@ internal fun ApiKeyPoolSection(
                         ) {
                             TextButton(
                                 enabled = testingCredId == null && entry.key.isNotBlank(),
-                                onClick = {
-                                    testingCredId = entry.id
-                                    scope.launch {
-                                        val testEntry = entry.copy(enabled = true)
-                                        val isolated: ProviderSetting = when (provider) {
-                                            is ProviderSetting.OpenAI -> provider.copy(apiKey = "", apiKeys = listOf(testEntry))
-                                            is ProviderSetting.Google -> provider.copy(apiKey = "", apiKeys = listOf(testEntry), vertexAI = false, useServiceAccount = false)
-                                            is ProviderSetting.Claude -> provider.copy(apiKey = "", apiKeys = listOf(testEntry))
-                                            else -> provider
-                                        }
-                                        val secrets = (CreatorProviderTester.secretsOf(provider) + entry.key)
-                                            .filter { it.length >= 6 }
-                                            .distinct()
-                                            .sortedByDescending { it.length }
-                                        val result = withContext(Dispatchers.IO) {
-                                            runCatching {
-                                                withTimeout(CREDENTIAL_TEST_TIMEOUT_MS) {
-                                                    providerManager.getProviderByType(isolated).listModels(isolated)
-                                                }
-                                            }
-                                        }
-                                        testingCredId = null
-                                        if (result.isSuccess) {
-                                            providerManager.credentialPool.resetCredential(provider.id.toString(), entry.id)
-                                            toaster.show(
-                                                context.getString(R.string.setting_provider_page_cred_test_ok),
-                                                type = ToastType.Success,
-                                            )
-                                        } else {
-                                            val err = result.exceptionOrNull()
-                                            val masked = CreatorProviderTester.mask(
-                                                err?.message ?: err?.javaClass?.simpleName ?: "Unknown error",
-                                                secrets,
-                                            )
-                                            toaster.show(
-                                                context.getString(R.string.setting_provider_page_cred_test_failed, masked),
-                                                type = ToastType.Error,
-                                            )
-                                        }
-                                    }
-                                },
+                                onClick = { testEntry(entry) },
                             ) {
                                 if (testingCredId == entry.id) {
                                     CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
@@ -458,6 +461,7 @@ internal fun ApiKeyPoolSection(
         var label by remember(current.id) { mutableStateOf(current.label) }
         var key by remember(current.id) { mutableStateOf(current.key) }
         var keyVisible by remember(current.id) { mutableStateOf(isCreatingNew) }
+        var enabled by remember(current.id) { mutableStateOf(current.enabled) }
         AlertDialog(
             onDismissRequest = { editingEntry = null },
             title = { Text(stringResource(R.string.setting_provider_page_api_key)) },
@@ -486,6 +490,34 @@ internal fun ApiKeyPoolSection(
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (!isCreatingNew && entries.size == 1) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(stringResource(R.string.setting_provider_page_enable), modifier = Modifier.weight(1f))
+                            Switch(checked = enabled, onCheckedChange = { enabled = it })
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                enabled = testingCredId == null && key.isNotBlank(),
+                                onClick = { testEntry(current.copy(key = key.trim())) },
+                            ) {
+                                if (testingCredId == current.id) {
+                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Text(stringResource(R.string.setting_provider_page_test_credential))
+                                }
+                            }
+                            Spacer(Modifier.weight(1f))
+                            IconButton(onClick = {
+                                commitEntries(emptyList())
+                                editingEntry = null
+                            }) {
+                                Icon(HugeIcons.Delete01, stringResource(R.string.delete))
+                            }
+                        }
+                    }
                 }
             },
             dismissButton = {
@@ -497,7 +529,7 @@ internal fun ApiKeyPoolSection(
                 TextButton(
                     enabled = key.isNotBlank(),
                     onClick = {
-                        val saved = current.copy(label = label.trim(), key = key.trim())
+                        val saved = current.copy(label = label.trim(), key = key.trim(), enabled = enabled)
                         val next = if (isCreatingNew) {
                             entries + saved
                         } else {

@@ -148,8 +148,6 @@ import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
-import java.text.DateFormat
-import java.util.Date
 import kotlin.uuid.Uuid
 import me.rerere.ai.provider.MAX_MODEL_CONTEXT_LENGTH
 import me.rerere.rikkihub.utils.formatNumber
@@ -159,11 +157,11 @@ import me.rerere.rikkihub.ui.components.ui.CardGroupDivider
 import me.rerere.rikkihub.ui.components.ui.cardGroupItemShape
 
 @Composable
-fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
+fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
     val provider = settings.providers.find { it.id == id } ?: return
-    val pager = rememberPagerState { 2 }
+    val pager = rememberPagerState(initialPage = if (openModels) 1 else 0) { 2 }
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val context = LocalContext.current
@@ -452,9 +450,7 @@ private fun ModelList(
     onFillReferencePrices: () -> Unit,
 ) {
     val providerManager = koinInject<ProviderManager>()
-    val catalogUpdater = koinInject<ModelsDevUpdater>()
-    val catalog by catalogUpdater.status.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
+    val catalog by koinInject<ModelsDevUpdater>().status.collectAsStateWithLifecycle()
     // 增删、排序已添加的模型不影响远端列表，去掉 models 再作为 key，避免每次编辑都重新请求
     val listKey = remember(providerSetting) { providerSetting.copyProvider(models = emptyList()) }
     var refreshCount by remember { mutableIntStateOf(0) }
@@ -481,11 +477,11 @@ private fun ModelList(
                 ModelRegistry.referencePrice(model.modelId) != null
         }
     }
-    val headerCount = 1
     val lazyListState = rememberLazyListState()
     val reorderableLazyListState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        if (from.index < headerCount || to.index < headerCount) return@rememberReorderableLazyListState
-        onUpdateProvider(providerSetting.moveMove(from.index - headerCount, to.index - headerCount))
+        val fromIndex = providerSetting.models.indexOfFirst { it.id == from.key }
+        val toIndex = providerSetting.models.indexOfFirst { it.id == to.key }
+        if (fromIndex >= 0 && toIndex >= 0) onUpdateProvider(providerSetting.moveMove(fromIndex, toIndex))
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -501,13 +497,22 @@ private fun ModelList(
             horizontalAlignment = Alignment.CenterHorizontally,
             state = lazyListState
         ) {
-            item(key = "model_catalog") {
-                ModelCatalogCard(
-                    status = catalog,
-                    onRefresh = { scope.launch { catalogUpdater.refresh() } },
-                    unpricedCount = unpricedCount,
-                    onFillReferencePrices = onFillReferencePrices,
-                )
+            if (unpricedCount > 0) {
+                item(key = "reference_prices") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = AppSpacing.sm),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.setting_provider_page_pricing_fill_all_hint, unpricedCount),
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = onFillReferencePrices) {
+                            Text(stringResource(R.string.setting_provider_page_pricing_fill))
+                        }
+                    }
+                }
             }
             // 模型列表
             if (providerSetting.models.isEmpty()) {
@@ -584,77 +589,6 @@ private fun ModelList(
                 parentProvider = providerSetting,
                 onUpdateProvider = onUpdateProvider
             )
-        }
-    }
-}
-
-@Composable
-private fun ModelCatalogCard(
-    status: ModelsDevUpdater.Status,
-    onRefresh: () -> Unit,
-    unpricedCount: Int,
-    onFillReferencePrices: () -> Unit,
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth().padding(bottom = AppSpacing.sm),
-        colors = CustomColors.cardColorsOnSurfaceContainer,
-    ) {
-        val rowPadding = PaddingValues(start = AppSpacing.sm, end = 8.dp, top = 8.dp, bottom = 8.dp)
-        Row(
-            modifier = Modifier.padding(rowPadding),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = stringResource(R.string.setting_provider_page_catalog),
-                    style = MaterialTheme.typography.titleSmall,
-                )
-                Text(
-                    text = if (status.updatedAt == 0L) {
-                        stringResource(R.string.setting_provider_page_catalog_built_in)
-                    } else {
-                        stringResource(
-                            R.string.setting_provider_page_catalog_updated,
-                            DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
-                                .format(Date(status.updatedAt)),
-                            status.count,
-                        )
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (status.failed && !status.refreshing) {
-                    Text(
-                        text = stringResource(R.string.setting_provider_page_catalog_failed),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            }
-            TextButton(onClick = onRefresh, enabled = !status.refreshing) {
-                Text(
-                    stringResource(
-                        if (status.refreshing) R.string.setting_provider_page_catalog_refreshing
-                        else R.string.setting_provider_page_catalog_refresh
-                    )
-                )
-            }
-        }
-        if (unpricedCount > 0) {
-            CardGroupDivider()
-            Row(
-                modifier = Modifier.padding(rowPadding),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = stringResource(R.string.setting_provider_page_pricing_fill_all_hint, unpricedCount),
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = onFillReferencePrices) {
-                    Text(stringResource(R.string.setting_provider_page_pricing_fill))
-                }
-            }
         }
     }
 }

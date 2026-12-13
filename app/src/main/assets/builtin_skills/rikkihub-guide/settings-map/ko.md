@@ -8,15 +8,12 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 - 테마
   - 색상 모드
   - 동적 색상 [switch]
-  - 테마
   - AMOLED 다크 모드
   - 강력 모드
-- 인터페이스
-  - 작업 공간 Markdown 글자 크기 효과 [switch]
+- 메시지 표시
   - 코드 블록 자동 줄 바꿈 [switch]
   - 코드 블록 자동 접기 [switch]
   - 줄 번호 표시 [switch]
-- 메시지 표시
   - 채팅 글꼴
   - 사용자 지정 글꼴
   - 채팅 글꼴 크기
@@ -58,7 +55,6 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - TTS 괄호 안 내용 읽지 않기 [switch]
   - 생성 후 TTS 자동 재생 [switch]
   - 음성 모드에서 답변 중에도 계속 듣기 [switch]
-- 알림
   - 메시지 생성 완료 알림 활성화
   - 실시간 업데이트 알림 [switch]
 - 플로팅 창
@@ -98,6 +94,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 상시 실행 감시 프로세스
   - Root를 사용하는 기능
 - 편집기
+  - 작업 공간 Markdown 글자 크기 효과 [switch]
   - 기기 편집기와 미리보기의 글꼴 및 간격(웹과 별도).
   - 짝 기호 자동 완성 [switch]
   - 페이지 넘기기 방식
@@ -105,21 +102,11 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 도구 모음 위치
   - 도구 모음 레이아웃
   - 툴바 크기
-- 네트워크
-  - 자동 재시도 [switch]
-  - 요청 제한 시 재시도 [switch]
-  - 설정
-  - 연결 테스트
-- LAN 동기화
-  - LAN 동기화 사용
-  - 백그라운드에서 계속 동기화
-  - 기기 이름
-  - 이 기기의 ID
-  - 기기 추가
 
 ## 모델 및 서비스
 
 - 기본 모델
+  - models.dev · 모델 기능 및 참고 가격
   - 대화 제목 자동 생성 [switch]
   - DeepSeek 네이티브 제목 [switch]
   - 채팅 제안 활성화 [switch]
@@ -134,6 +121,11 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 - 검색 서비스
 - 음성 서비스
 - 미디어
+- 네트워크
+  - 자동 재시도 [switch]
+  - 요청 제한 시 재시도 [switch]
+  - 프록시
+  - 연결 테스트
 - MCP
 - CC 위장 설정
 - 캐시 유지
@@ -225,6 +217,12 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 
 - 데이터 백업
 - 저장 공간 관리
+- LAN 동기화
+  - LAN 동기화 사용
+  - 백그라운드에서 계속 동기화
+  - 기기 이름
+  - 이 기기의 ID
+  - 기기 추가
 - 요청 로그
 - 웹 서버
   - 포트

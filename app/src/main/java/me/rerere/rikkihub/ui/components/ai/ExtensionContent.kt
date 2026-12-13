@@ -274,6 +274,9 @@ fun QuickMessagesContent(
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
             )
         }
+        if (onManage != null) {
+            item { ManageButton(onClick = onManage) }
+        }
     }
 }
 

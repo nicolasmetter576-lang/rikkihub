@@ -99,7 +99,7 @@ internal fun followRenames(
 }
 
 /** 第一次打开作品：只收名字像章节的文件，子文件夹变成卷；其余留给用户挑。 */
-internal fun initialManifest(title: String, language: String, files: Map<String, BookFileInfo>): BookManifest {
+internal fun initialManifest(title: String, language: String, files: Map<String, *>): BookManifest {
     val chapters = files.keys.filter { looksLikeChapter(it.substringAfterLast('/')) }
     val (root, nested) = chapters.partition { '/' !in it }
     val items = buildList<BookItem> {

@@ -397,6 +397,8 @@ fun BoardDock(
         onBoundsChange(null)
         board.handleHeightPx = 0f
         board.dockRestHeightPx = null
+        // A stale resting height keeps the transparent dismiss layer over the chat after unbinding.
+        board.syncRest(animate = false)
     }
     DisposableEffect(Unit) { onDispose { clearMeasures() } }
     if (view == null) {

@@ -26,7 +26,7 @@ import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Sparkles
+import me.rerere.hugeicons.stroke.PictureInPicture
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.privilege.PrivilegeLocalStore
 import me.rerere.rikkihub.service.AssistiveKeepAliveCoordinator
@@ -74,7 +74,7 @@ internal fun AssistiveBallTopBarButton(enabled: Boolean) {
         },
     ) {
         Icon(
-            HugeIcons.Sparkles,
+            HugeIcons.PictureInPicture,
             contentDescription = stringResource(if (checked) R.string.assistive_stop_ball else R.string.assistive_enabled),
         )
     }

@@ -1030,14 +1030,14 @@ private fun ImportPackDialog(
 /** The assistant's default board name, for its detail page. */
 @OptIn(ExperimentalCoroutinesApi::class)
 @Composable
-fun AssistantDefaultBoardName(assistantId: String) {
+internal fun assistantDefaultBoardName(assistantId: String): String {
     val repository: BoardRepository = koinInject()
     val name by remember(assistantId) {
         repository.observeAssistantBinding(assistantId).flatMapLatest { binding ->
             binding?.let { repository.observeBoard(it.boardId).map { board -> board?.name } } ?: flowOf(null)
         }
     }.collectAsStateWithLifecycle(null)
-    Text(name ?: stringResource(R.string.board_assistant_none))
+    return name ?: stringResource(R.string.board_assistant_none)
 }
 
 @Composable

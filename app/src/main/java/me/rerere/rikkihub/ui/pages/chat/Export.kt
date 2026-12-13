@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -142,7 +141,7 @@ fun ChatExportSheet(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text(text = stringResource(id = R.string.chat_page_export_format))
+                Text(stringResource(R.string.chat_page_export_format) + " · " + stringResource(R.string.share_count, selectedMessages.size))
 
                 OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                     CompactListItem(
@@ -153,6 +152,20 @@ fun ChatExportSheet(
                                 enabled = !exporting,
                                 onCheckedChange = {
                                     imageExportOptions = imageExportOptions.copy(includeReasoning = it)
+                                }
+                            )
+                        }
+                    )
+                    HorizontalDivider()
+
+                    CompactListItem(
+                        headlineContent = { Text(stringResource(R.string.chat_page_export_image_expand_reasoning)) },
+                        trailingContent = {
+                            Switch(
+                                checked = imageExportOptions.expandReasoning,
+                                enabled = imageExportOptions.includeReasoning && !exporting,
+                                onCheckedChange = {
+                                    imageExportOptions = imageExportOptions.copy(expandReasoning = it)
                                 }
                             )
                         }
@@ -205,84 +218,54 @@ fun ChatExportSheet(
                 val imageSuccessMessage =
                     stringResource(id = R.string.chat_page_export_success, "Image")
                 OutlinedCard(
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column {
-                        CompactListItem(
-                            headlineContent = {
-                                Text(stringResource(id = R.string.chat_page_export_image))
-                            },
-                            supportingContent = {
-                                Text(stringResource(id = R.string.chat_page_export_image_desc))
-                            },
-                            leadingContent = {
-                                Icon(HugeIcons.Image02, contentDescription = null)
-                            }
-                        )
-
-                        HorizontalDivider()
-
-                        CompactListItem(
-                            headlineContent = { Text(stringResource(R.string.chat_page_export_image_expand_reasoning)) },
-                            trailingContent = {
-                                Switch(
-                                    checked = imageExportOptions.expandReasoning,
-                                    enabled = imageExportOptions.includeReasoning && !exporting,
-                                    onCheckedChange = {
-                                        imageExportOptions = imageExportOptions.copy(expandReasoning = it)
-                                    }
-                                )
-                            }
-                        )
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.End
-                        ) {
-                            Button(
-                                onClick = {
-                                    if (!exporting) {
-                                        val messages = selectedMessages.toList()
-                                        val options = imageExportOptions
-                                        exporting = true
-                                        scope.launch {
-                                            try {
-                                                performConversationExport(
-                                                    export = {
-                                                        exportToImage(
-                                                            context = context,
-                                                            scope = scope,
-                                                            density = density,
-                                                            conversation = conversation,
-                                                            messages = messages,
-                                                            settings = settings,
-                                                            options = options
-                                                        )
-                                                    },
-                                                    onSuccess = {
-                                                        toaster.show(imageSuccessMessage, type = ToastType.Success)
-                                                        onDismissRequest()
-                                                    },
-                                                    onFailure = {
-                                                        it.printStackTrace()
-                                                        toaster.show(exportFailureMessage, type = ToastType.Error)
-                                                    }
-                                                )
-                                            } finally {
-                                                exporting = false
-                                            }
+                    onClick = {
+                        if (!exporting) {
+                            val messages = selectedMessages.toList()
+                            val options = imageExportOptions
+                            exporting = true
+                            scope.launch {
+                                try {
+                                    performConversationExport(
+                                        export = {
+                                            exportToImage(
+                                                context = context,
+                                                scope = scope,
+                                                density = density,
+                                                conversation = conversation,
+                                                messages = messages,
+                                                settings = settings,
+                                                options = options
+                                            )
+                                        },
+                                        onSuccess = {
+                                            toaster.show(imageSuccessMessage, type = ToastType.Success)
+                                            onDismissRequest()
+                                        },
+                                        onFailure = {
+                                            it.printStackTrace()
+                                            toaster.show(exportFailureMessage, type = ToastType.Error)
                                         }
-                                    }
-                                },
-                                enabled = !exporting,
-                                shape = MaterialTheme.shapes.medium,
-                            ) {
-                                Text(stringResource(R.string.mermaid_export))
+                                    )
+                                } finally {
+                                    exporting = false
+                                }
                             }
                         }
-                    }
+                    },
+                    enabled = !exporting,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    CompactListItem(
+                        headlineContent = {
+                            Text(stringResource(id = R.string.chat_page_export_image))
+                        },
+                        supportingContent = {
+                            Text(stringResource(id = R.string.chat_page_export_image_desc))
+                        },
+                        leadingContent = {
+                            Icon(HugeIcons.Image02, contentDescription = null)
+                        }
+                    )
                 }
             }
         }

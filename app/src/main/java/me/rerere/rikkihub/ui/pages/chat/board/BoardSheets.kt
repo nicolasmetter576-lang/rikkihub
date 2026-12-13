@@ -79,6 +79,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.graphics.scale
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -556,14 +557,16 @@ fun BoardSheets(board: ChatBoard, onOpenSteward: () -> Unit = {}, onOpenCollabor
     }
     val view = board.view ?: return
     when (board.sheet) {
-        BoardSheet.SETTINGS -> BoardSettingsSheet(
-            board = board,
-            view = view,
-            onOpenCollaboration = onOpenCollaboration,
-            onLaunchExport = launchExport,
-            onLaunchHtmlExport = { title, payload -> launchHtmlExport(title, view, payload) },
-            onLaunchPngExport = { title, payload -> launchPngExport(title, view, payload) },
-        )
+        BoardSheet.SETTINGS -> key(board.conversationId, view.board.id) {
+            BoardSettingsSheet(
+                board = board,
+                view = view,
+                onOpenCollaboration = onOpenCollaboration,
+                onLaunchExport = launchExport,
+                onLaunchHtmlExport = { title, payload -> launchHtmlExport(title, view, payload) },
+                onLaunchPngExport = { title, payload -> launchPngExport(title, view, payload) },
+            )
+        }
         BoardSheet.HISTORY -> key(view.board.id) { BoardHistorySheet(board, view) }
         BoardSheet.EDIT -> BoardEditSheet(board, view, onLaunchExport = launchExport)
         BoardSheet.LOG -> BoardLogSheet(board, view)
@@ -641,8 +644,12 @@ private fun BoardSettingsSheet(
     var name by remember(view.board.id) { mutableStateOf(view.board.name) }
     var instructions by remember(view.board.id) { mutableStateOf(settings.instructions) }
     var confirmUnbind by remember { mutableStateOf(false) }
-    var showExportMenuDialog by remember { mutableStateOf(false) }
-    var showExportDialog by remember { mutableStateOf(false) }
+    val conversationId = board.conversationId.toString()
+    val binding by remember(conversationId) { repository.observeConversationBinding(conversationId) }.collectAsState(null)
+    val singleUse = view.board.boardKind == BoardKind.CONVERSATION
+    val detachLabel = stringResource(if (singleUse) R.string.board_delete else R.string.board_unbind)
+    val settingsScroll = rememberScrollState()
+    var exporting by remember { mutableStateOf(false) }
     var showImageGenModelDialog by remember { mutableStateOf(false) }
     fun flushPending() {
         val trimmedName = name.trim()
@@ -650,6 +657,49 @@ private fun BoardSettingsSheet(
         if (instructions != settings.instructions) board.updateSettings { it.copy(instructions = instructions) }
     }
 
+    if (exporting) {
+        val boardTitle = name.ifBlank { view.board.name }.trim()
+        val toaster = LocalToaster.current
+        val context = LocalContext.current
+        fun exportPayload() = boardPayload(
+            view = view, mode = BoardMode.FOCUS, vars = resolvedVars, labels = labels,
+            recentDice = recentDice, powerSaveMode = true,
+        )
+        BoardExportSheet(
+            onDismiss = { exporting = false },
+            onPng = { onLaunchPngExport(boardTitle, exportPayload()) },
+            onHtml = { onLaunchHtmlExport(boardTitle, exportPayload()) },
+            onPack = { theme, state, guide ->
+                val currentInstructions = instructions
+                uiScope.launch {
+                    try {
+                        val json = withContext(Dispatchers.IO) {
+                            val combinedGuide = listOfNotNull(
+                                settings.templateId?.let { templates.get(it) }?.guide,
+                                currentInstructions,
+                            ).filter { it.isNotBlank() }.joinToString("\n\n")
+                            BoardPackCodec.exportBoard(
+                                boardName = boardTitle,
+                                guide = combinedGuide,
+                                snapshot = view.snapshot,
+                                blobs = view.blobs,
+                                includeTheme = theme,
+                                includeState = state,
+                                includeGuide = guide,
+                                embeddedAssets = collectBoardExportAssets(repository, view.board.id),
+                            )
+                        }
+                        onLaunchExport(safeExportFileName(boardTitle), json)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (e: Exception) {
+                        toaster.show(context.getString(R.string.board_export_failed, e.message.orEmpty()), type = ToastType.Error)
+                    }
+                }
+            },
+        )
+        return
+    }
     ModalBottomSheet(
         onDismissRequest = {
             flushPending()
@@ -658,7 +708,7 @@ private fun BoardSettingsSheet(
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
         Column(
-            Modifier.verticalScroll(rememberScrollState()).padding(horizontal = AppSpacing.sm).padding(bottom = AppSpacing.lg),
+            Modifier.verticalScroll(settingsScroll).padding(horizontal = AppSpacing.sm).padding(bottom = AppSpacing.lg),
             verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
         ) {
             SheetTitle(stringResource(R.string.board_settings))
@@ -684,14 +734,18 @@ private fun BoardSettingsSheet(
                 if (view.board.boardKind == BoardKind.CONVERSATION) {
                     TextButton(onClick = board::makePersistent) { Text(stringResource(R.string.board_make_persistent)) }
                 }
-                TextButton(onClick = { confirmUnbind = true }) { Text(stringResource(R.string.board_unbind)) }
+                if (binding?.boardId == view.board.id) {
+                    TextButton(onClick = { confirmUnbind = true }) {
+                        Text(detachLabel, color = if (singleUse) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                    }
+                }
                 val toaster = LocalToaster.current
                 val saved = stringResource(R.string.board_template_saved)
                 TextButton(onClick = { board.saveAsTemplate(name.ifBlank { view.board.name }.trim()) { toaster.show(saved, type = ToastType.Success) } }) {
                     Text(stringResource(R.string.board_save_template))
                 }
-                TextButton(onClick = { flushPending(); showExportMenuDialog = true }) {
-                    Text(stringResource(R.string.board_export_pack))
+                TextButton(onClick = { flushPending(); exporting = true }) {
+                    Text(stringResource(R.string.common_export))
                 }
             }
 
@@ -1038,175 +1092,110 @@ private fun BoardSettingsSheet(
             },
         )
     }
-    if (showExportMenuDialog) {
-        val boardTitle = name.ifBlank { view.board.name }.trim()
+    if (confirmUnbind && binding?.boardId == view.board.id) {
+        val assistantDefault by remember(board.assistantId) {
+            repository.observeAssistantBinding(board.assistantId.toString())
+        }.collectAsState(null)
+        val appScope: AppScope = koinInject()
+        val toaster = LocalToaster.current
+        val failed = stringResource(R.string.board_detach_failed)
+        var detaching by remember { mutableStateOf(false) }
+        fun detach(keep: Boolean) {
+            detaching = true
+            val newName = name.trim().takeIf { it.isNotEmpty() && it != view.board.name }
+            val newInstructions = instructions.takeIf { it != settings.instructions }
+            appScope.launch {
+                try {
+                    if (keep) repository.keepAndUnbind(conversationId, view.board.id, newName, newInstructions)
+                    else repository.unbindConversation(conversationId, view.board.id)
+                    if (board.conversationId.toString() == conversationId && board.sheet == BoardSheet.SETTINGS) {
+                        board.sheet = null
+                        board.resetSheet()
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    detaching = false
+                    toaster.show(failed, type = ToastType.Error)
+                }
+            }
+        }
         AlertDialog(
-            onDismissRequest = { showExportMenuDialog = false },
-            title = { Text(stringResource(R.string.board_export_menu_title)) },
+            onDismissRequest = { if (!detaching) confirmUnbind = false },
+            title = { Text(detachLabel) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable {
-                                showExportMenuDialog = false
-                                showExportDialog = true
-                            },
-                    ) {
-                        Column(Modifier.padding(AppSpacing.sm)) {
-                            Text(
-                                stringResource(R.string.board_export_pack),
-                                style = MaterialTheme.typography.titleSmall,
-                            )
-                            Text(
-                                ".rkboard.json",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable {
-                                showExportMenuDialog = false
-                                val exportPayload = boardPayload(
-                                    view = view,
-                                    mode = BoardMode.FOCUS,
-                                    vars = resolvedVars,
-                                    labels = labels,
-                                    recentDice = recentDice,
-                                    powerSaveMode = true,
-                                )
-                                onLaunchHtmlExport(boardTitle, exportPayload)
-                            },
-                    ) {
-                        Column(Modifier.padding(AppSpacing.sm)) {
-                            Text(
-                                stringResource(R.string.board_export_html),
-                                style = MaterialTheme.typography.titleSmall,
-                            )
-                            Text(
-                                stringResource(R.string.board_export_html_desc),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable {
-                                showExportMenuDialog = false
-                                val exportPayload = boardPayload(
-                                    view = view,
-                                    mode = BoardMode.FOCUS,
-                                    vars = resolvedVars,
-                                    labels = labels,
-                                    recentDice = recentDice,
-                                    powerSaveMode = true,
-                                )
-                                onLaunchPngExport(boardTitle, exportPayload)
-                            },
-                    ) {
-                        Column(Modifier.padding(AppSpacing.sm)) {
-                            Text(
-                                stringResource(R.string.board_export_png),
-                                style = MaterialTheme.typography.titleSmall,
-                            )
-                            Text(
-                                stringResource(R.string.board_export_png_desc),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                    Text(stringResource(if (singleUse) R.string.board_unbind_deletes else R.string.board_unbind_keeps))
+                    if (assistantDefault != null) Text(stringResource(R.string.board_detach_fallback))
+                    if (singleUse) {
+                        TextButton(onClick = { detach(keep = true) }, enabled = !detaching) {
+                            Text(stringResource(R.string.board_keep_and_unbind))
                         }
                     }
                 }
             },
-            confirmButton = {},
+            confirmButton = {
+                TextButton(onClick = { detach(keep = !singleUse) }, enabled = !detaching) {
+                    Text(detachLabel, color = if (singleUse) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                }
+            },
             dismissButton = {
-                TextButton(onClick = { showExportMenuDialog = false }) {
-                    Text(stringResource(R.string.cancel))
-                }
+                TextButton(onClick = { confirmUnbind = false }, enabled = !detaching) { Text(stringResource(R.string.cancel)) }
             },
         )
     }
-    if (showExportDialog) {
-        var includeTheme by remember { mutableStateOf(true) }
-        var includeState by remember { mutableStateOf(true) }
-        var includeGuide by remember { mutableStateOf(true) }
-        AlertDialog(
-            onDismissRequest = { showExportDialog = false },
-            title = { Text(stringResource(R.string.board_export_pack)) },
-            text = {
-                CardGroup {
-                    switchItem(includeTheme, { includeTheme = it }) {
-                        Text(stringResource(R.string.board_export_include_theme))
-                    }
-                    switchItem(includeState, { includeState = it }) {
-                        Text(stringResource(R.string.board_export_include_state))
-                    }
-                    switchItem(includeGuide, { includeGuide = it }) {
-                        Text(stringResource(R.string.board_export_include_guide))
-                    }
+}
+
+@Composable
+private fun BoardExportSheet(
+    onDismiss: () -> Unit,
+    onPng: () -> Unit,
+    onHtml: () -> Unit,
+    onPack: (Boolean, Boolean, Boolean) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    var theme by remember { mutableStateOf(true) }
+    var state by remember { mutableStateOf(true) }
+    var guide by remember { mutableStateOf(true) }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).padding(horizontal = AppSpacing.sm).padding(bottom = AppSpacing.lg),
+            verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                SheetTitle(stringResource(R.string.board_export_menu_title))
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+            }
+            CardGroup {
+                item(
+                    onClick = { onDismiss(); onPng() },
+                    supportingContent = { Text(stringResource(R.string.board_export_png_desc)) },
+                ) { Text(stringResource(R.string.board_export_png)) }
+                item(
+                    onClick = { onDismiss(); onHtml() },
+                    supportingContent = { Text(stringResource(R.string.board_export_html_desc)) },
+                ) { Text(stringResource(R.string.board_export_html)) }
+                item(
+                    onClick = { expanded = !expanded },
+                    supportingContent = { Text(".rkboard.json") },
+                    trailingContent = { Icon(if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01, null) },
+                ) { Text(stringResource(R.string.board_export_pack_title)) }
+                if (expanded) {
+                    switchItem(theme, { theme = it }) { Text(stringResource(R.string.board_export_include_theme)) }
+                    switchItem(state, { state = it }) { Text(stringResource(R.string.board_export_include_state)) }
+                    switchItem(guide, { guide = it }) { Text(stringResource(R.string.board_export_include_guide)) }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val boardTitle = name.ifBlank { view.board.name }.trim()
-                    showExportDialog = false
-                    uiScope.launch {
-                        val (guide, embeddedAssets) = withContext(Dispatchers.IO) {
-                            val combinedGuide = listOfNotNull(
-                                settings.templateId?.let { templates.get(it) }?.guide,
-                                instructions,
-                            ).filter { it.isNotBlank() }.joinToString("\n\n")
-                            val assetsMap = collectBoardExportAssets(repository, view.board.id)
-                            combinedGuide to assetsMap
-                        }
-                        val json = BoardPackCodec.exportBoard(
-                            boardName = boardTitle,
-                            guide = guide,
-                            snapshot = view.snapshot,
-                            blobs = view.blobs,
-                            includeTheme = includeTheme,
-                            includeState = includeState,
-                            includeGuide = includeGuide,
-                            embeddedAssets = embeddedAssets,
-                        )
-                        onLaunchExport(safeExportFileName(boardTitle), json)
-                    }
-                }) { Text(stringResource(R.string.confirm)) }
-            },
-            dismissButton = { TextButton(onClick = { showExportDialog = false }) { Text(stringResource(R.string.cancel)) } },
-        )
-    }
-    if (confirmUnbind) {
-        val deletes = view.board.boardKind == BoardKind.CONVERSATION
-        AlertDialog(
-            onDismissRequest = { confirmUnbind = false },
-            title = { Text(stringResource(R.string.board_unbind)) },
-            text = { Text(stringResource(if (deletes) R.string.board_unbind_deletes else R.string.board_unbind_keeps)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (!deletes) flushPending()
-                    confirmUnbind = false
-                    board.sheet = null
-                    board.resetSheet()
-                    board.unbind()
-                }) { Text(stringResource(R.string.confirm)) }
-            },
-            dismissButton = { TextButton(onClick = { confirmUnbind = false }) { Text(stringResource(R.string.cancel)) } },
-        )
+            }
+            if (expanded) {
+                TextButton(onClick = { onDismiss(); onPack(theme, state, guide) }, modifier = Modifier.align(Alignment.End)) {
+                    Text(stringResource(R.string.board_export_pack))
+                }
+            }
+        }
     }
 }
 

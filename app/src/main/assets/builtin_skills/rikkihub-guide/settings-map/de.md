@@ -8,15 +8,12 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - Design
   - Farbmodus
   - Dynamische Farben [switch]
-  - Design
   - AMOLED-Dunkelmodus
   - Intensives Schwarz
-- Oberfläche
-  - Größeneffekte für Markdown im Arbeitsbereich [switch]
+- Nachrichtenanzeige
   - Codeblöcke automatisch umbrechen [switch]
   - Codeblöcke automatisch einklappen [switch]
   - Zeilennummern anzeigen [switch]
-- Nachrichtenanzeige
   - Chat-Schriftart
   - Eigene Schriftart
   - Chat-Schriftgröße
@@ -58,7 +55,6 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - TTS überspringt Inhalte in Klammern [switch]
   - TTS nach Generierung automatisch abspielen [switch]
   - Im Sprachmodus während Antworten weiter zuhören [switch]
-- Benachrichtigungen
   - Benachrichtigung nach generierter Nachricht aktivieren
   - Live-Update-Benachrichtigung [switch]
 - Schwebendes Fenster
@@ -98,6 +94,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Überwachungsprozess
   - Funktionen mit Root-Zugriff
 - Editor
+  - Größeneffekte für Markdown im Arbeitsbereich [switch]
   - Schriftart und Abstände für Editor und Vorschau auf dem Gerät (getrennt vom Web).
   - Paare automatisch schließen [switch]
   - Blättermodus
@@ -105,21 +102,11 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Position der Symbolleiste
   - Layout der Symbolleiste
   - Größe der Symbolleiste
-- Netzwerk
-  - Automatische Wiederholung [switch]
-  - Bei Drosselung erneut versuchen [switch]
-  - Konfigurieren
-  - Verbindung testen
-- LAN-Synchronisierung
-  - LAN-Synchronisierung aktivieren
-  - Im Hintergrund weiter synchronisieren
-  - Gerätename
-  - ID dieses Geräts
-  - Gerät hinzufügen
 
 ## Modelle & Dienste
 
 - Standardmodell
+  - models.dev · Funktionen und Referenzpreise
   - Gesprächstitel automatisch generieren [switch]
   - DeepSeek-Nativer Titel [switch]
   - Chat-Vorschläge aktivieren [switch]
@@ -134,6 +121,11 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - Suchdienst
 - Sprachdienste
 - Medien
+- Netzwerk
+  - Automatische Wiederholung [switch]
+  - Bei Drosselung erneut versuchen [switch]
+  - Proxy
+  - Verbindung testen
 - MCP
 - CC-Tarnung
 - Cache-Keep-Alive
@@ -225,6 +217,12 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 
 - Datensicherung
 - Speicherverwaltung
+- LAN-Synchronisierung
+  - LAN-Synchronisierung aktivieren
+  - Im Hintergrund weiter synchronisieren
+  - Gerätename
+  - ID dieses Geräts
+  - Gerät hinzufügen
 - Anfrageprotokolle
 - Webserver
   - Port

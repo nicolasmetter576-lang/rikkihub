@@ -175,16 +175,13 @@ import me.rerere.rikkihub.ui.pages.setting.SettingTuiqiaoPage
 import me.rerere.rikkihub.ui.pages.setting.SettingBookPage
 import me.rerere.rikkihub.ui.pages.setting.SettingZaizaoPage
 import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesThemePage
-import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesNotificationPage
 import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesGeneralPage
 import me.rerere.rikkihub.ui.pages.setting.SettingCCDisguisePage
 import me.rerere.rikkihub.ui.pages.setting.SettingCacheKeepAlivePage
 import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesNetworkPage
 import me.rerere.rikkihub.ui.pages.setting.SettingLanSyncPage
 import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesWorkspacePage
-import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesUIPage
 import me.rerere.rikkihub.ui.pages.setting.SettingMessageDisplayPage
-import me.rerere.rikkihub.ui.pages.setting.SettingThemePage
 import me.rerere.rikkihub.ui.pages.setting.SettingToolDetailPage
 import me.rerere.rikkihub.ui.pages.setting.subagent.SubagentLibraryPage
 import me.rerere.rikkihub.ui.pages.setting.SettingToolsPage
@@ -804,7 +801,7 @@ class RouteActivity : ComponentActivity() {
                             }
 
                             entry<Screen.SettingTheme> {
-                                SettingThemePage()
+                                SettingPreferencesThemePage()
                             }
 
                             entry<Screen.SettingPreferencesTheme> {
@@ -820,7 +817,7 @@ class RouteActivity : ComponentActivity() {
                             }
 
                             entry<Screen.SettingPreferencesNotification> {
-                                SettingPreferencesNotificationPage()
+                                SettingPreferencesGeneralPage()
                             }
 
                             entry<Screen.SettingPreferencesGeneral> {
@@ -828,7 +825,7 @@ class RouteActivity : ComponentActivity() {
                             }
 
                             entry<Screen.SettingPreferencesUI> {
-                                SettingPreferencesUIPage()
+                                SettingMessageDisplayPage()
                             }
 
                             entry<Screen.SettingMessageDisplay> {
@@ -873,7 +870,7 @@ class RouteActivity : ComponentActivity() {
 
                             entry<Screen.SettingProviderDetail> { key ->
                                 val id = Uuid.parse(key.providerId)
-                                SettingProviderDetailPage(id = id)
+                                SettingProviderDetailPage(id = id, openModels = key.openModels)
                             }
 
                             entry<Screen.SettingModels> {
@@ -1319,7 +1316,7 @@ sealed interface Screen : NavKey {
     data object SettingProvider : Screen
 
     @Serializable
-    data class SettingProviderDetail(val providerId: String) : Screen
+    data class SettingProviderDetail(val providerId: String, val openModels: Boolean = false) : Screen
 
     @Serializable
     data object SettingModels : Screen

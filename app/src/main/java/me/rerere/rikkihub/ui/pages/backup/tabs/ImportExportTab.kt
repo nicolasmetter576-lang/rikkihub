@@ -47,6 +47,7 @@ import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.backup.BackupPasswordResolution
 import me.rerere.rikkihub.ui.pages.backup.BackupVM
+import me.rerere.rikkihub.ui.pages.backup.WorkspaceBackupNotice
 import me.rerere.rikkihub.ui.pages.backup.components.BackupPasswordPromptDialog
 import me.rerere.rikkihub.ui.pages.backup.components.SetBackupPasswordDialog
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -224,12 +225,13 @@ fun ImportExportTab(
                                     Text(
                                         when (item) {
                                             WebDavConfig.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
-                                            WebDavConfig.BackupItem.FILES -> stringResource(R.string.backup_page_files)
+                                            WebDavConfig.BackupItem.FILES -> stringResource(R.string.backup_page_attachments)
                                         }
                                     )
                                 }
                             }
                         }
+                        WorkspaceBackupNotice()
                     },
                 )
                 item(

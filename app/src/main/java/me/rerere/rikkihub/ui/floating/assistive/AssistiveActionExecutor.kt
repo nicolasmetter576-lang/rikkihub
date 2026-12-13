@@ -24,6 +24,7 @@ import me.rerere.rikkihub.service.AssistiveBindingException
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.WebServerController
 import me.rerere.rikkihub.ui.floating.TranslateOrigin
+import me.rerere.rikkihub.ui.hooks.assistantSwitchTarget
 import me.rerere.rikkihub.ui.hooks.readBooleanPreference
 import me.rerere.rikkihub.ui.hooks.readStringPreference
 import me.rerere.rikkihub.ui.hooks.writeStringPreference
@@ -214,18 +215,17 @@ internal class AssistiveActionExecutor(
 
     /** 面板上切助手：设置写好后返回面板要显示的会话（该助手最近会话或新会话），写入失败返回 null。 */
     suspend fun switchAssistantForPanel(assistant: Assistant): Uuid? =
-        if (selectAssistant(assistant)) recentConversationForAssistant(assistant.id) ?: Uuid.random() else null
+        if (selectAssistant(assistant)) switchTarget(assistant.id) else null
 
     fun switchAssistant(assistant: Assistant, windows: AssistiveBallWindowController) {
         scope.launch {
             if (!selectAssistant(assistant)) return@launch
             val activity = windows.resumedActivity
+            val id = switchTarget(assistant.id)
             if (activity?.assistiveScreen is Screen.Chat) {
-                val id = if (app.readBooleanPreference("create_new_conversation_on_start", true)) Uuid.random()
-                else recentConversationForAssistant(assistant.id) ?: Uuid.random()
                 activity.acceptAssistiveRequest(AssistiveRouteRequest.Chat(id))
             } else {
-                windows.tracker.select(recentConversationForAssistant(assistant.id) ?: Uuid.random())
+                windows.tracker.select(id)
             }
         }
     }
@@ -236,8 +236,10 @@ internal class AssistiveActionExecutor(
     private suspend fun recentConversation(excluded: Uuid?): Uuid? =
         conversations.value.latestNonEmptyConversationId(excluded?.toString())?.let(Uuid::parse)
 
-    private suspend fun recentConversationForAssistant(assistantId: Uuid): Uuid? =
-        repository.value.getFirstConversationIdOfAssistant(assistantId)
+    private suspend fun switchTarget(assistantId: Uuid): Uuid =
+        assistantSwitchTarget(app::readBooleanPreference) {
+            repository.value.getFirstConversationIdOfAssistant(assistantId)
+        }
 
     private fun toggleTheme() {
         val dark = when (app.readStringPreference("colorMode", ColorMode.SYSTEM.name)) {

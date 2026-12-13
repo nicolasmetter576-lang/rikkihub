@@ -1,5 +1,10 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.hooks.NEW_CHAT_ON_ASSISTANT_SWITCH
+import android.os.Build
+import me.rerere.rikkihub.ui.components.ui.permission.PermissionManager
+import me.rerere.rikkihub.ui.components.ui.permission.PermissionNotification
+import me.rerere.rikkihub.ui.components.ui.permission.rememberPermissionState
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -48,10 +53,16 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
     fun updateDisplaySetting(setting: DisplaySetting) {
         val previous = displaySetting
         displaySetting = setting
-        // 只写改动的字段，在最新值上合并（同 SettingPreferencesUIPage）
+        // 只写改动的字段，在最新值上合并
         vm.updateDisplaySettings(previous, setting)
     }
 
+    val permissionState = rememberPermissionState(
+        permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setOf(
+            PermissionNotification
+        ) else emptySet(),
+    )
+    PermissionManager(permissionState = permissionState)
 
     Scaffold(
         topBar = {
@@ -80,7 +91,7 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                     true
                 )
                 var createNewConversationOnAssistantSwitch by rememberSharedPreferenceBoolean(
-                    "create_new_conversation_on_assistant_switch",
+                    NEW_CHAT_ON_ASSISTANT_SWITCH,
                     true
                 )
                 CardGroup(
@@ -287,6 +298,45 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                                 }
                             },
                             searchKey = R.string.setting_display_page_volume_key_scroll_ratio,
+                        )
+                    }
+                }
+            }
+
+            item {
+                CardGroup(
+                    modifier = Modifier.padding(horizontal = AppSpacing.xxs),
+                    title = { Text(stringResource(R.string.setting_page_preferences_notification)) },
+                ) {
+                    item(
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_notification_message_generated)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_notification_message_generated_desc)) },
+                        trailingContent = {
+                            Switch(
+                                checked = displaySetting.enableNotificationOnMessageGeneration,
+                                onCheckedChange = {
+                                    if (it && !permissionState.allPermissionsGranted) {
+                                        permissionState.requestPermissions()
+                                    }
+                                    updateDisplaySetting(displaySetting.copy(enableNotificationOnMessageGeneration = it))
+                                }
+                            )
+                        },
+                        searchKey = R.string.setting_display_page_notification_message_generated,
+                    )
+                    if (displaySetting.enableNotificationOnMessageGeneration) {
+                        item(
+                            headlineContent = { Text(stringResource(R.string.setting_display_page_live_update_notification)) },
+                            supportingContent = { Text(stringResource(R.string.setting_display_page_live_update_notification_desc)) },
+                            trailingContent = {
+                                Switch(
+                                    checked = displaySetting.enableLiveUpdateNotification,
+                                    onCheckedChange = {
+                                        updateDisplaySetting(displaySetting.copy(enableLiveUpdateNotification = it))
+                                    }
+                                )
+                            },
+                            searchKey = R.string.setting_display_page_live_update_notification,
                         )
                     }
                 }

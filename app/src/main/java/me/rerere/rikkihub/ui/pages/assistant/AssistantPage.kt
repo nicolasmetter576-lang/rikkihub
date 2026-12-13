@@ -102,7 +102,8 @@ fun AssistantPage(vm: AssistantVM = koinViewModel()) {
     val filteredAssistants = remember(settings.assistants, selectedTagIds, searchQuery) {
         settings.assistants.filter { assistant ->
             val matchesSearch = searchQuery.isBlank() ||
-                assistant.name.contains(searchQuery, ignoreCase = true)
+                assistant.name.contains(searchQuery, ignoreCase = true) ||
+                assistant.cardNote.contains(searchQuery, ignoreCase = true)
             val matchesTags = selectedTagIds.isEmpty() ||
                 assistant.tags.any { tagId -> tagId in selectedTagIds }
             matchesSearch && matchesTags
@@ -318,7 +319,7 @@ private fun AssistantTagsFilterRow(
 }
 
 @Composable
-private fun AssistantCreationSheet(
+internal fun AssistantCreationSheet(
     state: EditState<Assistant>,
 ) {
     state.EditStateContent { assistant, update ->

@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.pages.setting
 
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.semantics.Role
@@ -28,6 +29,8 @@ import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.rememberScrollState
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,7 +63,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.R
@@ -76,7 +84,9 @@ import me.rerere.rikkihub.utils.fileSizeToString
 import me.rerere.rikkihub.web.routes.StorageDeleteOutcome
 import me.rerere.rikkihub.web.routes.StorageDeleter
 import me.rerere.rikkihub.web.routes.StorageProtectionEvaluator
+import me.rerere.rikkihub.web.routes.StorageProtectionFacts
 import me.rerere.rikkihub.web.routes.StorageProtectionReason
+import me.rerere.rikkihub.web.routes.filterStorageFiles
 import me.rerere.rikkihub.web.routes.cleanStorageFilesProtected
 import me.rerere.rikkihub.web.routes.collectSettingsFileRefs
 import org.koin.compose.koinInject
@@ -137,7 +147,10 @@ fun SettingFilesPage(
     var pendingDelete by remember { mutableStateOf<ManagedFileEntity?>(null) }
     var showCleanSheet by remember { mutableStateOf(false) }
     var selectedCleanRange by remember { mutableStateOf(CleanRange.DAYS_7) }
-    val files by filesManager.observe(selectedFolder).collectAsState(initial = emptyList())
+    var cleaning by remember { mutableStateOf(false) }
+    val files = remember(filesManager, selectedFolder) { filesManager.observe(selectedFolder) }
+        .collectAsState(initial = emptyList()).value
+    val totalSize = remember(files) { files.sumOf { it.sizeBytes }.fileSizeToString() }
 
     if (pendingDelete != null) {
         val target = pendingDelete!!
@@ -184,6 +197,40 @@ fun SettingFilesPage(
     }
 
     if (showCleanSheet) {
+        var estimates by remember(files) { mutableStateOf<Map<CleanRange, CleanEstimate>?>(null) }
+        LaunchedEffect(files) {
+            estimates = withContext(Dispatchers.IO) {
+                if (settingsStore.settingsFlow.value.init) {
+                    runCatching { settingsStore.settingsSnapshot() }
+                }
+                val now = System.currentTimeMillis()
+                val batch = evaluator.prepareBatch(files.map { it.relativePath }, now)
+                val sizes = mutableMapOf<Long, Long>()
+                for (entity in files) {
+                    currentCoroutineContext().ensureActive()
+                    val file = filesManager.resolveUploadFile(entity) ?: continue
+                    val facts = StorageProtectionFacts(
+                        relativePath = entity.relativePath,
+                        canonicalFileUrl = "file://${file.absolutePath}",
+                        createdAt = entity.createdAt,
+                        leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
+                        nowMillis = now,
+                    )
+                    if (batch.evaluateProtection(facts).isEmpty()) {
+                        sizes[entity.id] = file.length()
+                    }
+                }
+                CleanRange.entries.associateWith { range ->
+                    val eligible = filterStorageFiles(files, query = null, olderThanDays = range.days, nowMillis = now)
+                    val deletable = eligible.filterTo(mutableSetOf()) { it.id in sizes }
+                    CleanEstimate(
+                        files = deletable,
+                        bytes = deletable.sumOf { sizes.getValue(it.id) },
+                        skipped = eligible.size - deletable.size,
+                    )
+                }
+            }
+        }
         val sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
@@ -194,21 +241,27 @@ fun SettingFilesPage(
         ) {
             CleanFilesSheet(
                 selectedRange = selectedCleanRange,
+                estimates = estimates,
                 onRangeSelected = { selectedCleanRange = it },
-                onClean = {
+                onClean = { estimate ->
                     showCleanSheet = false
+                    cleaning = true
                     scope.launch {
-                        if (settingsStore.settingsFlow.value.init) {
-                            runCatching { settingsStore.settingsSnapshot() }
+                        val summary = try {
+                            withContext(Dispatchers.IO) {
+                                // Recheck protection without expanding the set the user approved.
+                                cleanStorageFilesProtected(
+                                    entities = filesManager.list(selectedFolder).filter { it in estimate.files },
+                                    olderThanDays = null,
+                                    nowMillis = System.currentTimeMillis(),
+                                    evaluator = evaluator,
+                                    deleter = deleter,
+                                    resolveFile = filesManager::resolveUploadFile,
+                                )
+                            }
+                        } finally {
+                            cleaning = false
                         }
-                        val summary = cleanStorageFilesProtected(
-                            entities = filesManager.list(selectedFolder),
-                            olderThanDays = selectedCleanRange.days,
-                            nowMillis = System.currentTimeMillis(),
-                            evaluator = evaluator,
-                            deleter = deleter,
-                            resolveFile = { entity -> filesManager.resolveUploadFile(entity) },
-                        )
                         when {
                             summary.failedCount > 0 -> toaster.show(cleanFailedToast)
                             summary.skippedProtectedCount > 0 -> toaster.show(
@@ -218,6 +271,7 @@ fun SettingFilesPage(
                                     summary.skippedProtectedCount,
                                 )
                             )
+                            summary.deletedCount == 0 -> toaster.show(context.getString(R.string.setting_files_clean_empty))
                             else -> toaster.show(cleanedToast)
                         }
                     }
@@ -229,12 +283,23 @@ fun SettingFilesPage(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.setting_files_page_title)) },
+                title = {
+                    Column {
+                        Text(stringResource(R.string.setting_files_page_title), maxLines = 1)
+                        Text(
+                            stringResource(R.string.setting_files_total, files.size, totalSize),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                },
                 navigationIcon = { BackButton() },
                 actions = {
                     IconButton(
                         onClick = { showCleanSheet = true },
-                        enabled = files.isNotEmpty(),
+                        enabled = files.isNotEmpty() && !cleaning,
                     ) {
                         Icon(
                             imageVector = HugeIcons.Clean,
@@ -258,11 +323,13 @@ fun SettingFilesPage(
                     end = innerPadding.calculateEndPadding(layoutDirection),
                 )
         ) {
-            FolderRow(
-                folders = folders,
-                selectedFolder = selectedFolder,
-                onFolderSelected = { selectedFolder = it }
-            )
+            if (folders.size > 1) {
+                FolderRow(
+                    folders = folders,
+                    selectedFolder = selectedFolder,
+                    onFolderSelected = { selectedFolder = it },
+                )
+            }
 
             if (files.isEmpty()) {
                 Box(
@@ -306,16 +373,25 @@ private enum class CleanRange(val days: Int?) {
     ALL(null),
 }
 
+private data class CleanEstimate(
+    val files: Set<ManagedFileEntity>,
+    val bytes: Long,
+    val skipped: Int,
+)
+
 @Composable
 private fun CleanFilesSheet(
+    estimates: Map<CleanRange, CleanEstimate>?,
     selectedRange: CleanRange,
     onRangeSelected: (CleanRange) -> Unit,
-    onClean: () -> Unit,
+    onClean: (CleanEstimate) -> Unit,
 ) {
+    val selected = estimates?.getValue(selectedRange)
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 12.dp)
             .padding(bottom = 16.dp),
     ) {
@@ -335,7 +411,7 @@ private fun CleanFilesSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 48.dp)
+                        .heightIn(min = 44.dp)
                         .selectable(
                             selected = selectedRange == range,
                             role = Role.RadioButton,
@@ -352,19 +428,51 @@ private fun CleanFilesSheet(
                             stringResource(R.string.setting_files_page_clean_older_than_days, it)
                         } ?: stringResource(R.string.setting_files_page_clean_all),
                         style = MaterialTheme.typography.formLabel,
-                        modifier = Modifier.padding(start = 8.dp),
+                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                    )
+                    val estimate = estimates?.getValue(range)
+                    Text(
+                        text = if (estimate == null) "…" else stringResource(
+                            R.string.setting_files_clean_estimate,
+                            estimate.files.size,
+                            estimate.bytes.fileSizeToString(),
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
         }
 
-        TextButton(
-            onClick = onClean,
+        if (selected != null && selected.skipped > 0) {
+            Text(
+                stringResource(R.string.setting_files_clean_skipped, selected.skipped),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Button(
+            onClick = { selected?.let(onClean) },
+            enabled = selected != null && selected.files.isNotEmpty(),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.error,
+                contentColor = MaterialTheme.colorScheme.onError,
+            ),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = 8.dp),
         ) {
-            Text(stringResource(R.string.setting_files_page_clean_action))
+            Text(
+                when {
+                    selected == null -> stringResource(R.string.calculating)
+                    selected.files.isEmpty() -> stringResource(R.string.setting_files_clean_empty)
+                    else -> stringResource(
+                        R.string.setting_files_clean_delete,
+                        selected.files.size,
+                        selected.bytes.fileSizeToString(),
+                    )
+                }
+            )
         }
     }
 }

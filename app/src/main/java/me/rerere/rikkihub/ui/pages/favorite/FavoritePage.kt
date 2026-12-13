@@ -3,6 +3,20 @@ package me.rerere.rikkihub.ui.pages.favorite
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Delete01
+import me.rerere.hugeicons.stroke.Search01
+import me.rerere.hugeicons.stroke.Cancel01
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.IconButton
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.material3.CircularProgressIndicator
+import kotlinx.coroutines.delay
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,7 +72,27 @@ fun FavoritePage(vm: FavoriteVM = koinViewModel()) {
     val navController = LocalNavController.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-    val favorites = vm.nodeFavorites.collectAsStateWithLifecycle().value
+    val allFavorites by vm.nodeFavorites.collectAsStateWithLifecycle()
+    var search by rememberSaveable { mutableStateOf<String?>(null) }
+    BackHandler(enabled = search != null) { search = null }
+    val query = search.orEmpty().trim()
+    val previewMatches = remember(allFavorites, query) {
+        if (query.isEmpty()) emptySet<String>() else allFavorites.filter {
+            it.conversationTitle.contains(query, ignoreCase = true) || it.preview.contains(query, ignoreCase = true)
+        }.mapTo(hashSetOf()) { it.id }
+    }
+    var excerpts by remember(allFavorites, query) { mutableStateOf<Map<String, String>?>(null) }
+    LaunchedEffect(allFavorites, query) {
+        if (query.isNotEmpty()) {
+            delay(180)
+            excerpts = vm.matchingExcerpts(allFavorites.filterNot { it.id in previewMatches }, query)
+        }
+    }
+    val favorites = remember(allFavorites, query, excerpts) {
+        if (query.isEmpty()) allFavorites else allFavorites.mapNotNull { item ->
+            if (item.id in previewMatches) item else excerpts?.get(item.id)?.let { item.copy(preview = it) }
+        }
+    }
     val favoriteRemovedText = stringResource(R.string.favorite_page_removed)
     val undoText = stringResource(R.string.history_page_undo)
     val operationFailedText = stringResource(R.string.error_title_operation)
@@ -68,10 +102,49 @@ fun FavoritePage(vm: FavoriteVM = koinViewModel()) {
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    BackButton()
+                    BackButton {
+                        if (search != null) search = null else navController.popBackStack()
+                    }
                 },
                 title = {
-                    Text(stringResource(R.string.favorite_page_title))
+                    if (search == null) {
+                        Text(stringResource(R.string.favorite_page_title))
+                    } else {
+                        val focus = remember { FocusRequester() }
+                        LaunchedEffect(Unit) { focus.requestFocus() }
+                        val colors = MaterialTheme.colorScheme
+                        BasicTextField(
+                            value = search.orEmpty(),
+                            onValueChange = { search = it },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().focusRequester(focus)
+                                .background(colors.surfaceContainerHighest, RoundedCornerShape(12.dp))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+                            cursorBrush = SolidColor(colors.primary),
+                            decorationBox = { field ->
+                                Box {
+                                    if (search.isNullOrEmpty()) Text(
+                                        stringResource(R.string.history_page_search),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.onSurfaceVariant,
+                                    )
+                                    field()
+                                }
+                            },
+                        )
+                    }
+                },
+                actions = {
+                    if (search == null) {
+                        IconButton(onClick = { search = "" }) {
+                            Icon(HugeIcons.Search01, stringResource(R.string.history_page_search))
+                        }
+                    } else if (!search.isNullOrEmpty()) {
+                        IconButton(onClick = { search = "" }) {
+                            Icon(HugeIcons.Cancel01, stringResource(R.string.setting_page_search_clear))
+                        }
+                    }
                 },
                 colors = CustomColors.topBarColors,
                 expandedHeight = AppTopBarHeight,
@@ -89,10 +162,16 @@ fun FavoritePage(vm: FavoriteVM = koinViewModel()) {
                     .padding(innerPadding),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = stringResource(R.string.favorite_page_no_favorites),
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
-                )
+                if (query.isNotEmpty() && excerpts == null) {
+                    CircularProgressIndicator()
+                } else {
+                    Text(
+                        text = stringResource(
+                            if (query.isEmpty()) R.string.favorite_page_no_favorites else R.string.search_page_no_results
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                    )
+                }
             }
             return@Scaffold
         }

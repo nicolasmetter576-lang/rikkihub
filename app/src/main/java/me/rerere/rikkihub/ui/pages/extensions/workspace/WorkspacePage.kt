@@ -24,10 +24,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.material3.RadioButton
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.ui.draw.scale
 import androidx.compose.material3.Scaffold
-import androidx.compose.ui.semantics.Role
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -592,7 +594,7 @@ private fun EditWorkspaceDialog(
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
             ) {
                 OutlinedTextField(
                     value = name,
@@ -606,34 +608,30 @@ private fun EditWorkspaceDialog(
                     } else null,
                 )
                 if (onConfigureRemote != null) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = stringResource(R.string.workspace_storage_source),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        WorkspaceModeOption(!useRemote, R.string.workspace_storage_local, R.string.workspace_storage_local_desc) {
-                            useRemote = false
-                        }
-                        WorkspaceModeOption(useRemote, R.string.workspace_storage_remote, R.string.workspace_storage_remote_desc) {
-                            useRemote = true
-                        }
-                    }
+                    WorkspaceChoice(
+                        title = R.string.workspace_storage_source,
+                        choices = listOf(false to R.string.workspace_storage_local, true to R.string.workspace_storage_remote),
+                        selected = useRemote,
+                        description = if (useRemote) R.string.workspace_storage_remote_desc else R.string.workspace_storage_local_desc,
+                        onSelect = { useRemote = it },
+                    )
                 }
                 if (showModeOption) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        WorkspaceModeOption(mode == WorkspaceMode.NORMAL, R.string.workspace_mode_normal, R.string.workspace_mode_normal_desc) {
-                            mode = WorkspaceMode.NORMAL
-                        }
-                        WorkspaceModeOption(mode == WorkspaceMode.BOOK, R.string.workspace_mode_book, R.string.workspace_mode_book_desc) {
-                            mode = WorkspaceMode.BOOK
-                        }
-                        WorkspaceModeOption(
-                            mode == WorkspaceMode.HARNESS_MINIMAL,
-                            R.string.workspace_page_harness_minimal,
-                            R.string.workspace_page_harness_minimal_desc,
-                        ) { mode = WorkspaceMode.HARNESS_MINIMAL }
-                    }
+                    WorkspaceChoice(
+                        title = R.string.workspace_create_mode,
+                        choices = listOf(
+                            WorkspaceMode.NORMAL to R.string.workspace_mode_normal,
+                            WorkspaceMode.BOOK to R.string.workspace_mode_book,
+                            WorkspaceMode.HARNESS_MINIMAL to R.string.workspace_page_harness_minimal,
+                        ),
+                        selected = mode,
+                        description = when (mode) {
+                            WorkspaceMode.NORMAL -> R.string.workspace_mode_normal_desc
+                            WorkspaceMode.BOOK -> R.string.workspace_mode_book_desc
+                            WorkspaceMode.HARNESS_MINIMAL -> R.string.workspace_page_harness_minimal_desc
+                        },
+                        onSelect = { mode = it },
+                    )
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -654,6 +652,7 @@ private fun EditWorkspaceDialog(
                             )
                         }
                         Switch(
+                            modifier = Modifier.scale(0.86f),
                             checked = enableCodemode,
                             onCheckedChange = { enableCodemode = it },
                         )
@@ -707,24 +706,31 @@ private fun EditWorkspaceDialog(
 }
 
 @Composable
-private fun WorkspaceModeOption(selected: Boolean, @StringRes title: Int, @StringRes description: Int, onSelect: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .selectable(selected = selected, role = Role.RadioButton, onClick = onSelect)
-            .padding(vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RadioButton(selected = selected, onClick = null)
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(text = stringResource(title), style = MaterialTheme.typography.bodyMedium)
-            Text(
-                text = stringResource(description),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+private fun <T> WorkspaceChoice(
+    @StringRes title: Int,
+    choices: List<Pair<T, Int>>,
+    selected: T,
+    @StringRes description: Int,
+    onSelect: (T) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(stringResource(title), style = MaterialTheme.typography.labelMedium)
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(36.dp)) {
+            choices.forEachIndexed { index, (value, label) ->
+                SegmentedButton(
+                    selected = value == selected,
+                    onClick = { onSelect(value) },
+                    shape = SegmentedButtonDefaults.itemShape(index, choices.size),
+                    icon = {},
+                    contentPadding = PaddingValues(horizontal = 4.dp),
+                ) {
+                    Text(stringResource(label), style = MaterialTheme.typography.labelMedium, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
+        Text(stringResource(description), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

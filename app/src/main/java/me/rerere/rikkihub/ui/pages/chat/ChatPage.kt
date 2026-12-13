@@ -228,7 +228,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
 
     // 新会话发出第一条消息前，跟随抽屉当前选中的文件夹
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = LocalContext.current as ComponentActivity)
-    val selectedFolderId by drawerVm.selectedFolderId.collectAsStateWithLifecycle()
+    val drawerFilter by drawerVm.filter.collectAsStateWithLifecycle()
+    val selectedFolderId = (drawerFilter as? DrawerFilter.Folder)?.id
     LaunchedEffect(selectedFolderId) {
         vm.updateDraftFolder(selectedFolderId)
     }
@@ -1333,7 +1334,6 @@ private fun ChatPageContent(
                 TopBar(
                     settings = setting,
                     title = conversation.title,
-                    hasMessages = conversation.messageNodes.isNotEmpty(),
                     assistant = conversationAssistant,
                     cliAgentId = conversation.cliSession?.agentId,
                     creatorConversation = conversation.takeIf { CreatorAssistantDefinition.isCreator(it.assistantId) },
@@ -2504,7 +2504,6 @@ private fun ChatFilesPickerSheet(
 private fun TopBar(
     settings: Settings,
     title: String,
-    hasMessages: Boolean,
     assistant: Assistant,
     cliAgentId: String?,
     creatorConversation: Conversation?,
@@ -2522,8 +2521,6 @@ private fun TopBar(
     onNewChat: () -> Unit,
     onUpdateTitle: (String) -> Unit
 ) {
-    val scope = rememberCoroutineScope()
-    val toaster = LocalToaster.current
     val titleState = useEditState<String> {
         onUpdateTitle(it)
     }
@@ -2541,15 +2538,10 @@ private fun TopBar(
             }
         },
         title = {
-            val editTitleWarning = stringResource(R.string.chat_page_edit_title_warning)
             Surface(
                 onClick = {
                     if (stewardViewActive) return@Surface
-                    if (hasMessages) {
-                        titleState.open(title)
-                    } else {
-                        toaster.show(editTitleWarning, type = ToastType.Warning)
-                    }
+                    titleState.open(title)
                 },
                 color = Color.Transparent,
             ) {

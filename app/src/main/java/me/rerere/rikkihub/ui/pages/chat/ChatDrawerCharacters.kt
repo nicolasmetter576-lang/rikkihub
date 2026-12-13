@@ -15,14 +15,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.components.ai.PickerToolbar
+import me.rerere.rikkihub.ui.pages.character.CharacterVM
+import me.rerere.rikkihub.ui.pages.character.NewCharacterDialog
+import org.koin.androidx.compose.koinViewModel
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -36,23 +41,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.ArrowRight01
+import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.MaskTheater01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.character.CharacterListing
-import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.rikkihub.data.model.CharacterSummary
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.pages.character.CharacterAvatar
 import me.rerere.rikkihub.ui.pages.character.CharacterRow
-import me.rerere.rikkihub.ui.theme.compactSheetTitle
 
 /** 抽屉里的角色入口：一行“角色”（点开选择层），有收藏的角色时下面跟一条头像，点一下直接开聊。 */
 @Composable
 internal fun DrawerCharacterEntry(
     favourites: List<CharacterSummary>,
     onOpenPicker: () -> Unit,
+    onSearch: () -> Unit,
     onStartChat: (CharacterSummary) -> Unit,
 ) {
     Surface(
@@ -63,34 +66,22 @@ internal fun DrawerCharacterEntry(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
         Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onOpenPicker)
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.MaskTheater01,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = stringResource(R.string.character_page_title),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Icon(
-                    imageVector = HugeIcons.ArrowRight01,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                listOf(
+                    Triple(HugeIcons.MaskTheater01, R.string.character_page_title, onOpenPicker),
+                    Triple(HugeIcons.Search01, R.string.chat_page_search_chats, onSearch),
+                ).forEach { (icon, label, action) ->
+                    Row(
+                        modifier = Modifier.weight(1f).clickable(onClick = action)
+                            .padding(horizontal = 10.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(icon, null, Modifier.size(18.dp))
+                        Text(stringResource(label), style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
             }
             if (favourites.isNotEmpty()) {
                 LazyRow(
@@ -153,25 +144,32 @@ internal fun CharacterPickerSheet(
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = stringResource(R.string.character_page_title),
-                    style = MaterialTheme.typography.compactSheetTitle,
-                    modifier = Modifier.weight(1f),
+            var creating by remember { mutableStateOf(false) }
+            PickerToolbar(
+                query = query,
+                placeholder = stringResource(R.string.character_search),
+                onQueryChange = { vm.characterQuery.value = it },
+                onCreate = { creating = true },
+                onManage = onManage,
+            )
+            if (creating) {
+                val charactersVM = koinViewModel<CharacterVM>()
+                val navigator = LocalNavController.current
+                NewCharacterDialog(
+                    onDismiss = { creating = false },
+                    onCreate = { name ->
+                        creating = false
+                        charactersVM.createBlank(name) { id ->
+                            onDismiss()
+                            navigator.navigate(Screen.CharacterDetail(id.toString()))
+                        }
+                    },
                 )
-                TextButton(onClick = onManage) { Text(stringResource(R.string.character_picker_manage)) }
             }
             Text(
                 text = stringResource(R.string.character_picker_assistant, assistantName),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            OutlinedTextField(
-                value = query,
-                onValueChange = { vm.characterQuery.value = it },
-                singleLine = true,
-                label = { Text(stringResource(R.string.character_search)) },
-                modifier = Modifier.fillMaxWidth(),
             )
             val list = characters
             when {
@@ -187,7 +185,6 @@ internal fun CharacterPickerSheet(
                         style = MaterialTheme.typography.bodyMedium,
                         textAlign = TextAlign.Center,
                     )
-                    Button(onClick = onManage, shape = MaterialTheme.shapes.medium) { Text(stringResource(R.string.character_picker_manage)) }
                 }
                 list.isEmpty() -> Text(
                     text = stringResource(R.string.character_picker_no_match),

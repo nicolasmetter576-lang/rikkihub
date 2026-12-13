@@ -149,6 +149,31 @@ internal fun AssistantBasicContent(
                 }
             )
 
+            HorizontalDivider()
+            FormItem(
+                modifier = Modifier.padding(8.dp),
+                label = {
+                    Text(stringResource(R.string.assistant_page_chat_model))
+                },
+                description = {
+                    Text(stringResource(R.string.assistant_page_chat_model_desc))
+                },
+                content = {
+                    ModelSelector(
+                        modelId = assistant.chatModelId,
+                        providers = providers,
+                        type = ModelType.CHAT,
+                        onSelect = {
+                            onUpdate(
+                                assistant.copy(
+                                    chatModelId = it.id
+                                )
+                            )
+                        },
+                    )
+                }
+            )
+
             if (!CreatorAssistantDefinition.isCreator(assistant.id)) {
                 var showCollaboration by remember(assistant.id) { mutableStateOf(false) }
                 HorizontalDivider()
@@ -235,7 +260,12 @@ internal fun AssistantBasicContent(
                 FormItem(
                     modifier = Modifier.padding(8.dp),
                     label = { Text(stringResource(R.string.cli_title)) },
-                    description = { Text(agentName) },
+                    description = {
+                        Text(agentName)
+                        if (assistant.workspaceId != null || !settings.sharedCliWorkspaceId.isNullOrBlank()) {
+                            Text(stringResource(R.string.cli_assistant_default_banner))
+                        }
+                    },
                     tail = {
                         TextButton(
                             onClick = {
@@ -673,30 +703,6 @@ internal fun AssistantBasicContent(
                     )
                 }
             }
-            HorizontalDivider()
-            FormItem(
-                modifier = Modifier.padding(8.dp),
-                label = {
-                    Text(stringResource(R.string.assistant_page_chat_model))
-                },
-                description = {
-                    Text(stringResource(R.string.assistant_page_chat_model_desc))
-                },
-                content = {
-                    ModelSelector(
-                        modelId = assistant.chatModelId,
-                        providers = providers,
-                        type = ModelType.CHAT,
-                        onSelect = {
-                            onUpdate(
-                                assistant.copy(
-                                    chatModelId = it.id
-                                )
-                            )
-                        },
-                    )
-                }
-            )
         }
 
         Card(

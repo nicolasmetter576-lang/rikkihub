@@ -252,8 +252,6 @@ fun DownloadableFontStatus(font: DownloadableFont, modifier: Modifier = Modifier
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-        Text(stringResource(R.string.editor_font_license, font.license), style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -379,7 +377,14 @@ fun EditorTypographyControls(
                 optionToString = { editorFontLabel(it, display) },
                 optionLeading = { id -> Text("Aa", fontFamily = rememberEditorFontFamily(id, display)) },
             )
-            DownloadableFonts.byId(typography.font)?.let { font -> DownloadableFontStatus(font) }
+            DownloadableFonts.byId(typography.font)?.let { font ->
+                DownloadableFontStatus(font)
+                Text(
+                    stringResource(R.string.editor_font_license, font.license),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
 
             TypographyStepper(
                 label = stringResource(R.string.editor_typography_font_size),

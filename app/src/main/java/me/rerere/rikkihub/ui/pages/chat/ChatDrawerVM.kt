@@ -56,6 +56,16 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "ChatDrawerVM"
 
+internal sealed interface DrawerFilter {
+    data object All : DrawerFilter
+    data class Folder(val id: Uuid?) : DrawerFilter
+
+    fun accepts(item: Conversation): Boolean = when (this) {
+        All -> true
+        is Folder -> item.folderId == id
+    }
+}
+
 internal sealed interface DrawerBatchAction {
     data object Delete : DrawerBatchAction
     data object RegenerateTitles : DrawerBatchAction
@@ -91,9 +101,8 @@ class ChatDrawerVM(
         .map { it.assistantId }
         .distinctUntilChanged()
 
-    // 当前选中的文件夹筛选，null 表示「未归类」视图
-    private val _selectedFolderId = MutableStateFlow<Uuid?>(null)
-    val selectedFolderId: StateFlow<Uuid?> = _selectedFolderId.asStateFlow()
+    private val _filter = MutableStateFlow<DrawerFilter>(DrawerFilter.Folder(null))
+    internal val filter = _filter.asStateFlow()
 
     private val _batch = MutableStateFlow<DrawerBatchState?>(null)
     internal val batch = _batch.asStateFlow()
@@ -131,7 +140,7 @@ class ChatDrawerVM(
         val initial = DrawerBatchState(action, items.distinctBy { it.id })
         if (!_batch.compareAndSet(null, initial)) return false
         val sourceAssistant = settingsStore.settingsFlow.value.assistantId
-        val sourceFolder = selectedFolderId.value
+        val sourceFilter = filter.value
         viewModelScope.launch(Dispatchers.Default) {
             val succeeded = mutableSetOf<Uuid>()
             val skipped = mutableSetOf<Uuid>()
@@ -143,7 +152,7 @@ class ChatDrawerVM(
             initial.items.forEachIndexed { index, selected ->
                 currentCoroutineContext().ensureActive()
                 try {
-                    val outcome = if (selected.assistantId != sourceAssistant || selected.folderId != sourceFolder ||
+                    val outcome = if (selected.assistantId != sourceAssistant || !sourceFilter.accepts(selected) ||
                         settingsStore.settingsFlow.value.getAssistantById(sourceAssistant)?.enabled != true ||
                         chatService.drawerConversationBusy(selected.id)
                     ) BatchOutcome.SKIPPED else applyBatchAction(selected, action, folder, succeeded.isEmpty())
@@ -234,14 +243,15 @@ class ChatDrawerVM(
         .distinctUntilChanged()
 
     val conversations: Flow<PagingData<ConversationListItem>> =
-        combine(assistantIdFlow, _selectedFolderId, sortOrderFlow) { assistantId, folderId, sortOrder ->
-            Triple(assistantId, folderId, sortOrder)
-        }
-            .flatMapLatest { (assistantId, folderId, sortOrder) ->
-                val paging = if (folderId == null) {
-                    conversationRepo.getUnfiledConversationsOfAssistantPaging(assistantId, sortOrder)
-                } else {
-                    conversationRepo.getConversationsOfFolderPaging(folderId, sortOrder)
+        combine(assistantIdFlow, filter, sortOrderFlow, ::Triple)
+            .flatMapLatest { (assistantId, filter, sortOrder) ->
+                val paging = when (filter) {
+                    DrawerFilter.All -> conversationRepo.getConversationsOfAssistantPaging(assistantId, sortOrder)
+                    is DrawerFilter.Folder -> if (filter.id == null) {
+                        conversationRepo.getUnfiledConversationsOfAssistantPaging(assistantId, sortOrder)
+                    } else {
+                        conversationRepo.getConversationsOfFolderPaging(filter.id, sortOrder)
+                    }
                 }
                 paging.map { pagingData ->
                     pagingData
@@ -288,7 +298,7 @@ class ChatDrawerVM(
         // 避免继续显示上一个助手文件夹内的会话（文件夹是助手内分组）
         viewModelScope.launch {
             assistantIdFlow.collect {
-                _selectedFolderId.value = null
+                _filter.value = DrawerFilter.Folder(null)
             }
         }
     }
@@ -298,8 +308,26 @@ class ChatDrawerVM(
         savedStateHandle["scrollOffset"] = offset
     }
 
-    fun selectFolder(folderId: Uuid?) {
-        _selectedFolderId.value = folderId
+    internal fun selectFilter(filter: DrawerFilter) {
+        _filter.value = filter
+    }
+
+    internal fun undoDelete(result: DrawerBatchState, onFailure: (Int) -> Unit) {
+        viewModelScope.launch {
+            var failed = 0
+            for (item in result.items) {
+                if (item.id !in result.succeeded) continue
+                try {
+                    chatService.restoreConversation(item.id, expectedGeneration = item.generation + 1)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Cannot restore ${item.id}: ${e.javaClass.simpleName}")
+                    failed++
+                }
+            }
+            if (failed > 0) onFailure(failed)
+        }
     }
 
     fun createFolder(name: String) {
@@ -329,8 +357,8 @@ class ChatDrawerVM(
         viewModelScope.launch {
             // 经 ChatService 删除：会同步清空活跃 session 内存态的 folderId，避免整对象保存写回已删文件夹
             chatService.deleteFolder(folderId)
-            if (_selectedFolderId.value == folderId) {
-                _selectedFolderId.value = null
+            if (_filter.value == DrawerFilter.Folder(folderId)) {
+                _filter.value = DrawerFilter.Folder(null)
             }
         }
         return true

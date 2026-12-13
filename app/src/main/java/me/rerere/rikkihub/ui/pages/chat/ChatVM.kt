@@ -2,6 +2,8 @@ package me.rerere.rikkihub.ui.pages.chat
 
 import me.rerere.rikkihub.data.ai.polish.PromptPolishHandler
 
+import me.rerere.rikkihub.ui.hooks.assistantSwitchTarget
+import me.rerere.rikkihub.ui.hooks.readBooleanPreference
 import android.app.Application
 import android.content.Context
 import androidx.compose.runtime.Composable
@@ -226,6 +228,20 @@ class ChatVM(
 
     // MCP管理器
     val mcpManager = chatService.mcpManager
+
+    fun switchAssistant(assistantId: Uuid, onSelected: (Uuid) -> Unit) {
+        viewModelScope.launch {
+            val written = settingsStore.tryUpdate { latest ->
+                if (latest.assistants.any { it.id == assistantId }) latest.copy(assistantId = assistantId)
+                else latest
+            }
+            if (!written) return@launch
+            val target = assistantSwitchTarget(context::readBooleanPreference) {
+                conversationRepo.getFirstConversationIdOfAssistant(assistantId)
+            }
+            if (settingsStore.settingsFlow.value.assistantId == assistantId) onSelected(target)
+        }
+    }
 
     // 更新设置：在最新的设置上修改，不整份写回界面手里的快照
     fun updateSettings(transform: (Settings) -> Settings): Job {
@@ -675,11 +691,6 @@ class ChatVM(
             )
         }
     }
-
-    fun deleteConversation(conversation: Conversation): Job =
-        viewModelScope.launch {
-            conversationRepo.deleteConversation(conversation)
-        }
 
     fun updatePinnedStatus(conversation: Conversation) {
         viewModelScope.launch {

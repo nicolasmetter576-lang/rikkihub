@@ -8,15 +8,12 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - Theme
   - Color Mode
   - Dynamic Color [switch]
-  - Theme
   - AMOLED Dark Mode
   - Intense black
-- Interface
-  - Workspace Markdown size effects [switch]
+- Message Display
   - Code Block Auto Wrap [switch]
   - Code Block Auto Collapse [switch]
   - Show Line Numbers [switch]
-- Message Display
   - Chat Font
   - Custom Font
   - Chat Font Size
@@ -58,7 +55,6 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - TTS Skip Bracketed Content [switch]
   - Auto-play TTS After Generation [switch]
   - Keep listening during replies in voice mode [switch]
-- Notifications
   - Enable notification after message generated
   - Live Update Notification [switch]
 - Floating Window
@@ -98,6 +94,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Keep-alive watchdog
   - Features using Root
 - Editor
+  - Workspace Markdown size effects [switch]
   - Font and spacing for the on-device editor and preview (separate from Web).
   - Auto-close pairs [switch]
   - Page turn mode
@@ -105,21 +102,11 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Toolbar position
   - Toolbar layout
   - Toolbar size
-- Network
-  - Automatic retry [switch]
-  - Retry when rate limited [switch]
-  - Configure
-  - Test Connection
-- LAN sync
-  - Enable LAN sync
-  - Keep syncing in the background
-  - Device name
-  - This device's ID
-  - Add device
 
 ## Models & Services
 
 - Default Model
+  - models.dev · Capabilities and reference prices
   - Auto-generate Conversation Titles [switch]
   - DeepSeek Native Title [switch]
   - Enable Chat Suggestions [switch]
@@ -134,6 +121,11 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - Search Service
 - Speech Services
 - Media
+- Network
+  - Automatic retry [switch]
+  - Retry when rate limited [switch]
+  - Proxy
+  - Test Connection
 - MCP
 - CC Disguise Config
 - Cache keep-alive
@@ -225,6 +217,12 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 
 - Data Backup
 - Storage Management
+- LAN sync
+  - Enable LAN sync
+  - Keep syncing in the background
+  - Device name
+  - This device's ID
+  - Add device
 - Request Logs
 - Web Server
   - Port

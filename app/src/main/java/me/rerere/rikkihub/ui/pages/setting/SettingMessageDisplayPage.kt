@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
@@ -141,8 +142,89 @@ fun SettingMessageDisplayPage(vm: SettingVM = koinViewModel()) {
             state = rememberSettingSearchListState(),
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding + PaddingValues(8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            item {
+                var preview by remember(displaySetting) { mutableStateOf(displaySetting) }
+                CardGroup(modifier = Modifier.padding(horizontal = AppSpacing.xxs)) {
+                    formItem(
+                        headlineContent = { Text(stringResource(R.string.setting_theme_page_preview)) },
+                        trailingContent = {
+                            TextButton(onClick = {
+                                val defaults = DisplaySetting()
+                                preview = displaySetting.copy(
+                                    chatFontFamily = defaults.chatFontFamily,
+                                    fontSizeRatio = defaults.fontSizeRatio,
+                                    chatFontWeight = defaults.chatFontWeight,
+                                    chatLineHeightRatio = defaults.chatLineHeightRatio,
+                                    chatParagraphSpacingRatio = defaults.chatParagraphSpacingRatio,
+                                    chatLetterSpacingSp = defaults.chatLetterSpacingSp,
+                                )
+                                updateDisplaySetting(preview)
+                            }) {
+                                Text(stringResource(R.string.editor_typography_reset))
+                            }
+                        },
+                    ) {
+                        val base = MaterialTheme.typography.bodyLarge
+                        CompositionLocalProvider(LocalSettings provides settings.copy(displaySetting = preview)) {
+                            ChatMessageBody(
+                                content = stringResource(R.string.setting_display_page_font_size_preview),
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 210.dp).verticalScroll(rememberScrollState()),
+                                style = base.copy(
+                                    fontFamily = chatFontFamily,
+                                    fontSize = base.fontSize * preview.fontSizeRatio,
+                                    lineHeight = base.lineHeight * preview.fontSizeRatio,
+                                ),
+                            )
+                        }
+                    }
+                    displaySlider(
+                        title = R.string.setting_display_page_font_size_title,
+                        value = preview.fontSizeRatio,
+                        range = 0.5f..2f,
+                        steps = 29,
+                        onChange = { preview = preview.copy(fontSizeRatio = it) },
+                        onFinish = { updateDisplaySetting(displaySetting.copy(fontSizeRatio = preview.fontSizeRatio)) },
+                    )
+                    displaySlider(
+                        title = R.string.setting_display_page_chat_font_weight,
+                        value = preview.chatFontWeight.toFloat(),
+                        range = 100f..900f,
+                        steps = 7,
+                        label = preview.chatFontWeight.toString(),
+                        onChange = { preview = preview.copy(chatFontWeight = it.roundToInt()) },
+                        onFinish = { updateDisplaySetting(displaySetting.copy(chatFontWeight = preview.chatFontWeight)) },
+                    )
+                    displaySlider(
+                        title = R.string.editor_typography_line_height,
+                        value = preview.chatLineHeightRatio,
+                        range = 0.75f..2f,
+                        steps = 24,
+                        onChange = { preview = preview.copy(chatLineHeightRatio = it) },
+                        onFinish = { updateDisplaySetting(displaySetting.copy(chatLineHeightRatio = preview.chatLineHeightRatio)) },
+                    )
+                    displaySlider(
+                        title = R.string.setting_display_page_chat_paragraph_spacing,
+                        value = preview.chatParagraphSpacingRatio,
+                        range = 0f..2f,
+                        steps = 19,
+                        enabled = preview.renderChatMarkdown,
+                        onChange = { preview = preview.copy(chatParagraphSpacingRatio = it) },
+                        onFinish = { updateDisplaySetting(displaySetting.copy(chatParagraphSpacingRatio = preview.chatParagraphSpacingRatio)) },
+                    )
+                    displaySlider(
+                        title = R.string.editor_typography_letter_spacing,
+                        value = preview.chatLetterSpacingSp,
+                        range = -1f..3f,
+                        steps = 39,
+                        label = "%+.1f sp".format(preview.chatLetterSpacingSp),
+                        onChange = { preview = preview.copy(chatLetterSpacingSp = it) },
+                        onFinish = { updateDisplaySetting(displaySetting.copy(chatLetterSpacingSp = preview.chatLetterSpacingSp)) },
+                    )
+                }
+            }
+
             item {
                 CardGroup(
                     modifier = Modifier.padding(horizontal = AppSpacing.xxs),
@@ -234,85 +316,29 @@ fun SettingMessageDisplayPage(vm: SettingVM = koinViewModel()) {
                 }
             }
 
-
             item {
-                var preview by remember(displaySetting) { mutableStateOf(displaySetting) }
-                CardGroup(modifier = Modifier.padding(horizontal = AppSpacing.xxs)) {
-                    displaySlider(
-                        title = R.string.setting_display_page_font_size_title,
-                        value = preview.fontSizeRatio,
-                        range = 0.5f..2f,
-                        steps = 29,
-                        onChange = { preview = preview.copy(fontSizeRatio = it) },
-                        onFinish = { updateDisplaySetting(displaySetting.copy(fontSizeRatio = preview.fontSizeRatio)) },
-                    )
-                    displaySlider(
-                        title = R.string.setting_display_page_chat_font_weight,
-                        value = preview.chatFontWeight.toFloat(),
-                        range = 100f..900f,
-                        steps = 7,
-                        label = preview.chatFontWeight.toString(),
-                        onChange = { preview = preview.copy(chatFontWeight = it.roundToInt()) },
-                        onFinish = { updateDisplaySetting(displaySetting.copy(chatFontWeight = preview.chatFontWeight)) },
-                    )
-                    displaySlider(
-                        title = R.string.editor_typography_line_height,
-                        value = preview.chatLineHeightRatio,
-                        range = 0.75f..2f,
-                        steps = 24,
-                        onChange = { preview = preview.copy(chatLineHeightRatio = it) },
-                        onFinish = { updateDisplaySetting(displaySetting.copy(chatLineHeightRatio = preview.chatLineHeightRatio)) },
-                    )
-                    displaySlider(
-                        title = R.string.setting_display_page_chat_paragraph_spacing,
-                        value = preview.chatParagraphSpacingRatio,
-                        range = 0f..2f,
-                        steps = 19,
-                        enabled = preview.renderChatMarkdown,
-                        onChange = { preview = preview.copy(chatParagraphSpacingRatio = it) },
-                        onFinish = { updateDisplaySetting(displaySetting.copy(chatParagraphSpacingRatio = preview.chatParagraphSpacingRatio)) },
-                    )
-                    displaySlider(
-                        title = R.string.editor_typography_letter_spacing,
-                        value = preview.chatLetterSpacingSp,
-                        range = -1f..3f,
-                        steps = 39,
-                        label = "%+.1f sp".format(preview.chatLetterSpacingSp),
-                        onChange = { preview = preview.copy(chatLetterSpacingSp = it) },
-                        onFinish = { updateDisplaySetting(displaySetting.copy(chatLetterSpacingSp = preview.chatLetterSpacingSp)) },
-                    )
-                    formItem(
-                        headlineContent = { Text(stringResource(R.string.setting_theme_page_preview)) },
-                        trailingContent = {
-                            TextButton(onClick = {
-                                val defaults = DisplaySetting()
-                                preview = displaySetting.copy(
-                                    chatFontFamily = defaults.chatFontFamily,
-                                    fontSizeRatio = defaults.fontSizeRatio,
-                                    chatFontWeight = defaults.chatFontWeight,
-                                    chatLineHeightRatio = defaults.chatLineHeightRatio,
-                                    chatParagraphSpacingRatio = defaults.chatParagraphSpacingRatio,
-                                    chatLetterSpacingSp = defaults.chatLetterSpacingSp,
-                                )
-                                updateDisplaySetting(preview)
-                            }) {
-                                Text(stringResource(R.string.editor_typography_reset))
-                            }
-                        },
-                    ) {
-                        val base = MaterialTheme.typography.bodyLarge
-                        CompositionLocalProvider(LocalSettings provides settings.copy(displaySetting = preview)) {
-                            ChatMessageBody(
-                                content = stringResource(R.string.setting_display_page_font_size_preview),
-                                modifier = Modifier.fillMaxWidth().heightIn(max = 210.dp).verticalScroll(rememberScrollState()),
-                                style = base.copy(
-                                    fontFamily = chatFontFamily,
-                                    fontSize = base.fontSize * preview.fontSizeRatio,
-                                    lineHeight = base.lineHeight * preview.fontSizeRatio,
-                                ),
-                            )
-                        }
-                    }
+                CardGroup(
+                    modifier = Modifier.padding(horizontal = AppSpacing.xxs),
+                    title = { Text(stringResource(R.string.setting_page_code_display_settings)) },
+                ) {
+                    switchItem(
+                        checked = displaySetting.codeBlockAutoWrap,
+                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(codeBlockAutoWrap = it)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_code_block_auto_wrap_desc)) },
+                        searchKey = R.string.setting_display_page_code_block_auto_wrap_title,
+                    ) { Text(stringResource(R.string.setting_display_page_code_block_auto_wrap_title)) }
+                    switchItem(
+                        checked = displaySetting.codeBlockAutoCollapse,
+                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(codeBlockAutoCollapse = it)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_code_block_auto_collapse_desc)) },
+                        searchKey = R.string.setting_display_page_code_block_auto_collapse_title,
+                    ) { Text(stringResource(R.string.setting_display_page_code_block_auto_collapse_title)) }
+                    switchItem(
+                        checked = displaySetting.showLineNumbers,
+                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(showLineNumbers = it)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_show_line_numbers_desc)) },
+                        searchKey = R.string.setting_display_page_show_line_numbers_title,
+                    ) { Text(stringResource(R.string.setting_display_page_show_line_numbers_title)) }
                 }
             }
 
@@ -448,7 +474,7 @@ private fun CardGroupScope.displaySlider(
                 enabled = enabled,
                 valueRange = range,
                 steps = steps,
-                modifier = Modifier.weight(1.8f).semantics {
+                modifier = Modifier.weight(1.8f).height(26.dp).semantics {
                     contentDescription = name
                     stateDescription = label
                 },

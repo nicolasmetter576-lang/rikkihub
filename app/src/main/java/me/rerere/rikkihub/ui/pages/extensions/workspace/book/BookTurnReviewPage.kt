@@ -73,7 +73,7 @@ import org.koin.core.parameter.parametersOf
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * 一轮改动的审阅页：按文件列出这一轮改了什么，每块选接受或拒绝，选好后“完成”一次写回。
+ * 一轮改动的审阅页：按文件列出这一轮改了什么，按选择换回原文。
  * 已审阅的只读查看，顶部可以撤销。不进编辑器。
  */
 @Composable
@@ -93,6 +93,8 @@ fun BookTurnReviewPage(workspaceId: String, conversationId: String, messageId: S
     var restoring by remember { mutableStateOf<TurnFileDto?>(null) }
     val review = state.review
     val reviewing = review != null && review.status == TurnStatus.PENDING
+    val completeLabel = if (state.rejectCount == 0) stringResource(R.string.book_turn_done)
+        else stringResource(R.string.book_turn_revert_count, state.rejectCount)
 
     LaunchedEffect(vm) {
         vm.notices.collect { notice ->
@@ -145,7 +147,7 @@ fun BookTurnReviewPage(workspaceId: String, conversationId: String, messageId: S
                             onClick = { if (state.rejectCount > 0) confirmComplete = true else vm.complete() },
                             enabled = !state.busy,
                             modifier = Modifier.testTag("book-turn-done"),
-                        ) { Text(stringResource(R.string.book_turn_done)) }
+                        ) { Text(completeLabel) }
                     }
                 },
                 colors = CustomColors.topBarColors,
@@ -179,7 +181,7 @@ fun BookTurnReviewPage(workspaceId: String, conversationId: String, messageId: S
 
     RikkaConfirmDialog(
         show = confirmComplete,
-        title = stringResource(R.string.book_turn_done),
+        title = completeLabel,
         confirmText = stringResource(R.string.common_confirm),
         dismissText = stringResource(R.string.common_cancel),
         onConfirm = {
@@ -242,10 +244,16 @@ private fun TurnReviewContent(
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = AppSpacing.md, vertical = AppSpacing.xs)) {
         item(key = "summary") {
             Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
-                val count = review.files.sumOf { file -> file.blocks.count { it.state == TurnBlockDto.BlockState.PENDING } }
+                val count = review.files.sumOf { file ->
+                    if (file.done || file.kind == TurnFileDto.Kind.DELETED) 0
+                    else file.blocks.count { it.state == TurnBlockDto.BlockState.PENDING }
+                }
                 Text(
-                    if (review.status == TurnStatus.PENDING) stringResource(R.string.book_turn_summary, count, state.rejectCount)
-                    else stringResource(R.string.book_turn_reviewed_summary, review.reverted),
+                    when {
+                        review.status != TurnStatus.PENDING -> stringResource(R.string.book_turn_reviewed_summary, review.reverted)
+                        count > 0 -> stringResource(R.string.book_turn_summary, count)
+                        else -> stringResource(R.string.book_turn_card, review.files.size)
+                    },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
@@ -380,7 +388,7 @@ private fun FileNotes(file: TurnFileDto, outcome: TurnFileOutcome?) {
     if (file.layout > 0) Note(stringResource(R.string.book_turn_layout_more, file.layout))
 }
 
-/** 一块：两稿上下排，底下一行是接受 / 拒绝，或者这块现在的状态。 */
+/** 一块：两稿上下排，底下一行是保留现稿 / 换回原文，或者这块现在的状态。 */
 @Composable
 private fun TurnBlock(file: TurnFileDto, block: TurnBlockDto, rejected: Boolean, enabled: Boolean, onToggle: () -> Unit, onHistory: () -> Unit) {
     Column(
@@ -418,7 +426,7 @@ private fun TurnBlock(file: TurnFileDto, block: TurnBlockDto, rejected: Boolean,
     }
 }
 
-/** 两态切换：接受（默认）/ 拒绝，32dp 高。 */
+/** 两态切换：保留现稿（默认）/ 换回原文，32dp 高。 */
 @Composable
 private fun Choice(rejected: Boolean, enabled: Boolean, onToggle: () -> Unit) {
     SingleChoiceSegmentedButtonRow(Modifier.height(32.dp).testTag("book-turn-choice")) {

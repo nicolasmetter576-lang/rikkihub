@@ -21,7 +21,17 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.text.style.TextOverflow
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.MoreVertical
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.Dp
+import me.rerere.rikkihub.utils.moveByKey
+import sh.calvin.reorderable.ReorderableItem
+import sh.calvin.reorderable.rememberReorderableLazyGridState
 import me.rerere.rikkihub.ui.pages.extensions.workspace.specialistCapabilitiesText
 import androidx.compose.foundation.text.selection.SelectionContainer
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
@@ -79,8 +89,18 @@ fun SubagentLibraryPage(presetId: String? = null, vm: SubagentLibraryVM = koinVi
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf<SpecialistCategory?>(null) }
     val grid = rememberLazyGridState()
+    val haptic = LocalHapticFeedback.current
     val settings = LocalSettings.current
     val presets = remember(state.presets) { state.presets.orEmpty().sortedWith(compareBy({ it.sortOrder }, { it.key })) }
+    val canCreate = !state.corrupt && !state.loading && !state.busy && state.presets != null &&
+        presets.size < SUBAGENT_LIBRARY_UI_LIMIT && state.error != R.string.subagent_library_page_load_failed
+    val visible = remember(presets, filter, query) {
+        presets.filter { (filter == null || filter == it.category) && it.matchesQuery(query) }.groupBy { it.category }
+    }
+    var dragOrder by remember(presets, filter, query) { mutableStateOf<List<WorkspaceSubagentPreset>>(emptyList()) }
+    val reorder = rememberReorderableLazyGridState(grid) { from, to ->
+        dragOrder = dragOrder.moveByKey({ it.id }, from.key, to.key)
+    }
     val missing = remember(presets) { SpecialistPresets.missing(presets, upgrading = false) }
     val conflicts = missing.filter { role -> presets.any { it.key == role.key || it.id == role.id } }
     val assignments = remember(state.workspaces, presets) {
@@ -97,7 +117,13 @@ fun SubagentLibraryPage(presetId: String? = null, vm: SubagentLibraryVM = koinVi
     }
     if (state.draft == null) Scaffold(
         topBar = { TopAppBar(title = { Text(stringResource(R.string.subagent_library_page_title)) },
-            navigationIcon = { BackButton() }, colors = CustomColors.topBarColors, expandedHeight = AppTopBarHeight) },
+            navigationIcon = { BackButton() },
+            actions = {
+                Text("${presets.size} / $SUBAGENT_LIBRARY_UI_LIMIT", style = MaterialTheme.typography.labelMedium)
+                IconButton(onClick = { vm.edit() }, enabled = canCreate) {
+                    Icon(HugeIcons.Add01, stringResource(R.string.specialist_new))
+                }
+            }, colors = CustomColors.topBarColors, expandedHeight = AppTopBarHeight) },
         containerColor = CustomColors.topBarColors.containerColor,
     ) { padding ->
         LazyVerticalGrid(
@@ -107,7 +133,7 @@ fun SubagentLibraryPage(presetId: String? = null, vm: SubagentLibraryVM = koinVi
             verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
         ) {
             item(span = { GridItemSpan(maxLineSpan) }) {
-                Column(Modifier.padding(bottom = AppSpacing.sm), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
                     OutlinedTextField(
                         value = query, onValueChange = { query = it }, singleLine = true,
                         placeholder = { Text(stringResource(R.string.specialist_search)) },
@@ -124,15 +150,6 @@ fun SubagentLibraryPage(presetId: String? = null, vm: SubagentLibraryVM = koinVi
                             Text(stringResource(R.string.workspace_subagent_preset_repair))
                         }
                     } else {
-                        val canCreate = !state.loading && !state.busy && state.presets != null &&
-                            state.presets.orEmpty().size < SUBAGENT_LIBRARY_UI_LIMIT &&
-                            state.error != R.string.subagent_library_page_load_failed
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { vm.edit() }, enabled = canCreate, shape = MaterialTheme.shapes.medium) {
-                                Text(stringResource(R.string.specialist_new))
-                            }
-                            Text("${presets.size} / $SUBAGENT_LIBRARY_UI_LIMIT", style = MaterialTheme.typography.labelMedium)
-                        }
                         if (state.presets != null && missing.isNotEmpty()) {
                             Text(stringResource(R.string.specialist_missing, missing.joinToString { it.key }),
                                 style = MaterialTheme.typography.bodySmall)
@@ -142,18 +159,20 @@ fun SubagentLibraryPage(presetId: String? = null, vm: SubagentLibraryVM = koinVi
                                 Text(stringResource(R.string.specialist_restore))
                             }
                         }
-                        Row(
-                            Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
-                        ) {
-                            FilterChip(selected = filter == null, onClick = { filter = null },
-                                label = { Text(stringResource(R.string.specialist_all)) })
-                            SpecialistCategory.entries.forEach { category ->
-                                FilterChip(selected = filter == category, onClick = { filter = category },
-                                    label = { Text(specialistCategoryName(category)) })
+                        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                            Row(
+                                Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                            ) {
+                                FilterChip(selected = filter == null, onClick = { filter = null },
+                                    label = { Text(stringResource(R.string.specialist_all)) })
+                                SpecialistCategory.entries.forEach { category ->
+                                    FilterChip(selected = filter == category, onClick = { filter = category },
+                                        label = { Text(specialistCategoryName(category)) })
+                                }
                             }
                         }
-                        if (presets.isNotEmpty() && presets.none { (filter == null || filter == it.category) && it.matchesQuery(query) }) {
+                        if (presets.isNotEmpty() && visible.isEmpty()) {
                             Text(stringResource(R.string.specialist_no_matches))
                         }
                         if (state.presets.orEmpty().size >= SUBAGENT_LIBRARY_UI_LIMIT) {
@@ -164,75 +183,94 @@ fun SubagentLibraryPage(presetId: String? = null, vm: SubagentLibraryVM = koinVi
                 }
             }
             if (!state.corrupt) for (category in SpecialistCategory.entries) {
-                if (filter != null && filter != category) continue
-                val group = presets.filter { it.category == category && it.matchesQuery(query) }
-                if (group.isEmpty()) continue
+                val group = dragOrder.takeIf { it.firstOrNull()?.category == category } ?: visible[category] ?: continue
                 if (filter == null) item(key = "group_$category", span = { GridItemSpan(maxLineSpan) }) {
-                    Text(specialistCategoryName(category), Modifier.padding(AppSpacing.sm),
+                    Text(specialistCategoryName(category), Modifier.padding(horizontal = AppSpacing.xxs),
                         style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                 }
                 itemsIndexed(group, key = { _, preset -> preset.id }) { index, preset ->
                     val enabled = !state.busy && state.error != R.string.subagent_library_page_load_failed
                     var showMenu by remember { mutableStateOf(false) }
-                    Card(
-                        onClick = { vm.edit(preset) }, enabled = enabled, modifier = Modifier.fillMaxWidth(),
-                        shape = MaterialTheme.shapes.medium, colors = CustomColors.cardColorsOnSurfaceContainer,
-                    ) {
-                        Column(Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
-                            verticalArrangement = Arrangement.spacedBy(AppSpacing.xxs)) {
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Text(preset.name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                Box {
-                                    IconButton(onClick = { showMenu = true }, enabled = enabled) {
-                                        Icon(HugeIcons.MoreVertical, stringResource(R.string.specialist_more))
-                                    }
-                                    DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                                        DropdownMenuItem(text = { Text(stringResource(R.string.workspace_subagent_preset_clone)) },
-                                            enabled = presets.size < SUBAGENT_LIBRARY_UI_LIMIT, onClick = {
-                                                showMenu = false
-                                                vm.edit(preset, clone = true)
-                                            })
-                                        for (offset in listOf(-1, 1)) {
-                                            DropdownMenuItem(
-                                                text = { Text(stringResource(if (offset < 0) R.string.workspace_subagent_preset_up else R.string.workspace_subagent_preset_down)) },
-                                                enabled = query.isBlank() && index + offset in group.indices,
+                    ReorderableItem(
+                        state = reorder, key = preset.id,
+                        enabled = dragOrder.isEmpty() || dragOrder.first().category == category,
+                    ) { dragging ->
+                        Card(
+                            onClick = { vm.edit(preset) }, enabled = enabled,
+                            modifier = Modifier.fillMaxWidth()
+                                .scale(if (dragging) 0.95f else 1f)
+                                .longPressDraggableHandle(
+                                    enabled = enabled && group.size > 1,
+                                    onDragStarted = {
+                                        dragOrder = group
+                                        haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+                                    },
+                                    onDragStopped = {
+                                        vm.reorder(presets, dragOrder)
+                                        dragOrder = emptyList()
+                                        haptic.performHapticFeedback(HapticFeedbackType.GestureEnd)
+                                    },
+                                ),
+                            shape = MaterialTheme.shapes.medium, colors = CustomColors.cardColorsOnSurfaceContainer,
+                        ) {
+                            Column(Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
+                                verticalArrangement = Arrangement.spacedBy(AppSpacing.xxs)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(preset.name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Box {
+                                        IconButton(onClick = { showMenu = true }, enabled = enabled) {
+                                            Icon(HugeIcons.MoreVertical, stringResource(R.string.specialist_more))
+                                        }
+                                        DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                                            DropdownMenuItem(text = { Text(stringResource(R.string.workspace_subagent_preset_clone)) },
+                                                enabled = presets.size < SUBAGENT_LIBRARY_UI_LIMIT, onClick = {
+                                                    showMenu = false
+                                                    vm.edit(preset, clone = true)
+                                                })
+                                            for (offset in listOf(-1, 1)) {
+                                                DropdownMenuItem(
+                                                    text = { Text(stringResource(if (offset < 0) R.string.workspace_subagent_preset_up else R.string.workspace_subagent_preset_down)) },
+                                                    enabled = index + offset in group.indices,
+                                                    onClick = {
+                                                        showMenu = false
+                                                        vm.reorder(presets, group.moveByKey({ it.id }, preset.id, group[index + offset].id))
+                                                    },
+                                                )
+                                            }
+                                            DropdownMenuItem(text = { Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error) },
                                                 onClick = {
                                                     showMenu = false
-                                                    vm.move(presets, preset, offset)
-                                                },
-                                            )
+                                                    deleting = preset
+                                                })
                                         }
-                                        DropdownMenuItem(text = { Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error) },
-                                            onClick = {
-                                                showMenu = false
-                                                deleting = preset
-                                            })
                                     }
                                 }
-                            }
-                            Text(preset.description, style = MaterialTheme.typography.bodySmall,
-                                minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text(specialistCapabilitiesText(preset.capabilities), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                            if (workspaceSubagentPresetKnownModelUnavailable(settings, preset, null)) {
-                                Text(stringResource(R.string.specialist_unavailable), style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error)
-                            }
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    when {
-                                        preset.builtinKind != null -> stringResource(R.string.specialist_system)
-                                        assignments[preset.id].isNullOrEmpty() -> preset.key
-                                        else -> stringResource(R.string.subagent_library_page_assignment_count, assignments[preset.id].orEmpty().size)
-                                    },
-                                    Modifier.weight(1f), style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                )
-                                val label = stringResource(R.string.specialist_enabled, preset.name)
-                                Switch(checked = preset.enabled, enabled = enabled,
-                                    modifier = Modifier.semantics { contentDescription = label },
-                                    onCheckedChange = { vm.setEnabled(preset, it) })
+                                Text(preset.description, style = MaterialTheme.typography.bodySmall,
+                                    minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                if (preset.builtinKind != null || !assignments[preset.id].isNullOrEmpty()) {
+                                    Text(
+                                        if (preset.builtinKind != null) stringResource(R.string.specialist_system)
+                                        else stringResource(R.string.subagent_library_page_assignment_count, assignments[preset.id].orEmpty().size),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                                if (workspaceSubagentPresetKnownModelUnavailable(settings, preset, null)) {
+                                    Text(stringResource(R.string.specialist_unavailable), style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error)
+                                }
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        specialistCapabilitiesText(preset.capabilities),
+                                        Modifier.weight(1f), style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val label = stringResource(R.string.specialist_enabled, preset.name)
+                                    Switch(checked = preset.enabled, enabled = enabled,
+                                        modifier = Modifier.scale(0.82f).semantics { contentDescription = label },
+                                        onCheckedChange = { vm.setEnabled(preset, it) })
+                                }
                             }
                         }
                     }
@@ -247,7 +285,7 @@ fun SubagentLibraryPage(presetId: String? = null, vm: SubagentLibraryVM = koinVi
             draft = draft.role, conflict = draft.conflict, busy = state.busy,
             corrupt = state.corrupt || state.presets == null, workspace = null, presets = state.presets,
             onChange = vm::updateRole, onSave = vm::save, onDismiss = vm::dismissDraft,
-            assignmentsChanged = draft.workspaceIds != draft.originalWorkspaceIds,
+            hasChanges = draft.role != draft.originalRole || draft.workspaceIds != draft.originalWorkspaceIds,
             global = true, saveBlocked = blocked || state.loading || state.error == R.string.subagent_library_page_load_failed,
             extraContent = {
                 Text(stringResource(R.string.subagent_library_page_notice), style = MaterialTheme.typography.bodySmall)

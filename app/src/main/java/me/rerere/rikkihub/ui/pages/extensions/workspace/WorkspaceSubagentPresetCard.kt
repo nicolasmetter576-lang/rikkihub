@@ -305,7 +305,7 @@ internal fun WorkspaceSubagentPresetEditor(
     onDismiss: () -> Unit,
     global: Boolean = false,
     saveBlocked: Boolean = false,
-    assignmentsChanged: Boolean = false,
+    hasChanges: Boolean = false,
     extraContent: @Composable () -> Unit = {},
 ) {
     val settings = LocalSettings.current
@@ -501,11 +501,10 @@ internal fun WorkspaceSubagentPresetEditor(
 
     var page by rememberSaveable(preset.id) { mutableStateOf<SpecialistPage?>(null) }
     var discard by remember { mutableStateOf(false) }
-    val original = remember(preset.id) { draft }
     val back = {
         when {
             page != null -> page = null
-            draft != original || assignmentsChanged -> discard = true
+            hasChanges -> discard = true
             else -> onDismiss()
         }
     }
@@ -514,13 +513,22 @@ internal fun WorkspaceSubagentPresetEditor(
         topBar = {
             TopAppBar(
                 title = {
-                    Text(page?.let { stringResource(it.title) } ?: preset.name.ifBlank { stringResource(R.string.specialist_new) },
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Column {
+                        Text(page?.let { stringResource(it.title) } ?: preset.name.ifBlank { stringResource(R.string.specialist_new) },
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (page == null && hasChanges) {
+                            Text(stringResource(R.string.specialist_unsaved), style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                 },
                 navigationIcon = { BackButton { if (!busy) back() } },
                 actions = {
-                    if (page == null) TextButton(onClick = onSave, enabled = canSave) { Text(stringResource(R.string.common_save)) }
-                    else TextButton(onClick = { page = null }) { Text(stringResource(R.string.common_confirm)) }
+                    if (page == null) {
+                        TextButton(onClick = onSave, enabled = canSave) {
+                            Text(stringResource(R.string.common_save))
+                        }
+                    }
                 },
                 colors = CustomColors.topBarColors, expandedHeight = AppTopBarHeight,
             )
@@ -538,7 +546,7 @@ internal fun WorkspaceSubagentPresetEditor(
                     null -> {
                         Text(preset.description.ifBlank { stringResource(R.string.workspace_subagent_preset_explicit_save) },
                             style = MaterialTheme.typography.bodyMedium)
-                        if (systemRole) Text(stringResource(R.string.specialist_system_notice), style = MaterialTheme.typography.bodySmall)
+                        if (systemRole) Text(preset.key + " · " + stringResource(R.string.specialist_system_notice), style = MaterialTheme.typography.bodySmall)
                         CardGroup {
                             for (entry in SpecialistPage.entries) {
                                 if (systemRole && (entry == SpecialistPage.BASIC || entry == SpecialistPage.PERMISSIONS)) continue

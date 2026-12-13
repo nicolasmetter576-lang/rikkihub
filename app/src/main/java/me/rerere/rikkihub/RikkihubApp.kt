@@ -207,8 +207,6 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         // Increment launch count
         incrementLaunchCount()
 
-        get<AppScope>().launch(Dispatchers.IO) { get<ModelsDevUpdater>().runUpdates() }
-
         // 自动本地快照调度（仅在前台窗口延迟触发）
         get<LocalSnapshotScheduler>().start()
 
@@ -533,6 +531,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                     Lifecycle.Event.ON_START -> {
                         idleWalCheckpointJob?.cancel()
                         idleWalCheckpointJob = null
+                        get<AppScope>().launch(Dispatchers.IO) { get<ModelsDevUpdater>().refreshIfDue() }
                         get<MemoryConsolidationScheduler>().onAppShown()
                         get<me.rerere.rikkihub.data.cli.AcpSessionManager>()
                             .onAppBackgroundChanged(false)

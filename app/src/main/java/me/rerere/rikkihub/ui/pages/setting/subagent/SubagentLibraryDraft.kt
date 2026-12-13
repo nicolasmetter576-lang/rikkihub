@@ -11,6 +11,7 @@ data class SubagentLibraryDraft(
     val workspaceIds: Set<String> = emptySet(),
     val originalWorkspaceIds: Set<String> = emptySet(),
     val conflict: Boolean = false,
+    val originalRole: WorkspaceSubagentPresetDraft = role,
 )
 
 enum class SubagentBindingBlock { CORRUPT, KEY_CONFLICT, LIMIT }

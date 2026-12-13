@@ -147,6 +147,13 @@ fun SettingPreferencesWorkspacePage(vm: SettingVM = koinViewModel()) {
                     title = { Text(stringResource(R.string.setting_workspace_editor_and_reader)) },
                 ) {
                     switchItem(
+                        checked = displaySetting.workspaceMarkdownHeadingSizes,
+                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(workspaceMarkdownHeadingSizes = it)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_workspace_markdown_sizes_desc)) },
+                        searchKey = R.string.setting_display_page_workspace_markdown_sizes_title,
+                    ) { Text(stringResource(R.string.setting_display_page_workspace_markdown_sizes_title)) }
+
+                    switchItem(
                         checked = displaySetting.workspaceEditorAutoPair,
                         onCheckedChange = { updateDisplaySetting(displaySetting.copy(workspaceEditorAutoPair = it)) },
                         supportingContent = { Text(stringResource(R.string.setting_workspace_editor_auto_pair_desc)) },

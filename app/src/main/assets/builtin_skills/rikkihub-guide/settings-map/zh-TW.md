@@ -8,15 +8,12 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - 主題
   - 顏色模式
   - 動態顏色 [switch]
-  - 主題
   - AMOLED 暗色模式
   - 強勁模式
-- 介面
-  - 工作區 Markdown 字級效果 [switch]
+- 訊息顯示
   - 程式碼區塊自動換行 [switch]
   - 程式碼區塊自動摺疊 [switch]
   - 顯示行號 [switch]
-- 訊息顯示
   - 聊天字型
   - 自訂字型
   - 聊天字級
@@ -58,7 +55,6 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - TTS 不朗讀括號內的內容 [switch]
   - 產生後自動播放 TTS [switch]
   - 語音模式回覆時繼續聆聽 [switch]
-- 通知
   - 在訊息產生後啟用通知
   - 即時更新通知 [switch]
 - 懸浮視窗
@@ -98,6 +94,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 常駐監控程式
   - 使用 Root 權限的功能
 - 編輯器
+  - 工作區 Markdown 字級效果 [switch]
   - 本機編輯器與預覽的字型和間距（與 Web 端獨立）。
   - 自動補全成對符號 [switch]
   - 翻頁方式
@@ -105,21 +102,11 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 快捷列位置
   - 快捷列佈局
   - 快捷列尺寸
-- 網路
-  - 自動重試 [switch]
-  - 限流自動重試 [switch]
-  - 配置
-  - 測試連接
-- 區域網路同步
-  - 啟用區域網路同步
-  - 背景保持同步
-  - 本機裝置名稱
-  - 本機裝置 ID
-  - 新增裝置
 
 ## 模型與服務
 
 - 預設模型
+  - models.dev · 模型能力和參考價
   - 自動生成對話標題 [switch]
   - DeepSeek 原生標題 [switch]
   - 啟用聊天建議 [switch]
@@ -134,6 +121,11 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - 搜尋服務
 - 語音服務
 - 媒體
+- 網路
+  - 自動重試 [switch]
+  - 限流自動重試 [switch]
+  - 代理
+  - 測試連接
 - MCP
 - CC偽裝配置
 - 快取保活
@@ -225,6 +217,12 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 
 - 資料備份
 - 儲存空間管理
+- 區域網路同步
+  - 啟用區域網路同步
+  - 背景保持同步
+  - 本機裝置名稱
+  - 本機裝置 ID
+  - 新增裝置
 - 請求記錄
 - Web伺服器
   - 連接埠

@@ -161,15 +161,14 @@ class SubagentLibraryVM(
         repository.fillMissingBuiltIns(presets.associate { it.id to it.version })
     }
 
-    fun move(presets: List<WorkspaceSubagentPreset>, preset: WorkspaceSubagentPreset, offset: Int) {
-        val order = presets.sortedWith(compareBy({ it.sortOrder }, { it.key }))
-        val group = order.indices.filter { order[it].category == preset.category }
-        val index = order.indexOf(preset)
-        val target = group.getOrNull(group.indexOf(index) + offset) ?: return
-        val ids = order.map { it.id }.toMutableList()
-        ids[index] = order[target].id
-        ids[target] = preset.id
-        mutate { repository.reorder(ids, presets.associate { it.id to it.version }) }
+    fun reorder(presets: List<WorkspaceSubagentPreset>, group: List<WorkspaceSubagentPreset>) {
+        val movedIds = group.map { it.id }
+        val slots = movedIds.toHashSet()
+        val reordered = movedIds.iterator()
+        val ids = presets.map { if (it.id in slots) reordered.next() else it.id }
+        if (ids != presets.map { it.id }) mutate {
+            repository.reorder(ids, presets.associate { it.id to it.version })
+        }
     }
 
     fun reset() = mutate { repository.reset() }

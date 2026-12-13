@@ -33,9 +33,7 @@ import me.rerere.hugeicons.stroke.Mask
 import me.rerere.hugeicons.stroke.CloudServer
 import me.rerere.hugeicons.stroke.Internet
 import me.rerere.hugeicons.stroke.TextFont
-import me.rerere.hugeicons.stroke.Notification01
 import me.rerere.hugeicons.stroke.Message02
-import me.rerere.hugeicons.stroke.PaintBoard
 import me.rerere.hugeicons.stroke.Sun01
 import me.rerere.rikkihub.ui.theme.amoledOutline
 import me.rerere.rikkihub.ui.components.ui.CardGroupCorner
@@ -220,7 +218,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     }
 }
 
-// 设置首页入口：每块两列网格，点一下直达（原「偏好设置」中转页的 8 个子页也在这里）
+// 设置首页入口：每块两列网格，点一下直达
 internal class SettingEntry(
     @StringRes val title: Int,
     val icon: ImageVector,
@@ -235,15 +233,11 @@ internal val settingBlocks = listOf(
     SettingBlock(
         R.string.setting_page_group_appearance, listOf(
             SettingEntry(R.string.setting_page_preferences_theme, HugeIcons.Sun01, Screen.SettingPreferencesTheme),
-            SettingEntry(R.string.setting_page_preferences_ui, HugeIcons.PaintBoard, Screen.SettingPreferencesUI),
             SettingEntry(R.string.setting_page_message_display_settings, HugeIcons.Message02, Screen.SettingMessageDisplay),
             SettingEntry(R.string.setting_page_preferences_general, HugeIcons.Settings03, Screen.SettingPreferencesGeneral),
-            SettingEntry(R.string.setting_page_preferences_notification, HugeIcons.Notification01, Screen.SettingPreferencesNotification),
             SettingEntry(R.string.setting_page_assistive_ball, HugeIcons.Sparkles, Screen.SettingAssistiveBall),
             SettingEntry(R.string.setting_page_root_privilege, HugeIcons.Tools, Screen.SettingRootPrivilege),
             SettingEntry(R.string.setting_page_preferences_workspace, HugeIcons.TextFont, Screen.SettingPreferencesWorkspace),
-            SettingEntry(R.string.setting_page_preferences_network, HugeIcons.Internet, Screen.SettingPreferencesNetwork),
-            SettingEntry(R.string.lan_sync_title, HugeIcons.ComputerPhoneSync, Screen.SettingLanSync),
         )
     ),
     SettingBlock(
@@ -254,6 +248,7 @@ internal val settingBlocks = listOf(
             SettingEntry(R.string.setting_page_search_service, HugeIcons.GlobalSearch, Screen.SettingSearch),
             SettingEntry(R.string.setting_page_tts_service, HugeIcons.Megaphone01, Screen.SettingSpeech),
             SettingEntry(R.string.setting_page_media, HugeIcons.ImageToVideo, Screen.SettingMedia),
+            SettingEntry(R.string.setting_page_preferences_network, HugeIcons.Internet, Screen.SettingPreferencesNetwork),
             SettingEntry(R.string.setting_page_mcp, HugeIcons.McpServer, Screen.SettingMcp),
             SettingEntry(R.string.setting_page_cc_disguise, HugeIcons.Mask, Screen.SettingCCDisguise),
             SettingEntry(R.string.setting_page_cache_keep_alive, HugeIcons.Fire, Screen.SettingCacheKeepAlive),
@@ -303,6 +298,7 @@ internal val settingBlocks = listOf(
         R.string.setting_page_data_settings, listOf(
             SettingEntry(R.string.setting_page_data_backup, HugeIcons.Database02, Screen.Backup),
             SettingEntry(R.string.setting_page_chat_storage, HugeIcons.ImageUpload, Screen.SettingFiles),
+            SettingEntry(R.string.lan_sync_title, HugeIcons.ComputerPhoneSync, Screen.SettingLanSync),
             SettingEntry(R.string.setting_page_request_logs, HugeIcons.Bookshelf01, Screen.Log, longPressScreen = Screen.Debug),
             SettingEntry(R.string.setting_page_web_server, HugeIcons.ServerStack01, Screen.SettingWeb),
             SettingEntry(R.string.setting_page_about, HugeIcons.InformationCircle, Screen.SettingAbout),
@@ -317,12 +313,18 @@ internal class SettingSearchCandidate(
     val screen: Screen,
     @StringRes val searchKey: Int? = null,
     val toggle: SettingToggle? = null,
+    val aliases: String = "",
 )
 
 private fun settingSearchCandidates(context: Context): List<SettingSearchCandidate> {
     val pages = settingBlocks.flatMap { block ->
         block.entries.map { entry ->
-            SettingSearchCandidate(context.getString(entry.title), context.getString(block.title), entry.screen)
+            SettingSearchCandidate(
+                title = context.getString(entry.title),
+                path = context.getString(block.title),
+                screen = entry.screen,
+                aliases = settingSearchAliases[entry.title].orEmpty(),
+            )
         }
     }
     val pageTitles = settingBlocks.flatMap { it.entries }.associate { it.screen to context.getString(it.title) }
@@ -333,20 +335,26 @@ private fun settingSearchCandidates(context: Context): List<SettingSearchCandida
             screen = item.screen,
             searchKey = item.title,
             toggle = item.toggle,
+            aliases = settingSearchAliases[item.title].orEmpty(),
         )
     }
     return pages + items
 }
 
 /**
- * 空格分开的每个词都要出现在标题或路径里（不分大小写）；标题开头命中的排最前，其次标题包含，最后只有路径命中的
- * （比如搜「界面」，先是界面页本身，再是界面页里的各项）。
+ * 空格分开的每个词都要命中标题、路径或别名。标题开头优先，其次标题包含，最后路径或别名。
  */
 internal fun matchSettingSearch(candidates: List<SettingSearchCandidate>, query: String): List<SettingSearchCandidate> {
     val words = query.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
     if (words.isEmpty()) return emptyList()
     return candidates
-        .filter { c -> words.all { c.title.contains(it, ignoreCase = true) || c.path.contains(it, ignoreCase = true) } }
+        .filter { c ->
+            words.all {
+                c.title.contains(it, ignoreCase = true) ||
+                    c.path.contains(it, ignoreCase = true) ||
+                    c.aliases.contains(it, ignoreCase = true)
+            }
+        }
         .sortedBy { c ->
             when {
                 c.title.startsWith(words.first(), ignoreCase = true) -> 0

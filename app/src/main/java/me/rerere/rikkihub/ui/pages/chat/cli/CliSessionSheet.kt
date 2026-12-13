@@ -73,6 +73,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Code
 import me.rerere.hugeicons.stroke.CommandLine
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.AcpRuntimeInfo
@@ -120,7 +121,7 @@ fun CliTopBarButton(state: CliBarState, onClick: () -> Unit) {
             },
         ) {
             Icon(
-                imageVector = HugeIcons.CommandLine,
+                imageVector = HugeIcons.Code,
                 contentDescription = stringResource(R.string.cli_title),
                 tint = if (state == CliBarState.OFF) LocalContentColor.current else MaterialTheme.colorScheme.primary,
             )

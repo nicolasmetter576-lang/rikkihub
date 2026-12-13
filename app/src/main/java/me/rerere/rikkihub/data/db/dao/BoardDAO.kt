@@ -133,6 +133,12 @@ interface BoardDAO {
     suspend fun getAllBlobs(boardId: String): List<BoardBlobEntity>
 
     @Transaction
+    suspend fun saveAndUnbind(board: BoardEntity, conversationId: String) {
+        upsertBoard(board)
+        deleteConversationBinding(conversationId)
+    }
+
+    @Transaction
     suspend fun commitRevision(revision: BoardRevisionEntity, blobs: List<BoardBlobEntity>, now: Long) {
         insertBlobs(blobs)
         insertRevision(revision)

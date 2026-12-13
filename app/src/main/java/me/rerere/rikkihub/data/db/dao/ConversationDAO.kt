@@ -35,8 +35,8 @@ interface ConversationDAO {
     )
     fun observeConversationInvalidationRows(assistantId: String): Flow<List<ConversationInvalidationRow>>
 
-    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE assistant_id = :assistantId AND deleted_at IS NULL ORDER BY is_pinned DESC, update_at DESC")
-    fun getConversationsOfAssistantPaging(assistantId: String): PagingSource<Int, LightConversationEntity>
+    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE assistant_id = :assistantId AND deleted_at IS NULL ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC")
+    fun getConversationsOfAssistantPaging(assistantId: String, sortByCreateTime: Boolean = false): PagingSource<Int, LightConversationEntity>
 
     @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE assistant_id = :assistantId AND folder_id = '' AND deleted_at IS NULL ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC")
     fun getUnfiledConversationsOfAssistantPaging(
@@ -163,7 +163,9 @@ interface ConversationDAO {
      * update_at 保持原值：撤销删除后会话回到它在列表里的原位置。
      */
     @Query(
-        "UPDATE conversationentity SET deleted_at=NULL, generation=generation+1, revision=revision+1 " +
+        "UPDATE conversationentity SET deleted_at=NULL, generation=generation+1, revision=revision+1, " +
+            "folder_id=CASE WHEN EXISTS (SELECT 1 FROM conversation_folder f WHERE f.id=conversationentity.folder_id " +
+            "AND f.assistant_id=conversationentity.assistant_id) THEN folder_id ELSE '' END " +
             "WHERE id=:id AND generation=:expectedGeneration AND deleted_at IS NOT NULL"
     )
     suspend fun restoreDeletedCas(

@@ -8,15 +8,12 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - テーマ
   - カラーモード
   - ダイナミックカラー [switch]
-  - テーマ
   - AMOLED ダークモード
   - 強力モード
-- 表示
-  - ワークスペース Markdown の文字サイズ効果 [switch]
+- メッセージ表示
   - コードブロックの自動折り返し [switch]
   - コードブロックの自動折りたたみ [switch]
   - 行番号を表示 [switch]
-- メッセージ表示
   - チャットフォント
   - カスタムフォント
   - チャットフォントサイズ
@@ -58,7 +55,6 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - TTS 括弧内を読み上げない [switch]
   - 生成後にTTSを自動再生 [switch]
   - 音声モードで返信中も聞き続ける [switch]
-- 通知
   - メッセージ生成後に通知を有効にする
   - ライブアップデート通知 [switch]
 - フローティングウィンドウ
@@ -98,6 +94,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 常駐監視プロセス
   - Root を使用する機能
 - エディター
+  - ワークスペース Markdown の文字サイズ効果 [switch]
   - 端末エディタとプレビューのフォント・間隔（Web 版とは独立）。
   - 括弧や引用符を自動で閉じる [switch]
   - ページ送り方式
@@ -105,21 +102,11 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - ツールバーの位置
   - ツールバーのレイアウト
   - ツールバーのサイズ
-- ネットワーク
-  - 自動再試行 [switch]
-  - レート制限時に再試行 [switch]
-  - 設定
-  - 接続テスト
-- LAN 同期
-  - LAN 同期を有効にする
-  - バックグラウンドで同期を続ける
-  - デバイス名
-  - このデバイスの ID
-  - デバイスを追加
 
 ## モデルとサービス
 
 - デフォルトモデル
+  - models.dev · モデルの機能と参考価格
   - 会話タイトルを自動生成する [switch]
   - DeepSeek ネイティブタイトル [switch]
   - チャット提案を有効にする [switch]
@@ -134,6 +121,11 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - 検索サービス
 - 音声サービス
 - メディア
+- ネットワーク
+  - 自動再試行 [switch]
+  - レート制限時に再試行 [switch]
+  - プロキシ
+  - 接続テスト
 - MCP
 - CC 偽装設定
 - キャッシュのキープアライブ
@@ -225,6 +217,12 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 
 - データバックアップ
 - ストレージ管理
+- LAN 同期
+  - LAN 同期を有効にする
+  - バックグラウンドで同期を続ける
+  - デバイス名
+  - このデバイスの ID
+  - デバイスを追加
 - リクエストログ
 - Webサーバー
   - ポート

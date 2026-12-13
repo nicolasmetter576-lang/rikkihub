@@ -1,5 +1,16 @@
 package me.rerere.rikkihub.ui.components.ai
 
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.graphics.SolidColor
+import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Search01
+import me.rerere.rikkihub.ui.hooks.useEditState
+import me.rerere.rikkihub.ui.pages.assistant.AssistantCreationSheet
+import me.rerere.rikkihub.ui.pages.assistant.AssistantVM
+import org.koin.androidx.compose.koinViewModel
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -133,15 +144,22 @@ private fun AssistantPickerSheet(
     val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
     val scope = rememberCoroutineScope()
 
+    val navController = LocalNavController.current
+    val vm = koinViewModel<AssistantVM>()
+    val createState = useEditState<Assistant> { vm.addAssistant(it) }
+    var query by remember { mutableStateOf("") }
+    AssistantCreationSheet(createState)
+
     // 标签过滤状态
     var selectedTagIds by remember { mutableStateOf(emptySet<Uuid>()) }
     var isDraggingAny by remember { mutableStateOf(false) }
     var editingSlot by remember { mutableStateOf<Pair<Uuid, Boolean>?>(null) }
 
     // 停用的助手不列（正在用的除外），再按选中的标签过滤
-    val filteredAssistants = remember(settings.assistants, currentAssistant.id, selectedTagIds) {
+    val filteredAssistants = remember(settings.assistants, currentAssistant.id, selectedTagIds, query) {
         settings.assistants.filter { assistant ->
             (assistant.enabled || assistant.id == currentAssistant.id) &&
+                (query.isBlank() || assistant.name.contains(query, true) || assistant.cardNote.contains(query, true)) &&
                 (selectedTagIds.isEmpty() || assistant.tags.any { tagId -> tagId in selectedTagIds })
         }
     }
@@ -159,6 +177,16 @@ private fun AssistantPickerSheet(
                 .padding(horizontal = 10.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            PickerToolbar(
+                query = query,
+                placeholder = stringResource(R.string.assistant_page_search_placeholder),
+                onQueryChange = { query = it },
+                onCreate = { createState.open(Assistant()) },
+                onManage = {
+                    onDismiss()
+                    navController.navigate(Screen.Assistant)
+                },
+            )
             // 标签过滤器
             if (settings.assistantTags.isNotEmpty()) {
                 LazyRow(
@@ -206,7 +234,7 @@ private fun AssistantPickerSheet(
             AssistantCardGrid(
                 assistants = filteredAssistants,
                 selectedAssistantId = currentAssistant.id,
-                dragEnabled = selectedTagIds.isEmpty(),
+                dragEnabled = selectedTagIds.isEmpty() && query.isBlank(),
                 showDisabledBadge = false,
                 onClickAssistant = onAssistantSelected,
                 onOpenMenu = { slot ->
@@ -228,7 +256,6 @@ private fun AssistantPickerSheet(
         }
     }
 
-    val navController = LocalNavController.current
     editingSlot?.let { (assistantId, autoExpanded) ->
         val target = settings.assistants.find { it.id == assistantId }
         if (target != null) {
@@ -252,5 +279,46 @@ private fun AssistantPickerSheet(
         } else {
             editingSlot = null
         }
+    }
+}
+
+@Composable
+internal fun PickerToolbar(
+    query: String,
+    placeholder: String,
+    onQueryChange: (String) -> Unit,
+    onCreate: () -> Unit,
+    onManage: () -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Surface(Modifier.weight(1f), shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            Row(Modifier.heightIn(min = 40.dp).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(HugeIcons.Search01, null, Modifier.size(17.dp))
+                BasicTextField(
+                    value = query,
+                    onValueChange = onQueryChange,
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    singleLine = true,
+                    decorationBox = { field ->
+                        Box {
+                            if (query.isEmpty()) Text(placeholder, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            field()
+                        }
+                    },
+                )
+                if (query.isNotEmpty()) {
+                    IconButton(onClick = { onQueryChange("") }, modifier = Modifier.size(36.dp)) {
+                        Icon(HugeIcons.Cancel01, stringResource(R.string.setting_page_search_clear), Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+        IconButton(onClick = onCreate) {
+            Icon(HugeIcons.Add01, stringResource(R.string.file_manager_new))
+        }
+        TextButton(onClick = onManage) { Text(stringResource(R.string.extension_content_manage)) }
     }
 }

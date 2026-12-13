@@ -181,7 +181,7 @@ internal fun CharacterRow(c: CharacterSummary, onOpen: () -> Unit, onToggleFav: 
 }
 
 @Composable
-private fun NewCharacterDialog(onDismiss: () -> Unit, onCreate: (String) -> Unit) {
+internal fun NewCharacterDialog(onDismiss: () -> Unit, onCreate: (String) -> Unit) {
     var name by rememberSaveable { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,

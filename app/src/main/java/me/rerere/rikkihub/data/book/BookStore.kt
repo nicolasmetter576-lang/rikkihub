@@ -42,6 +42,18 @@ class BookStore(
     /** 结构被改过的工作区 id。 */
     val changes = _changes.asSharedFlow()
 
+    internal data class ResumeChapter(val title: String, val number: Int, val path: String, val modifiedAt: Long)
+
+    // 设置页只看目录和文件时间，不初始化作品、不自动改名，也不读每章正文。
+    internal suspend fun resumeChapter(workspaceId: String): ResumeChapter? = locked(workspaceId) { workspace, root ->
+        val times = readableFiles(root).associate { it.relativeTo(root).invariantSeparatorsPath to it.lastModified() }
+        val manifest = if (File(root, MANIFEST_PATH).exists()) BookManifest.decode(readManifestText(root).content)
+            else initialManifest(workspace.name, workspace.bookPromptLanguage, times)
+        manifest.chapters.mapIndexedNotNull { index, chapter ->
+            times[chapter.path]?.let { ResumeChapter(manifest.title.ifBlank { workspace.name }, index + 1, chapter.path, it) }
+        }.maxByOrNull { it.modifiedAt }
+    }
+
     /** 打开作品；还没有结构时按名字像章节的文件建一份。 */
     suspend fun open(workspaceId: String): Book = locked(workspaceId) { workspace, root ->
         val (files, known) = scan(workspaceId, root)
@@ -397,20 +409,22 @@ class BookStore(
 
     // ---- 文件扫描 ----------------------------------------------------------------------------
 
-    /** 根目录下所有可写作的文本文件（跳过点目录和软链），返回当前发现的文件与上一轮记住的索引。 */
-    private fun scan(workspaceId: String, root: File): Pair<Map<String, BookFileInfo>, Map<String, BookFileInfo>> {
-        val known = remembered(workspaceId)
-        val found = LinkedHashMap<String, BookFileInfo>()
+    private fun readableFiles(root: File) =
         root.walkTopDown()
             .onEnter { it == root || (!it.name.startsWith(".") && it.name != "node_modules" && !java.nio.file.Files.isSymbolicLink(it.toPath())) }
             .filter { it.isFile && !it.name.startsWith(".") && isReadableName(it.name) && !java.nio.file.Files.isSymbolicLink(it.toPath()) }
             .take(MAX_FILES)
-            .forEach { file ->
-                val path = file.relativeTo(root).invariantSeparatorsPath
-                val size = file.length()
-                val modifiedAt = file.lastModified()
-                found[path] = known[path]?.takeIf { it.size == size && it.modifiedAt == modifiedAt } ?: measure(path, file, size, modifiedAt)
-            }
+
+    /** 根目录下所有可写作的文本文件（跳过点目录和软链），返回当前发现的文件与上一轮记住的索引。 */
+    private fun scan(workspaceId: String, root: File): Pair<Map<String, BookFileInfo>, Map<String, BookFileInfo>> {
+        val known = remembered(workspaceId)
+        val found = LinkedHashMap<String, BookFileInfo>()
+        readableFiles(root).forEach { file ->
+            val path = file.relativeTo(root).invariantSeparatorsPath
+            val size = file.length()
+            val modifiedAt = file.lastModified()
+            found[path] = known[path]?.takeIf { it.size == size && it.modifiedAt == modifiedAt } ?: measure(path, file, size, modifiedAt)
+        }
         return found to known
     }
 

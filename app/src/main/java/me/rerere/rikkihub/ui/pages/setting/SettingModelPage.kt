@@ -19,6 +19,11 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import me.rerere.rikkihub.data.ai.ModelsDevUpdater
+import org.koin.compose.koinInject
+import java.text.DateFormat
+import java.util.Date
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -112,6 +117,7 @@ fun SettingModelPage(vm: SettingVM = koinViewModel()) {
 
 @Composable
 private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding: PaddingValues) {
+    val scope = rememberCoroutineScope()
     LazyColumn(
         state = rememberSettingSearchListState(),
         modifier = Modifier.fillMaxSize(),
@@ -163,6 +169,51 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
                 providers = settings.providers,
                 onSelect = { vm.updateSettings { latest -> latest.copy(ocrModelId = it.id) } },
             )
+        }
+        item {
+            val updater = koinInject<ModelsDevUpdater>()
+            val status by updater.status.collectAsStateWithLifecycle()
+            CardGroup {
+                item(
+                    searchKey = R.string.setting_provider_page_catalog,
+                    headlineContent = { Text(stringResource(R.string.setting_provider_page_catalog)) },
+                    supportingContent = {
+                        Column {
+                            Text(
+                                if (status.updatedAt == 0L) {
+                                    stringResource(R.string.setting_provider_page_catalog_built_in)
+                                } else {
+                                    stringResource(
+                                        R.string.setting_provider_page_catalog_updated,
+                                        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+                                            .format(Date(status.updatedAt)),
+                                        status.count,
+                                    )
+                                }
+                            )
+                            if (status.failed) {
+                                Text(
+                                    stringResource(R.string.setting_provider_page_catalog_failed),
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                    },
+                    trailingContent = {
+                        TextButton(
+                            enabled = !status.refreshing,
+                            onClick = { scope.launch { updater.refresh() } },
+                        ) {
+                            Text(
+                                stringResource(
+                                    if (status.refreshing) R.string.setting_provider_page_catalog_refreshing
+                                    else R.string.setting_provider_page_catalog_refresh
+                                )
+                            )
+                        }
+                    },
+                )
+            }
         }
     }
 }
