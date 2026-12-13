@@ -25,6 +25,7 @@ import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.files.SkillMetadata
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.MemoryFile
 import me.rerere.rikkihub.data.model.Avatar
 import me.rerere.rikkihub.data.model.Tag
@@ -188,6 +189,11 @@ class AssistantDetailVM(
         }
     }
 
+    suspend fun updateCollaboration(source: Assistant, config: CollaborationConfig?) {
+        require(source.id == assistantId)
+        settingsStore.updateAssistantCollaboration(assistantId, config, expectedSource = source)
+    }
+
     fun update(assistant: Assistant) {
         // 写入必须活到 VM 销毁之后（CommitOnDoneTextField 在 onDispose 提交）。
         // 页面提交的是整份助手：以页面读取时的助手为基线算出这次改了哪些字段，只把这些
@@ -203,6 +209,7 @@ class AssistantDetailVM(
             val committed = settingsStore.tryUpdate { latest ->
                 val current = latest.assistants.find { it.id == assistant.id } ?: return@tryUpdate latest
                 val merged = mergeObjectEdits(Assistant.serializer(), old, assistant, current)
+                    .let { it.copy(collaboration = current.collaboration, subagents = current.withWorkspace(it.workspaceId).subagents) }
                 replaced = current to merged
                 latest.copy(assistants = latest.assistants.map { if (it.id == assistant.id) merged else it })
             }

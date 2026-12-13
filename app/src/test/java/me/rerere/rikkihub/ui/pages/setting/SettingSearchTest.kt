@@ -10,6 +10,7 @@ import java.io.File
 class SettingSearchTest {
     private val pageFiles = mapOf<Screen, String>(
         Screen.SettingPreferencesTheme to "SettingPreferencesThemePage",
+        Screen.SettingMessageDisplay to "SettingMessageDisplayPage",
         Screen.SettingPreferencesUI to "SettingPreferencesUIPage",
         Screen.SettingPreferencesGeneral to "SettingPreferencesGeneralPage",
         Screen.SettingPreferencesNotification to "SettingPreferencesNotificationPage",
@@ -72,7 +73,10 @@ class SettingSearchTest {
             val source = File(pageDir, "$file.kt").readText()
             val name = me.rerere.rikkihub.R.string::class.java.fields.first { it.getInt(null) == item.title }.name
             // 去八股页的开关经本地 switchItem(title, …) 传 searchKey = title
-            val tagged = "searchKey = R.string.$name" in source || "switchItem(R.string.$name," in source
+            val tagged = "searchKey = R.string.$name" in source || "switchItem(R.string.$name," in source ||
+                ("formItem(searchKey = title)" in source &&
+                    Regex("""displaySlider\(\s*title = R\.string\.$name,""").containsMatchIn(source)) ||
+                ("searchKey = collaborationLabel(spec.id)" in source && "-> R.string.$name" in source)
             if (!tagged) failures += "#$index: $file has no row tagged $name"
         }
         assertEquals(emptyList<String>(), failures)

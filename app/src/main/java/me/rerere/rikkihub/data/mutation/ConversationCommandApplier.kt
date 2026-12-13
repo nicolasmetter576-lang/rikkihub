@@ -100,6 +100,7 @@ object ConversationCommandApplier {
         val before = current.files.map { it.toString() }.toSet()
         val at = Instant.ofEpochMilli(ids.atMillis.takeIf { it > 0 } ?: System.currentTimeMillis())
         val next = when (command) {
+            is ConversationMutationCommand.SetCollaboration -> current.copy(collaborationOverride = command.config)
             is ConversationMutationCommand.PatchMetadata -> patchMetadata(current, command, context)
             is ConversationMutationCommand.AppendPlainMessage -> {
                 val text = plainText(command.parts)
@@ -159,7 +160,9 @@ object ConversationCommandApplier {
         }
         val after = next.messageNodes.flatMap { node -> node.messages.flatMap { it.parts } }.localFileUrls()
         // Derived per-tree data (suggestions) is stale after a tree edit; it is never regenerated automatically.
-        val result = if (command is ConversationMutationCommand.PatchMetadata) next else next.copy(chatSuggestions = emptyList())
+        val result = if (command is ConversationMutationCommand.PatchMetadata ||
+            command is ConversationMutationCommand.SetCollaboration
+        ) next else next.copy(chatSuggestions = emptyList())
         return ConversationCommandResult(result, before - after)
     }
 

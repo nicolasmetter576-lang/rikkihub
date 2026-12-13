@@ -108,6 +108,7 @@ import me.rerere.rikkihub.ui.hooks.EditState
 import me.rerere.rikkihub.ui.hooks.EditStateContent
 import me.rerere.rikkihub.ui.hooks.useEditState
 import me.rerere.rikkihub.ui.theme.CustomColors
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.ui.theme.extendColors
 import me.rerere.rikkihub.utils.writeClipboardText
 import org.koin.androidx.compose.koinViewModel
@@ -1098,9 +1099,9 @@ private fun McpImportModal(
                 .fillMaxHeight(0.7f)
                 .padding(AppSpacing.sm)
                 .imePadding(),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(stringResource(R.string.setting_mcp_page_import_title), style = MaterialTheme.typography.titleLarge)
+            Text(stringResource(R.string.setting_mcp_page_import_title), style = MaterialTheme.typography.compactSheetTitle)
             Text(
                 stringResource(R.string.setting_mcp_page_import_desc),
                 style = MaterialTheme.typography.bodySmall,

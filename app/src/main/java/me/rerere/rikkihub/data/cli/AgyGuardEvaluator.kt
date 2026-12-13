@@ -43,8 +43,12 @@ data class AgyGuardEvalContext(
     val config: AgyGuardConfig = AgyGuardConfig(),
     /** Effective built-in `agy` tool whitelist resolved from single source of truth. */
     val allowedBuiltinTools: Set<String> = emptySet(),
-    /** Authorized exposed tool names served by `rikkihub-mcp`. */
+    /** The session's own bridge MCP server (`rikkihub-mcp` for a chat; per-session names in the board process). */
+    val mcpServerName: String = AcpLocalBridge.SERVER_NAME,
+    /** Authorized exposed tool names served by [mcpServerName]. */
     val allowedMcpToolNames: Set<String> = emptySet(),
+    /** Absolute guest paths (files or folders) that read tools may open even under [usesSharedWorkspace] (board process sessions). */
+    val readablePaths: List<String> = emptyList(),
     /** Effective allowed subagent `TypeName` set (lowercase matched). */
     val allowedSubagents: Set<String> = emptySet(),
     /** Extra container mount targets exposed to this session (`/upload`, `/skills`, `/tool_outputs`, etc.). */
@@ -59,6 +63,9 @@ data class AgyGuardEvalContext(
     val bookLockPreviewer: ((relativePath: String, proposedText: String) -> BookLockedException?)? = null,
     /** Callback invoked on real (non-selftest) denials when [AgyGuardConfig.logDenied] is enabled. */
     val onDenied: ((AgyGuardLogEntry) -> Unit)? = null,
+    val isProjectionCurrent: (suspend () -> Boolean)? = null,
+    val nativeDispatchAllowed: (() -> Boolean)? = null,
+    val namedSubagentsOnly: Boolean = false,
 )
 
 /**
@@ -110,7 +117,6 @@ object AgyGuardEvaluator {
         "image_",
     )
     private val SEARCH_WEB_TOOLS = setOf("search_web", "web_search")
-    private val SUBAGENT_TOOLS = setOf("invoke_subagent", "send_message", "manage_subagents")
 
     private val SEGMENT_SPLIT_RE = Regex("""\s*(?:&&|\|\||;|\||\n)\s*""")
     private val DESTRUCTIVE_CMD_RE = Regex(
@@ -124,6 +130,25 @@ object AgyGuardEvaluator {
     private val DANGEROUS_BROAD_RM_RE = Regex(
         """(?:^|\s)rm\s+[^\n]*?(?:^|\s)(?:/|\./?|\.\./?|\*)(?=\s|$)""",
     )
+
+    /** 原生子代理和主会话共用 hook。身份发生变化后，旧配置不得继续执行工具。 */
+    suspend fun evaluateCurrent(payload: JsonObject, ctx: AgyGuardEvalContext): JsonObject {
+        val current = ctx.isProjectionCurrent ?: return evaluate(payload, ctx)
+        val event = payload.str("hookEventName") ?: payload.str("hook_event_name")
+        if (event == "SessionStart") return handleSessionStart(ctx)
+        val authorized = try {
+            current()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+        if (authorized) return evaluate(payload, ctx)
+        return buildJsonObject {
+            put("decision", "deny")
+            put("reason", "工作区代理或权限已经改变，请在新一轮对话中重新派发任务。")
+        }
+    }
 
     /** Evaluates one hook JSON payload from `agy` and returns the JSON response object. */
     fun evaluate(payload: JsonObject, ctx: AgyGuardEvalContext): JsonObject {
@@ -159,25 +184,46 @@ object AgyGuardEvaluator {
             }
         }
 
+        // 会话的派发设置独立于工作区守卫规则，自定义白名单也不能恢复已撤销的派发。
+        if (ctx.nativeDispatchAllowed != null &&
+            (nameLower in AGY_SUBAGENT_TOOLS || isSubagentInvoke(nameLower) || nameLower == "define_subagent")
+        ) {
+            if (!ctx.nativeDispatchAllowed.invoke()) return deny("当前会话未允许此子代理调用，或派发设置已变更。", toolName)
+            if (ctx.namedSubagentsOnly && isSubagentInvoke(nameLower)) {
+                val key = argString(args, "TypeName", "typeName", "type_name", "subagent_type")?.trim().orEmpty()
+                if (key.equals("default", ignoreCase = true) || ctx.allowedSubagents.none { it.equals(key, ignoreCase = true) }) {
+                    return deny("当前会话仅允许调用已授权的具名子代理。", toolName)
+                }
+            }
+        }
+
         // Master switch off (never bypasses shared-workspace pure-chat isolation).
         if (!ctx.config.enabled && !ctx.usesSharedWorkspace) {
             return allowJson()
         }
 
-        if (nameLower.isEmpty()) {
-            return allowJson()
-        }
-
-        // 1. Shared container pure-chat iron curtain: only authorized rikkihub-mcp bridge calls may pass.
+        // 1. Shared container pure-chat iron curtain: only authorized rikkihub-mcp bridge calls (and reads of the session's own
+        // readable paths) may pass.
         if (ctx.usesSharedWorkspace) {
             if (nameLower in MCP_CALL_TOOLS && isAuthorizedRikkihubMcpCall(args, ctx)) {
                 return allowJson()
             }
+            if (nameLower in READ_TOOLS && ctx.readablePaths.isNotEmpty()) {
+                val path = argPath(args)?.takeIf { it.startsWith("/") }?.let { normalizeGuestPath(it, effectiveCwd) }
+                if (path != null && ctx.readablePaths.any { isGuestSubpath(path, it) }) return allowJson()
+            }
+            val reason = if (ctx.mcpServerName == AcpLocalBridge.SERVER_NAME) {
+                "当前为纯聊隔离模式，禁止调用工作区文件、终端或外部工具 `$toolName`。"
+            } else {
+                "当前后台会话无法调用工具 `$toolName`，请使用本次任务提供的工具和授权路径。"
+            }
             return deny(
-                reason = "当前为纯聊隔离模式，禁止调用工作区文件、终端或外部工具 `$toolName`。",
+                reason = reason,
                 summary = toolName,
             )
         }
+
+        if (nameLower.isEmpty()) return allowJson()
 
         // 2. Explicit rikkihub-mcp call check (allowed only for authorized exposed tools).
         if (nameLower in MCP_CALL_TOOLS) {
@@ -264,7 +310,7 @@ object AgyGuardEvaluator {
 
     private fun isAuthorizedRikkihubMcpCall(args: JsonObject, ctx: AgyGuardEvalContext): Boolean {
         val server = argString(args, "ServerName", "serverName", "server_name")?.trim() ?: return false
-        if (server != AcpLocalBridge.SERVER_NAME) return false
+        if (server != ctx.mcpServerName) return false
         val tool = argString(args, "ToolName", "toolName", "tool_name")?.trim() ?: return false
         return tool in ctx.allowedMcpToolNames
     }
@@ -303,7 +349,7 @@ object AgyGuardEvaluator {
         if (nameLower == "run_command" && "run_command" !in ctx.allowedBuiltinTools) {
             return "当前工作区未启用终端命令工具，已拦截 `$rawName`。"
         }
-        if (nameLower in SUBAGENT_TOOLS && nameLower !in ctx.allowedBuiltinTools) {
+        if (nameLower in AGY_SUBAGENT_TOOLS && nameLower !in ctx.allowedBuiltinTools) {
             return "当前工作区未启用子代理工具，已拦截 `$rawName`。"
         }
         return null
@@ -330,7 +376,7 @@ object AgyGuardEvaluator {
         // Explicit read allowances: .antihistory, .rkskills and rikkihub-mcp schemas.
         if (isGuestSubpath(guestPath, CliHistory.GUEST_DIR) ||
             isGuestSubpath(guestPath, CliSkills.GUEST_DIR) ||
-            guestPath.contains("/mcp/${AcpLocalBridge.SERVER_NAME}/")
+            guestPath.contains("/mcp/${ctx.mcpServerName}/")
         ) {
             return null
         }

@@ -186,6 +186,21 @@ object CreatorSchemaCatalog {
         return (0 until d.elementsCount).map { d.getElementName(it) }.first { it.endsWith(name) }
     }
 
+    private fun collaborationCommand(kind: String) = Command(
+        "SetCollaboration",
+        "targetId + {config: complete CollaborationConfig or null}",
+        """{"kind":"$kind","command":"SetCollaboration","targetId":"<id>","params":{"config":{"mode":"FUSION","fusionSpecialistId":null,"stewardModelId":null,"mainAware":true,"autoFollow":true,"enabledSpecialistIds":[],"instructions":""}}}""",
+        note = "Read the target first. Copy readOnly.effectiveCollaboration in full, changing only the requested fields. " +
+            "Use config=null to follow the assistant (conversation) or the linked board (assistant). " +
+            "SOLO uses specialists on demand. FUSION assigns one enabled library specialist by fusionSpecialistId, defaulting to the archivist. " +
+            "TRINE coordinates specialists. For stewardModelId choose a tool-capable chat model ID or null to follow the main chat. " +
+            "enabledSpecialistIds is a list of global specialist IDs, [] for none, null to follow library enablement. " +
+            "Use SUBAGENT_PRESET to find IDs. A newly proposed specialist must be approved before assignment. " +
+            "Dispatch and specialist capabilities are separate user settings. This command cannot grant them. " +
+            "In SOLO mainAware controls requests to update the board. In other modes it controls companion contact. " +
+            "Explain mainAware and autoFollow before requesting approval.",
+    )
+
     private val docs: Map<CreatorObjectKind, Doc> = mapOf(
         CreatorObjectKind.ASSISTANT to Doc(
             summary = "An assistant (助手): a persona the user chats with — name, system prompt, model, parameters, " +
@@ -193,6 +208,7 @@ object CreatorSchemaCatalog {
                 "The creator assistant (you) is not listed and cannot be changed.",
             fields = assistantFields,
             commands = listOf(
+                collaborationCommand("ASSISTANT"),
                 Command("Create", "{fields: {<field>: value, ...}} — unspecified fields take their defaults",
                     """{"kind":"ASSISTANT","command":"Create","params":{"fields":{"name":"English Tutor","systemPrompt":"You are a patient English tutor. Correct my mistakes gently.","temperature":0.7,"presetMessages":[{"role":"assistant","parts":[{"type":"$TEXT_PART","text":"Hi! What would you like to practise today?"}]}]}}}"""),
                 Command("Patch", "targetId + {fields: {only the fields you change}}",
@@ -411,13 +427,13 @@ object CreatorSchemaCatalog {
             ),
         ),
         CreatorObjectKind.SUBAGENT_PRESET to Doc(
-            summary = "A sub-agent preset (子代理预设): a named worker role (system prompt, model choice, step limit) that a " +
-                "workspace's subagent tool can dispatch. Library presets are shared and bound to workspaces (scope); " +
-                "workspace-local presets live in one workspace only.",
+            summary = "The specialist library (专家库 / 子代理预设) supplies roles for Solo, Fusion and Trine. " +
+                "Each specialist has a prompt, a model selection and a set of allowed capabilities. " +
+                "Shared specialists can be linked to workspaces. Local presets belong to just one workspace.",
             fields = listOf("Create draft: " + fieldLines(SubagentPresetDraft.serializer(),
                 SubagentPresetDraft(key = "", name = "", description = "", systemPrompt = ""),
                 setOf("key", "name", "description", "systemPrompt", "enabled", "modelSelection", "modelId", "generationConfig",
-                    "acceptContext", "maxSteps"),
+                    "acceptContext", "maxSteps", "category", "capabilities"),
                 notes = mapOf(
                     "key" to "lowercase id used by the subagent tool: a-z, 0-9, _ or -, starts with a letter, at most " +
                         "${WorkspaceSubagentPresets.MAX_KEY_CHARS} chars, not \"default\", unique; cannot change later",
@@ -427,14 +443,17 @@ object CreatorSchemaCatalog {
                     "modelSelection" to "workspace_default, parent (the caller's model) or fixed (then modelId)",
                     "modelId" to "MODEL_DEFINITION id, only with modelSelection fixed",
                     "maxSteps" to "1..$SUBAGENT_MAX_STEPS",
+                    "category" to "display group",
+                    "capabilities" to "allowed tools, limited by the active assistant, workspace and backend. [] means text only",
                 )).joinToString("; "),
                 "Patch: " + fieldLines(SubagentPresetPatch.serializer(), SubagentPresetPatch(),
                     setOf("name", "description", "systemPrompt", "enabled", "modelSelection", "modelId", "clearModelId",
-                        "generationConfig", "acceptContext", "maxSteps"),
-                    notes = mapOf("clearModelId" to "true removes modelId (when leaving fixed)")).joinToString("; ")),
+                        "generationConfig", "acceptContext", "maxSteps", "category", "capabilities"),
+                    notes = mapOf("clearModelId" to "true removes modelId (when leaving fixed)",
+                        "capabilities" to "replaces the full set. Omit to preserve existing permissions")).joinToString("; ")),
             commands = listOf(
                 Command("CreateLibraryPreset", "{draft: {...}, workspaceIds?: [WORKSPACE ids]}",
-                    """{"kind":"SUBAGENT_PRESET","command":"CreateLibraryPreset","params":{"draft":{"key":"reviewer","name":"Reviewer","description":"Reviews changed files and reports problems","systemPrompt":"You review code changes carefully and list concrete problems."},"workspaceIds":["<workspace id>"]}}"""),
+                    """{"kind":"SUBAGENT_PRESET","command":"CreateLibraryPreset","params":{"draft":{"key":"dialogue_editor","name":"Dialogue editor","description":"Checks each speaker's voice in a scene","systemPrompt":"Quote the lines that sound out of character and explain why.","category":"WRITING","capabilities":["WORKSPACE_READ"]},"workspaceIds":["<workspace id>"]}}"""),
                 Command("PatchLibraryPreset", "targetId (preset id) + {patch: {only changed fields}}",
                     """{"kind":"SUBAGENT_PRESET","command":"PatchLibraryPreset","targetId":"<preset id>","params":{"patch":{"maxSteps":40}}}"""),
                 Command("SetPresetScope", "targetId + {workspaceIds: the full set of workspaces to bind}",
@@ -451,6 +470,9 @@ object CreatorSchemaCatalog {
             ),
             notes = listOf(
                 "creator_list_objects shows the scope in each title; Patch/Delete with the wrong Library/Local variant is corrected automatically.",
+                "Request only permissions the user wants. WORKSPACE_WRITE requires WORKSPACE_READ. WORKSPACE_SHELL can change files and requires both.",
+                "New specialists default to WORKSPACE_READ. For copies, omit legacy permissions and system identity. Use the new library ID in collaboration settings after approval.",
+                "The built-in board maintainer only supports enabled, model selection and prompt edits. It cannot be linked to a workspace.",
                 "A workspace holds at most ${WorkspaceSubagentPresets.MAX_PRESETS} presets.",
             ),
         ),
@@ -486,6 +508,7 @@ object CreatorSchemaCatalog {
             summary = "An ordinary conversation (会话) with any assistant except you. A conversation is a list of nodes; " +
                 "each node holds one or more candidate messages (regenerations) and selectIndex picks the visible one.",
             commands = listOf(
+                collaborationCommand("CONVERSATION"),
                 Command("PatchMetadata", "targetId + " + sig(ConversationMutationCommand.serializer(), "PatchMetadata"),
                     """{"kind":"CONVERSATION","command":"PatchMetadata","targetId":"<conversation id>","params":{"title":"Trip plan","isPinned":true}}""",
                     note = "To clear customSystemPrompt / workspaceCwd / folder set clearCustomSystemPrompt / clearWorkspaceCwd / clearFolder to true; moveToAssistantId moves it to another assistant. " +
@@ -558,6 +581,99 @@ object CreatorSchemaCatalog {
                 "codex, devin and antigravity are built-in providers that sign in from the app: only name and enabled can be patched.",
                 "Nothing is saved until the user approves. After that, check the connection with creator_test_provider " +
                     "{providerId, model}; add listModels:true to see the model names the service offers.",
+            ),
+        ),
+        CreatorObjectKind.BOARD_PRESET to Doc(
+            summary = "A board preset template (看板预置模板, including map presets): a reusable panel spec stored as " +
+                "filesDir/board/presets/<id>.json for categories dock, card, image, map, or tray. " +
+                "Map presets (category=\"map\") define version-2 maps supporting square grids, hex grids, and free vector canvases.",
+            fields = listOf(
+                "id: string — safe asset id (1..64 chars, [a-zA-Z0-9._-], starts with letter/digit, e.g. card.my_status or map.dungeon_v1)",
+                "category: \"dock\"|\"card\"|\"image\"|\"map\"|\"tray\" — preset category (use \"map\" for grid/free canvas maps)",
+                "name: string — display title",
+                "description: string = \"\" — short summary",
+                "tags: array<string> = [] — discovery tags",
+                "i18n: object = {} — localized overrides keyed by language tag (e.g. zh, en) with {name?, description?, tags?, strings?}",
+                "requires: {minRuntimeVersion?: integer, iconPacks?: array<string>, modules?: array<string>}",
+                "themeDefaults: object = {} — optional board theme hints (e.g. skinId, ambient)",
+                "params: object = {} — parameter specs keyed by param name ({type, required?, default?, desc?, min?, max?, enum?, pattern?})",
+                "agentGuide: string = \"\" — brief instructions for the board maintainer",
+                "panelDefaults: {type?: \"component\"|\"free\", pinned?, collapsed?, background?, bare?, dockOnly?, tray?}",
+                "template: object — declarative component JSON tree (supports \${params.<key>}, \${t.<key>}, and \$ifParam AST)",
+                "dockFallback: object|string|null — optional compact status-bar tree",
+                "htmlTemplate / dockHtmlTemplate: string|null — optional FREE-panel HTML (triggers Q10 HIGH risk individual review)",
+            ),
+            commands = listOf(
+                Command("Create", "{spec: {id, category, name, template, ...}}",
+                    """{"kind":"BOARD_PRESET","command":"Create","params":{"spec":{"id":"card.party_status","category":"card","name":"Party Status","description":"Compact party vitals card","tags":["rpg","status"],"template":{"type":"column","gap":6,"children":[{"type":"text","text":"{{state.title}}","bold":true},{"type":"bar","label":"HP","value":"{{state.hp}}","max":100}]}}}}"""),
+                Command("Create (map)", "{spec: {id, category: \"map\", name, template: {type: \"map\", version: 2, layers: [...]}}}",
+                    """{"kind":"BOARD_PRESET","command":"Create","params":{"spec":{"id":"map.tavern_floor","category":"map","name":"Tavern Floor","description":"Starter square tactical map","tags":["map","tactical"],"template":{"type":"map","version":2,"iconPack":"core-map-v1","layers":[{"id":"main","label":"Ground Floor","cols":12,"rows":8,"grid":{"type":"square","cellSize":32,"visible":true},"rules":[{"op":"rect_fill","from":[0,0],"to":[11,7],"fill":"surface-low"}]}]}}}}""",
+                    note = "grid.type supports \"square\" (cols/rows/rules/cells/edges), \"hex\" (adds hexOrientation: \"pointy\"|\"flat\"), or \"free\" (worldBounds: {width, height} + vectors: [{id, kind: \"polygon\"|\"polyline\"|\"bezier\"|\"ellipse\"|\"rect\", ...}] + zones)."),
+                Command("Patch", "targetId + {patch: {changed keys}, replace?: boolean, newId?: string, overrideBuiltin?: boolean}",
+                    """{"kind":"BOARD_PRESET","command":"Patch","targetId":"card.party_status","params":{"patch":{"name":"Party Vitals","description":"Updated compact party vitals"}}}""",
+                    note = "Applies RFC 7396 merge patch (or full replacement with replace:true). Patching a built-in id creates a new user copy by default unless overrideBuiltin:true is set."),
+                Command("Delete", "targetId — deletes a user preset (built-in presets are read-only)",
+                    """{"kind":"BOARD_PRESET","command":"Delete","targetId":"card.party_status"}"""),
+            ),
+            notes = listOf(
+                "Prefer pure declarative component trees (column, row, grid, card, list, text, divider, bar, gauge, chip, kv, tags, image, button, timeline, items, tabs, map, icon, slots, stat, check_item, secret_box, collapse, media_frame, clock, artifact, graph, messenger, corkboard, radar, initiative, dice_log, ambient).",
+                "Map presets (category=\"map\") are validated with BoardMap: square/hex layers check cols, rows, rules, fill tokens/safe CSS and fog; free canvas layers (grid.type=\"free\") check worldBounds, vectors and fog.",
+                "External URLs (http:, https:, javascript:, file:) are rejected; use asset:<name> or offline icon packs.",
+                "Any custom script (panelDefaults.type=\"free\", htmlTemplate, dockHtmlTemplate, or type=\"html\" node) is flagged HIGH risk (Q10) and must be individually reviewed by the user.",
+            ),
+        ),
+        CreatorObjectKind.BOARD_SKIN to Doc(
+            summary = "A board skin (看板皮肤): color, radius, typography and surface CSS custom properties (--rk-*) stored as " +
+                "filesDir/board/skins/<id>.json for light, dark, amoled, and amoledStrong modes.",
+            fields = listOf(
+                "id: string — safe asset id (e.g. skin.parchment_warm)",
+                "name: string — display title",
+                "description: string = \"\" — short summary",
+                "tags: array<string> = []",
+                "i18n: object = {}",
+                "inheritHostColors: boolean = false — true keeps host Material You palette as base",
+                "recommendedDockStyle: string = \"card\"",
+                "shared: object<string,string> = {} — mode-independent --rk-* CSS variables",
+                "modes: {light?: object, dark?: object, amoled?: object} — per-mode --rk-* CSS variables",
+                "amoledStrongOverrides: object<string,string> = {} — extra pure-black AMOLED overrides",
+            ),
+            commands = listOf(
+                Command("Create", "{spec: {id, name, shared?, modes, ...}}",
+                    """{"kind":"BOARD_SKIN","command":"Create","params":{"spec":{"id":"skin.parchment_warm","name":"Warm Parchment","description":"Soft archival paper palette","tags":["warm","paper"],"shared":{"--rk-radius":"12px"},"modes":{"light":{"--rk-bg":"#f7f1e3","--rk-surface":"#fffaf0","--rk-accent":"#8c4a27"},"dark":{"--rk-bg":"#1c1814","--rk-surface":"#26201a","--rk-accent":"#d99b66"}}}}}"""),
+                Command("Patch", "targetId + {patch: {changed keys}, replace?: boolean, newId?: string, overrideBuiltin?: boolean}",
+                    """{"kind":"BOARD_SKIN","command":"Patch","targetId":"skin.parchment_warm","params":{"patch":{"modes":{"light":{"--rk-accent":"#9e532b"}}}}}"""),
+                Command("Delete", "targetId — deletes a user skin (built-in skins are read-only)",
+                    """{"kind":"BOARD_SKIN","command":"Delete","targetId":"skin.parchment_warm"}"""),
+            ),
+            notes = listOf(
+                "All CSS keys and values must pass BoardSafeCss: external url(...) and host-managed runtime vars (--rk-is-dark, --rk-is-amoled, --rk-dock-*) are rejected.",
+                "When inheritHostColors is false, provide at least modes.light or modes.dark.",
+            ),
+        ),
+        CreatorObjectKind.BOARD_BLUEPRINT to Doc(
+            summary = "A board blueprint (看板蓝图): a complete starter board definition stored as filesDir/board/blueprints/<id>.json " +
+                "containing ordered BoardOp operations (theme.set, panel.add, state.set, ...) plus optional maintainer guide and base64 assets.",
+            fields = listOf(
+                "id: string — safe asset id (e.g. blueprint.expedition_starter)",
+                "name: string — display title",
+                "description: string = \"\"",
+                "tags: array<string> = []",
+                "i18n: object = {}",
+                "guide: string = \"\" — standing instructions copied to a new board started from this blueprint",
+                "ops: array<object> — ordered BoardOp list (theme.set, theme.merge, panel.add, panel.set, state.set, state.merge, ...)",
+                "assets: object<string,string> = {} — optional embedded data:image/{png,jpeg,webp,gif};base64,... map",
+            ),
+            commands = listOf(
+                Command("Create", "{spec: {id, name, ops, guide?, ...}}",
+                    """{"kind":"BOARD_BLUEPRINT","command":"Create","params":{"spec":{"id":"blueprint.expedition_starter","name":"Expedition Starter","description":"Status dock and travel log","guide":"Track supplies and waypoints concisely.","ops":[{"op":"panel.add","id":"status","title":"Status","type":"component","content":{"type":"row","gap":8,"children":[{"type":"chip","label":"Day","value":"{{state.day}}"},{"type":"bar","label":"Rations","value":"{{state.rations}}","max":10}]}},{"op":"state.set","value":{"day":1,"rations":8}}]}}}"""),
+                Command("Patch", "targetId + {patch: {changed keys}, replace?: boolean, newId?: string, overrideBuiltin?: boolean}",
+                    """{"kind":"BOARD_BLUEPRINT","command":"Patch","targetId":"blueprint.expedition_starter","params":{"patch":{"description":"Updated expedition starter blueprint"}}}"""),
+                Command("Delete", "targetId — deletes a user blueprint (built-in blueprints are read-only)",
+                    """{"kind":"BOARD_BLUEPRINT","command":"Delete","targetId":"blueprint.expedition_starter"}"""),
+            ),
+            notes = listOf(
+                "Every ops batch is parsed via BoardOp.parseList and dry-run applied against an empty BoardSnapshot before proposing.",
+                "Any FREE panel, raw HTML dock, or html component node triggers Q10 HIGH risk individual review.",
             ),
         ),
         CreatorObjectKind.MCP_SERVER to Doc(

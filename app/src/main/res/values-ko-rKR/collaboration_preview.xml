@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="collab_preview_legacy">기존 보드 관리자는 보드 유지 관리만 맡깁니다. 다른 전문가를 사용하려면 Trine을 선택하거나 협업 설정을 저장하세요.</string>
+    <string name="collab_preview_solo_off">메인 채팅에서 전문가 호출과 보드 요청이 꺼져 있습니다. 아래에서 다시 켤 수 있습니다.</string>
+    <string name="collab_preview_board_off">보드 유지 관리 전문가가 비활성화되었습니다. 전문가 라이브러리에서 활성화하세요.</string>
+    <string name="collab_preview_board_only">보드 유지 관리 전문가는 보드 전용입니다. 다른 전담 도우미를 선택하세요.</string>
+    <string name="collab_preview_activate">Trine 활성화</string>
+    <string name="collab_preview_scope">전문가 선택</string>
+    <string name="collab_preview_manual">직접 선택 · 라이브러리에서 %1$d명 활성화</string>
+    <string name="collab_preview_failed">미리보기를 사용할 수 없습니다. 라이브러리 선택 범위만 표시합니다.</string>
+    <string name="collab_preview_tools">현재 사용 가능한 도구 · %1$d개</string>
+    <string name="collab_preview_count">현재 호출 가능한 전문가 · %1$d명</string>
+    <string name="collab_preview_no_tools">추가 도구가 없습니다. 대화와 검토는 계속 사용할 수 있습니다.</string>
+    <string name="collab_preview_empty">선택한 전문가가 없습니다. 호출을 허용하려면 선택 범위를 변경하세요.</string>
+    <string name="dispatch_title">전문가에게 위임 허용</string>
+    <string name="dispatch_default">어시스턴트 기본값</string>
+    <string name="dispatch_following">어시스턴트 따르기</string>
+    <string name="dispatch_restore">기본값 복원</string>
+    <string name="dispatch_hint">일회성 작업만 제어합니다. 파일 권한은 별도로 부여합니다.</string>
+    <string name="dispatch_paused">전문가 위임이 일시 중지되었습니다.</string>
+    <string name="dispatch_generic">범용 하위 에이전트</string>
+    <string name="dispatch_repair">바로 해결</string>
+    <string name="dispatch_missing">파일을 읽을 작업 공간을 선택하지 않았습니다.</string>
+    <string name="dispatch_approval">매번 읽기 승인이 필요합니다. 백그라운드에서 대신 승인할 수 없습니다.</string>
+    <string name="dispatch_disabled">작업 공간의 파일 읽기 도구가 꺼져 있습니다.</string>
+    <string name="dispatch_denied">이 전문가에게는 파일 읽기 권한이 없습니다.</string>
+    <string name="dispatch_workspace">작업 공간 설정 보기</string>
+    <string name="dispatch_moved">범용 하위 에이전트는 어시스턴트에서 설정하고 전문가는 협업 모드에서 선택하세요.</string>
+    <string name="dispatch_advanced">고급 · 기존 작업 공간 연결</string>
+    <string name="dispatch_advanced_hint">기존 작업 공간의 하위 에이전트 도구에 적용되는 연결입니다. 협업 모드에서는 라이브러리의 역할을 직접 호출할 수 있습니다.</string>
+    <string name="dispatch_legacy_tool">기존 작업 공간 하위 에이전트 도구</string>
+    <string name="dispatch_no_approval">‘%1$s’에서 %2$s 권한이 있는 모든 어시스턴트가 확인 없이 실행할 수 있습니다. 승인을 끌까요?</string>
+    <string name="dispatch_follow_model">상위 대화 모델 따르기</string>
+    <string name="dispatch_context">발췌문 전달 허용</string>
+    <string name="dispatch_ask">시작 전 확인</string>
+    <string name="dispatch_generic_limit">이 어시스턴트의 범용 작업에만 적용됩니다. 기존 도구는 작업 공간의 발췌문 제한 및 시작 승인도 따릅니다.</string>
+    <string name="dispatch_confirm_model">%1$s에 작업을 위임할까요?</string>
+    <string name="dispatch_task">작업 내용</string>
+    <string name="dispatch_steward">관리자의 전문가 배정</string>
+    <string name="generic_web_search">웹 검색</string>
+    <string name="generic_web_read">웹 페이지 읽기</string>
+    <string name="generic_external_read">승인이 필요 없는 읽기 전용 외부 도구</string>
+    <string name="generic_inherit">기본 어시스턴트가 켠 도구만 사용합니다. 텍스트 전용 모델은 텍스트 작업만 받습니다. 모든 모드에 적용됩니다.</string>
+</resources>

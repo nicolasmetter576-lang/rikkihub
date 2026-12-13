@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="collab_preview_legacy">従来のボード管理者はボードの保守のみを依頼します。他の専門家を有効にするには、Trine を選ぶか連携設定を保存してください。</string>
+    <string name="collab_preview_solo_off">メインチャットからの専門家の呼び出しとボードへの依頼はオフです。下でオンにできます。</string>
+    <string name="collab_preview_board_off">ボード保守担当は無効です。専門家ライブラリで有効にしてください。</string>
+    <string name="collab_preview_board_only">ボード保守担当はボード専用です。別の専属アシスタントを選んでください。</string>
+    <string name="collab_preview_activate">Trine を有効化</string>
+    <string name="collab_preview_scope">専門家を選択</string>
+    <string name="collab_preview_manual">手動選択 · ライブラリで %1$d 人が有効</string>
+    <string name="collab_preview_failed">プレビューを取得できません。ライブラリの選択範囲のみ表示します。</string>
+    <string name="collab_preview_tools">現在使えるツール · %1$d 項目</string>
+    <string name="collab_preview_count">現在呼び出せる専門家 · %1$d 人</string>
+    <string name="collab_preview_no_tools">追加ツールはありません。会話とレビューは引き続き利用できます。</string>
+    <string name="collab_preview_empty">専門家が選択されていません。呼び出すには選択範囲を変更してください。</string>
+    <string name="dispatch_title">専門家への依頼を許可</string>
+    <string name="dispatch_default">アシスタントの既定値</string>
+    <string name="dispatch_following">アシスタントに従う</string>
+    <string name="dispatch_restore">既定値に戻す</string>
+    <string name="dispatch_hint">単発の依頼のみを制御します。ファイルへのアクセスは別に許可します。</string>
+    <string name="dispatch_paused">専門家への依頼を停止中です。</string>
+    <string name="dispatch_generic">汎用サブエージェント</string>
+    <string name="dispatch_repair">クイック修正</string>
+    <string name="dispatch_missing">ファイルを読むワークスペースが未選択です。</string>
+    <string name="dispatch_approval">ファイルを読むたびに承認が必要です。バックグラウンドで代理承認はできません。</string>
+    <string name="dispatch_disabled">ワークスペースのファイル読み取りツールが無効です。</string>
+    <string name="dispatch_denied">この専門家にはファイルの読み取り権限がありません。</string>
+    <string name="dispatch_workspace">ワークスペース設定を表示</string>
+    <string name="dispatch_moved">汎用サブエージェントはアシスタントで設定し、専門家は協働モードで選びます。</string>
+    <string name="dispatch_advanced">詳細 · 従来のワークスペース連携</string>
+    <string name="dispatch_advanced_hint">従来のワークスペースのサブエージェントツール用の連携です。協力モードではライブラリから役割を直接呼び出せます。</string>
+    <string name="dispatch_legacy_tool">従来のワークスペース用サブエージェント</string>
+    <string name="dispatch_no_approval">「%1$s」で %2$s を許可されたすべてのアシスタントが確認なしで利用できるようになります。承認をオフにしますか？</string>
+    <string name="dispatch_follow_model">親チャットのモデルを使用</string>
+    <string name="dispatch_context">抜粋の受け渡しを許可</string>
+    <string name="dispatch_ask">開始前に確認する</string>
+    <string name="dispatch_generic_limit">このアシスタントの汎用タスクに適用します。従来のツールではワークスペースの抜粋制限と開始承認も適用します。</string>
+    <string name="dispatch_confirm_model">%1$s に依頼しますか？</string>
+    <string name="dispatch_task">依頼内容</string>
+    <string name="dispatch_steward">管理役が専門家を呼び出す</string>
+    <string name="generic_web_search">ウェブ検索</string>
+    <string name="generic_web_read">ウェブページの読み取り</string>
+    <string name="generic_external_read">承認不要の読み取り専用外部ツール</string>
+    <string name="generic_inherit">アシスタントが有効にしたツールのみ使用します。テキスト専用モデルは文章のタスクのみ受け取ります。すべてのモードに適用されます。</string>
+</resources>

@@ -1,0 +1,223 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.tray.spatial_nav",
+  "kind": "preset",
+  "name": "紧凑导览与周边列表台",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "在上滑小画板中融合紧凑空间地图、周边实体速览与快捷跳转入口，边看对话边定位。",
+  "tags": [
+    "小画板",
+    "地图",
+    "导览",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "tray.spatial_nav",
+      "aliases": [
+        "tray.mini_radar_nav"
+      ],
+      "category": "tray",
+      "name": "紧凑导览与周边列表台",
+      "description": "窄屏上下排布、宽屏左右分栏，结合缩略地图、在场实体与快捷出口按钮。",
+      "tags": [
+        "小画板",
+        "空间",
+        "地图"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "themeDefaults": {
+        "trayHeight": 0.5
+      },
+      "params": {
+        "mapAspect": {
+          "type": "string",
+          "default": "16:9",
+          "enum": [
+            "16:9",
+            "4:3",
+            "3:2"
+          ]
+        },
+        "layerBind": {
+          "type": "string",
+          "default": "map.layer"
+        },
+        "currentBind": {
+          "type": "string",
+          "default": "map.currentId"
+        },
+        "markersBind": {
+          "type": "string",
+          "default": "map.markers"
+        },
+        "pathsBind": {
+          "type": "string",
+          "default": "map.paths"
+        },
+        "layers": {
+          "type": "array",
+          "default": []
+        },
+        "nearbyIdsBind": {
+          "type": "string",
+          "default": "map.nearbyEntityIds"
+        },
+        "exitsBind": {
+          "type": "string",
+          "default": "map.exits"
+        },
+        "markerActionLabel": {
+          "type": "string",
+          "default": "${t.goAction}"
+        },
+        "markerActionFill": {
+          "type": "string",
+          "default": "${t.goFill}"
+        }
+      },
+      "agentGuide": "当对话涉及空间方位、多节点切换或场所移动时启用。地图数据直接复用主地图状态（map.markers/paths/currentId），无需重复维护两份坐标。出口按钮读 map.exits，每项写 { label, fill }，点按后把 fill 填入输入框；想点按即发送就把 fill 换成 send。",
+      "panelDefaults": {
+        "type": "component",
+        "tray": true,
+        "bare": true,
+        "pinned": false,
+        "collapsed": false,
+        "dockOnly": false
+      },
+      "template": {
+        "type": "grid",
+        "columns": {
+          "narrow": 1,
+          "wide": 2
+        },
+        "gap": 10,
+        "children": [
+          {
+            "type": "map",
+            "aspect": "${params.mapAspect}",
+            "compact": true,
+            "layerBind": "${params.layerBind}",
+            "currentBind": "${params.currentBind}",
+            "markersBind": "${params.markersBind}",
+            "pathsBind": "${params.pathsBind}",
+            "layers": "${params.layers}",
+            "action": {
+              "label": "${params.markerActionLabel}",
+              "fill": "${params.markerActionFill}"
+            }
+          },
+          {
+            "type": "column",
+            "gap": 8,
+            "children": [
+              {
+                "type": "column",
+                "gap": 4,
+                "children": [
+                  {
+                    "type": "text",
+                    "text": "${t.nearby}",
+                    "style": "muted small"
+                  },
+                  {
+                    "type": "list",
+                    "source": "entities",
+                    "idsBind": "${params.nearbyIdsBind}",
+                    "scroll": "x",
+                    "gap": 6,
+                    "limit": 10,
+                    "emptyText": "${t.emptyNearby}",
+                    "item": {
+                      "type": "chip",
+                      "text": "{{item.name}}",
+                      "iconRef": "{{item.icon}}",
+                      "color": "{{item.color}}",
+                      "action": {
+                        "openEntity": "{{item.id}}"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "type": "column",
+                "gap": 4,
+                "if": "${params.exitsBind}",
+                "children": [
+                  {
+                    "type": "text",
+                    "text": "${t.exits}",
+                    "style": "muted small"
+                  },
+                  {
+                    "type": "list",
+                    "bind": "${params.exitsBind}",
+                    "direction": "row",
+                    "gap": 6,
+                    "limit": 6,
+                    "item": {
+                      "type": "button",
+                      "label": "{{item.label}}",
+                      "style": "ghost",
+                      "size": "touch",
+                      "fill": "{{item.fill}}{{item.action.fill}}",
+                      "send": "{{item.send}}{{item.action.send}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "紧凑导览与周边列表台",
+          "description": "窄屏上下排布、宽屏左右分栏，结合缩略地图、在场实体与快捷出口按钮。",
+          "tags": [
+            "小画板",
+            "空间",
+            "地图"
+          ],
+          "strings": {
+            "emptyNearby": "当前区域暂无记录实体",
+            "exits": "快捷前往",
+            "goAction": "前往 ↵",
+            "goFill": "前往{{item.label}}",
+            "nearby": "周边实体"
+          }
+        },
+        "en": {
+          "name": "Compact Spatial Nav",
+          "description": "Compact map paired with nearby entity chips and quick exit buttons.",
+          "tags": [
+            "tray",
+            "general"
+          ],
+          "strings": {
+            "emptyNearby": "Nothing recorded here yet",
+            "exits": "Go to",
+            "goAction": "Go ↵",
+            "goFill": "Go to {{item.label}}",
+            "nearby": "Nearby"
+          }
+        }
+      }
+    }
+  ]
+}

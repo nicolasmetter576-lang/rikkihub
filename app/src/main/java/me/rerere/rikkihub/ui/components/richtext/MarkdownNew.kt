@@ -197,7 +197,7 @@ private fun HtmlBlockElement(
             element = element,
             onClickCitation = onClickCitation,
             modifier = if (element.nextElementSibling() != null)
-                Modifier.padding(bottom = LocalTextStyle.current.fontSize.toDp())
+                Modifier.padding(bottom = LocalTextStyle.current.fontSize.toDp() * LocalParagraphSpacingRatio.current)
             else Modifier,
         )
 

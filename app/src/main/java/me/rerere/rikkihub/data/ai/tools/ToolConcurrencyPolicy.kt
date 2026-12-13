@@ -35,6 +35,8 @@ object ToolConcurrencyDefaults {
         BuiltinToolIds.WORKSPACE_READ_FILE,
         BuiltinToolIds.STR_REPLACE_EDITOR, // 仅 view，见 argumentFilter
         BuiltinToolIds.SUBAGENT,
+        BuiltinToolIds.INVOKE_SPECIALIST,
+        BuiltinToolIds.DISPATCH_SPECIALIST,
         BuiltinToolIds.BOOK_CONTENTS,
         BuiltinToolIds.BOOK_READ,
         BuiltinToolIds.BOOK_SEARCH,
@@ -76,6 +78,9 @@ object ToolConcurrencyDefaults {
 /** 内置工具 [id] 当前是否可并行（用户覆盖优先，其次默认分类；codemode 永远独占）。 */
 fun ToolExecutionConfig.isBuiltinParallel(id: String): Boolean =
     if (id == BuiltinToolIds.CODEMODE) false else (parallelOverrides[id] ?: (id in ToolConcurrencyDefaults.PARALLEL_BY_DEFAULT))
+
+internal fun ToolExecutionConfig.specialistDispatchLimit(): Int =
+    if (isBuiltinParallel(BuiltinToolIds.DISPATCH_SPECIALIST)) effectiveLimit() else 1
 
 /** 内置工具 [id] 的最终调度策略。 */
 fun ToolExecutionConfig.builtinConcurrency(id: String): ToolConcurrency {

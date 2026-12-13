@@ -48,6 +48,7 @@ fun ChatMessageContextCheckpoint(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
+    allowEdit: Boolean = true,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     val isClear = message.isClearContextCheckpoint
@@ -119,7 +120,7 @@ fun ChatMessageContextCheckpoint(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.End,
                     ) {
-                        if (!isClear) {
+                        if (!isClear && allowEdit) {
                             TextButton(onClick = onEdit) {
                                 Text(stringResource(R.string.edit))
                             }

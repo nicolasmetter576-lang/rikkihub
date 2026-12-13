@@ -166,7 +166,7 @@ class AgyProfileStoreTest {
         assertTrue(guardSh.contains("\"SessionStart\""))
 
         // runtime.env contains ONLY hook URL and hook token
-        store.writeRuntimeEnv(convId, "http://127.0.0.1:45678/hook", "hook-secret-123")
+        store.writeRuntimeEnv(dir, "http://127.0.0.1:45678/hook", "hook-secret-123")
         val envText = File(dir, AgyProfileStore.RUNTIME_ENV_FILE).readText()
         assertTrue(envText.contains("RIKKI_BRIDGE_URL='http://127.0.0.1:45678/hook'"))
         assertTrue(envText.contains("RIKKI_HOOK_TOKEN='hook-secret-123'"))

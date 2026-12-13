@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="revision_automatic">自動修訂 %1$d/%2$d</string>
+    <string name="revision_manual">手動修訂</string>
+    <string name="revision_preserved">已保留原稿</string>
+    <string name="revision_viewing_original">目前為原稿</string>
+    <string name="revision_compare">比較版本</string>
+    <string name="revision_pending">等待核准</string>
+    <string name="revision_running">修訂中…</string>
+    <string name="revision_incomplete">未完成</string>
+    <string name="revision_before">送修原稿</string>
+    <string name="revision_after">修訂稿</string>
+    <string name="revision_empty">尚無回覆正文。</string>
+    <string name="revision_current">目前使用的版本</string>
+    <string name="revision_preview">僅預覽，尚未切換。</string>
+    <string name="revision_use">切換到此版</string>
+</resources>

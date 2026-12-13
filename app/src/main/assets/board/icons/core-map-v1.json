@@ -1,0 +1,1350 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "iconpack.core-map-v1",
+  "kind": "icon-pack",
+  "name": "Core Map Icons v1",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "64 neutral offline geometric vector icons covering units, places, objects, and signals.",
+  "tags": [
+    "icons",
+    "vector",
+    "offline"
+  ],
+  "locale": "en",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "iconPacks": [
+    {
+      "id": "core-map-v1",
+      "name": "Core Map Icons v1",
+      "description": "64 neutral offline geometric vector icons (unit / place / object / signal).",
+      "i18n": {
+        "zh": {
+          "name": "核心离线矢量图标包 v1",
+          "description": "64 枚严格通用中立的 24x24 离线几何矢量图标（单位 / 地点 / 物品 / 信号各 16 枚）。"
+        },
+        "en": {
+          "name": "Core Map Icons v1",
+          "description": "64 neutral 24x24 offline geometric vector icons (16 each for unit, place, object, signal)."
+        }
+      },
+      "viewBox": "0 0 24 24",
+      "defaultStrokeWidth": 1.75,
+      "icons": {
+        "unit_self": {
+          "category": "unit",
+          "labelZh": "当前主体",
+          "labelEn": "Self",
+          "badge": "circle",
+          "color": "var(--rk-accent)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 7.5,
+              "r": 3.2
+            },
+            {
+              "tag": "path",
+              "d": "M5.5 20c0-3.3 2.9-5.5 6.5-5.5s6.5 2.2 6.5 5.5"
+            },
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 17.5,
+              "r": 1.2,
+              "fill": "currentColor",
+              "stroke": "none"
+            }
+          ]
+        },
+        "unit_ally": {
+          "category": "unit",
+          "labelZh": "同伴",
+          "labelEn": "Ally",
+          "badge": "circle",
+          "color": "var(--rk-ok)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 10,
+              "cy": 7.5,
+              "r": 3
+            },
+            {
+              "tag": "path",
+              "d": "M4 20c0-3.1 2.7-5.2 6-5.2s6 2.1 6 5.2"
+            },
+            {
+              "tag": "path",
+              "d": "M15.5 11.5l1.8 1.8 3.2-3.3"
+            }
+          ]
+        },
+        "unit_person": {
+          "category": "unit",
+          "labelZh": "通用人物",
+          "labelEn": "Person",
+          "badge": "circle",
+          "color": "var(--rk-fg)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 7.5,
+              "r": 3.3
+            },
+            {
+              "tag": "path",
+              "d": "M5 20.5c0-3.5 3.1-6 7-6s7 2.5 7 6"
+            }
+          ]
+        },
+        "unit_group": {
+          "category": "unit",
+          "labelZh": "群体",
+          "labelEn": "Group",
+          "badge": "circle",
+          "color": "var(--rk-fg)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 8,
+              "r": 2.7
+            },
+            {
+              "tag": "path",
+              "d": "M7.2 20c0-2.8 2.1-4.8 4.8-4.8s4.8 2 4.8 4.8"
+            },
+            {
+              "tag": "circle",
+              "cx": 6.2,
+              "cy": 9.5,
+              "r": 2
+            },
+            {
+              "tag": "circle",
+              "cx": 17.8,
+              "cy": 9.5,
+              "r": 2
+            },
+            {
+              "tag": "path",
+              "d": "M3 19.5c0-2 1.3-3.5 3.2-3.8M21 19.5c0-2-1.3-3.5-3.2-3.8"
+            }
+          ]
+        },
+        "unit_leader": {
+          "category": "unit",
+          "labelZh": "负责人",
+          "labelEn": "Leader",
+          "badge": "circle",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 9.5,
+              "r": 3
+            },
+            {
+              "tag": "path",
+              "d": "M5.5 20.5c0-3.1 2.9-5.3 6.5-5.3s6.5 2.2 6.5 5.3"
+            },
+            {
+              "tag": "path",
+              "d": "M8.5 5.5L10.5 3.5L12 5L13.5 3.5L15.5 5.5"
+            }
+          ]
+        },
+        "unit_medic": {
+          "category": "unit",
+          "labelZh": "医疗人员",
+          "labelEn": "Medic",
+          "badge": "circle",
+          "color": "var(--rk-ok)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 10,
+              "cy": 7.5,
+              "r": 3
+            },
+            {
+              "tag": "path",
+              "d": "M4 20c0-3 2.7-5 6-5 1.3 0 2.5.3 3.5.9"
+            },
+            {
+              "tag": "path",
+              "d": "M17.5 13v5M15 15.5h5"
+            }
+          ]
+        },
+        "unit_guard": {
+          "category": "unit",
+          "labelZh": "安保人员",
+          "labelEn": "Guard",
+          "badge": "circle",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 10,
+              "cy": 7.5,
+              "r": 3
+            },
+            {
+              "tag": "path",
+              "d": "M4 20c0-3 2.7-5 6-5 1 0 2 .2 2.8.6"
+            },
+            {
+              "tag": "path",
+              "d": "M17.5 12l3 1.2v2.6c0 2-1.3 3.4-3 4.2-1.7-.8-3-2.2-3-4.2v-2.6z"
+            }
+          ]
+        },
+        "unit_vendor": {
+          "category": "unit",
+          "labelZh": "商贩服务",
+          "labelEn": "Vendor",
+          "badge": "circle",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 7,
+              "r": 2.8
+            },
+            {
+              "tag": "path",
+              "d": "M7.5 14c.8-2 2.4-3 4.5-3s3.7 1 4.5 3"
+            },
+            {
+              "tag": "rect",
+              "x": 4,
+              "y": 14,
+              "width": 16,
+              "height": 6,
+              "rx": 1.5
+            },
+            {
+              "tag": "path",
+              "d": "M8 17h8"
+            }
+          ]
+        },
+        "unit_scholar": {
+          "category": "unit",
+          "labelZh": "研究顾问",
+          "labelEn": "Analyst",
+          "badge": "circle",
+          "color": "var(--rk-accent-3)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 7.2,
+              "r": 3
+            },
+            {
+              "tag": "path",
+              "d": "M9.5 7.2h5"
+            },
+            {
+              "tag": "path",
+              "d": "M4.5 19.5V15c2.5-.8 5-.5 7.5 1 2.5-1.5 5-1.8 7.5-1v4.5c-2.5-.8-5-.5-7.5 1-2.5-1.5-5-1.8-7.5-1z"
+            },
+            {
+              "tag": "path",
+              "d": "M12 16v4.5"
+            }
+          ]
+        },
+        "unit_worker": {
+          "category": "unit",
+          "labelZh": "技术人员",
+          "labelEn": "Technician",
+          "badge": "circle",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M8 7.5h8M9 7.5a3 3 0 0 1 6 0M9.2 7.5v1.3a2.8 2.8 0 0 0 5.6 0V7.5"
+            },
+            {
+              "tag": "path",
+              "d": "M5.5 20c0-3 2.9-5 6.5-5s6.5 2 6.5 5"
+            },
+            {
+              "tag": "path",
+              "d": "M10 15l2 2.5 2-2.5"
+            }
+          ]
+        },
+        "unit_rival": {
+          "category": "unit",
+          "labelZh": "对手目标",
+          "labelEn": "Rival",
+          "badge": "circle",
+          "color": "var(--rk-danger)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 10,
+              "cy": 7.5,
+              "r": 3
+            },
+            {
+              "tag": "path",
+              "d": "M4 20c0-3 2.7-5 6-5 1.2 0 2.3.3 3.2.8"
+            },
+            {
+              "tag": "circle",
+              "cx": 17.5,
+              "cy": 15.5,
+              "r": 2.8
+            },
+            {
+              "tag": "path",
+              "d": "M17.5 11.5v1.2M17.5 18.3v1.2M13.5 15.5h1.2M20.3 15.5h1.2"
+            }
+          ]
+        },
+        "unit_unknown": {
+          "category": "unit",
+          "labelZh": "未知个体",
+          "labelEn": "Unknown",
+          "badge": "circle",
+          "color": "var(--rk-accent-2)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 7.2,
+              "r": 3
+            },
+            {
+              "tag": "path",
+              "d": "M5 20c0-3.3 3.1-5.8 7-5.8s7 2.5 7 5.8"
+            },
+            {
+              "tag": "path",
+              "d": "M10.8 15.4a1.4 1.4 0 0 1 2.5.8c0 .8-1.3 1.1-1.3 1.8"
+            },
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 19.8,
+              "r": 0.55,
+              "fill": "currentColor",
+              "stroke": "none"
+            }
+          ]
+        },
+        "unit_creature": {
+          "category": "unit",
+          "labelZh": "生物动物",
+          "labelEn": "Creature",
+          "badge": "circle",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M12 13c-2.8 0-4.8 2-4.8 4.2 0 1.4 1.1 2.3 2.5 2.3.9 0 1.6-.4 2.3-.4s1.4.4 2.3.4c1.4 0 2.5-.9 2.5-2.3 0-2.2-2-4.2-4.8-4.2z"
+            },
+            {
+              "tag": "circle",
+              "cx": 6.5,
+              "cy": 10.5,
+              "r": 1.4
+            },
+            {
+              "tag": "circle",
+              "cx": 10,
+              "cy": 7.2,
+              "r": 1.4
+            },
+            {
+              "tag": "circle",
+              "cx": 14,
+              "cy": 7.2,
+              "r": 1.4
+            },
+            {
+              "tag": "circle",
+              "cx": 17.5,
+              "cy": 10.5,
+              "r": 1.4
+            }
+          ]
+        },
+        "unit_drone": {
+          "category": "unit",
+          "labelZh": "自动化体",
+          "labelEn": "Automaton",
+          "badge": "circle",
+          "color": "var(--rk-accent-3)",
+          "shapes": [
+            {
+              "tag": "rect",
+              "x": 5,
+              "y": 8,
+              "width": 14,
+              "height": 10,
+              "rx": 3
+            },
+            {
+              "tag": "path",
+              "d": "M12 4.5V8M3 12v2M21 12v2"
+            },
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 3.8,
+              "r": 0.9
+            },
+            {
+              "tag": "circle",
+              "cx": 9.2,
+              "cy": 13,
+              "r": 1.1,
+              "fill": "currentColor",
+              "stroke": "none"
+            },
+            {
+              "tag": "circle",
+              "cx": 14.8,
+              "cy": 13,
+              "r": 1.1,
+              "fill": "currentColor",
+              "stroke": "none"
+            }
+          ]
+        },
+        "unit_vehicle": {
+          "category": "unit",
+          "labelZh": "陆行载具",
+          "labelEn": "Vehicle",
+          "badge": "circle",
+          "color": "var(--rk-fg)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M5 12l2-4.5h10L19 12"
+            },
+            {
+              "tag": "rect",
+              "x": 3.5,
+              "y": 12,
+              "width": 17,
+              "height": 5.5,
+              "rx": 1.5
+            },
+            {
+              "tag": "circle",
+              "cx": 7.5,
+              "cy": 18.5,
+              "r": 1.7
+            },
+            {
+              "tag": "circle",
+              "cx": 16.5,
+              "cy": 18.5,
+              "r": 1.7
+            },
+            {
+              "tag": "path",
+              "d": "M6 14.5h2M16 14.5h2"
+            }
+          ]
+        },
+        "unit_vessel": {
+          "category": "unit",
+          "labelZh": "水空载具",
+          "labelEn": "Vessel",
+          "badge": "circle",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M3.5 14.5h17l-2.2 4.5H5.7z"
+            },
+            {
+              "tag": "path",
+              "d": "M7.5 14.5V9.5h9v5M12 9.5V5.5"
+            },
+            {
+              "tag": "path",
+              "d": "M3 21c2-1 4-1 6 0s4 1 6 0 4-1 6 0"
+            }
+          ]
+        },
+        "place_pin": {
+          "category": "place",
+          "labelZh": "通用地标",
+          "labelEn": "Pin",
+          "badge": "rounded-square",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M12 21s-6.5-5.6-6.5-10.5a6.5 6.5 0 1 1 13 0C18.5 15.4 12 21 12 21z"
+            },
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 10.5,
+              "r": 2.3
+            }
+          ]
+        },
+        "place_building": {
+          "category": "place",
+          "labelZh": "单体建筑",
+          "labelEn": "Building",
+          "badge": "rounded-square",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M3.5 10.5L12 4l8.5 6.5M5.5 9.5V20h13V9.5M10 20v-5.5h4V20"
+            }
+          ]
+        },
+        "place_complex": {
+          "category": "place",
+          "labelZh": "建筑群",
+          "labelEn": "Complex",
+          "badge": "rounded-square",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "rect",
+              "x": 8.5,
+              "y": 4,
+              "width": 7,
+              "height": 16,
+              "rx": 0.8
+            },
+            {
+              "tag": "path",
+              "d": "M3.5 20V10h5M15.5 12h5v8M2.5 20h19M11 8h2M11 11.5h2M11 15h2"
+            }
+          ]
+        },
+        "place_settlement": {
+          "category": "place",
+          "labelZh": "聚落区域",
+          "labelEn": "Settlement",
+          "badge": "rounded-square",
+          "color": "var(--rk-accent)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M3 12.5L7.5 8.5 12 12.5V20H3zM12 10.5L16.5 6.5 21 10.5V20h-9M2.5 20h19M6.5 15.5h2M15.5 13.5h2"
+            }
+          ]
+        },
+        "place_shelter": {
+          "category": "place",
+          "labelZh": "休憩住宿",
+          "labelEn": "Shelter",
+          "badge": "rounded-square",
+          "color": "var(--rk-ok)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M3.5 10v9M20.5 14v5M3.5 15.5h17M10 15.5V12h7.5a3 3 0 0 1 3 3v.5"
+            },
+            {
+              "tag": "circle",
+              "cx": 7.2,
+              "cy": 12.5,
+              "r": 1.5
+            }
+          ]
+        },
+        "place_store": {
+          "category": "place",
+          "labelZh": "商业补给",
+          "labelEn": "Store",
+          "badge": "rounded-square",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M4 9.5L5.5 5h13L20 9.5a2.5 2.5 0 0 1-4 1.5 2.5 2.5 0 0 1-4 0 2.5 2.5 0 0 1-4 0 2.5 2.5 0 0 1-4-1.5z"
+            },
+            {
+              "tag": "path",
+              "d": "M5.5 11.5V20h13v-8.5M10 20v-4.5h4V20"
+            }
+          ]
+        },
+        "place_clinic": {
+          "category": "place",
+          "labelZh": "医疗设施",
+          "labelEn": "Clinic",
+          "badge": "rounded-square",
+          "color": "var(--rk-ok)",
+          "shapes": [
+            {
+              "tag": "rect",
+              "x": 4.5,
+              "y": 5,
+              "width": 15,
+              "height": 15,
+              "rx": 2
+            },
+            {
+              "tag": "path",
+              "d": "M12 8.5v7M8.5 12h7"
+            }
+          ]
+        },
+        "place_hall": {
+          "category": "place",
+          "labelZh": "公共大厅",
+          "labelEn": "Hall",
+          "badge": "rounded-square",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M3.5 9L12 4l8.5 5zM6 9v9M10 9v9M14 9v9M18 9v9M3.5 18h17M2.5 20.5h19"
+            }
+          ]
+        },
+        "place_tower": {
+          "category": "place",
+          "labelZh": "塔楼高点",
+          "labelEn": "Tower",
+          "badge": "rounded-square",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M8 20l1.2-11h5.6L16 20M7 9V5.5h2.5V7h5V5.5H17V9zM6 20h12M12 12.5v2"
+            }
+          ]
+        },
+        "place_stairs_up": {
+          "category": "place",
+          "labelZh": "上行楼梯",
+          "labelEn": "Stairs Up",
+          "badge": "rounded-square",
+          "color": "var(--rk-fg)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M4 19h4v-4h4v-4h4V7h4M6 10l4.5-4.5M7.5 5.5h3v3"
+            }
+          ]
+        },
+        "place_stairs_down": {
+          "category": "place",
+          "labelZh": "下行楼梯",
+          "labelEn": "Stairs Down",
+          "badge": "rounded-square",
+          "color": "var(--rk-fg)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M4 7h4v4h4v4h4v4h4M13.5 5.5L18 10M18 7v3h-3"
+            }
+          ]
+        },
+        "place_door": {
+          "category": "place",
+          "labelZh": "出入口",
+          "labelEn": "Door",
+          "badge": "rounded-square",
+          "color": "var(--rk-accent)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M5 20V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v15M3.5 20h17M19.5 12h-3"
+            },
+            {
+              "tag": "circle",
+              "cx": 13.2,
+              "cy": 12.5,
+              "r": 0.8,
+              "fill": "currentColor",
+              "stroke": "none"
+            }
+          ]
+        },
+        "place_camp": {
+          "category": "place",
+          "labelZh": "临时营地",
+          "labelEn": "Camp",
+          "badge": "rounded-square",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M3.5 19.5L12 5.5l8.5 14zM9.5 19.5L12 13.5l2.5 6M10.5 4l3 3M13.5 4l-3 3"
+            }
+          ]
+        },
+        "place_woods": {
+          "category": "place",
+          "labelZh": "林地绿地",
+          "labelEn": "Woods",
+          "badge": "rounded-square",
+          "color": "var(--rk-ok)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M9.5 15.5H4.5L9.5 6l5 9.5zM9.5 15.5V20M14 14h5.5L16 8l-2 3.8M16 14v6"
+            }
+          ]
+        },
+        "place_terrain": {
+          "category": "place",
+          "labelZh": "山地高地",
+          "labelEn": "Highland",
+          "badge": "rounded-square",
+          "color": "var(--rk-muted)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M3 19l5.8-10.5L13 15l3.2-5L21 19zM7.4 11l1.8 1.5 1.5-1.2"
+            }
+          ]
+        },
+        "place_water": {
+          "category": "place",
+          "labelZh": "水域渡口",
+          "labelEn": "Water",
+          "badge": "rounded-square",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M3 8.5c1.8-1.4 3.7-1.4 5.5 0s3.7 1.4 5.5 0 3.7-1.4 5.5 0M3 13c1.8-1.4 3.7-1.4 5.5 0s3.7 1.4 5.5 0 3.7-1.4 5.5 0M3 17.5c1.8-1.4 3.7-1.4 5.5 0s3.7 1.4 5.5 0 3.7-1.4 5.5 0"
+            }
+          ]
+        },
+        "obj_box": {
+          "category": "object",
+          "labelZh": "储物容器",
+          "labelEn": "Container",
+          "badge": "hex",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "rect",
+              "x": 4,
+              "y": 6.5,
+              "width": 16,
+              "height": 12.5,
+              "rx": 1.8
+            },
+            {
+              "tag": "path",
+              "d": "M4 11h16"
+            },
+            {
+              "tag": "rect",
+              "x": 10.5,
+              "y": 9.5,
+              "width": 3,
+              "height": 3,
+              "rx": 0.6
+            }
+          ]
+        },
+        "obj_bag": {
+          "category": "object",
+          "labelZh": "包裹行囊",
+          "labelEn": "Bag",
+          "badge": "hex",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M9 8V6a3 3 0 0 1 6 0v2"
+            },
+            {
+              "tag": "rect",
+              "x": 5,
+              "y": 8,
+              "width": 14,
+              "height": 12,
+              "rx": 2.5
+            },
+            {
+              "tag": "path",
+              "d": "M8.5 13h7v3.5h-7z"
+            }
+          ]
+        },
+        "obj_key": {
+          "category": "object",
+          "labelZh": "钥匙门禁",
+          "labelEn": "Key",
+          "badge": "hex",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 8,
+              "cy": 12,
+              "r": 3.8
+            },
+            {
+              "tag": "path",
+              "d": "M11.8 12h8.7M17.5 12v3M20 12v2.2"
+            }
+          ]
+        },
+        "obj_document": {
+          "category": "object",
+          "labelZh": "文件记录",
+          "labelEn": "Document",
+          "badge": "hex",
+          "color": "var(--rk-accent-3)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M6 3.5h8.5L19 8v12.5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-16a1 1 0 0 1 1-1zM14.5 3.5V8H19M8.5 12h7M8.5 15.5h5"
+            }
+          ]
+        },
+        "obj_book": {
+          "category": "object",
+          "labelZh": "书籍手册",
+          "labelEn": "Book",
+          "badge": "hex",
+          "color": "var(--rk-accent-3)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M5 4.5h12.5A1.5 1.5 0 0 1 19 6v13.5H7a2 2 0 0 1-2-2zM5 17.5a2 2 0 0 1 2-2h12M8.5 4.5v11"
+            }
+          ]
+        },
+        "obj_magnifier": {
+          "category": "object",
+          "labelZh": "调查线索",
+          "labelEn": "Inspect",
+          "badge": "hex",
+          "color": "var(--rk-accent-3)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 10.5,
+              "cy": 10.5,
+              "r": 5.8
+            },
+            {
+              "tag": "path",
+              "d": "M15 15l5.2 5.2"
+            }
+          ]
+        },
+        "obj_tool": {
+          "category": "object",
+          "labelZh": "工具器械",
+          "labelEn": "Tool",
+          "badge": "hex",
+          "color": "var(--rk-fg)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M14.7 6.3a4.2 4.2 0 0 0-5.4 5.4l-4.8 4.8a1.8 1.8 0 0 0 2.6 2.6l4.8-4.8a4.2 4.2 0 0 0 5.4-5.4l-2.4 2.4-2.6-2.6z"
+            }
+          ]
+        },
+        "obj_gear": {
+          "category": "object",
+          "labelZh": "装置机关",
+          "labelEn": "Mechanism",
+          "badge": "hex",
+          "color": "var(--rk-muted)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 12,
+              "r": 3
+            },
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 12,
+              "r": 6.5
+            },
+            {
+              "tag": "path",
+              "d": "M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2M6 6l1.4 1.4M16.6 16.6L18 18M18 6l-1.4 1.4M7.4 16.6L6 18"
+            }
+          ]
+        },
+        "obj_medkit": {
+          "category": "object",
+          "labelZh": "医疗补给",
+          "labelEn": "Medkit",
+          "badge": "hex",
+          "color": "var(--rk-ok)",
+          "shapes": [
+            {
+              "tag": "rect",
+              "x": 3.5,
+              "y": 7.5,
+              "width": 17,
+              "height": 12.5,
+              "rx": 2
+            },
+            {
+              "tag": "path",
+              "d": "M9 7.5V5.5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M12 11v5.5M9.25 13.75h5.5"
+            }
+          ]
+        },
+        "obj_provision": {
+          "category": "object",
+          "labelZh": "饮食补给",
+          "labelEn": "Provision",
+          "badge": "hex",
+          "color": "var(--rk-ok)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M4.5 12.5h15a7.5 7.5 0 0 1-15 0zM8.5 20h7M9 9V6.5M12 8.5V5.5M15 9V6.5"
+            }
+          ]
+        },
+        "obj_currency": {
+          "category": "object",
+          "labelZh": "货币资产",
+          "labelEn": "Currency",
+          "badge": "hex",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 12,
+              "r": 7.5
+            },
+            {
+              "tag": "path",
+              "d": "M12 8l3 4-3 4-3-4z"
+            }
+          ]
+        },
+        "obj_light": {
+          "category": "object",
+          "labelZh": "光源照明",
+          "labelEn": "Light",
+          "badge": "hex",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M9 15.5h6M9.5 18.5h5M8.5 15.5c-.8-1.4-2-2.6-2-4.8a5.5 5.5 0 1 1 11 0c0 2.2-1.2 3.4-2 4.8M12 3V2M4.5 10.5H3M21 10.5h-1.5"
+            }
+          ]
+        },
+        "obj_device": {
+          "category": "object",
+          "labelZh": "终端设备",
+          "labelEn": "Device",
+          "badge": "hex",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "rect",
+              "x": 6.5,
+              "y": 3.5,
+              "width": 11,
+              "height": 17,
+              "rx": 2
+            },
+            {
+              "tag": "rect",
+              "x": 8.5,
+              "y": 6,
+              "width": 7,
+              "height": 9.5,
+              "rx": 0.5
+            },
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 18,
+              "r": 0.7,
+              "fill": "currentColor",
+              "stroke": "none"
+            }
+          ]
+        },
+        "obj_camera": {
+          "category": "object",
+          "labelZh": "监控传感",
+          "labelEn": "Camera",
+          "badge": "hex",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M4 9a1.8 1.8 0 0 1 1.8-1.8h2.4l1.3-2h5l1.3 2h2.4A1.8 1.8 0 0 1 20 9v9a1.8 1.8 0 0 1-1.8 1.8H5.8A1.8 1.8 0 0 1 4 18z"
+            },
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 13.5,
+              "r": 3.2
+            }
+          ]
+        },
+        "obj_shield": {
+          "category": "object",
+          "labelZh": "防护装备",
+          "labelEn": "Protection",
+          "badge": "hex",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M12 3.5l7.5 3v5.2c0 4.5-3.1 7.7-7.5 9-4.4-1.3-7.5-4.5-7.5-9V6.5zM12 6.5v11"
+            }
+          ]
+        },
+        "obj_furniture": {
+          "category": "object",
+          "labelZh": "桌台家具",
+          "labelEn": "Furniture",
+          "badge": "hex",
+          "color": "var(--rk-muted)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M3.5 9.5h17M5.5 9.5V19M18.5 9.5V19M13 9.5v4.5h5.5M7 6.5h4v3H7z"
+            }
+          ]
+        },
+        "sig_target": {
+          "category": "signal",
+          "labelZh": "目标焦点",
+          "labelEn": "Target",
+          "badge": "diamond",
+          "color": "var(--rk-accent)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 12,
+              "r": 7.5
+            },
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 12,
+              "r": 3.5
+            },
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 12,
+              "r": 1,
+              "fill": "currentColor",
+              "stroke": "none"
+            },
+            {
+              "tag": "path",
+              "d": "M12 2.5V5M12 19v2.5M2.5 12H5M19 12h2.5"
+            }
+          ]
+        },
+        "sig_star": {
+          "category": "signal",
+          "labelZh": "重点星标",
+          "labelEn": "Star",
+          "badge": "diamond",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M12 3.5l2.5 5.2 5.7.8-4.1 4 1 5.7L12 16.5l-5.1 2.7 1-5.7-4.1-4 5.7-.8z"
+            }
+          ]
+        },
+        "sig_flag": {
+          "category": "signal",
+          "labelZh": "旗标节点",
+          "labelEn": "Flag",
+          "badge": "diamond",
+          "color": "var(--rk-accent)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M6 20.5V4M6 4.5h11.5l-2.5 4 2.5 4H6"
+            }
+          ]
+        },
+        "sig_alert": {
+          "category": "signal",
+          "labelZh": "警告提示",
+          "labelEn": "Alert",
+          "badge": "triangle",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M12 4L3.5 19h17zM12 9.5V14"
+            },
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 16.6,
+              "r": 0.7,
+              "fill": "currentColor",
+              "stroke": "none"
+            }
+          ]
+        },
+        "sig_danger": {
+          "category": "signal",
+          "labelZh": "高危警示",
+          "labelEn": "Danger",
+          "badge": "diamond",
+          "color": "var(--rk-danger)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M8.2 3.5h7.6L20.5 8.2v7.6l-4.7 4.7H8.2L3.5 15.8V8.2zM9 9l6 6M15 9l-6 6"
+            }
+          ]
+        },
+        "sig_question": {
+          "category": "signal",
+          "labelZh": "未知待查",
+          "labelEn": "Question",
+          "badge": "diamond",
+          "color": "var(--rk-accent-2)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 12,
+              "r": 8.2
+            },
+            {
+              "tag": "path",
+              "d": "M9.6 9.5a2.5 2.5 0 0 1 4.7 1.1c0 1.6-2.3 2-2.3 3.4"
+            },
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 17,
+              "r": 0.7,
+              "fill": "currentColor",
+              "stroke": "none"
+            }
+          ]
+        },
+        "sig_check": {
+          "category": "signal",
+          "labelZh": "安全完成",
+          "labelEn": "Checked",
+          "badge": "diamond",
+          "color": "var(--rk-ok)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 12,
+              "r": 8.2
+            },
+            {
+              "tag": "path",
+              "d": "M8.2 12.2l2.6 2.6 5.2-5.4"
+            }
+          ]
+        },
+        "sig_lock": {
+          "category": "signal",
+          "labelZh": "锁定封闭",
+          "labelEn": "Locked",
+          "badge": "diamond",
+          "color": "var(--rk-danger)",
+          "shapes": [
+            {
+              "tag": "rect",
+              "x": 5.5,
+              "y": 11,
+              "width": 13,
+              "height": 9,
+              "rx": 2
+            },
+            {
+              "tag": "path",
+              "d": "M8.5 11V8a3.5 3.5 0 0 1 7 0v3"
+            },
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 15.5,
+              "r": 1,
+              "fill": "currentColor",
+              "stroke": "none"
+            }
+          ]
+        },
+        "sig_eye": {
+          "category": "signal",
+          "labelZh": "视野监视",
+          "labelEn": "Watch",
+          "badge": "diamond",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M3 12s3.5-5.8 9-5.8S21 12 21 12s-3.5 5.8-9 5.8S3 12 3 12z"
+            },
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 12,
+              "r": 2.8
+            }
+          ]
+        },
+        "sig_sound": {
+          "category": "signal",
+          "labelZh": "声源信号",
+          "labelEn": "Sound",
+          "badge": "diamond",
+          "color": "var(--rk-accent-3)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 7.5,
+              "cy": 12,
+              "r": 2
+            },
+            {
+              "tag": "path",
+              "d": "M12 9a4.2 4.2 0 0 1 0 6M15.2 6.5a7.8 7.8 0 0 1 0 11"
+            }
+          ]
+        },
+        "sig_heat": {
+          "category": "signal",
+          "labelZh": "热源能源",
+          "labelEn": "Heat",
+          "badge": "diamond",
+          "color": "var(--rk-danger)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M12 3.5c2.2 3 5.5 5.5 5.5 9.7a5.5 5.5 0 1 1-11 0c0-2 .9-3.8 2.2-5.2.3 1.4 1.2 2.2 2 2.2-.3-2.5.4-4.8 1.3-6.7z"
+            }
+          ]
+        },
+        "sig_bolt": {
+          "category": "signal",
+          "labelZh": "电力突发",
+          "labelEn": "Impulse",
+          "badge": "diamond",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "path",
+              "d": "M13.2 3.5L5.5 13h5.7l-.4 7.5L18.5 11h-5.7z"
+            }
+          ]
+        },
+        "sig_link": {
+          "category": "signal",
+          "labelZh": "跳转通道",
+          "labelEn": "Link",
+          "badge": "diamond",
+          "color": "var(--rk-accent-2)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 12,
+              "r": 7.5,
+              "strokeDasharray": "3 2.5"
+            },
+            {
+              "tag": "path",
+              "d": "M9.5 12h5M12.5 9.5L15 12l-2.5 2.5"
+            }
+          ]
+        },
+        "sig_clock": {
+          "category": "signal",
+          "labelZh": "限时定时",
+          "labelEn": "Timer",
+          "badge": "diamond",
+          "color": "var(--rk-warn)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 12,
+              "r": 8
+            },
+            {
+              "tag": "path",
+              "d": "M12 7.5V12l3.2 2"
+            }
+          ]
+        },
+        "sig_compass": {
+          "category": "signal",
+          "labelZh": "方位航点",
+          "labelEn": "Compass",
+          "badge": "diamond",
+          "color": "var(--rk-info)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 12,
+              "r": 8
+            },
+            {
+              "tag": "path",
+              "d": "M14.8 9.2l-1.4 4.2-4.2 1.4 1.4-4.2z"
+            }
+          ]
+        },
+        "sig_barrier": {
+          "category": "signal",
+          "labelZh": "阻断禁止",
+          "labelEn": "Barrier",
+          "badge": "diamond",
+          "color": "var(--rk-danger)",
+          "shapes": [
+            {
+              "tag": "circle",
+              "cx": 12,
+              "cy": 12,
+              "r": 8
+            },
+            {
+              "tag": "path",
+              "d": "M6.3 6.3l11.4 11.4"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

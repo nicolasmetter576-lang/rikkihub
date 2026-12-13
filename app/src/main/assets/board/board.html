@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<!--
+  Board runtime. Nothing written by a model is ever parsed as HTML in this frame: component panels
+  are built with DOM calls and textContent, model SVG/images load through <img>, and free panels
+  run in sandboxed iframes without allow-same-origin. connect-src falls back to 'none', so neither
+  frame can fetch, open sockets or beacon anywhere; the host also refuses every non-asset request.
+-->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://rikkihub.local 'unsafe-inline'; style-src https://rikkihub.local 'unsafe-inline'; img-src data: blob: https://rikkihub.local; media-src data: https://rikkihub.local; font-src data:; frame-src about: data:">
+<link rel="stylesheet" href="board.css">
+<link rel="stylesheet" href="modules/artifact.css">
+<link rel="stylesheet" href="modules/clock.css">
+<link rel="stylesheet" href="modules/graph.css">
+<link rel="stylesheet" href="modules/messenger.css">
+<link rel="stylesheet" href="modules/corkboard.css">
+<link rel="stylesheet" href="modules/tabletop.css">
+<link rel="stylesheet" href="modules/ambient.css">
+<script src="board-icons.js"></script>
+<script src="board.js"></script>
+<script src="board-map.js"></script>
+<script src="board-map-editor.js"></script>
+<script src="modules/artifact.js"></script>
+<script src="modules/clock.js"></script>
+<script src="modules/graph.js"></script>
+<script src="modules/messenger.js"></script>
+<script src="modules/corkboard.js"></script>
+<script src="modules/tabletop.js"></script>
+<script src="modules/ambient.js"></script>
+</head>
+<body></body>
+</html>

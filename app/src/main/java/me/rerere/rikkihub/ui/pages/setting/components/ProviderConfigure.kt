@@ -2,18 +2,16 @@ package me.rerere.rikkihub.ui.pages.setting.components
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import me.rerere.rikkihub.ui.components.ui.FormSwitch
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.ProviderSetting
@@ -22,6 +20,7 @@ import me.rerere.rikkihub.data.datastore.DEFAULT_PROVIDERS
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
 import me.rerere.rikkihub.ui.theme.AppSpacing
+import me.rerere.rikkihub.ui.theme.formLabel
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.reflect.KClass
 
@@ -261,46 +260,21 @@ private fun ProviderConfigureOpenAI(
         transform = { it.trim() },
     )
 
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(stringResource(R.string.setting_provider_page_enable))
-        Switch(
-            checked = provider.enabled,
-            onCheckedChange = { onEdit(provider.copy(enabled = it)) }
-        )
-    }
-
-    val responseAPIWarning = stringResource(R.string.setting_provider_page_response_api_warning)
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(stringResource(R.string.setting_provider_page_response_api))
-        Switch(
-            checked = provider.useResponseApi,
-            onCheckedChange = {
-                onEdit(provider.copy(useResponseApi = it))
-                if (it && provider.baseUrl.toHttpUrlOrNull()?.host != "api.openai.com") {
-                    toaster.show(message = responseAPIWarning, type = ToastType.Warning)
-                }
+    Column {
+        FormSwitch(stringResource(R.string.setting_provider_page_enable), provider.enabled) {
+            onEdit(provider.copy(enabled = it))
+        }
+        val responseAPIWarning = stringResource(R.string.setting_provider_page_response_api_warning)
+        FormSwitch(stringResource(R.string.setting_provider_page_response_api), provider.useResponseApi) {
+            onEdit(provider.copy(useResponseApi = it))
+            if (it && provider.baseUrl.toHttpUrlOrNull()?.host != "api.openai.com") {
+                toaster.show(message = responseAPIWarning, type = ToastType.Warning)
             }
-        )
-    }
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(stringResource(R.string.setting_provider_page_include_history_reasoning))
-        Switch(
+        }
+        FormSwitch(
+            label = stringResource(R.string.setting_provider_page_include_history_reasoning),
             checked = provider.includeHistoryReasoning,
-            onCheckedChange = { onEdit(provider.copy(includeHistoryReasoning = it)) }
-        )
+        ) { onEdit(provider.copy(includeHistoryReasoning = it)) }
     }
 }
 
@@ -335,32 +309,20 @@ private fun ProviderConfigureClaude(
         transform = { it.trim() },
     )
 
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(stringResource(R.string.setting_provider_page_enable))
-        Switch(
-            checked = provider.enabled,
-            onCheckedChange = { onEdit(provider.copy(enabled = it)) }
-        )
-    }
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(stringResource(R.string.setting_provider_page_claude_prompt_caching))
-        Switch(
-            checked = provider.promptCaching,
-            onCheckedChange = { onEdit(provider.copy(promptCaching = it)) }
-        )
+    Column {
+        FormSwitch(stringResource(R.string.setting_provider_page_enable), provider.enabled) {
+            onEdit(provider.copy(enabled = it))
+        }
+        FormSwitch(stringResource(R.string.setting_provider_page_claude_prompt_caching), provider.promptCaching) {
+            onEdit(provider.copy(promptCaching = it))
+        }
     }
 
     if (provider.promptCaching) {
-        Text(stringResource(R.string.setting_provider_page_claude_prompt_cache_ttl))
+        Text(
+            stringResource(R.string.setting_provider_page_claude_prompt_cache_ttl),
+            style = MaterialTheme.typography.formLabel,
+        )
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
             ClaudePromptCacheTtl.entries.forEachIndexed { index, ttl ->
                 SegmentedButton(
@@ -425,85 +387,32 @@ private fun ProviderConfigureGoogle(
         )
     }
 
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(stringResource(R.string.setting_provider_page_enable))
-        Switch(
-            checked = provider.enabled,
-            onCheckedChange = { onEdit(provider.copy(enabled = it)) }
-        )
-    }
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(stringResource(R.string.setting_provider_page_vertex_ai))
-        Switch(
-            checked = provider.vertexAI,
-            onCheckedChange = { onEdit(provider.copy(vertexAI = it)) }
-        )
-    }
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(stringResource(R.string.setting_provider_page_use_interactions_api))
-            Text(
-                stringResource(
-                    if (provider.vertexAI) R.string.setting_provider_page_interactions_vertex_hint
-                    else R.string.setting_provider_page_interactions_hint
-                ),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+    Column {
+        FormSwitch(stringResource(R.string.setting_provider_page_enable), provider.enabled) {
+            onEdit(provider.copy(enabled = it))
         }
-        Switch(
+        FormSwitch(stringResource(R.string.setting_provider_page_vertex_ai), provider.vertexAI) {
+            onEdit(provider.copy(vertexAI = it))
+        }
+        FormSwitch(
+            label = stringResource(R.string.setting_provider_page_use_interactions_api),
             checked = provider.useInteractionsApi,
+            description = stringResource(
+                if (provider.vertexAI) R.string.setting_provider_page_interactions_vertex_hint
+                else R.string.setting_provider_page_interactions_hint
+            ),
             enabled = !provider.vertexAI,
-            onCheckedChange = { onEdit(provider.copy(useInteractionsApi = it)) }
-        )
-    }
-
-    if (provider.vertexAI) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(stringResource(R.string.setting_provider_page_stream_function_call_arguments))
-                Text(
-                    stringResource(R.string.setting_provider_page_stream_function_call_arguments_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Switch(
+        ) { onEdit(provider.copy(useInteractionsApi = it)) }
+        if (provider.vertexAI) {
+            FormSwitch(
+                label = stringResource(R.string.setting_provider_page_stream_function_call_arguments),
                 checked = provider.streamFunctionCallArguments,
-                onCheckedChange = { onEdit(provider.copy(streamFunctionCallArguments = it)) }
-            )
-        }
-    }
-
-    if (provider.vertexAI) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(stringResource(R.string.setting_provider_page_use_service_account))
-            Switch(
+                description = stringResource(R.string.setting_provider_page_stream_function_call_arguments_hint),
+            ) { onEdit(provider.copy(streamFunctionCallArguments = it)) }
+            FormSwitch(
+                label = stringResource(R.string.setting_provider_page_use_service_account),
                 checked = provider.useServiceAccount,
-                onCheckedChange = { onEdit(provider.copy(useServiceAccount = it)) }
-            )
+            ) { onEdit(provider.copy(useServiceAccount = it)) }
         }
     }
 

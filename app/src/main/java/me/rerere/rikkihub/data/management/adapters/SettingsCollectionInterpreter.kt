@@ -95,10 +95,18 @@ object SettingsCollectionInterpreter {
     fun apply(settings: Settings, op: StoreOperation, authorizedImageUris: Set<String> = emptySet()): Settings = when (op) {
         is SettingsCollectionOp -> applyCollection(settings, op, authorizedImageUris)
         is SettingsFieldOp -> applyField(settings, op)
+        is SettingsCollaborationOp -> {
+            val id = Uuid.parse(op.assistantId)
+            AssistantRegistry().requireOrdinaryAssistantId(id)
+            if (settings.assistants.none { it.id == id }) rejectNotFound("Assistant unavailable")
+            settings.copy(assistants = settings.assistants.map {
+                if (it.id == id) it.copy(collaboration = op.config) else it
+            })
+        }
         is SettingsTransactionOp -> {
             require(op.operations.size in 1..64)
             op.operations.map(StoreOperationCodec::decode).fold(settings) { current, child ->
-                require(child is SettingsCollectionOp || child is SettingsFieldOp)
+                require(child is SettingsCollectionOp || child is SettingsFieldOp || child is SettingsCollaborationOp)
                 apply(current, child, authorizedImageUris)
             }
         }
@@ -121,12 +129,14 @@ object SettingsCollectionInterpreter {
     }
 
     /**
-     * The assistant as the creator sees it: every assistant field, with the prompt layout, the prompt entries and the
+     * The assistant as the creator sees it: collaboration stays private, with the prompt layout, the prompt entries and the
      * regex scripts living in their own objects (PRESET_ENTRY, REGEX_SCRIPT). `modeInjectionIds` are the prompt library
      * entries it uses; `promptOptions` and `presetExtra` are the rest of its SillyTavern preset.
      */
     fun assistantView(assistant: Assistant): JsonObject {
-        val base = objectJson(Assistant.serializer(), assistant).filterKeys { it != "promptPreset" && it != "libraryEntryIds" }
+        val base = objectJson(Assistant.serializer(), assistant).filterKeys {
+            it != "promptPreset" && it != "libraryEntryIds" && it != "collaboration" && it != "subagents"
+        }
         return JsonObject(base + mapOf(
             "modeInjectionIds" to JsonArray(assistant.libraryEntryIds.map { JsonPrimitive(it.toString()) }),
             "promptOptions" to NativeViews.optionsJson(assistant.promptPreset.options),
@@ -228,7 +238,9 @@ object SettingsCollectionInterpreter {
             json.filterKeys { it !in ASSISTANT_VIEW_ONLY } + mapOf(
                 "promptPreset" to strictJson.encodeToJsonElement(PromptPresetSerializer, current.promptPreset),
                 "libraryEntryIds" to JsonArray(ids.map { JsonPrimitive(it.toString()) }),
-            )))
+            ))).let { decoded ->
+            decoded.copy(collaboration = current.collaboration, subagents = current.withWorkspace(decoded.workspaceId).subagents)
+        }
         // json 是当前对象加上改动，分不出「没写」和「写了同样的值」：和当前值一样就当没写，跟着 copyFrom / fromPreset 走
         val tavernModeSet = out.tavernMode != current.tavernMode
         (json["copyFrom"] as? JsonPrimitive)?.content?.let { source ->

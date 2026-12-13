@@ -1,0 +1,301 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.entity_profile",
+  "kind": "preset",
+  "name": "通用实体档案卡",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "展示单个实体的头像/矢量图标、分组徽章、核心指标条、状态标签、属性表、受控私密备注与快捷动作。",
+  "tags": [
+    "卡片",
+    "实体",
+    "档案",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.entity_profile",
+      "aliases": [
+        "card.character_dossier"
+      ],
+      "category": "card",
+      "name": "通用实体档案卡",
+      "description": "绑定单个 _entities 条目，自动同步名称、指标条、标签、结构化属性与交互动作。",
+      "tags": [
+        "卡片",
+        "档案",
+        "实体"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "entityId": {
+          "type": "string",
+          "required": true,
+          "desc": "绑定 _entities 中的实体 ID"
+        },
+        "showMeters": {
+          "type": "boolean",
+          "default": true
+        },
+        "maxMeters": {
+          "type": "integer",
+          "default": 5,
+          "min": 1,
+          "max": 5
+        },
+        "showFields": {
+          "type": "boolean",
+          "default": true
+        },
+        "showSummary": {
+          "type": "boolean",
+          "default": true
+        },
+        "showSecrets": {
+          "type": "boolean",
+          "default": true
+        },
+        "showActions": {
+          "type": "boolean",
+          "default": true
+        },
+        "showLocateButton": {
+          "type": "boolean",
+          "default": true
+        },
+        "accentColor": {
+          "type": "color",
+          "required": false
+        }
+      },
+      "agentGuide": "先用 board_entity_upsert 创建或更新实体，再绑定 entityId。日常数值或状态变更只需 patch 该实体，无需重写面板。实体的 actions 是底部按钮，每项写 { label, fill, style? }，点按后把 fill 填入输入框；想点按即发送就把 fill 换成 send。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "column",
+        "gap": 10,
+        "children": [
+          {
+            "type": "row",
+            "gap": 10,
+            "align": "center",
+            "justify": "between",
+            "wrap": false,
+            "children": [
+              {
+                "type": "row",
+                "gap": 10,
+                "align": "center",
+                "wrap": false,
+                "grow": 1,
+                "children": [
+                  {
+                    "type": "icon",
+                    "src": "{{_entities.${params.entityId}.avatar}}",
+                    "iconRef": "{{_entities.${params.entityId}.icon}}",
+                    "fallbackIcon": "core-map-v1/unit_person",
+                    "size": 40,
+                    "frame": "circle",
+                    "color": "${params.accentColor}"
+                  },
+                  {
+                    "type": "column",
+                    "gap": 2,
+                    "grow": 1,
+                    "children": [
+                      {
+                        "type": "row",
+                        "gap": 6,
+                        "align": "center",
+                        "wrap": true,
+                        "children": [
+                          {
+                            "type": "text",
+                            "bind": "_entities.${params.entityId}.name",
+                            "fallback": "${t.unnamed}",
+                            "style": "title",
+                            "ellipsis": true
+                          },
+                          {
+                            "type": "chip",
+                            "if": "_entities.${params.entityId}.group",
+                            "bind": "_entities.${params.entityId}.group",
+                            "color": "${params.accentColor}",
+                            "ellipsis": true
+                          }
+                        ]
+                      },
+                      {
+                        "type": "text",
+                        "if": "_entities.${params.entityId}.subtitle",
+                        "bind": "_entities.${params.entityId}.subtitle",
+                        "style": "muted small",
+                        "ellipsis": true
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "type": "button",
+                "if": "_entities.${params.entityId}.mapRef",
+                "label": "${t.locate}",
+                "iconRef": "core-map-v1/place_pin",
+                "style": "ghost",
+                "locateEntity": "${params.entityId}"
+              }
+            ]
+          },
+          {
+            "type": "list",
+            "if": "_entities.${params.entityId}.meters.0",
+            "bind": "_entities.${params.entityId}.meters",
+            "direction": "column",
+            "gap": 7,
+            "limit": "${params.maxMeters}",
+            "item": {
+              "type": "bar",
+              "label": "{{item.label}}",
+              "bind": "item.value",
+              "maxBind": "item.max",
+              "format": "{value} / {max}",
+              "color": "{{item.color}}"
+            }
+          },
+          {
+            "type": "tags",
+            "if": "_entities.${params.entityId}.tags.0",
+            "bind": "_entities.${params.entityId}.tags",
+            "limit": 10
+          },
+          {
+            "type": "kv",
+            "if": "_entities.${params.entityId}.fields.0",
+            "bind": "_entities.${params.entityId}.fields"
+          },
+          {
+            "type": "collapse",
+            "if": "_entities.${params.entityId}.summary",
+            "title": "${t.details}",
+            "defaultOpen": true,
+            "children": [
+              {
+                "type": "text",
+                "bind": "_entities.${params.entityId}.summary",
+                "style": "muted small"
+              }
+            ]
+          },
+          {
+            "type": "secret_box",
+            "if": "_entities.${params.entityId}.hidden",
+            "label": "${t.hiddenNote}",
+            "bind": "_entities.${params.entityId}.hidden"
+          },
+          {
+            "type": "list",
+            "if": "_entities.${params.entityId}.actions.0",
+            "bind": "_entities.${params.entityId}.actions",
+            "direction": "row",
+            "gap": 6,
+            "limit": 4,
+            "item": {
+              "type": "button",
+              "label": "{{item.label}}",
+              "style": "{{item.style}}",
+              "size": "touch",
+              "fill": "{{item.fill}}{{item.action.fill}}",
+              "send": "{{item.send}}{{item.action.send}}"
+            }
+          }
+        ]
+      },
+      "dockFallback": {
+        "type": "row",
+        "gap": 8,
+        "align": "center",
+        "wrap": true,
+        "compact": true,
+        "children": [
+          {
+            "type": "chip",
+            "bind": "_entities.${params.entityId}.name",
+            "fallback": "${t.entity}",
+            "color": "${params.accentColor}",
+            "ellipsis": true,
+            "action": {
+              "openEntity": "${params.entityId}"
+            }
+          },
+          {
+            "type": "list",
+            "bind": "_entities.${params.entityId}.meters",
+            "direction": "row",
+            "gap": 8,
+            "limit": 2,
+            "grow": 1,
+            "item": {
+              "type": "bar",
+              "compact": true,
+              "label": "{{item.label}}",
+              "bind": "item.value",
+              "maxBind": "item.max",
+              "format": "{value}/{max}",
+              "color": "{{item.color}}"
+            }
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "通用实体档案卡",
+          "description": "绑定单个 _entities 条目，自动同步名称、指标条、标签、结构化属性与交互动作。",
+          "tags": [
+            "卡片",
+            "档案",
+            "实体"
+          ],
+          "strings": {
+            "details": "详细说明",
+            "entity": "实体",
+            "hiddenNote": "内部 / 未公开备注",
+            "locate": "定位",
+            "unnamed": "未命名实体"
+          }
+        },
+        "en": {
+          "name": "Entity Profile Card",
+          "description": "Structured profile for one entity with avatar/icon, meters, tags, fields, and actions.",
+          "tags": [
+            "card",
+            "general"
+          ],
+          "strings": {
+            "details": "Details",
+            "entity": "Entity",
+            "hiddenNote": "Private notes",
+            "locate": "Locate",
+            "unnamed": "Unnamed"
+          }
+        }
+      }
+    }
+  ]
+}

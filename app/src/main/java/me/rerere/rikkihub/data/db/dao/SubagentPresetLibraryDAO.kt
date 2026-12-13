@@ -19,6 +19,9 @@ interface SubagentPresetLibraryDAO {
     suspend fun initialize(entity: SubagentPresetLibraryEntity): Long
 
     /** CAS and targeted SQL, never REPLACE or a whole-workspace update. */
-    @Query("UPDATE subagent_preset_library SET presets = :presets, revision = :revision WHERE id = 1 AND revision = :expectedRevision")
-    suspend fun compareAndSet(presets: String, revision: Long, expectedRevision: Long): Int
+    @Query(
+        "UPDATE subagent_preset_library SET presets = :presets, revision = :revision, builtins_version = :builtinsVersion " +
+            "WHERE id = 1 AND revision = :expectedRevision"
+    )
+    suspend fun compareAndSet(presets: String, revision: Long, expectedRevision: Long, builtinsVersion: Int = 1): Int
 }

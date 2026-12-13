@@ -37,7 +37,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -52,6 +54,12 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Tools
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.data.board.isSynchronousCompanionRequest
+import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.service.ChatService
+import org.koin.compose.koinInject
+import kotlin.uuid.Uuid
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
 import me.rerere.rikkihub.ui.components.message.tools.ToolUIContext
@@ -108,6 +116,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     memoryId: String? = null,
+    conversationId: Uuid? = null,
 ) {
     val settings = LocalSettings.current
     val toolId = resolveBuiltinToolId(tool.toolName, settings.toolOverrides)
@@ -152,7 +161,10 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     val isDenied = tool.approvalState is ToolApprovalState.Denied
     val images = tool.output.filterIsInstance<UIMessagePart.Image>()
     // 渲染器自带耗时（如子代理、脚本编排）时，外层不再重复显示
-    val duration = rememberToolDuration(tool, loading)?.takeIf { !renderer.rendersOwnDuration }
+    val waiting = remember(tool, loading, conversationId) {
+        loading && conversationId != null && tool.isSynchronousCompanionRequest()
+    }
+    val duration = if (waiting || renderer.rendersOwnDuration) null else rememberToolDuration(tool, loading)
 
     // 摘要由注册的渲染器决定; 图片输出与拒绝原因为所有工具通用
     val hasExtraContent = renderer.hasSummary(context) || isDenied || images.isNotEmpty()
@@ -175,7 +187,8 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             }
         },
         label = {
-            Text(
+            if (waiting && conversationId != null) CompanionCallProgress(conversationId, tool)
+            else Text(
                 text = renderer.title(context),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.secondary,
@@ -285,6 +298,52 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                 )
             },
         )
+    }
+}
+
+@Composable
+private fun CompanionCallProgress(conversationId: Uuid, tool: UIMessagePart.Tool) {
+    val service = koinInject<ChatService>()
+    val engine = service.boardSteward ?: return
+    val scope = koinInject<AppScope>()
+    val activities by engine.activity.collectAsStateWithLifecycle()
+    val key = conversationId.toString()
+    val activity = activities[key]?.takeIf { it.synchronous }
+    val started = remember(key, tool.toolCallId) { tool.startedAt?.toEpochMilliseconds() ?: System.currentTimeMillis() }
+    val elapsed by produceState(0L, started) {
+        while (true) {
+            value = ((System.currentTimeMillis() - started) / 1000L).coerceAtLeast(0L)
+            delay(1000)
+        }
+    }
+    val label = if (activity == null) stringResource(R.string.specialist_waiting) else {
+        val role = activity.name ?: stringResource(if (activity.mode == CollaborationMode.FUSION)
+            R.string.specialist_assistant else R.string.specialist_steward)
+        val work = if (activity.active.isEmpty()) stringResource(R.string.specialist_working, role)
+            else stringResource(R.string.specialist_delegating, role, activity.active.joinToString(" · "))
+        if (activity.queued > 0) work + " · " + stringResource(R.string.specialist_queued, activity.queued) else work
+    }
+    var stopping by remember(key, tool.toolCallId) { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("$label · ${elapsed}s", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.secondary)
+        TextButton(enabled = !stopping, onClick = {
+            stopping = true
+            scope.launch {
+                try {
+                    val reply = service.getConversationIfLoaded(conversationId)?.currentMessages?.lastOrNull() ?: return@launch
+                    if (!service.isGenerating(conversationId, reply.id) ||
+                        reply.getTools().none { it.toolCallId == tool.toolCallId && it.isSynchronousCompanionRequest() }
+                    ) return@launch
+                    val live = engine.activity.value[key]?.takeIf { it.synchronous }
+                    if (activity != null && activity.startedAt != live?.startedAt) return@launch
+                    launch { engine.stopQuestion(conversationId, live?.startedAt) }
+                    service.stopGeneration(conversationId, reply.id)
+                } finally {
+                    stopping = false
+                }
+            }
+        }) { Text(stringResource(R.string.specialist_stop)) }
     }
 }
 

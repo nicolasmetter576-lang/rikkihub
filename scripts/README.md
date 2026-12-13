@@ -24,17 +24,20 @@
 任一 APK 有问题 `1`，用法错误 `2`。
 
 ```bash
-# 旁挂 sidecar（默认）
-python3 scripts/apk_build_info.py apk/debug/app-debug.apk
+# 在 source/rikkihub/ 下设置 VERSION 为本次版本号
+D="../../apk/rikkihub-v${VERSION:?请设置本次版本号}"
 
-# 合并报告 / 只打印 / 只验收
-python3 scripts/apk_build_info.py -o dist/build-info.json apk/release/*.apk
-python3 scripts/apk_build_info.py --stdout apk/coexist/app-debug.apk
-python3 scripts/apk_build_info.py --check-only app/build/outputs/apk/release/*.apk
+# 为单个 Debug 包生成旁挂报告
+python3 scripts/apk_build_info.py "$D/debug/app-debug.apk"
 
-# git commit/dirty 默认取脚本所在仓库；可指定或关闭
-python3 scripts/apk_build_info.py --repo /path/to/repo apk/debug/app-debug.apk
-python3 scripts/apk_build_info.py --no-git apk/debug/app-debug.apk
+# 合并正式版三个 APK 和一个 Debug APK 的报告
+python3 scripts/apk_build_info.py -o "$D/build-info.json" "$D"/release/app-{arm64-v8a,x86_64,universal}-release.apk "$D/debug/app-debug.apk"
+python3 scripts/apk_build_info.py --stdout "$D/release/app-universal-release.apk"
+python3 scripts/apk_build_info.py --check-only "$D"/release/*.apk "$D/debug/app-debug.apk"
+
+# 默认读取脚本所在仓库的 git commit 和 dirty 状态，可指定仓库或关闭读取
+python3 scripts/apk_build_info.py --repo /path/to/repo "$D/debug/app-debug.apk"
+python3 scripts/apk_build_info.py --no-git "$D/debug/app-debug.apk"
 ```
 
 > APK sha256 **绝不注入 APK 自身**（`BuildConfig` 只含 commit/dirty/构建时间），
@@ -85,11 +88,16 @@ adb shell am instrument -w -e class me.rerere.rikkihub.e2e.LocalMockEndToEndTest
 scripts/mock-openai/mockctl.sh stop
 ```
 
-## models-dev/ — 模型能力快照
+## models-dev/ — 模型能力与参考价快照
 
-`update.py` 从 https://models.dev/api.json 重新生成 `app/src/main/assets/models_dev.json`（图片输入/输出、工具调用、
-推理、上下文长度；同一型号在各家提供商下的记录按多数投票合并，持平算支持）。App **不联网刷新**，要更新就跑脚本再发版；
-下载不完整（条目 < 1000）时拒绝覆盖旧快照。手写规则（`ModelRegistry`）优先，快照只补规则没覆盖的型号。
+`update.py` 从 https://models.dev/api.json 生成安装包内置的 `app/src/main/assets/models_dev.json`，供首次启动和离线时使用。
+脚本与 App 按相同规则合并各家提供商的数据。图片输入和输出、工具调用、推理按多数票判断，平票视为支持。
+快照还包含上下文长度，以及每百万 Token 的输入、输出和缓存命中参考价（美元）。参考价优先采用模型厂商的报价，否则取最常见的报价。
+生成的目录少于 1000 条时，脚本和 App 都会保留旧快照。
+
+手机和 Web 共用手机端的目录。App 进程运行期间，启动时没有有效缓存或距上次成功更新已满 24 小时就会自动更新，自动更新失败后 1 小时重试。
+也可在提供商详情的「模型」区域手动刷新。更新成功后立即生效，失败时沿用缓存，没有可用缓存时使用安装包内置快照。
+`ModelRegistry` 识别能力时优先采用手写规则。更新目录不会改写已保存的模型配置或价格。
 
 ```bash
 python3 scripts/models-dev/update.py                  # 下载并写入

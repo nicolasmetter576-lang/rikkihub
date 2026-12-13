@@ -19,6 +19,6 @@ class ExampleInstrumentedTest {
     fun useAppContext() {
         // Context of the app under test.
         val appContext = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals("me.rerere.rikkihub.web.test", appContext.packageName)
+        assertEquals("me.rerere.web.test", appContext.packageName)
     }
 }

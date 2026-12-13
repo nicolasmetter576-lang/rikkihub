@@ -109,6 +109,8 @@ import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Copy01
+import me.rerere.hugeicons.stroke.ChartColumn
+import me.rerere.hugeicons.stroke.TransactionHistory
 import me.rerere.hugeicons.stroke.Fullscreen
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.Stop
@@ -203,6 +205,7 @@ data class FloatingChatUiState(
     /** 这一轮的异常结束原因（截断/拦截/步数上限/提前结束） */
     val stopReason: MessageStopReason? = null,
     val isCliSession: Boolean = false,
+    val contextAvailable: Boolean = true,
     val sendBlockedReason: String? = null,
     /** 面板头部按钮显示的助手名和这个会话实际会用的模型名（CLI 会话是 CLI 程序名） */
     val assistantId: Uuid? = null,
@@ -322,11 +325,12 @@ fun ChatFloatingPanel(
     onDismiss: () -> Unit,
     onNewChat: () -> Unit,
     onOpenConversation: () -> Unit,
+    onOpenContext: () -> Unit,
     onOpenFullText: () -> Unit,
     onToolApproval: (toolCallId: String, approved: Boolean) -> Unit,
     onReviewCodemode: ((PendingToolRef) -> Unit)? = null,
     onStop: () -> Unit,
-    onSend: (String) -> Unit,
+    onSend: (String) -> Boolean,
     onResumeQueue: () -> Unit,
     pickers: FloatingPanelPickers,
     scrollRequest: Int = 0,
@@ -370,6 +374,7 @@ fun ChatFloatingPanel(
                     onToggleLock = pickers.onToggleLock,
                     onNewChat = onNewChat,
                     onOpenConversation = onOpenConversation,
+                    onOpenContext = onOpenContext,
                     onDismiss = onDismiss,
                 )
                 PanelPickerRow(pickers)
@@ -420,7 +425,7 @@ fun ChatFloatingPanel(
                     key(state.conversationId) {
                         ReplyBar(
                             conversationId = state.conversationId,
-                            generating = state.generating,
+                            generating = state.generating || state.compressing && state.isCliSession,
                             canSend = state.sendBlockedReason == null,
                             onSend = onSend,
                             onStop = onStop,
@@ -491,6 +496,7 @@ fun ChatFullTextPanel(
     onNewChat: () -> Unit,
     onDismiss: () -> Unit,
     onOpenConversation: () -> Unit,
+    onOpenContext: (Uuid?) -> Unit,
     onReviewCodemode: ((PendingToolRef) -> Unit)? = null,
     scrollRequest: Int = 0,
 ) {
@@ -583,6 +589,14 @@ fun ChatFullTextPanel(
                             }
                         },
                     )
+                    if (state.contextAvailable) {
+                        CompactHeaderAction(
+                            icon = HugeIcons.ChartColumn,
+                            contentDescription = stringResource(R.string.floating_chat_open_context),
+                            onClick = { onOpenContext(null) },
+                            modifier = Modifier.testTag("floating_chat_full_context"),
+                        )
+                    }
                     CompactHeaderAction(
                         icon = HugeIcons.Fullscreen,
                         contentDescription = stringResource(R.string.floating_chat_open_conversation),
@@ -636,7 +650,11 @@ fun ChatFullTextPanel(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         items(state.messages, key = { it.id }) { item ->
-                            FullTextMessageCard(item = item, userLabel = userLabel)
+                            FullTextMessageCard(
+                                item = item,
+                                userLabel = userLabel,
+                                onOpenContext = onOpenContext.takeIf { state.contextAvailable },
+                            )
                         }
                         item(key = "__full_bottom_anchor__") {
                             Spacer(Modifier.height(1.dp))
@@ -816,7 +834,7 @@ private fun CompactMessageBubble(item: FloatingChatMessageItem, isLastAssistant:
 }
 
 @Composable
-private fun FullTextMessageCard(item: FloatingChatMessageItem, userLabel: String) {
+private fun FullTextMessageCard(item: FloatingChatMessageItem, userLabel: String, onOpenContext: ((Uuid) -> Unit)?) {
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
     if (item.checkpointKind != null) {
@@ -865,6 +883,14 @@ private fun FullTextMessageCard(item: FloatingChatMessageItem, userLabel: String
                     color = if (isUser) colors.onPrimaryContainer else colors.primary,
                     modifier = Modifier.weight(1f),
                 )
+                if (!isUser && onOpenContext != null) {
+                    CompactHeaderAction(
+                        icon = HugeIcons.TransactionHistory,
+                        contentDescription = stringResource(R.string.message_context_records),
+                        onClick = { onOpenContext(item.id) },
+                        modifier = Modifier.testTag("floating_chat_reply_context"),
+                    )
+                }
                 val copyText = item.copyableText()
                 if (copyText.isNotEmpty()) {
                     Box(
@@ -1044,6 +1070,7 @@ private fun CompactPanelHeader(
     onToggleLock: () -> Unit,
     onNewChat: () -> Unit,
     onOpenConversation: () -> Unit,
+    onOpenContext: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1101,6 +1128,14 @@ private fun CompactPanelHeader(
             onClick = onToggleLock,
             modifier = Modifier.testTag("floating_chat_lock"),
         )
+        if (state.contextAvailable) {
+            CompactHeaderAction(
+                icon = HugeIcons.ChartColumn,
+                contentDescription = stringResource(R.string.floating_chat_open_context),
+                onClick = onOpenContext,
+                modifier = Modifier.testTag("floating_chat_context"),
+            )
+        }
         CompactHeaderAction(
             icon = HugeIcons.Fullscreen,
             contentDescription = stringResource(R.string.floating_chat_open_conversation),
@@ -1280,7 +1315,7 @@ private fun ReplyBar(
     conversationId: Uuid,
     generating: Boolean,
     canSend: Boolean,
-    onSend: (String) -> Unit,
+    onSend: (String) -> Boolean,
     onStop: () -> Unit,
     draft: String?,
     onDraftChange: ((String) -> Unit)?,
@@ -1330,8 +1365,7 @@ private fun ReplyBar(
     fun send() {
         val content = text.trim()
         if (content.isEmpty()) return
-        onSend(content)
-        if (canSend) {
+        if (onSend(content) && canSend) {
             updateText("")
             focusManager.clearFocus()
             gate?.onEnd?.invoke()
@@ -1654,6 +1688,7 @@ internal fun buildFloatingChatUiState(
         error = error,
         stopReason = reply?.stopReason,
         isCliSession = conversation.cliSession != null,
+        contextAvailable = conversation.cliSession == null || conversation.cliSession.agentId == CliAgent.AGY,
         sendBlockedReason = sendBlockedReason,
         messages = if (includeMessages) {
             buildFloatingChatMessages(conversation, replyMessageId, generating, messageCache)

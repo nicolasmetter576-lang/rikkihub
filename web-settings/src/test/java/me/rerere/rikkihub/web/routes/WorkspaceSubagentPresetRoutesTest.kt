@@ -22,6 +22,21 @@ class WorkspaceSubagentPresetRoutesTest {
         assertThrows(IllegalArgumentException::class.java) { mergeWebSubagentPreset(json(body), existing) }
     }
 
+    @Test
+    fun sectionEditsAcceptLegacyTextWithoutFlatteningHiddenBlocks() {
+        val edited = mergeWebSubagentPreset(json("""{"promptSections":[
+            {"title":"first","enabled":true,"content":"one"},
+            {"title":"secret","enabled":false,"content":"hidden"},
+            {"title":"last","enabled":true,"content":"two"}
+        ]}"""), role)
+        assertEquals("one\n\ntwo", edited.systemPrompt)
+        val legacy = mergeWebSubagentPreset(json("""{"systemPrompt":"one\n\nthree"}"""), edited)
+        assertEquals(edited.promptSections[1], legacy.promptSections[1])
+        assertEquals("three", legacy.promptSections.last().content)
+        rejected("""{"promptSections":[{"title":"one","content":"x","enabled":"false"}]}""")
+        rejected("""{"systemPrompt":"override","promptSections":[{"title":"one","content":"x","enabled":true}]}""")
+    }
+
     @Test fun patchKeepsPrivateAndOmittedFields() {
         val next = mergeWebSubagentPreset(json("""{"name":"New name","generationConfig":{"temperature":null}}"""), role)
         assertEquals(role.id, next.id)

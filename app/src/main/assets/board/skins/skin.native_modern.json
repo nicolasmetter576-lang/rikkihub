@@ -1,0 +1,95 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "skin.native_modern",
+  "kind": "skin",
+  "name": "原生现代默认",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "完全继承 RikkiHub 当前 Material You 动态主题与 AMOLED 设置的克制现代默认皮肤。",
+  "tags": [
+    "皮肤",
+    "默认",
+    "现代",
+    "自适应"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "skins": [
+    {
+      "id": "skin.native_modern",
+      "aliases": [
+        "skin.default_material"
+      ],
+      "name": "原生现代默认",
+      "description": "100% 跟随应用主题色、亮暗切换与 AMOLED 纯黑配置，保持原生一致感。",
+      "inheritHostColors": true,
+      "recommendedDockStyle": "card",
+      "shared": {
+        "--rk-radius": "14px",
+        "--rk-card-radius": "11px",
+        "--rk-chip-radius": "999px",
+        "--rk-btn-radius": "10px",
+        "--rk-border-width": "1px",
+        "--rk-panel-alpha": "92%",
+        "--rk-font": "system-ui, -apple-system, Segoe UI, Roboto, Noto Sans SC, PingFang SC, sans-serif",
+        "--rk-font-display": "system-ui, -apple-system, Segoe UI, Roboto, Noto Sans SC, PingFang SC, sans-serif",
+        "--rk-mono": "ui-monospace, JetBrains Mono, Roboto Mono, monospace",
+        "--rk-surface-pattern": "none",
+        "--rk-surface-pattern-size": "auto"
+      },
+      "modes": {
+        "light": {
+          "--rk-hairline": "color-mix(in srgb, var(--rk-fg) 9%, transparent)"
+        },
+        "dark": {
+          "--rk-hairline": "color-mix(in srgb, var(--rk-fg) 8%, transparent)"
+        },
+        "amoled": {
+          "--rk-bg": "#000000",
+          "--rk-hairline": "color-mix(in srgb, var(--rk-fg) 14%, transparent)"
+        }
+      },
+      "amoledStrongOverrides": {
+        "--rk-bg": "#000000",
+        "--rk-surface-low": "#000000",
+        "--rk-surface": "#000000",
+        "--rk-surface-2": "#000000",
+        "--rk-panel-alpha": "100%",
+        "--rk-hairline": "var(--rk-border)",
+        "--rk-surface-pattern": "none"
+      },
+      "i18n": {
+        "zh": {
+          "name": "原生现代默认",
+          "description": "100% 跟随应用主题色、亮暗切换与 AMOLED 纯黑配置，保持原生一致感。",
+          "tags": [
+            "皮肤",
+            "默认",
+            "现代",
+            "自适应"
+          ]
+        },
+        "en": {
+          "name": "Native Modern",
+          "description": "Inherits Rikkihub Material You theme colors and AMOLED settings with clean modern defaults.",
+          "tags": [
+            "skin",
+            "default",
+            "modern"
+          ]
+        }
+      },
+      "tags": [
+        "skin",
+        "default",
+        "modern"
+      ]
+    }
+  ]
+}

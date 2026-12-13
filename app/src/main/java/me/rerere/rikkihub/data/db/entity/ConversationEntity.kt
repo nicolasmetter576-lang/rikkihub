@@ -57,6 +57,8 @@ data class ConversationEntity(
     /** 会话自己的压缩设置（`ConversationCompressionOverride` 的 JSON），空串 = 全部跟随全局。 */
     @ColumnInfo("compression", defaultValue = "")
     val compression: String = "",
+    @ColumnInfo("collaboration_override")
+    val collaborationOverride: String? = null,
     /**
      * 乐观并发版本列。所有业务 UPDATE 带 revision=revision+1；
      * 整行 CAS 写用 `WHERE revision=:expected` 断言。不暴露给模型。

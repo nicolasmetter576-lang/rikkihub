@@ -1,0 +1,153 @@
+{
+  "name": "Role-play",
+  "description": "Scene map, status bars, inventory and a clue card with pull-up mini canvas support.",
+  "guide": "This board follows a role-play scene. Keep its shape and update the values:\n- Scene header (`theme.header`) shows `location`, `time` and `weather` from state.\n- Scene map (background panel): keep `location` / `location_id` on the current place; add a place to `places` when the story reaches or names one, and a route to `routes` when the way between two places becomes known. Set `time` and `weather` from the story.\n- Status (pinned to the dock): `meters` are the protagonist's bars (value and max); move them only when the story says so. `conditions` are short tags such as injuries or moods; drop them when they end.\n- Inventory: what the protagonist carries now; add, use up and drop items as the story does.\n- Clue: the newest lead or open question in one or two lines; replace it when a better one appears.\nAdd a panel or a dedicated `tray:true` mini canvas only for something the story keeps coming back to, and keep the board compact.",
+  "ops": [
+    {
+      "op": "theme.set",
+      "value": {
+        "dockStyle": "card",
+        "header": {
+          "title": "location",
+          "subtitle": [
+            "time",
+            "weather"
+          ]
+        }
+      }
+    },
+    {
+      "op": "panel.add",
+      "id": "map",
+      "title": "Scene map",
+      "type": "component",
+      "background": true,
+      "content": "{\"type\":\"column\",\"children\":[{\"type\":\"row\",\"children\":[{\"type\":\"chip\",\"text\":\"{{time}} · {{weather}}\"},{\"type\":\"chip\",\"dot\":false,\"icon\":\"📍\",\"text\":\"{{location}}\"}]},{\"type\":\"map\",\"aspect\":\"4:3\",\"layerBind\":\"floor\",\"currentBind\":\"location_id\",\"markersBind\":\"places\",\"pathsBind\":\"routes\",\"action\":{\"label\":\"Go here ↵\",\"fill\":\"Go to {{item.label}}\"},\"layers\":[{\"id\":\"1F\",\"label\":\"1F Ground\",\"svg\":\"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 300'><rect width='400' height='300' fill='#141a21'/><g stroke='#2a3440' stroke-width='1'><path d='M0 60H400M0 120H400M0 180H400M0 240H400M80 0V300M160 0V300M240 0V300M320 0V300'/></g><circle cx='120' cy='90' r='46' fill='none' stroke='#3a4a5c' stroke-width='2'/></svg>\"},{\"id\":\"2F\",\"label\":\"2F Above\",\"svg\":\"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 300'><rect width='400' height='300' fill='#11161c'/><rect x='60' y='50' width='280' height='200' rx='18' fill='none' stroke='#3a4a5c' stroke-width='2' stroke-dasharray='6 4'/></svg>\"}]}]}"
+    },
+    {
+      "op": "panel.add",
+      "id": "status",
+      "title": "Status",
+      "type": "component",
+      "pinned": true,
+      "content": "{\"type\":\"column\",\"gap\":10,\"children\":[{\"type\":\"list\",\"bind\":\"meters\",\"item\":{\"type\":\"bar\",\"label\":\"{{item.label}}\",\"bind\":\"item.value\",\"maxBind\":\"item.max\",\"format\":\"{value} / {max}\"}},{\"type\":\"tags\",\"bind\":\"conditions\"}]}"
+    },
+    {
+      "op": "panel.add",
+      "id": "items",
+      "title": "Inventory",
+      "type": "component",
+      "content": "{\"type\":\"items\",\"bind\":\"inventory\"}"
+    },
+    {
+      "op": "panel.add",
+      "id": "clue",
+      "title": "Clue",
+      "type": "free",
+      "collapsed": false,
+      "content": "<style>.t{margin:2px auto;max-width:340px;border:1px solid color-mix(in srgb,var(--rk-fg) 10%,transparent);border-radius:calc(var(--rk-radius,14px) - 2px);padding:12px 14px;background:linear-gradient(135deg,var(--rk-surface-2),var(--rk-surface-low));color:var(--rk-fg);position:relative;overflow:hidden}.t h3{margin:0 0 3px;font-size:14px;font-weight:700}.t .n{color:var(--rk-warn);font-weight:600;font-size:12px;font-variant-numeric:tabular-nums}.t p{margin:6px 0 0;font-size:12px;color:var(--rk-muted);line-height:1.5}.t .seal{position:absolute;right:12px;top:10px;width:34px;height:34px;border:1.5px solid color-mix(in srgb,var(--rk-danger) 65%,transparent);border-radius:50%;color:color-mix(in srgb,var(--rk-danger) 75%,transparent);font:700 10px/31px var(--rk-font);text-align:center;animation:spin 14s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}</style><div class='t'><div class='seal'>???</div><h3 id='name'></h3><div class='n' id='code'></div><p id='desc'></p></div><script>function draw(s){var c=s.clue||{};document.getElementById('name').textContent=c.name||'';document.getElementById('code').textContent=c.code||'';document.getElementById('desc').textContent=c.desc||'';}draw(board.state);board.onState(draw);</script>"
+    },
+    {
+      "op": "state.set",
+      "value": {
+        "time": "23:47",
+        "weather": "Drizzle",
+        "floor": "1F",
+        "location": "Plaza gate",
+        "location_id": "gate",
+        "places": [
+          {
+            "id": "gate",
+            "label": "Plaza gate",
+            "x": 22,
+            "y": 72,
+            "layer": "1F",
+            "desc": "Where you came in. The iron gate is half open."
+          },
+          {
+            "id": "wheel",
+            "label": "Ferris wheel",
+            "x": 30,
+            "y": 30,
+            "layer": "1F",
+            "desc": "Stopped. The light at the top is still on."
+          },
+          {
+            "id": "carousel",
+            "label": "Carousel",
+            "x": 68,
+            "y": 52,
+            "layer": "1F",
+            "desc": "A music-box tune keeps cutting in and out."
+          },
+          {
+            "id": "deck",
+            "label": "Lookout",
+            "x": 50,
+            "y": 40,
+            "layer": "2F",
+            "desc": "You can see the whole park from here."
+          }
+        ],
+        "routes": [
+          {
+            "from": "gate",
+            "to": "wheel"
+          },
+          {
+            "from": "gate",
+            "to": "carousel"
+          },
+          {
+            "from": "wheel",
+            "to": "carousel"
+          }
+        ],
+        "meters": [
+          {
+            "label": "Stamina",
+            "value": 82,
+            "max": 100
+          },
+          {
+            "label": "Sanity",
+            "value": 64,
+            "max": 100
+          },
+          {
+            "label": "Minutes left",
+            "value": 13,
+            "max": 60
+          }
+        ],
+        "conditions": [
+          "Soaked",
+          "Alert"
+        ],
+        "inventory": [
+          {
+            "name": "Flashlight",
+            "icon": "🔦",
+            "desc": "The battery is running low."
+          },
+          {
+            "name": "Old key",
+            "icon": "🗝️",
+            "desc": "A number 7 is carved into the bow."
+          },
+          {
+            "name": "Coins",
+            "icon": "🪙",
+            "count": 3,
+            "desc": "They fit the ride machines."
+          }
+        ],
+        "clue": {
+          "name": "Half a ticket",
+          "code": "No. 013",
+          "desc": "On the back: only the matching half lets you leave."
+        }
+      }
+    }
+  ]
+}

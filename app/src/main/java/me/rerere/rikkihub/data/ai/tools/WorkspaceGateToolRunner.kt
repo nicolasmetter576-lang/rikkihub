@@ -28,7 +28,7 @@ class WorkspaceGateToolRunner(
         validate: suspend () -> Unit,
         operation: suspend () -> List<UIMessagePart>,
     ): List<UIMessagePart> {
-        return try {
+        suspend fun executeAdmitted() =
             gate.withOperation(
                 workspaceId = admission.identity.workspaceId,
                 kind = if (admission.caller == WorkspaceToolCaller.SUBAGENT_CHILD) {
@@ -49,6 +49,13 @@ class WorkspaceGateToolRunner(
                 },
             ) { _ ->
                 operation()
+            }
+        return try {
+            // 先排队，再复核授权和读取原文，整个读改写只占一次许可。
+            if (admission.writesFiles) {
+                gate.withWorkspaceWriteAdmission(admission.identity.workspaceId) { executeAdmitted() }
+            } else {
+                executeAdmitted()
             }
         } catch (denied: WorkspaceUnavailableException) {
             throw WorkspaceToolUnavailableException(

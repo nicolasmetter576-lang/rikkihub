@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.di
 
+import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.NoteRepository
 import android.content.Context
 import android.os.Environment
@@ -104,6 +105,8 @@ val repositoryModule = module {
             readSettings = { settingsStore.settingsFlow.value },
             updateSettings = { transform -> settingsStore.update(transform) },
             toPng = ::imageBytesToPng,
+            boardRepository = get(),
+            boardPresetRegistry = get(),
         )
     }
 
@@ -286,6 +289,8 @@ val repositoryModule = module {
     }
 
     single { NoteRepository(get(), get<AppScope>()) }
+
+    single { BoardRepository(dao = get(), assetRoot = java.io.File(get<Context>().filesDir, FileFolders.BOARDS)) }
 
     single {
         val context: Context = get()

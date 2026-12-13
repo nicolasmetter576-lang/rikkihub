@@ -1,17 +1,22 @@
 package me.rerere.rikkihub.ui.pages.chat
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.absoluteOffset
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.material3.DrawerDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
@@ -19,29 +24,52 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.dismiss
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowLeft01
@@ -50,8 +78,10 @@ import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.pages.chat.ChatWorkspaceSwipe.DrawerOwner
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceDetailVM
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceFilesBrowser
+import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
@@ -59,12 +89,468 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private val EdgeStripWidth = 24.dp
+private val EdgeExclusionMaxHeight = 200.dp
 private val OpenStripBottomInset = 96.dp
 private val OpenStripTopInset = 56.dp
+private val ConversationDrawerMaxWidth = 300.dp
 private const val AnimationMs = 240
 
 /**
- * Full-screen workspace files panel that slides in from the right.
+ * Synchronous ownership arbitrator shared by the left conversation drawer and the right workspace
+ * files panel from initial gesture claim through animation settlement.
+ */
+@Stable
+class ChatDrawerCoordinator {
+    var activeOwner: DrawerOwner by mutableStateOf(DrawerOwner.None)
+        private set
+
+    /** Live screen-coordinate bounds of an active board floating panel, read on edge down. */
+    var boardFloatWindowBounds: Rect? = null
+
+    /** Live screen-coordinate bounds of the status bar (dock), excluded from edge drawers on down. */
+    var boardDockBounds: Rect? = null
+
+    /**
+     * Live screen-coordinate bounds of the chat area (below the top bar, above the input), where a rightward
+     * swipe may open the conversation drawer. Null until the chat page publishes it: the host's own band then.
+     */
+    var conversationSwipeArea: Rect? = null
+
+    /** True while any board overlay (focus, pull-up tray, or float) is active; guards edge drags and Back. */
+    var boardOverlayActive: Boolean by mutableStateOf(false)
+
+    fun tryClaim(owner: DrawerOwner): Boolean {
+        val current = activeOwner
+        if (current != DrawerOwner.None && current != owner) return false
+        activeOwner = owner
+        return true
+    }
+
+    fun release(owner: DrawerOwner) {
+        if (activeOwner == owner) {
+            activeOwner = DrawerOwner.None
+        }
+    }
+}
+
+/**
+ * Physical-left modal conversation drawer host.
+ *
+ * When closed, a rightward swipe opens it from the physical left 24dp edge strip or from anywhere in the chat
+ * area ([ChatDrawerCoordinator.conversationSwipeArea]). Nothing is consumed before the drawer claims a gesture,
+ * so scrollable lists, clicks, double-taps and WebViews inside [content] never lose a slow scroll or a tap.
+ * Away from the edge the claim is strict: a gesture whose vertical slop comes first stays vertical, the swipe
+ * must be at least twice as horizontal as vertical, and anything a child consumed first (code blocks, tables,
+ * chip rows, board web views) is left to the child. Open and close gestures both follow the finger 1:1 on
+ * [PointerEventPass.Main], giving child scrollables (such as the drawer's horizontal folder bar or an active
+ * board WebView) first priority.
+ */
+@Composable
+fun ChatConversationDrawerHost(
+    isOpen: Boolean,
+    onOpenChange: (Boolean) -> Unit,
+    canOpenByGesture: Boolean,
+    coordinator: ChatDrawerCoordinator = remember { ChatDrawerCoordinator() },
+    onDraggingChange: (Boolean) -> Unit = {},
+    drawerContent: @Composable (contentVisible: Boolean) -> Unit,
+    content: @Composable () -> Unit,
+) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val density = LocalDensity.current
+        val drawerWidthDp = maxWidth.coerceAtMost(ConversationDrawerMaxWidth)
+        val drawerWidthPx = with(density) { drawerWidthDp.toPx() }.coerceAtLeast(1f)
+        val closedOffsetPx = -drawerWidthPx
+        val edgePx = with(density) { EdgeStripWidth.toPx() }
+        val maxExclusionHeightPx = with(density) { EdgeExclusionMaxHeight.toPx() }
+        val topInsetPx = with(density) { OpenStripTopInset.toPx() }
+        val bottomInsetPx = with(density) { OpenStripBottomInset.toPx() }
+        val velocityThresholdPx = with(density) { ChatWorkspaceSwipe.CONVERSATION_VELOCITY_THRESHOLD_DP.dp.toPx() }
+
+        val scope = rememberCoroutineScope()
+        val displayedOffset = remember(drawerWidthPx) { mutableFloatStateOf(if (isOpen) 0f else closedOffsetPx) }
+        var isDragging by remember { mutableStateOf(false) }
+        var animJob by remember { mutableStateOf<Job?>(null) }
+        var animTargetOpen by remember { mutableStateOf<Boolean?>(null) }
+
+        val latestIsOpen = rememberUpdatedState(isOpen)
+        val latestOnOpenChange = rememberUpdatedState(onOpenChange)
+        val latestCanOpenByGesture = rememberUpdatedState(canOpenByGesture)
+        val latestIsDragging = rememberUpdatedState(isDragging)
+        val latestOnDraggingChange = rememberUpdatedState(onDraggingChange)
+
+        val drawerVisible by remember(isOpen, isDragging, drawerWidthPx) {
+            derivedStateOf { isOpen || isDragging || displayedOffset.floatValue > closedOffsetPx + 0.5f }
+        }
+        val isModalActive = isOpen || isDragging
+
+        fun animateToTarget(targetOpen: Boolean, initialVelocity: Float = 0f) {
+            animJob?.cancel()
+            animTargetOpen = targetOpen
+            if (targetOpen) {
+                coordinator.tryClaim(DrawerOwner.Conversation)
+            }
+            val target = if (targetOpen) 0f else closedOffsetPx
+            animJob = scope.launch {
+                try {
+                    animate(
+                        initialValue = displayedOffset.floatValue,
+                        targetValue = target,
+                        initialVelocity = initialVelocity,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow,
+                            visibilityThreshold = 0.5f,
+                        ),
+                    ) { value, _ ->
+                        displayedOffset.floatValue = value.coerceIn(closedOffsetPx, 0f)
+                    }
+                    displayedOffset.floatValue = target
+                } finally {
+                    if (animTargetOpen == targetOpen) {
+                        animTargetOpen = null
+                    }
+                    if (!latestIsOpen.value && !latestIsDragging.value && displayedOffset.floatValue <= closedOffsetPx + 0.5f) {
+                        coordinator.release(DrawerOwner.Conversation)
+                    }
+                }
+            }
+        }
+
+        LaunchedEffect(isOpen, drawerWidthPx) {
+            if (isDragging) return@LaunchedEffect
+            if (isOpen) {
+                coordinator.tryClaim(DrawerOwner.Conversation)
+            }
+            val target = if (isOpen) 0f else closedOffsetPx
+            if (animJob?.isActive == true && animTargetOpen == isOpen) return@LaunchedEffect
+            if (abs(displayedOffset.floatValue - target) > 0.5f) {
+                animateToTarget(isOpen)
+            } else {
+                displayedOffset.floatValue = target
+                if (!isOpen) {
+                    coordinator.release(DrawerOwner.Conversation)
+                }
+            }
+        }
+
+        DisposableEffect(drawerWidthPx) {
+            onDispose {
+                animJob?.cancel()
+                animJob = null
+                animTargetOpen = null
+                if (isDragging) {
+                    isDragging = false
+                    latestOnDraggingChange.value(false)
+                }
+                if (!latestIsOpen.value) {
+                    coordinator.release(DrawerOwner.Conversation)
+                }
+            }
+        }
+
+        DisposableEffect(Unit) {
+            onDispose {
+                animJob?.cancel()
+                latestOnDraggingChange.value(false)
+                coordinator.release(DrawerOwner.Conversation)
+            }
+        }
+
+        val excludeLeftEdge = !isOpen && !isDragging && canOpenByGesture &&
+            coordinator.activeOwner == DrawerOwner.None && !coordinator.boardOverlayActive
+        val scrimColor = DrawerDefaults.scrimColor
+        val closeLabel = stringResource(R.string.workspace_transfer_dismiss)
+        val drawerPaneTitle = stringResource(R.string.setting_page_tools_category_conversation)
+        val drawerFocusRequester = remember { FocusRequester() }
+        var hostScreenOrigin by remember { mutableStateOf(Offset.Zero) }
+
+        LaunchedEffect(isOpen) {
+            if (isOpen) {
+                // Wait one frame so ChatPage's IME clearFocus finishes and the sheet is placed.
+                withFrameNanos { }
+                runCatching { drawerFocusRequester.requestFocus() }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { hostScreenOrigin = it.positionOnScreen() }
+                .then(
+                    if (excludeLeftEdge) {
+                        Modifier.systemGestureExclusion { coords ->
+                            val bottom = (coords.size.height - bottomInsetPx).coerceAtLeast(topInsetPx)
+                            val top = (bottom - maxExclusionHeightPx).coerceAtLeast(topInsetPx)
+                            Rect(
+                                left = 0f,
+                                top = top,
+                                right = edgePx,
+                                bottom = bottom,
+                            )
+                        }
+                    } else {
+                        Modifier
+                    }
+                )
+                .pointerInput(drawerWidthPx, edgePx, topInsetPx, bottomInsetPx) {
+                    val touchSlop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        val down = awaitFirstDown(
+                            requireUnconsumed = false,
+                            pass = PointerEventPass.Main,
+                        )
+                        val open = latestIsOpen.value
+                        val draggingNow = latestIsDragging.value
+                        val currentOff = displayedOffset.floatValue
+                        val visibleSheetWidth = currentOff + drawerWidthPx
+                        val isClosingAnim = !open && !draggingNow && visibleSheetWidth > 0.5f
+
+                        val requireRightward: Boolean
+                        val requireLeftward: Boolean
+                        var strictAngle = false
+                        when {
+                            open || draggingNow -> {
+                                requireRightward = false
+                                requireLeftward = currentOff >= -0.5f
+                            }
+                            isClosingAnim -> {
+                                val onVisibleSheet = down.position.x <= visibleSheetWidth
+                                val onLeftEdge = latestCanOpenByGesture.value &&
+                                    ChatWorkspaceSwipe.isConversationGestureOrigin(
+                                        x = down.position.x,
+                                        y = down.position.y,
+                                        height = size.height.toFloat(),
+                                        edgePx = edgePx,
+                                        topInsetPx = topInsetPx,
+                                        bottomInsetPx = bottomInsetPx,
+                                    )
+                                if (!onVisibleSheet && !onLeftEdge) {
+                                    return@awaitEachGesture
+                                }
+                                requireRightward = !onVisibleSheet
+                                requireLeftward = false
+                            }
+                            else -> {
+                                if (!latestCanOpenByGesture.value || coordinator.activeOwner != DrawerOwner.None || coordinator.boardOverlayActive) {
+                                    return@awaitEachGesture
+                                }
+                                val screenDown = hostScreenOrigin + down.position
+                                val onLeftEdge = ChatWorkspaceSwipe.isConversationGestureOrigin(
+                                    x = down.position.x,
+                                    y = down.position.y,
+                                    height = size.height.toFloat(),
+                                    edgePx = edgePx,
+                                    topInsetPx = topInsetPx,
+                                    bottomInsetPx = bottomInsetPx,
+                                )
+                                val inChatArea = coordinator.conversationSwipeArea?.contains(screenDown)
+                                    ?: ChatWorkspaceSwipe.isInConversationSwipeBand(down.position.y, size.height.toFloat(), topInsetPx, bottomInsetPx)
+                                if (!onLeftEdge && !inChatArea) {
+                                    return@awaitEachGesture
+                                }
+                                strictAngle = !onLeftEdge
+                                val dockBounds = coordinator.boardDockBounds
+                                if (dockBounds != null && dockBounds.contains(screenDown)) {
+                                    return@awaitEachGesture
+                                }
+                                val floatBounds = coordinator.boardFloatWindowBounds
+                                if (floatBounds != null && floatBounds.contains(screenDown)) {
+                                    return@awaitEachGesture
+                                }
+                                requireRightward = true
+                                requireLeftward = false
+                            }
+                        }
+
+                        var draggingThisGesture = false
+                        var completedNormally = false
+                        var releaseVelocity = 0f
+                        val velocityTracker = VelocityTracker()
+                        velocityTracker.addPosition(down.uptimeMillis, down.position)
+                        var currentId = down.id
+                        var downOrigin = down.position
+                        var lastPosition = down.position
+                        var dragOffset = displayedOffset.floatValue
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val active = event.changes.firstOrNull { it.id == currentId }
+                                if (active == null || !active.pressed) {
+                                    val nextPointer = event.changes.firstOrNull { it.pressed && it.id != currentId }
+                                    if (nextPointer != null) {
+                                        currentId = nextPointer.id
+                                        lastPosition = nextPointer.position
+                                        if (!draggingThisGesture) {
+                                            downOrigin = nextPointer.position
+                                        }
+                                        velocityTracker.resetTracking()
+                                        velocityTracker.addPosition(nextPointer.uptimeMillis, nextPointer.position)
+                                        continue
+                                    }
+                                    completedNormally = true
+                                    if (draggingThisGesture) {
+                                        releaseVelocity = velocityTracker.calculateVelocity().x
+                                    }
+                                    break
+                                }
+
+                                if (!draggingThisGesture) {
+                                    if (active.isConsumed) break
+                                    val fromDown = active.position - downOrigin
+                                    if (abs(fromDown.y) > touchSlop && (strictAngle || abs(fromDown.y) > abs(fromDown.x))) {
+                                        break
+                                    }
+                                    val isHorizontal = abs(fromDown.x) > touchSlop && abs(fromDown.x) > abs(fromDown.y)
+                                    if (isHorizontal) {
+                                        if (strictAngle && !ChatWorkspaceSwipe.isLevelEnoughForConversationDrawer(fromDown.x, fromDown.y)) break
+                                        if (requireRightward && fromDown.x <= 0f) break
+                                        if (requireLeftward && fromDown.x >= 0f) break
+                                        if (!coordinator.tryClaim(DrawerOwner.Conversation)) break
+                                        animJob?.cancel()
+                                        animTargetOpen = null
+                                        draggingThisGesture = true
+                                        isDragging = true
+                                        latestOnDraggingChange.value(true)
+                                        val postSlopX = fromDown.x - (if (fromDown.x > 0f) touchSlop else -touchSlop)
+                                        dragOffset = (displayedOffset.floatValue + postSlopX).coerceIn(closedOffsetPx, 0f)
+                                        displayedOffset.floatValue = dragOffset
+                                        active.consume()
+                                    }
+                                    lastPosition = active.position
+                                    velocityTracker.addPosition(active.uptimeMillis, active.position)
+                                } else {
+                                    if (active.isConsumed) break
+                                    val deltaX = active.position.x - lastPosition.x
+                                    lastPosition = active.position
+                                    velocityTracker.addPosition(active.uptimeMillis, active.position)
+                                    dragOffset = (dragOffset + deltaX).coerceIn(closedOffsetPx, 0f)
+                                    displayedOffset.floatValue = dragOffset
+                                    active.consume()
+                                }
+                            }
+                        } finally {
+                            if (draggingThisGesture) {
+                                isDragging = false
+                                latestOnDraggingChange.value(false)
+                                if (completedNormally) {
+                                    val shouldOpen = ChatWorkspaceSwipe.shouldOpenConversationDrawerAfterDrag(
+                                        offset = displayedOffset.floatValue,
+                                        drawerWidth = drawerWidthPx,
+                                        velocity = releaseVelocity,
+                                        velocityThreshold = velocityThresholdPx,
+                                    )
+                                    latestOnOpenChange.value(shouldOpen)
+                                    animateToTarget(shouldOpen, initialVelocity = releaseVelocity)
+                                } else {
+                                    animateToTarget(latestIsOpen.value, initialVelocity = 0f)
+                                }
+                            }
+                        }
+                    }
+                },
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (isModalActive) {
+                            Modifier
+                                .focusProperties { canFocus = false }
+                                .semantics { hideFromAccessibility() }
+                        } else {
+                            Modifier
+                        }
+                    )
+            ) {
+                content()
+            }
+
+            // Registered after content so Back closes the drawer before underlying overlays (e.g. file preview),
+            // while active board overlays (Float > Focus > Tray) keep higher precedence via boardOverlayActive.
+            BackHandler(enabled = isOpen && !coordinator.boardOverlayActive) {
+                latestOnOpenChange.value(false)
+            }
+
+            if (drawerVisible) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawBehind {
+                            val fraction = ((displayedOffset.floatValue + drawerWidthPx) / drawerWidthPx).coerceIn(0f, 1f)
+                            if (fraction > 0f) {
+                                drawRect(color = scrimColor.copy(alpha = scrimColor.alpha * fraction))
+                            }
+                        }
+                        .then(
+                            if (isModalActive) {
+                                Modifier
+                                    .pointerInput(Unit) {
+                                        val touchSlop = viewConfiguration.touchSlop
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                            val up = waitForUpOrCancellation()
+                                            if (up != null &&
+                                                !up.isConsumed &&
+                                                (up.position - down.position).getDistance() <= touchSlop
+                                            ) {
+                                                up.consume()
+                                                latestOnOpenChange.value(false)
+                                            }
+                                        }
+                                    }
+                                    .semantics {
+                                        contentDescription = closeLabel
+                                        onClick {
+                                            latestOnOpenChange.value(false)
+                                            true
+                                        }
+                                    }
+                            } else {
+                                Modifier
+                            }
+                        )
+                )
+            }
+
+            Box(
+                modifier = if (drawerVisible) {
+                    Modifier
+                        .align(AbsoluteAlignment.TopLeft)
+                        .fillMaxHeight()
+                        .width(drawerWidthDp)
+                        .absoluteOffset { IntOffset(displayedOffset.floatValue.roundToInt(), 0) }
+                        .focusRequester(drawerFocusRequester)
+                        .focusable()
+                        .onPreviewKeyEvent { keyEvent ->
+                            if (isOpen && keyEvent.key == Key.Escape && keyEvent.type == KeyEventType.KeyUp) {
+                                latestOnOpenChange.value(false)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        .semantics {
+                            paneTitle = drawerPaneTitle
+                            if (isOpen) {
+                                dismiss {
+                                    latestOnOpenChange.value(false)
+                                    true
+                                }
+                            }
+                        }
+                } else {
+                    Modifier.align(AbsoluteAlignment.TopLeft)
+                }
+            ) {
+                drawerContent(drawerVisible)
+            }
+        }
+    }
+}
+
+/**
+ * Full-screen workspace files panel that slides in from the physical right edge.
  *
  * Open/close drags are owned by a parent [pointerInput] that wraps both chat
  * and the panel. The modifier is keyed only on workspace id / width so an
@@ -76,9 +562,13 @@ fun ChatWorkspaceFilesHost(
     isOpen: Boolean,
     onOpenChange: (Boolean) -> Unit,
     gesturesEnabled: Boolean,
+    coordinator: ChatDrawerCoordinator = remember { ChatDrawerCoordinator() },
     content: @Composable () -> Unit,
 ) {
     if (workspaceId == null) {
+        LaunchedEffect(Unit) {
+            coordinator.release(DrawerOwner.Files)
+        }
         content()
         return
     }
@@ -86,58 +576,110 @@ fun ChatWorkspaceFilesHost(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val panelWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val scope = rememberCoroutineScope()
-        val offset = remember(panelWidthPx) { Animatable(if (isOpen) 0f else panelWidthPx) }
+        val displayedOffset = remember(panelWidthPx) { mutableFloatStateOf(if (isOpen) 0f else panelWidthPx) }
         var dragging by remember { mutableStateOf(false) }
+        var animJob by remember { mutableStateOf<Job?>(null) }
+        var animTargetOpen by remember { mutableStateOf<Boolean?>(null) }
+        var hostScreenOrigin by remember { mutableStateOf(Offset.Zero) }
+
         val latestOpenChange = rememberUpdatedState(onOpenChange)
         val latestIsOpen = rememberUpdatedState(isOpen)
         val latestDragging = rememberUpdatedState(dragging)
         val latestGesturesEnabled = rememberUpdatedState(gesturesEnabled)
         val density = LocalDensity.current
         val edgePx = with(density) { EdgeStripWidth.toPx() }
+        val maxExclusionHeightPx = with(density) { EdgeExclusionMaxHeight.toPx() }
         val bottomInsetPx = with(density) { OpenStripBottomInset.toPx() }
         val topInsetPx = with(density) { OpenStripTopInset.toPx() }
 
-        fun snapBy(delta: Float) {
-            val next = (offset.value + delta).coerceIn(0f, panelWidthPx)
-            scope.launch { offset.snapTo(next) }
-        }
-
-        fun settle(velocity: Float) {
-            val shouldOpen = ChatWorkspaceSwipe.shouldOpenAfterDrag(
-                offset = offset.value,
-                panelWidth = panelWidthPx,
-                velocity = velocity,
-            )
-            latestOpenChange.value(shouldOpen)
-            scope.launch {
-                offset.animateTo(
-                    if (shouldOpen) 0f else panelWidthPx,
-                    animationSpec = tween(durationMillis = AnimationMs),
-                )
-                dragging = false
+        fun animateToTarget(targetOpen: Boolean) {
+            animJob?.cancel()
+            animTargetOpen = targetOpen
+            if (targetOpen) {
+                coordinator.tryClaim(DrawerOwner.Files)
+            }
+            val target = if (targetOpen) 0f else panelWidthPx
+            animJob = scope.launch {
+                try {
+                    animate(
+                        initialValue = displayedOffset.floatValue,
+                        targetValue = target,
+                        animationSpec = tween(durationMillis = AnimationMs),
+                    ) { value, _ ->
+                        displayedOffset.floatValue = value.coerceIn(0f, panelWidthPx)
+                    }
+                    displayedOffset.floatValue = target
+                } finally {
+                    if (animTargetOpen == targetOpen) {
+                        animTargetOpen = null
+                    }
+                    if (!latestIsOpen.value && !latestDragging.value && displayedOffset.floatValue >= panelWidthPx - 1f) {
+                        coordinator.release(DrawerOwner.Files)
+                    }
+                }
             }
         }
 
         LaunchedEffect(isOpen, panelWidthPx) {
             if (dragging) return@LaunchedEffect
+            if (isOpen) {
+                coordinator.tryClaim(DrawerOwner.Files)
+            }
             val target = if (isOpen) 0f else panelWidthPx
-            if (offset.value != target) {
-                offset.animateTo(target, animationSpec = tween(durationMillis = AnimationMs))
+            if (animJob?.isActive == true && animTargetOpen == isOpen) return@LaunchedEffect
+            if (abs(displayedOffset.floatValue - target) > 0.5f) {
+                animateToTarget(isOpen)
+            } else {
+                displayedOffset.floatValue = target
+                if (!isOpen) {
+                    coordinator.release(DrawerOwner.Files)
+                }
             }
         }
+
+        DisposableEffect(workspaceId, panelWidthPx) {
+            onDispose {
+                animJob?.cancel()
+                animJob = null
+                animTargetOpen = null
+                dragging = false
+                if (!latestIsOpen.value) {
+                    coordinator.release(DrawerOwner.Files)
+                }
+            }
+        }
+
+        DisposableEffect(Unit) {
+            onDispose {
+                animJob?.cancel()
+                coordinator.release(DrawerOwner.Files)
+            }
+        }
+
+        val excludeRightEdge = !isOpen && !dragging && gesturesEnabled &&
+            coordinator.activeOwner == DrawerOwner.None && !coordinator.boardOverlayActive
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .systemGestureExclusion { coords ->
-                    val size = coords.size
-                    Rect(
-                        left = size.width - edgePx,
-                        top = topInsetPx,
-                        right = size.width.toFloat(),
-                        bottom = (size.height - bottomInsetPx).coerceAtLeast(topInsetPx),
-                    )
-                }
+                .onGloballyPositioned { coords -> hostScreenOrigin = coords.positionOnScreen() }
+                .then(
+                    if (excludeRightEdge) {
+                        Modifier.systemGestureExclusion { coords ->
+                            val size = coords.size
+                            val bottom = (size.height - bottomInsetPx).coerceAtLeast(topInsetPx)
+                            val top = (bottom - maxExclusionHeightPx).coerceAtLeast(topInsetPx)
+                            Rect(
+                                left = size.width - edgePx,
+                                top = top,
+                                right = size.width.toFloat(),
+                                bottom = bottom,
+                            )
+                        }
+                    } else {
+                        Modifier
+                    }
+                )
                 .pointerInput(workspaceId, panelWidthPx) {
                     val touchSlop = viewConfiguration.touchSlop
                     awaitEachGesture {
@@ -147,7 +689,9 @@ fun ChatWorkspaceFilesHost(
                         )
                         val open = latestIsOpen.value || latestDragging.value
                         if (!open) {
-                            if (!latestGesturesEnabled.value) return@awaitEachGesture
+                            if (!latestGesturesEnabled.value || coordinator.activeOwner != DrawerOwner.None || coordinator.boardOverlayActive) {
+                                return@awaitEachGesture
+                            }
                             if (!ChatWorkspaceSwipe.isOpenGestureOrigin(
                                     x = down.position.x,
                                     y = down.position.y,
@@ -160,17 +704,60 @@ fun ChatWorkspaceFilesHost(
                             ) {
                                 return@awaitEachGesture
                             }
+                            val screenDown = hostScreenOrigin + down.position
+                            val dockBounds = coordinator.boardDockBounds
+                            if (dockBounds != null && dockBounds.contains(screenDown)) {
+                                return@awaitEachGesture
+                            }
+                            val floatBounds = coordinator.boardFloatWindowBounds
+                            if (floatBounds != null && floatBounds.contains(screenDown)) {
+                                return@awaitEachGesture
+                            }
                         }
-                        trackHorizontalDrag(
-                            downPosition = down.position,
-                            downTime = down.uptimeMillis,
-                            pointerId = down.id,
-                            touchSlop = touchSlop,
-                            requireLeftwardStart = !open,
-                            onDragStarted = { dragging = true },
-                            onDelta = { snapBy(it) },
-                            onDragStopped = { settle(it) },
-                        )
+                        var draggingThisGesture = false
+                        var completedNormally = false
+                        var releaseVelocity = 0f
+                        var dragOffset = displayedOffset.floatValue
+                        try {
+                            trackHorizontalDrag(
+                                downPosition = down.position,
+                                downTime = down.uptimeMillis,
+                                pointerId = down.id,
+                                touchSlop = touchSlop,
+                                requireLeftwardStart = !open,
+                                canStartDrag = { coordinator.tryClaim(DrawerOwner.Files) },
+                                onDragStarted = {
+                                    animJob?.cancel()
+                                    animTargetOpen = null
+                                    draggingThisGesture = true
+                                    dragging = true
+                                    dragOffset = displayedOffset.floatValue
+                                },
+                                onDelta = { delta ->
+                                    dragOffset = (dragOffset + delta).coerceIn(0f, panelWidthPx)
+                                    displayedOffset.floatValue = dragOffset
+                                },
+                                onDragStopped = { velocity ->
+                                    completedNormally = true
+                                    releaseVelocity = velocity
+                                },
+                            )
+                        } finally {
+                            if (draggingThisGesture) {
+                                dragging = false
+                                if (completedNormally) {
+                                    val shouldOpen = ChatWorkspaceSwipe.shouldOpenAfterDrag(
+                                        offset = displayedOffset.floatValue,
+                                        panelWidth = panelWidthPx,
+                                        velocity = releaseVelocity,
+                                    )
+                                    latestOpenChange.value(shouldOpen)
+                                    animateToTarget(shouldOpen)
+                                } else {
+                                    animateToTarget(latestIsOpen.value)
+                                }
+                            }
+                        }
                     }
                 },
         ) {
@@ -179,7 +766,8 @@ fun ChatWorkspaceFilesHost(
                 workspaceId = workspaceId,
                 isOpen = isOpen,
                 dragging = dragging,
-                offset = offset,
+                boardOverlayActive = coordinator.boardOverlayActive,
+                offsetProvider = { displayedOffset.floatValue },
                 panelWidthPx = panelWidthPx,
                 onOpenChange = onOpenChange,
             )
@@ -192,13 +780,14 @@ private fun ChatWorkspaceFilesPane(
     workspaceId: String,
     isOpen: Boolean,
     dragging: Boolean,
-    offset: Animatable<Float, AnimationVector1D>,
+    boardOverlayActive: Boolean,
+    offsetProvider: () -> Float,
     panelWidthPx: Float,
     onOpenChange: (Boolean) -> Unit,
 ) {
-    // 组合期不读 offset.value：拖动/动画每帧都变，用 derivedStateOf 只在可见性翻转时重组
-    val panelVisible by remember(isOpen, dragging, offset, panelWidthPx) {
-        derivedStateOf { isOpen || dragging || offset.value < panelWidthPx - 1f }
+    // 组合期不读 offsetProvider()：拖动/动画每帧都变，用 derivedStateOf 只在可见性翻转时重组
+    val panelVisible by remember(isOpen, dragging, panelWidthPx) {
+        derivedStateOf { isOpen || dragging || offsetProvider() < panelWidthPx - 1f }
     }
     if (!panelVisible) return
 
@@ -210,7 +799,7 @@ private fun ChatWorkspaceFilesPane(
     val nav = LocalNavController.current
     val canGoUp = state.path.isNotBlank()
 
-    BackHandler(enabled = isOpen) {
+    BackHandler(enabled = isOpen && !boardOverlayActive) {
         when (ChatWorkspaceSwipe.backAction(
             filesDrawerOpen = true,
             canNavigateUpInFiles = canGoUp,
@@ -225,7 +814,7 @@ private fun ChatWorkspaceFilesPane(
         modifier = Modifier
             .fillMaxSize()
             .zIndex(1f)
-            .offset { IntOffset(offset.value.roundToInt(), 0) },
+            .absoluteOffset { IntOffset(offsetProvider().roundToInt(), 0) },
         color = CustomColors.topBarColors.containerColor,
         shadowElevation = 4.dp,
     ) {
@@ -285,6 +874,7 @@ private suspend fun AwaitPointerEventScope.trackHorizontalDrag(
     pointerId: PointerId,
     touchSlop: Float,
     requireLeftwardStart: Boolean,
+    canStartDrag: () -> Boolean,
     onDragStarted: () -> Unit,
     onDelta: (Float) -> Unit,
     onDragStopped: (Float) -> Unit,
@@ -292,15 +882,24 @@ private suspend fun AwaitPointerEventScope.trackHorizontalDrag(
     val velocityTracker = VelocityTracker()
     velocityTracker.addPosition(downTime, downPosition)
     var draggingPanel = false
+    var downOrigin = downPosition
     var lastPosition = downPosition
     var currentId = pointerId
     while (true) {
         val event = awaitPointerEvent(PointerEventPass.Initial)
         val change = event.changes.firstOrNull { it.id == currentId }
-            ?: event.changes.firstOrNull()
-            ?: break
-        currentId = change.id
-        if (!change.pressed) {
+        if (change == null || !change.pressed) {
+            val next = event.changes.firstOrNull { it.pressed && it.id != currentId }
+            if (next != null) {
+                currentId = next.id
+                lastPosition = next.position
+                if (!draggingPanel) {
+                    downOrigin = next.position
+                }
+                velocityTracker.resetTracking()
+                velocityTracker.addPosition(next.uptimeMillis, next.position)
+                continue
+            }
             if (draggingPanel) {
                 onDragStopped(velocityTracker.calculateVelocity().x)
             }
@@ -310,17 +909,20 @@ private suspend fun AwaitPointerEventScope.trackHorizontalDrag(
         lastPosition = change.position
         velocityTracker.addPosition(change.uptimeMillis, change.position)
         if (!draggingPanel) {
-            val fromDown = change.position - downPosition
+            val fromDown = change.position - downOrigin
             if (abs(fromDown.y) > touchSlop && abs(fromDown.y) > abs(fromDown.x)) {
                 break
             }
             val isHorizontal = abs(fromDown.x) > touchSlop && abs(fromDown.x) > abs(fromDown.y)
             val isLeftward = fromDown.x < 0f
-            if (isHorizontal && (!requireLeftwardStart || isLeftward)) {
+            if (isHorizontal) {
+                if (requireLeftwardStart && !isLeftward) break
+                if (!canStartDrag()) break
                 draggingPanel = true
                 onDragStarted()
                 change.consume()
-                onDelta(fromDown.x)
+                val postSlopX = fromDown.x - (if (fromDown.x > 0f) touchSlop else -touchSlop)
+                onDelta(postSlopX)
             }
         } else {
             change.consume()

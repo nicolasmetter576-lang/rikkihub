@@ -23,7 +23,6 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -71,6 +70,7 @@ import me.rerere.ai.provider.providers.deepseek.stripAutoInjectedDeepSeekTitle
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
+import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.util.tagSensitiveIf
 import okhttp3.RequestBody
 import me.rerere.common.http.await
@@ -137,6 +137,7 @@ class ChatCompletionsAPI(
                     }
                 }
                 .tagSensitiveIf(params.sensitiveContent)
+                .captureTextRequest(params.requestCapture, "Chat Completions")
                 .configureReferHeaders(providerSetting.baseUrl)
                 .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))
                 .build()
@@ -156,9 +157,12 @@ class ChatCompletionsAPI(
                 // 从 JsonObject 中提取必要的信息
                 val id = bodyJson["id"]?.jsonPrimitive?.contentOrNull ?: ""
                 val model = bodyJson["model"]?.jsonPrimitive?.contentOrNull ?: ""
-                val choice = bodyJson["choices"]?.jsonArray?.get(0)?.jsonObject ?: error("choices is null")
-
-                val message = choice["message"]?.jsonObject ?: throw Exception("message is null")
+                val choices = bodyJson["choices"] as? JsonArray
+                    ?: error("Chat Completions choices must be an array")
+                check(choices.isNotEmpty()) { "Chat Completions choices is empty" }
+                val choice = choices.first() as? JsonObject ?: error("Chat Completions choices[0] must be an object")
+                val message = choice["message"] as? JsonObject
+                    ?: error("Chat Completions choices[0].message must be an object")
                 val finishReason = choice["finish_reason"]
                     ?.jsonPrimitive
                     ?.content
@@ -227,6 +231,7 @@ class ChatCompletionsAPI(
                 }
             }
             .tagSensitiveIf(params.sensitiveContent)
+            .captureTextRequest(params.requestCapture, "Chat Completions")
             .configureReferHeaders(providerSetting.baseUrl)
             .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))
             .build()

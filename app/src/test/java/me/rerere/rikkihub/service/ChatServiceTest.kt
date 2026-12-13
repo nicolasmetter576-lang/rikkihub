@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
@@ -19,9 +20,14 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.GenerationChunk
 import me.rerere.rikkihub.data.ai.tools.shouldUseExternalWebSearch
+import me.rerere.rikkihub.data.board.BoardSettings
+import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.data.model.resolveCollaboration
 import me.rerere.rikkihub.data.model.toMessageNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -33,6 +39,49 @@ import kotlin.uuid.Uuid
 
 class ChatServiceTest {
     @Test
+    fun `legacy Trine snapshots keep the expert selection but discard the old parallel limit`() {
+        val json = Json { encodeDefaults = true }
+        val restored = json.decodeFromString(
+            CollaborationConfig.serializer(),
+            """{"mode":"TRINE","parallelSpecialists":1,"enabledSpecialistIds":["editor"]}""",
+        )
+        assertEquals(CollaborationConfig(mode = CollaborationMode.TRINE, enabledSpecialistIds = setOf("editor")), restored)
+        assertFalse(json.encodeToString(CollaborationConfig.serializer(), restored).contains("parallelSpecialists"))
+    }
+
+    @Test
+    fun `legacy board settings apply only while both collaboration choices are absent`() {
+        val assistant = Assistant()
+        val chat = Conversation(assistantId = assistant.id, messageNodes = emptyList())
+        val board = BoardSettings(mainAware = false, stewardModelId = "s", instructions = "check facts")
+        assertEquals(CollaborationConfig(), chat.resolveCollaboration(assistant, null))
+        assertEquals(
+            CollaborationConfig(mode = CollaborationMode.TRINE, mainAware = false, stewardModelId = "s", instructions = "check facts"),
+            chat.resolveCollaboration(assistant, board),
+        )
+        val fusion = CollaborationConfig(mode = CollaborationMode.FUSION, fusionSpecialistId = "specialist")
+        val configured = assistant.copy(collaboration = fusion)
+        assertEquals(fusion, chat.resolveCollaboration(configured, board))
+        val solo = CollaborationConfig(enabledSpecialistIds = emptySet())
+        val explicit = chat.copy(collaborationOverride = solo)
+        assertEquals(solo, explicit.resolveCollaboration(configured, board))
+        assertEquals(solo, explicit.resolveCollaboration(assistant, null))
+        assertEquals(fusion, explicit.copy(collaborationOverride = null).resolveCollaboration(configured, board))
+    }
+
+    @Test
+    fun `creator remains isolated after moving in a configured conversation`() {
+        val config = CollaborationConfig(mode = CollaborationMode.TRINE, enabledSpecialistIds = setOf("writer"))
+        val creator = Assistant(id = CreatorAssistantDefinition.ID, collaboration = config)
+        val chat = Conversation(assistantId = creator.id, messageNodes = emptyList(), collaborationOverride = config)
+        val resolved = chat.resolveCollaboration(creator, BoardSettings())
+        assertEquals(CollaborationMode.SOLO, resolved.mode)
+        assertFalse(resolved.mainAware)
+        assertFalse(resolved.autoFollow)
+        assertEquals(emptySet<String>(), resolved.enabledSpecialistIds)
+    }
+
+    @Test
     fun `fork conversation inherits folder and workspace context`() {
         val source = Conversation(
             assistantId = Uuid.random(),
@@ -40,6 +89,9 @@ class ChatServiceTest {
             messageNodes = emptyList(),
             workspaceCwd = "/workspace/project",
             folderId = Uuid.random(),
+            collaborationOverride = CollaborationConfig(mode = CollaborationMode.FUSION, autoFollow = false),
+            revision = 9,
+            generation = 3,
         )
 
         val fork = createForkConversation(source, emptyList())
@@ -48,6 +100,14 @@ class ChatServiceTest {
         assertEquals(source.assistantId, fork.assistantId)
         assertEquals(source.workspaceCwd, fork.workspaceCwd)
         assertEquals(source.folderId, fork.folderId)
+        assertEquals(source.collaborationOverride, fork.collaborationOverride)
+        assertEquals(0L, fork.revision)
+        assertEquals(0L, fork.generation)
+        val compressed = createCompressedConversation(source, emptyList())
+        assertEquals(source.collaborationOverride, compressed.collaborationOverride)
+        assertNotEquals(source.id, compressed.id)
+        assertEquals(0L, compressed.revision)
+        assertEquals(0L, compressed.generation)
         assertEquals("Source conversation(1)", fork.title)
         assertFalse(fork.isPinned)
     }

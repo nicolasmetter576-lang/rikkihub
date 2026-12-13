@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.platform.LocalConfiguration
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.hugeicons.HugeIcons
@@ -18,7 +20,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
@@ -26,7 +27,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.TopAppBar
@@ -70,6 +70,7 @@ import me.rerere.rikkihub.R
 import me.rerere.asr.ASRProviderSetting
 import me.rerere.rikkihub.data.datastore.DEFAULT_SYSTEM_TTS_ID
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.utils.moveByKey
 import me.rerere.rikkihub.utils.replaceByKey
 import me.rerere.rikkihub.ui.components.nav.BackButton
@@ -208,20 +209,17 @@ fun SettingSpeechPage(vm: SettingVM = koinViewModel()) {
                 editingTTSProvider = null
             },
             sheetState = bottomSheetState,
-            dragHandle = {
-                BottomSheetDefaults.DragHandle()
-            }
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(AppSpacing.sm)
-                    .fillMaxHeight(0.8f),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.8f),
+                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)
             ) {
                 Text(
                     text = stringResource(R.string.setting_tts_page_edit_provider),
-                    style = MaterialTheme.typography.headlineSmall
+                    style = MaterialTheme.typography.compactSheetTitle
                 )
 
                 TTSProviderConfigure(
@@ -229,7 +227,7 @@ fun SettingSpeechPage(vm: SettingVM = koinViewModel()) {
                     onValueChange = { newState ->
                         currentProvider = newState
                     },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f, fill = false)
                 )
 
                 Row(
@@ -270,20 +268,17 @@ fun SettingSpeechPage(vm: SettingVM = koinViewModel()) {
                 editingASRProvider = null
             },
             sheetState = bottomSheetState,
-            dragHandle = {
-                BottomSheetDefaults.DragHandle()
-            }
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(AppSpacing.sm)
-                    .fillMaxHeight(0.8f),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.8f),
+                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)
             ) {
                 Text(
                     text = stringResource(R.string.setting_asr_page_edit_provider),
-                    style = MaterialTheme.typography.headlineSmall
+                    style = MaterialTheme.typography.compactSheetTitle
                 )
 
                 ASRProviderConfigure(
@@ -291,7 +286,7 @@ fun SettingSpeechPage(vm: SettingVM = koinViewModel()) {
                     onValueChange = { newState ->
                         currentProvider = newState
                     },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f, fill = false)
                 )
 
                 Row(
@@ -489,20 +484,17 @@ private fun AddTTSProviderButton(onAdd: (TTSProviderSetting) -> Unit) {
                 showBottomSheet = false
             },
             sheetState = bottomSheetState,
-            dragHandle = {
-                BottomSheetDefaults.DragHandle()
-            }
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(AppSpacing.sm)
-                    .fillMaxHeight(0.8f),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.8f),
+                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)
             ) {
                 Text(
                     text = stringResource(R.string.setting_tts_page_add_provider),
-                    style = MaterialTheme.typography.headlineSmall
+                    style = MaterialTheme.typography.compactSheetTitle
                 )
 
                 TTSProviderConfigure(
@@ -510,7 +502,7 @@ private fun AddTTSProviderButton(onAdd: (TTSProviderSetting) -> Unit) {
                     onValueChange = { newState ->
                         currentProvider = newState
                     },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f, fill = false)
                 )
 
                 Row(
@@ -607,20 +599,17 @@ private fun AddASRProviderButton(onAdd: (ASRProviderSetting) -> Unit) {
                 showBottomSheet = false
             },
             sheetState = bottomSheetState,
-            dragHandle = {
-                BottomSheetDefaults.DragHandle()
-            }
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(AppSpacing.sm)
-                    .fillMaxHeight(0.8f),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.8f),
+                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)
             ) {
                 Text(
                     text = stringResource(R.string.setting_asr_page_add_provider),
-                    style = MaterialTheme.typography.headlineSmall
+                    style = MaterialTheme.typography.compactSheetTitle
                 )
 
                 ASRProviderConfigure(
@@ -628,7 +617,7 @@ private fun AddASRProviderButton(onAdd: (ASRProviderSetting) -> Unit) {
                     onValueChange = { newState ->
                         currentProvider = newState
                     },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f, fill = false)
                 )
 
                 Row(

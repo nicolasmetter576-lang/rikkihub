@@ -26,6 +26,7 @@ import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.providers.google.GoogleProvider
 import me.rerere.ai.provider.providers.google.GoogleStreamDecoder
+import me.rerere.ai.provider.stream.ToolStreamProtocolException
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
@@ -320,12 +321,16 @@ class AntigravityChatApi(
                     send(result.chunks)
                     if (result.completed) close()
                 } catch (e: Throwable) {
-                    if (request.sensitiveContent) {
-                        Log.e(TAG, "Failed to handle stream event (${e.javaClass.simpleName})")
-                    } else {
-                        Log.e(TAG, "Failed to handle stream event", e)
+                    // The envelope parser runs before the decoder and can include raw response data in errors.
+                    val failure = if (!decoder.recoveredNullArray) e else when (e) {
+                        is HttpException -> HttpException("Antigravity stream error", e.statusCode, e.retryAfterMillis)
+                        is IllegalArgumentException -> ToolStreamProtocolException(
+                            "antigravity_invalid_stream_json", "Invalid Antigravity stream event",
+                        )
+                        else -> e
                     }
-                    close(e)
+                    Log.e(TAG, "Failed to handle stream event (${failure.javaClass.simpleName})")
+                    close(failure)
                     eventSource.cancel()
                 }
             }

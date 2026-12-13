@@ -11,11 +11,14 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.rikkihub.data.ai.tools.*
+import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.NotFoundException
+import kotlin.uuid.Uuid
 
 internal const val MAX_PRESET_BODY_BYTES = 128 * 1024L
 
@@ -107,7 +110,10 @@ fun Route.workspaceSubagentPresetRoutes(repository: WorkspaceRepository, setting
     val service = WebSubagentPresetService(object : WebSubagentPresetStore {
         override suspend fun read(workspaceId: String) = repository.getById(workspaceId)?.subagentPresets
         override suspend fun create(workspaceId: String, preset: WorkspaceSubagentPreset) = repository.createSubagentPreset(workspaceId, preset)
-        override suspend fun update(workspaceId: String, preset: WorkspaceSubagentPreset, expectedVersion: Long) = repository.updateSubagentPreset(workspaceId, preset, expectedVersion)
+        override suspend fun update(workspaceId: String, preset: WorkspaceSubagentPreset, expectedVersion: Long) =
+            repository.updateSubagentPreset(workspaceId, preset.id, expectedVersion) { current ->
+                WorkspaceSubagentPresets.mergeLegacyEdit(current, preset)
+            }
         override suspend fun delete(workspaceId: String, presetId: String, expectedVersion: Long) = repository.deleteSubagentPreset(workspaceId, presetId, expectedVersion)
         override suspend fun reorder(workspaceId: String, ids: List<String>, expectedVersions: Map<String, Long>) = repository.reorderSubagentPresets(workspaceId, ids, expectedVersions)
         override suspend fun reset(workspaceId: String) = repository.resetSubagentPresets(workspaceId)
@@ -115,6 +121,27 @@ fun Route.workspaceSubagentPresetRoutes(repository: WorkspaceRepository, setting
 
     // Shared, authenticated template endpoint: one source of truth for App and Web prompts.
     get("/subagent-presets/templates") { call.respond(workspaceSubagentPresetTemplates()) }
+    route("/workspaces/{id}/specialists") {
+        post {
+            val saved = presetApiOperation {
+                val preset = mergeWebSpecialist(readPresetBody(call), null, settingsStore.settingsFlow.value)
+                repository.createSubagentPreset(call.presetWorkspaceId(), preset)
+            }
+            call.respond(HttpStatusCode.Created, saved)
+        }
+        put("/{presetId}") {
+            call.respond(presetApiOperation {
+                val body = readPresetBody(call)
+                val version = presetExpectedVersion(body["expectedVersion"])
+                val fields = JsonObject(body - "expectedVersion")
+                require(fields.isNotEmpty()) { "No specialist fields to update" }
+                val settings = settingsStore.settingsFlow.value
+                repository.updateSubagentPreset(call.presetWorkspaceId(), call.presetId(), version) { current ->
+                    mergeWebSpecialist(fields, current, settings)
+                }
+            })
+        }
+    }
     route("/workspaces/{id}/subagent-presets") {
         get { call.respond(presetApiOperation { service.list(call.presetWorkspaceId()) }) }
         post {
@@ -170,7 +197,7 @@ internal fun parseWebPresetBody(bytes: ByteArray): JsonObject {
 }
 
 internal val presetEditableKeys = setOf(
-    "key", "name", "description", "systemPrompt", "enabled", "modelSelection", "modelId",
+    "key", "name", "description", "systemPrompt", "promptSections", "enabled", "modelSelection", "modelId",
     "generationConfig", "acceptContext", "maxSteps",
 )
 
@@ -190,16 +217,50 @@ internal fun mergeWebSubagentPreset(body: JsonObject, existing: WorkspaceSubagen
     val modelId = if ("modelId" in body) {
         if (body["modelId"] == JsonNull) null else presetString(body["modelId"], "modelId")
     } else if (selection != SubagentPresetModelSelection.FIXED) null else base.modelId
-    val next = WorkspaceSubagentPresets.normalize(base.copy(
+    val text = string("systemPrompt", base.systemPrompt)
+    val sections = body["promptSections"]?.let(WorkspaceSubagentPresets::decodeSections)
+    val withPrompt = when {
+        sections == null -> base.withWholePrompt(text)
+        sections.isEmpty() -> base.copy(systemPrompt = text, promptSections = emptyList())
+        else -> base.withSections(sections).also {
+            require("systemPrompt" !in body || text == it.systemPrompt) { "Prompt differs from enabled sections" }
+        }
+    }
+    val next = WorkspaceSubagentPresets.normalize(withPrompt.copy(
         key = string("key", base.key), name = string("name", base.name),
-        description = string("description", base.description), systemPrompt = string("systemPrompt", base.systemPrompt),
+        description = string("description", base.description),
         enabled = boolean("enabled", base.enabled), modelSelection = selection, modelId = modelId,
         generationConfig = if ("generationConfig" in body) mergePresetGeneration(body["generationConfig"], base.generationConfig) else base.generationConfig,
         acceptContext = boolean("acceptContext", base.acceptContext),
         maxSteps = if ("maxSteps" in body) presetInt(body["maxSteps"], "maxSteps") else base.maxSteps,
     ))
     require(existing == null || next.key == existing.key) { "Preset key is immutable" }
-    WorkspaceSubagentPresets.validate(next)
+    if (existing == null) WorkspaceSubagentPresets.validate(next) else WorkspaceSubagentPresets.validateEdit(existing, next)
+    return next
+}
+
+internal fun mergeWebSpecialist(
+    body: JsonObject,
+    current: WorkspaceSubagentPreset?,
+    settings: Settings,
+): WorkspaceSubagentPreset {
+    val fields = JsonObject(body - setOf("category", "capabilities"))
+    require(fields.keys.all { it in presetEditableKeys }) { "Unknown or server-owned specialist field" }
+    val preset = if (current != null && fields.isEmpty()) current else mergeWebSubagentPreset(fields, current)
+    val next = WorkspaceSubagentPresets.normalize(preset.copy(
+        category = body["category"]?.let { SpecialistCategory.valueOf(presetString(it, "category")) } ?: preset.category,
+        capabilities = body["capabilities"]?.let { raw ->
+            require(raw is JsonArray && raw.distinct().size == raw.size) { "Expected a list of distinct specialist capabilities" }
+            raw.mapTo(linkedSetOf()) { SpecialistCapability.valueOf(presetString(it, "capabilities")) }
+        } ?: preset.capabilities,
+    ))
+    if (current == null) WorkspaceSubagentPresets.validate(next) else WorkspaceSubagentPresets.validateEdit(current, next)
+    if (next.modelSelection == SubagentPresetModelSelection.FIXED && next.modelId != current?.modelId) {
+        val model = settings.findModelById(Uuid.parse(requireNotNull(next.modelId)))
+        require(model != null && availableSubagentPresetModel(
+            settings, model, null, next, requiresTools = next.builtinKind == SpecialistBuiltinKind.BOARD_MAINTAINER,
+        ) != null) { "Select an enabled chat model compatible with this specialist" }
+    }
     return next
 }
 

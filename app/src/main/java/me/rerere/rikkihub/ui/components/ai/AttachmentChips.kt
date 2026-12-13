@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,6 +16,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -59,27 +62,53 @@ import androidx.compose.runtime.mutableStateOf
 
 private const val DRAFT_LEASE_HEARTBEAT_MILLIS = 3 * 60 * 1000L // 3min，远小于 24h 租约 TTL
 
+/** A collapsed draft also needs leases until its files have been handed off or discarded. */
+@Composable
+internal fun DraftAttachmentLeases(state: ChatInputState, filesManager: FilesManager) {
+    LaunchedEffect(state, filesManager) {
+        while (true) {
+            val urls = state.draftAttachmentFileUrls()
+            if (urls.isNotEmpty()) runCatching { filesManager.renewUploadLeases(urls) }
+            delay(DRAFT_LEASE_HEARTBEAT_MILLIS)
+        }
+    }
+}
+
 @Composable
 internal fun MediaFileInputRow(
     state: ChatInputState,
+    materialTarget: String? = null,
+    materialRecipient: String? = null,
+    busy: Boolean = false,
 ) {
     val filesManager: FilesManager = koinInject()
     val scope = rememberCoroutineScope()
 
-    // 草稿附件租约心跳：附件停留在草稿期间服务端看不到引用，
-    // 只能靠 FilesManager.attachmentLeases 保护不被存储清理误删。
-    // 本行在附件非空时保持组合（主输入框与队列编辑弹窗共用），
-    // 出组合（发送/清空/取消编辑/页面销毁）后自动停，租约 24h 自然过期。
-    // 应用切后台时 Compose 继续运行，心跳照常；进程被杀则依赖 24h
-    // 创建保护 + 重启兜底。续租本身是非挂起的短临界区，无锁泄漏风险。
-    LaunchedEffect(state, filesManager) {
-        while (true) {
-            val urls = state.draftAttachmentFileUrls()
-            if (urls.isNotEmpty()) {
-                runCatching { filesManager.renewUploadLeases(urls) }
-            }
-            delay(DRAFT_LEASE_HEARTBEAT_MILLIS)
-        }
+    DraftAttachmentLeases(state, filesManager)
+
+    var choosingTarget by remember(state, materialTarget, busy) { mutableStateOf<UIMessagePart?>(null) }
+    choosingTarget?.takeIf { it in state.messageContent && state.materialTarget(it) != null }?.let { part ->
+        AlertDialog(
+            onDismissRequest = { choosingTarget = null },
+            title = { Text(stringResource(R.string.collab_reselect)) },
+            text = {
+                Column {
+                    if (materialTarget != null && materialRecipient != null) {
+                        TextButton(onClick = {
+                            state.targetMaterial(part, materialTarget)
+                            choosingTarget = null
+                        }) { Text(stringResource(R.string.collab_only, materialRecipient)) }
+                    }
+                    TextButton(onClick = {
+                        state.targetMaterial(part, null)
+                        choosingTarget = null
+                    }) { Text(stringResource(R.string.collab_main)) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { choosingTarget = null }) { Text(stringResource(R.string.cancel)) }
+            },
+        )
     }
 
     val managedFiles by filesManager.observe().collectAsStateWithLifecycle(initialValue = emptyList())
@@ -91,6 +120,7 @@ internal fun MediaFileInputRow(
     }
 
     fun removePart(part: UIMessagePart, url: String) {
+        if (busy) return
         state.messageContent = state.messageContent.filterNot { it == part }
         if (state.shouldDeleteFileOnRemove(part)) {
             scope.launch(Dispatchers.IO) {
@@ -108,17 +138,23 @@ internal fun MediaFileInputRow(
             onConfirm = { result ->
                 drawingOn = null
                 scope.launch {
-                    val uri = filesManager.createChatFileBySketch(result) ?: return@launch
-                    // 画好的图换掉原来那张，位置不变；保存的这会儿原图已经被移走的话就不加了
-                    if (part !in state.messageContent) {
-                        filesManager.deleteChatFiles(listOf(uri))
-                        return@launch
-                    }
-                    state.messageContent = state.messageContent.map {
-                        if (it == part) UIMessagePart.Image(uri.toString()) else it
-                    }
-                    if (state.shouldDeleteFileOnRemove(part)) {
-                        launch(Dispatchers.IO) { filesManager.deleteChatFiles(listOf(part.url.toUri())) }
+                    state.savingSketch = true
+                    try {
+                        val uri = filesManager.createChatFileBySketch(result) ?: return@launch
+                        // 画好的图换掉原来那张，位置不变；保存的这会儿原图已经被移走的话就不加了
+                        if (part !in state.messageContent) {
+                            filesManager.deleteChatFiles(listOf(uri))
+                            return@launch
+                        }
+                        val replacement = UIMessagePart.Image(uri.toString())
+                        val target = state.materialTarget(part)
+                        state.messageContent = state.messageContent.map { if (it == part) replacement else it }
+                        if (target != null) state.targetMaterial(replacement, target)
+                        if (state.shouldDeleteFileOnRemove(part)) {
+                            launch(Dispatchers.IO) { filesManager.deleteChatFiles(listOf(part.url.toUri())) }
+                        }
+                    } finally {
+                        state.savingSketch = false
                     }
                 }
             },
@@ -158,6 +194,31 @@ internal fun MediaFileInputRow(
             .horizontalScroll(rememberScrollState())
     ) {
         state.messageContent.fastForEach { part ->
+            val target = state.materialTarget(part)
+            val canRoute = !state.isEditing() && (part is UIMessagePart.Image || part is UIMessagePart.Document)
+            val destination: (@Composable () -> Unit)? = if (canRoute && (materialTarget != null || target != null)) {
+                {
+                    val label = when {
+                        target == null -> stringResource(R.string.collab_main)
+                        target != materialTarget || materialRecipient == null -> stringResource(R.string.collab_reselect)
+                        else -> stringResource(R.string.collab_only, materialRecipient)
+                    }
+                    Surface(
+                        onClick = {
+                            if (target == null) state.targetMaterial(part, materialTarget)
+                            else choosingTarget = part
+                        },
+                        enabled = !busy,
+                        color = if (target == null) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text(
+                            label, Modifier.widthIn(max = 130.dp).padding(horizontal = 8.dp, vertical = 8.dp),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+            } else null
             when (part) {
                 is UIMessagePart.Image -> {
                     AttachmentChip(
@@ -183,6 +244,7 @@ internal fun MediaFileInputRow(
                         },
                         onRemove = { removePart(part, part.url) },
                         onClick = { previewing = part },
+                        destination = destination,
                     )
                 }
 
@@ -221,6 +283,7 @@ internal fun MediaFileInputRow(
                             displayNameByFileName = displayNameByFileName
                         ),
                         leading = { AttachmentLeadingIcon(icon = HugeIcons.Files02) },
+                        destination = destination,
                         onRemove = { removePart(part, part.url) }
                     )
                 }
@@ -237,6 +300,7 @@ private fun AttachmentChip(
     leading: @Composable () -> Unit,
     onRemove: () -> Unit,
     onClick: (() -> Unit)? = null,
+    destination: (@Composable () -> Unit)? = null,
 ) {
     Surface(
         modifier = Modifier
@@ -263,6 +327,7 @@ private fun AttachmentChip(
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.widthIn(min = 40.dp, max = 180.dp),
             )
+            destination?.invoke()
             Box(
                 modifier = Modifier
                     .clip(CircleShape)

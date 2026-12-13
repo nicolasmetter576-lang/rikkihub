@@ -1,0 +1,212 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.artifact_showcase",
+  "kind": "preset",
+  "name": "拟物道具与档案陈列卡",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "以车票、拍立得、机密档案、剪报、信笺与证物袋六种拟物样式展示道具与证据，支持翻面附注、大图灯箱与防剧透涂黑。",
+  "tags": [
+    "卡片",
+    "道具",
+    "档案",
+    "证物",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 4,
+    "modules": [
+      "artifact"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.artifact_showcase",
+      "aliases": [
+        "card.prop_showcase",
+        "card.dossier_card"
+      ],
+      "category": "card",
+      "name": "拟物道具与档案陈列卡",
+      "description": "展示单件或一组拟物道具、信件、剪报或卷宗档案，支持翻面、大图灯箱、已解密条文与防剧透隐藏涂黑。",
+      "tags": [
+        "卡片",
+        "道具",
+        "档案",
+        "证物"
+      ],
+      "requires": {
+        "minRuntimeVersion": 4,
+        "modules": [
+          "artifact"
+        ]
+      },
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "bind": {
+          "type": "string",
+          "default": "artifacts"
+        },
+        "mode": {
+          "type": "enum",
+          "default": "list",
+          "enum": [
+            "list",
+            "single"
+          ]
+        },
+        "variant": {
+          "type": "enum",
+          "default": "auto",
+          "enum": [
+            "auto",
+            "ticket",
+            "polaroid",
+            "dossier",
+            "clipping",
+            "letter",
+            "evidence_bag"
+          ]
+        },
+        "maxVisible": {
+          "type": "integer",
+          "default": 6,
+          "min": 1,
+          "max": 20
+        },
+        "emptyText": {
+          "type": "string",
+          "default": "${t.empty}"
+        }
+      },
+      "agentGuide": "在 state.artifacts 中维护道具数组（或单件对象），每项可用 variant（ticket/polaroid/dossier/clipping/letter/evidence_bag）、title、subtitle、serial、stamp、date、body、backNote、image（asset:<名>）、tags、highlights、records、declassified。未公开机密内容一律写入 hidden 并配 redactedMask: true（非 GM 视角自动涂黑且零泄露），剧情揭晓后迁入 declassified 或 body。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "$ifParam": "mode",
+        "equals": "single",
+        "then": {
+          "type": "artifact",
+          "bind": "${params.bind}",
+          "variant": {
+            "$ifParam": "variant",
+            "equals": "auto",
+            "then": "{{${params.bind}.variant}}",
+            "else": "${params.variant}"
+          }
+        },
+        "else": {
+          "type": "list",
+          "bind": "${params.bind}",
+          "limit": "${params.maxVisible}",
+          "emptyText": "${params.emptyText}",
+          "gap": 10,
+          "item": {
+            "type": "artifact",
+            "bind": "item",
+            "variant": {
+              "$ifParam": "variant",
+              "equals": "auto",
+              "then": "{{item.variant}}",
+              "else": "${params.variant}"
+            }
+          }
+        }
+      },
+      "dockFallback": {
+        "$ifParam": "mode",
+        "equals": "single",
+        "then": {
+          "type": "row",
+          "gap": 6,
+          "align": "center",
+          "wrap": false,
+          "compact": true,
+          "children": [
+            {
+              "type": "chip",
+              "bind": "${params.bind}.title",
+              "fallback": "${t.dockLabel}",
+              "dot": true
+            },
+            {
+              "type": "text",
+              "if": "${params.bind}.stamp",
+              "bind": "${params.bind}.stamp",
+              "style": "mono small muted",
+              "ellipsis": true
+            }
+          ]
+        },
+        "else": {
+          "type": "list",
+          "bind": "${params.bind}",
+          "limit": 1,
+          "item": {
+            "type": "row",
+            "gap": 6,
+            "align": "center",
+            "wrap": false,
+            "compact": true,
+            "children": [
+              {
+                "type": "chip",
+                "bind": "item.title",
+                "fallback": "${t.dockLabel}",
+                "dot": true
+              },
+              {
+                "type": "text",
+                "if": "item.stamp",
+                "bind": "item.stamp",
+                "style": "mono small muted",
+                "ellipsis": true
+              }
+            ]
+          }
+        }
+      },
+      "i18n": {
+        "zh": {
+          "name": "拟物道具与档案陈列卡",
+          "description": "展示单件或一组拟物道具、信件、剪报或卷宗档案，支持翻面、大图灯箱、已解密条文与防剧透隐藏涂黑。",
+          "tags": [
+            "卡片",
+            "道具",
+            "档案",
+            "证物"
+          ],
+          "strings": {
+            "empty": "尚无收录的道具或档案。",
+            "dockLabel": "档案道具"
+          }
+        },
+        "en": {
+          "name": "Artifact & Dossier Showcase",
+          "description": "Display props, tickets, polaroids, clippings, letters, dossiers, and evidence bags with flip notes and spoiler-safe redaction.",
+          "tags": [
+            "card",
+            "artifact",
+            "dossier",
+            "general"
+          ],
+          "strings": {
+            "empty": "No artifacts or dossiers collected yet.",
+            "dockLabel": "Artifact"
+          }
+        }
+      }
+    }
+  ]
+}

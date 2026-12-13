@@ -3,6 +3,8 @@ package me.rerere.rikkihub.data.management.ports
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import me.rerere.rikkihub.data.management.common.ObjectRef
+import me.rerere.rikkihub.data.management.common.ManagementDomain
+import me.rerere.rikkihub.data.model.CollaborationConfig
 
 /**
  * Settings 集合补丁：typed、可审计、可序列化。gateway 把补丁
@@ -67,6 +69,13 @@ data class SettingsFieldOp(
     override val summaryKey: String,
 ) : StoreOperation {
     override val store: StoreKind get() = StoreKind.SETTINGS_DATASTORE
+}
+
+@Serializable
+internal data class SettingsCollaborationOp(val assistantId: String, val config: CollaborationConfig?) : StoreOperation {
+    override val store: StoreKind get() = StoreKind.SETTINGS_DATASTORE
+    override val objectRefs: List<ObjectRef> get() = listOf(ObjectRef(ManagementDomain.ASSISTANT, assistantId))
+    override val summaryKey: String get() = "assistant-collaboration"
 }
 
 /** All Settings changes in one proposal step commit with one atomic receipt. */

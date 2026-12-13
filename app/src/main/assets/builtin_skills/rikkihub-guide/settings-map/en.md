@@ -12,6 +12,21 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - AMOLED Dark Mode
   - Intense black
 - Interface
+  - Workspace Markdown size effects [switch]
+  - Code Block Auto Wrap [switch]
+  - Code Block Auto Collapse [switch]
+  - Show Line Numbers [switch]
+- Message Display
+  - Chat Font
+  - Custom Font
+  - Chat Font Size
+  - Font weight
+  - Line spacing
+  - Paragraph spacing
+  - Letter spacing
+  - Render Markdown [switch]
+  - Enable LaTeX Rendering [switch]
+  - Highlight Quoted Text [switch]
   - Show User Avatar [switch]
   - Show Assistant Message Bubble [switch]
   - Bubble Opacity
@@ -23,15 +38,6 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Auto Collapse Thinking [switch]
   - Fold long user messages [switch]
   - Fold after (characters)
-  - Enable LaTeX Rendering [switch]
-  - Highlight Quoted Text [switch]
-  - Workspace Markdown size effects [switch]
-  - Chat Font
-  - Custom Font
-  - Chat Font Size
-  - Code Block Auto Wrap [switch]
-  - Code Block Auto Collapse [switch]
-  - Show Line Numbers [switch]
 - General
   - New chat on launch
   - New chat on assistant switch
@@ -143,11 +149,12 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 ## Chat & Assistants
 
 - Assistant
-- Subagent presets
+- Specialist library
 - Quick Messages
 - Prompt Library
 - Lorebook
 - Dice
+- Board library
 - Polish
   - Include conversation context [switch]
   - Messages to include
@@ -181,6 +188,12 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - Agent Skills
 - Tools
   - Run tool calls in parallel
+  - Ask the assistant or steward
+  - Call a specialist
+  - Assign a task to a specialist
+  - Publish a review
+  - Fusion assistant system prompt
+  - Trine steward system prompt
 - Prompt templates
 
 ## Writing

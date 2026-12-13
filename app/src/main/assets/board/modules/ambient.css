@@ -1,0 +1,149 @@
+/* Phase 4A Module G: ambient (rain, snow, embers, scanline, dust, vignette) */
+
+.rk-mod-ambient,
+.rk-ambient {
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+  --rk-ambient-intensity: 0.55;
+}
+
+.rk-mod-ambient-stage,
+.rk-ambient-stage {
+  position: fixed;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+}
+
+.rk-mod-ambient-box {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border-radius: var(--rk-card-radius);
+}
+
+.rk-mod-ambient-content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rk-mod-ambient-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  border-radius: inherit;
+}
+
+.rk-ambient-inline {
+  position: relative;
+  width: 100%;
+  height: 96px;
+  border-radius: var(--rk-card-radius);
+}
+
+.rk-ambient-inline.rk-ambient-overlay {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: 5;
+  border-radius: 0;
+}
+
+.rk-ambient-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* ---------- pure CSS scanline ---------- */
+.rk-ambient-scanline {
+  background-image: repeating-linear-gradient(
+    0deg,
+    color-mix(in srgb, var(--rk-ambient-color, var(--rk-fg)) 7%, transparent) 0px,
+    color-mix(in srgb, var(--rk-ambient-color, var(--rk-fg)) 7%, transparent) 1px,
+    transparent 1px,
+    transparent 4px
+  );
+  opacity: calc(0.35 + var(--rk-ambient-intensity, 0.55) * 0.5);
+}
+
+.rk-ambient-scanline::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -28%;
+  height: 28%;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    color-mix(in srgb, var(--rk-ambient-color, var(--rk-accent)) 14%, transparent) 50%,
+    transparent 100%
+  );
+  animation: rk-ambient-scan-sweep 6.5s linear infinite;
+  will-change: transform;
+}
+
+@keyframes rk-ambient-scan-sweep {
+  0% { transform: translateY(0%); }
+  100% { transform: translateY(460%); }
+}
+
+/* ---------- pure CSS vignette ---------- */
+.rk-ambient-vignette {
+  background: radial-gradient(
+    ellipse at center,
+    transparent 44%,
+    color-mix(in srgb, var(--rk-ambient-color, #000000) 48%, transparent) 100%
+  );
+  opacity: calc(0.25 + var(--rk-ambient-intensity, 0.55) * 0.65);
+}
+
+/* ---------- pause / power-save / reduced-motion guardrails ---------- */
+.rk-ambient-disabled {
+  display: none !important;
+}
+
+body.ambient-off .rk-ambient-canvas {
+  opacity: 0;
+}
+
+body.ambient-off .rk-ambient-scanline,
+body.ambient-off .rk-ambient-scanline::after,
+body.ambient-off .rk-ambient-vignette,
+body.paused .rk-ambient-scanline,
+body.paused .rk-ambient-scanline::after,
+.rk-ambient-paused.rk-ambient-scanline,
+.rk-ambient-paused.rk-ambient-scanline::after,
+.rk-ambient-reduced.rk-ambient-scanline,
+.rk-ambient-reduced.rk-ambient-scanline::after {
+  animation: none !important;
+}
+
+body.ambient-off .rk-ambient-scanline,
+body.ambient-off .rk-ambient-vignette,
+body.ambient-off .rk-ambient-scanline::after,
+body.paused .rk-ambient-scanline::after,
+.rk-ambient-paused.rk-ambient-scanline::after,
+.rk-ambient-reduced.rk-ambient-scanline::after {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rk-ambient-scanline,
+  .rk-ambient-scanline::after,
+  .rk-ambient-vignette {
+    animation: none !important;
+  }
+  .rk-ambient-scanline::after {
+    opacity: 0;
+  }
+}

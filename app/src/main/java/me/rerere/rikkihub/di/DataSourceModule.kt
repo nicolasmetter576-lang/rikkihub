@@ -4,6 +4,7 @@ import me.rerere.rikkihub.data.ai.book.BookOutliner
 import me.rerere.rikkihub.data.ai.book.BeatWriter
 import me.rerere.rikkihub.data.ai.book.BookAi
 import me.rerere.rikkihub.data.ai.book.BookAliasFinder
+import me.rerere.rikkihub.data.ai.ModelsDevUpdater
 import me.rerere.rikkihub.data.ai.QuotaTracker
 import me.rerere.rikkihub.data.ai.UsageRecorder
 import android.content.Context
@@ -13,6 +14,7 @@ import io.ktor.http.HttpHeaders
 import io.pebbletemplates.pebble.PebbleEngine
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.ProviderManager
+import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.common.http.AcceptLanguageBuilder
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.BuildConfig
@@ -144,6 +146,14 @@ val dataSourceModule = module {
 
     single {
         get<AppDatabase>().lanSyncDao()
+    }
+
+    single {
+        get<AppDatabase>().boardDao()
+    }
+
+    single {
+        get<AppDatabase>().boardStewardDao()
     }
 
     single {
@@ -321,6 +331,8 @@ val dataSourceModule = module {
         )
     }
 
+    single { ModelsDevUpdater(get()) { get<OkHttpClient>().newChildClient() } }
+
     single<OkHttpClient> {
         val settingsStore: SettingsStore = get()
         val acceptLang = AcceptLanguageBuilder.fromAndroid(get())
@@ -386,6 +398,7 @@ val dataSourceModule = module {
                 }
             }
             .addNetworkInterceptor(RequestLoggingInterceptor())
+            .addNetworkInterceptor(TextRequestCapture)
             .addInterceptor(AIRequestInterceptor())
             .addInterceptor(HttpLoggingInterceptor().apply {
                 SENSITIVE_HEADER_NAMES.forEach(::redactHeader)

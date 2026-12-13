@@ -170,7 +170,7 @@ fun projectMcpServerForWeb(server: McpServerConfig): JsonObject =
     projectSettingsTree(JsonInstant.encodeToJsonElement(McpServerConfig.serializer(), server).jsonObject)
 
 private fun projectAssistantTree(tree: JsonObject): JsonObject {
-    val projected = projectSettingsTree(JsonObject(tree - "promptPreset"))
+    val projected = projectSettingsTree(JsonObject(tree - "promptPreset" - "subagents"))
     // 预设 JSON（提示词、顺序、选项、助手正则、导入时带进来的字段）是用户内容，不按键名遍历
     return buildJsonObject {
         for ((key, value) in projected) put(key, value)

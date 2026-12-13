@@ -4,7 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.os.Build
 import me.rerere.ai.registry.ModelRegistry
-import me.rerere.ai.registry.ModelsDevCatalog
+import me.rerere.rikkihub.data.ai.ModelsDevUpdater
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.ssh.SyncedBookSshBackend
 import android.util.Log
@@ -107,8 +107,6 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         ComposeFoundationFlags.isSmartSelectionEnabled = false
         // 「记录请求」开关（默认开启）在任何网络请求之前恢复用户的选择
         me.rerere.rikkihub.data.ai.RequestLoggingPreference.restore(this)
-        // models.dev 快照只补手写规则没覆盖的型号；首次用到才读，这里提前在后台读好
-        ModelRegistry.installCatalog { assets.open("models_dev.json").use(ModelsDevCatalog::decode) }
         // Restore files and settings before eager Koin singletons or workers can access them.
         try {
             val restored = runBlocking(Dispatchers.IO) {
@@ -120,12 +118,14 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         } catch (e: RestoreFailedException) {
             Log.e(TAG, "Backup restore rolled back", e)
         }
+        me.rerere.rikkihub.service.ContextJournal.install(this)
         startKoin {
             androidLogger()
             androidContext(this@RikkihubApp)
             workManagerFactory()
             modules(appModule, viewModelModule, dataSourceModule, repositoryModule)
         }
+        ModelRegistry.installCatalog(get<ModelsDevUpdater>()::loadInitial)
         // Pending restore is installed before Koin or this asynchronous package prewarm.
         prewarmBuiltinSkills()
         this.createNotificationChannel()
@@ -166,6 +166,11 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         // sync upload files to DB
         syncManagedFiles()
 
+        // board images whose board went with its conversation (database cascade)
+        get<AppScope>().launch(Dispatchers.IO) {
+            runCatching { get<me.rerere.rikkihub.data.repository.BoardRepository>().sweepOrphanAssets() }
+        }
+
         // 用量统计：订阅类提供商的额度读数在后台记录，有新用量时自动刷新额度
         runCatching {
             val quotaTracker = get<me.rerere.rikkihub.data.ai.QuotaTracker>()
@@ -202,7 +207,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         // Increment launch count
         incrementLaunchCount()
 
-        get<AppScope>().launch(Dispatchers.Default) { ModelRegistry.MODEL_CONTEXT_LENGTH.getData("warm-up") }
+        get<AppScope>().launch(Dispatchers.IO) { get<ModelsDevUpdater>().runUpdates() }
 
         // 自动本地快照调度（仅在前台窗口延迟触发）
         get<LocalSnapshotScheduler>().start()
@@ -223,6 +228,9 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             }.onFailure {
                 Log.e(TAG, "checkWorkspaceIntegrity failed", it)
             }
+            runCatching {
+                get<SettingsStore>().migrateSubagentDefaults(get<WorkspaceRepository>())
+            }.onFailure { Log.e(TAG, "Could not migrate workspace delegation defaults", it) }
             startWebServerIfEnabled()
         }
     }
@@ -382,6 +390,10 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             // Deleted conversations past their undo window are dropped for good.
             runCatching { get<ConversationRepository>().purgeExpiredDeletedConversations() }
                 .onFailure { Log.e(TAG, "purging deleted conversations failed", it) }
+            runCatching {
+                val dao = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
+                me.rerere.rikkihub.service.ContextJournal.sweep { dao.existsByIdIncludingDeleted(it) }
+            }.onFailure { Log.w(TAG, "Context record cleanup failed", it) }
             // CLI history & agy profile folders of conversations gone for good (deleted-but-restorable ones keep theirs).
             runCatching {
                 val history = get<me.rerere.rikkihub.data.cli.CliHistory>()
@@ -457,14 +469,20 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         }
         // 逐处审阅：正在生成的回复不收尾；回复还在不在（会话在内存里看会话，否则查数据库）
         history.isGenerating = { conversationId, messageId ->
-            runCatching { get<me.rerere.rikkihub.service.ChatService>().isGenerating(kotlin.uuid.Uuid.parse(conversationId), kotlin.uuid.Uuid.parse(messageId)) }.getOrDefault(false)
+            history.isCompanionGenerating(conversationId, messageId) ||
+                runCatching { get<me.rerere.rikkihub.service.ChatService>().isGenerating(kotlin.uuid.Uuid.parse(conversationId), kotlin.uuid.Uuid.parse(messageId)) }.getOrDefault(false)
         }
         history.presence = { conversationId, messageIds ->
             val conversation = kotlin.uuid.Uuid.parse(conversationId)
             val ids = messageIds.mapNotNull { runCatching { kotlin.uuid.Uuid.parse(it) }.getOrNull() }
             val found = get<me.rerere.rikkihub.service.ChatService>().messagePresence(conversation, ids)
                 ?: get<me.rerere.rikkihub.data.repository.ConversationRepository>().messagePresence(conversation, ids)
-            found.mapKeys { it.key.toString() }
+            val missing = found.filterValues { it == me.rerere.rikkihub.data.book.history.MessagePresence.GONE }.keys
+            val companions = if (missing.isEmpty()) emptySet() else
+                get<me.rerere.rikkihub.data.board.CompanionEngine>().storedReplyIds(conversationId, missing)
+            found.mapValues { (id, presence) ->
+                if (id in companions) me.rerere.rikkihub.data.book.history.MessagePresence.HIDDEN else presence
+            }.mapKeys { it.key.toString() }
         }
         get<WorkspaceRepository>().listFlow()
             .map { list ->
@@ -518,6 +536,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                         get<MemoryConsolidationScheduler>().onAppShown()
                         get<me.rerere.rikkihub.data.cli.AcpSessionManager>()
                             .onAppBackgroundChanged(false)
+                        get<me.rerere.rikkihub.data.board.BoardAgyHost>().onAppBackgroundChanged(false)
                         get<me.rerere.rikkihub.data.ai.mcp.McpManager>()
                             .onAppForegroundChanged(true)
                     }
@@ -525,6 +544,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                         get<MemoryConsolidationScheduler>().onAppHidden()
                         get<me.rerere.rikkihub.data.cli.AcpSessionManager>()
                             .onAppBackgroundChanged(true)
+                        get<me.rerere.rikkihub.data.board.BoardAgyHost>().onAppBackgroundChanged(true)
                         get<me.rerere.rikkihub.data.ai.mcp.McpManager>()
                             .onAppForegroundChanged(false)
                         idleWalCheckpointJob?.cancel()

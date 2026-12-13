@@ -65,9 +65,11 @@ class WebCliSecurityAndRoutesTest {
                             requireCliControlAllowed(config.get())
                             call.respond(HttpStatusCode.OK, mapOf("status" to "restarted"))
                         }
-                        post("/conversations/{id}/cli/shell") {
-                            requireCliControlAllowed(config.get())
-                            call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+                        for (operation in listOf("shell", "catalog", "option", "compact")) {
+                            post("/conversations/{id}/cli/$operation") {
+                                requireCliControlAllowed(config.get())
+                                call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+                            }
                         }
                     }
                 }
@@ -111,6 +113,9 @@ class WebCliSecurityAndRoutesTest {
                 "/api/conversations/$convId/cli" to """{"agentId":"claude-code"}""",
                 "/api/conversations/$convId/cli/restart" to "{}",
                 "/api/conversations/$convId/cli/shell" to """{"command":"ls"}""",
+                "/api/conversations/$convId/cli/catalog" to "{}",
+                "/api/conversations/$convId/cli/option" to "{}",
+                "/api/conversations/$convId/cli/compact" to "{}",
             )
             for ((path, body) in endpoints) {
                 val res = post(path) {

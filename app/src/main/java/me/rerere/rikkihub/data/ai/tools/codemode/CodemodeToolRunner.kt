@@ -37,11 +37,17 @@ import me.rerere.ai.ui.toMetadata
 import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
-import me.rerere.rikkihub.data.ai.tools.hasToolBackend
+import me.rerere.rikkihub.data.ai.tools.SpecialistCapability
+import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
+import me.rerere.rikkihub.data.ai.tools.allowsWorkspaceTool
+import me.rerere.rikkihub.data.ai.tools.hasToolBackend
+import me.rerere.rikkihub.data.ai.tools.isWorkspaceEditorView
 import me.rerere.rikkihub.data.ai.tools.markSubagentLogInterrupted
 import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
+import me.rerere.rikkihub.data.ai.tools.subagentString
 import me.rerere.rikkihub.data.ai.tools.toolEnabled
+import me.rerere.rikkihub.data.ai.tools.workspaceToolWritesFiles
 import me.rerere.rikkihub.data.book.history.BookHistory
 import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
@@ -68,6 +74,7 @@ internal class CodemodeSubagentGrantElement(
     /** null = unrestricted (e.g., `codemode_approval = never` or dynamic full grant). */
     val allowedStableIds: Set<String>?,
     val hasWritePermit: Boolean,
+    val isCurrent: (WorkspaceEntity) -> Boolean = { true },
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<CodemodeSubagentGrantElement>
 }
@@ -87,6 +94,8 @@ data class CodemodeCallableEntry(
     val mcpReadOnlyHint: Boolean = false,
     val isSubagent: Boolean = false,
 ) {
+    internal val textOnlySubagent: Boolean get() = isSubagent && namespace == "local"
+
     fun toDescriptor(needsApproval: Boolean = false): CodemodeToolDescriptor = CodemodeToolDescriptor(
         stableId = stableId,
         originalName = originalName,
@@ -156,12 +165,6 @@ object CodemodeToolClassifier {
         BuiltinToolIds.QUBAGU_RULES_TEST,
     )
 
-    private val FILE_WRITE_IDS = setOf(
-        BuiltinToolIds.WORKSPACE_WRITE_FILE,
-        BuiltinToolIds.WORKSPACE_EDIT_FILE,
-        BuiltinToolIds.BOOK_UPDATE,
-    )
-
     private val SHELL_IDS = setOf(
         BuiltinToolIds.WORKSPACE_SHELL,
         BuiltinToolIds.BASH,
@@ -180,8 +183,7 @@ object CodemodeToolClassifier {
     )
 
     fun isReadOnlyEditorView(stableId: String, args: JsonElement): Boolean =
-        stableId == BuiltinToolIds.STR_REPLACE_EDITOR &&
-            (args as? JsonObject)?.get("command")?.jsonPrimitive?.contentOrNull == "view"
+        stableId == BuiltinToolIds.STR_REPLACE_EDITOR && isWorkspaceEditorView(args)
 
     fun isSideEffecting(entry: CodemodeCallableEntry, args: JsonElement): Boolean {
         if (entry.isMcp) return !entry.mcpReadOnlyHint
@@ -200,8 +202,7 @@ object CodemodeToolClassifier {
     }
 
     fun isFileWrite(entry: CodemodeCallableEntry, args: JsonElement): Boolean =
-        entry.stableId in FILE_WRITE_IDS ||
-            (entry.stableId == BuiltinToolIds.STR_REPLACE_EDITOR && !isReadOnlyEditorView(entry.stableId, args))
+        workspaceToolWritesFiles(entry.stableId, args)
 
     fun isShell(entry: CodemodeCallableEntry): Boolean = entry.stableId in SHELL_IDS
 
@@ -309,6 +310,7 @@ class CodemodeToolRunner(
         sb.append(entity.resolvedCodemodeApproval.id).append('|')
         for (e in currentEntries.sortedBy { it.stableId }) {
             val gated = isEntryApprovalGated(e, entity)
+            if (e.textOnlySubagent) sb.append("text:")
             sb.append(e.stableId).append('=').append(if (gated) '1' else '0').append(';')
         }
         return CodemodeSourceParser.sha256Hex(sb.toString())
@@ -324,18 +326,20 @@ class CodemodeToolRunner(
             }
             return runCatching { entry.tool.needsApproval(JsonObject(emptyMap())) }.getOrDefault(true)
         }
-        if (entry.stableId in WorkspaceToolEnablement.configurableIds) {
-            return resolveWorkspaceToolApproval(entry.stableId, entity.toolApprovalOverrides())
+        if (entry.isSubagent && entry.tool.needsApproval(JsonObject(emptyMap()))) return true
+        if (!entry.textOnlySubagent && entry.stableId in WorkspaceToolEnablement.configurableIds) {
+            return resolveWorkspaceToolApproval(entry.stableId, entity.toolApprovalOverrides(), entity.remoteEnabled)
         }
         return runCatching { entry.tool.needsApproval(JsonObject(emptyMap())) }.getOrDefault(false)
     }
 
     private fun subagentGatedChildIds(entity: WorkspaceEntity): List<String> {
+        if (entries.none { it.isSubagent && !it.textOnlySubagent }) return emptyList()
         val parsed = WorkspaceToolEnablement.tryParse(entity.toolEnablement) ?: return emptyList()
         val overrides = entity.toolApprovalOverrides()
         return WorkspaceToolEnablement.idsFor(entity.mode)
             .filter { it != BuiltinToolIds.SUBAGENT && parsed.toolEnabled(it) && entity.hasToolBackend(it) }
-            .filter { resolveWorkspaceToolApproval(it, overrides) }
+            .filter { resolveWorkspaceToolApproval(it, overrides, entity.remoteEnabled) }
             .sorted()
     }
 
@@ -366,7 +370,9 @@ class CodemodeToolRunner(
         val anyCallableGated = gatedStableSet.isNotEmpty()
         val policy = workspace.resolvedCodemodeApproval
         val needs = when (policy) {
-            CodemodeApprovalPolicy.NEVER -> false
+            // 助手要求确认派发时，脚本不能代替用户确认。动态调用保留原有摘要复核。
+            CodemodeApprovalPolicy.NEVER -> BuiltinToolIds.SUBAGENT in gatedStableSet &&
+                (reach.referencesSubagent || reach.hasDynamicAccess)
             CodemodeApprovalPolicy.ALWAYS -> true
             CodemodeApprovalPolicy.FOLLOW_TOOLS ->
                 gatedDirect.isNotEmpty() ||
@@ -605,7 +611,8 @@ class CodemodeToolRunner(
                     val callId = "step_$seq"
                     val argsPreview = formatArgsPreview(callArgs)
                     val sideEffect = CodemodeToolClassifier.isSideEffecting(entry, callArgs)
-                    val subagentWritable = entry.isSubagent && isSubagentPotentiallyWritable(latestWs, approvalGrant)
+                    val subagentWritable = entry.isSubagent && !entry.textOnlySubagent &&
+                        isSubagentPotentiallyWritable(latestWs, approvalGrant, callArgs)
                     val hardExclusive = CodemodeToolClassifier.isHardExclusive(entry, callArgs, subagentWritable)
 
                     val callStartNanos = System.nanoTime()
@@ -818,12 +825,20 @@ class CodemodeToolRunner(
         vault: CodemodeImageVault,
         onSubagentProgress: suspend (SubagentMetadata) -> Unit,
     ): NestedCallOutcome {
-        val subagentGrantElement = if (entry.isSubagent) {
+        val subagentGrantElement = if (entry.isSubagent && !entry.textOnlySubagent) {
             val allowedIds = computeSubagentAllowedStableIds(latestWs, grant)
             CodemodeSubagentGrantElement(
                 workspaceId = latestWs.id,
                 allowedStableIds = allowedIds,
                 hasWritePermit = subagentWritable,
+                isCurrent = { current ->
+                    current.resolvedCodemodeMode != CodemodeMode.OFF &&
+                        latestWs.resolvedCodemodeApproval == current.resolvedCodemodeApproval &&
+                        latestWs.toolApprovals == current.toolApprovals &&
+                        (grant?.dynamicAccessApproved != true ||
+                            computeCapabilityDigest(current, workspaceRuntimeGate.currentEpoch(current.id)) ==
+                            grant.dynamicApprovedCapabilityDigest)
+                },
             )
         } else {
             EmptyCoroutineContext
@@ -901,6 +916,8 @@ class CodemodeToolRunner(
 
         return when {
             entry.isSubagent && !subagentWritable -> rwBarrier.withReadOnlySubagentPermit { runBody() }
+            // 保留脚本内的写屏障。工作区许可只由子工具取得，不能被并行子协程继承。
+            entry.isSubagent -> rwBarrier.withWritePermit { runBody() }
             hardExclusive -> rwBarrier.withWritePermit {
                 workspaceRuntimeGate.withWorkspaceWriteAdmission(latestWs.id) { runBody() }
             }
@@ -1010,12 +1027,11 @@ class CodemodeToolRunner(
         scriptSha256: String,
     ): String? {
         val policy = latestWs.resolvedCodemodeApproval
-        if (policy == CodemodeApprovalPolicy.NEVER) return null
         val requiresGrant = when (policy) {
             CodemodeApprovalPolicy.ALWAYS -> true
             CodemodeApprovalPolicy.FOLLOW_TOOLS -> isEntryApprovalGated(entry, latestWs) ||
                 (entry.isSubagent && subagentGatedChildIds(latestWs).isNotEmpty())
-            CodemodeApprovalPolicy.NEVER -> false
+            CodemodeApprovalPolicy.NEVER -> entry.isSubagent && isEntryApprovalGated(entry, latestWs)
         }
         if (!requiresGrant) return null
         if (grant == null) {
@@ -1076,7 +1092,7 @@ class CodemodeToolRunner(
         val enabledIds = WorkspaceToolEnablement.idsFor(latestWs.mode)
             .filterTo(LinkedHashSet()) { it != BuiltinToolIds.SUBAGENT && parsed.toolEnabled(it) && latestWs.hasToolBackend(it) }
         val overrides = latestWs.toolApprovalOverrides()
-        val ungated = enabledIds.filterTo(LinkedHashSet()) { !resolveWorkspaceToolApproval(it, overrides) }
+        val ungated = enabledIds.filterTo(LinkedHashSet()) { !resolveWorkspaceToolApproval(it, overrides, latestWs.remoteEnabled) }
         if (grant == null) {
             return if (policy == CodemodeApprovalPolicy.ALWAYS) emptySet() else ungated
         }
@@ -1091,17 +1107,20 @@ class CodemodeToolRunner(
     private fun isSubagentPotentiallyWritable(
         latestWs: WorkspaceEntity,
         grant: CodemodeApprovalGrant?,
+        args: JsonElement,
     ): Boolean {
+        val agent = (args as? JsonObject)?.subagentString("agent") ?: WorkspaceSubagentPresets.DEFAULT_AGENT
+        val preset = if (agent == WorkspaceSubagentPresets.DEFAULT_AGENT) null else {
+            WorkspaceSubagentPresets.tryParse(latestWs.subagentPresets)?.firstOrNull { it.enabled && it.key == agent }
+                ?: return false
+        }
+        if (preset != null && SpecialistCapability.WORKSPACE_WRITE !in preset.capabilities) return false
         val allowed = computeSubagentAllowedStableIds(latestWs, grant)
             ?: WorkspaceToolEnablement.idsFor(latestWs.mode)
                 .filterTo(LinkedHashSet()) { it != BuiltinToolIds.SUBAGENT && latestWs.hasToolBackend(it) }
         return allowed.any { id ->
-            id == BuiltinToolIds.WORKSPACE_WRITE_FILE ||
-                id == BuiltinToolIds.WORKSPACE_EDIT_FILE ||
-                id == BuiltinToolIds.WORKSPACE_SHELL ||
-                id == BuiltinToolIds.BASH ||
-                id == BuiltinToolIds.STR_REPLACE_EDITOR ||
-                id == BuiltinToolIds.BOOK_UPDATE
+            preset.allowsWorkspaceTool(id) && (id == BuiltinToolIds.WORKSPACE_SHELL ||
+                id == BuiltinToolIds.BASH || workspaceToolWritesFiles(id, JsonNull))
         }
     }
 

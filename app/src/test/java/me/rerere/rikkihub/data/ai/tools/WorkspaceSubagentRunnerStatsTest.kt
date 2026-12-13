@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -21,8 +22,6 @@ import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.SubagentMetadata
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.ai.ui.WorkspaceToolIdentity
-import me.rerere.ai.ui.WorkspaceToolMode
 import me.rerere.ai.ui.metadataAs
 import me.rerere.rikkihub.data.ai.FakeContext
 import me.rerere.rikkihub.data.ai.ScriptedAttempt
@@ -33,6 +32,7 @@ import me.rerere.rikkihub.data.ai.testAssistant
 import me.rerere.rikkihub.data.ai.testChatModel
 import me.rerere.rikkihub.data.ai.testGenerationLoop
 import me.rerere.rikkihub.data.ai.testSettings
+import me.rerere.rikkihub.data.ai.testWorkspaceIdentity
 import me.rerere.rikkihub.data.ai.textStepScript
 import me.rerere.rikkihub.data.ai.toolStepScript
 import me.rerere.rikkihub.data.ai.transformers.InputMessageTransformer
@@ -85,12 +85,12 @@ class WorkspaceSubagentRunnerStatsTest {
         )
     }
 
-    private fun Harness.runSubagent(
+    private suspend fun Harness.runSubagent(
         toolContext: ToolExecutionContext? = null,
-        childTools: List<Tool> = listOf(echoTool()),
+        childTools: List<Tool> = listOf(echoTool().copy(workspaceIdentity = testWorkspaceIdentity())),
         childToolSnapshotProvider: (suspend () -> WorkspaceToolSnapshot?)? = null,
-    ) = runBlocking {
-        runner.run(
+    ): List<UIMessagePart> {
+        return runner.run(
             parentAssistant = testAssistant(),
             parentModel = model,
             cwd = null,
@@ -232,7 +232,10 @@ class WorkspaceSubagentRunnerStatsTest {
                 ScriptedAttempt(emptyList(), errorAfter = IllegalStateException("provider blew up")),
             )
         )
-        val parts = harness.runSubagent()
+        val parts = harness.runSubagent(childTools = listOf(
+            echoTool().copy(workspaceIdentity = testWorkspaceIdentity()),
+            fileWritingTool().copy(workspaceIdentity = testWorkspaceIdentity(BuiltinToolIds.WORKSPACE_WRITE_FILE)),
+        ))
         val json = resultJson(parts)
 
         assertEquals("error", json["status"]!!.jsonPrimitive.content)
@@ -330,7 +333,10 @@ class WorkspaceSubagentRunnerStatsTest {
                 ),
             )
         )
-        val parts = harness.runSubagent()
+        val parts = harness.runSubagent(childTools = listOf(
+            echoTool().copy(workspaceIdentity = testWorkspaceIdentity()),
+            fileWritingTool().copy(workspaceIdentity = testWorkspaceIdentity(BuiltinToolIds.WORKSPACE_WRITE_FILE)),
+        ))
         val json = resultJson(parts)
 
         assertEquals("error", json["status"]!!.jsonPrimitive.content)
@@ -363,12 +369,14 @@ class WorkspaceSubagentRunnerStatsTest {
         var yRan = false
         val toolX = Tool(
             name = "tool_x",
+            workspaceIdentity = testWorkspaceIdentity(),
             description = "d",
             parameters = { null },
             execute = { xRan = true; listOf(UIMessagePart.Text("{}")) },
         )
         val toolY = Tool(
             name = "tool_y",
+            workspaceIdentity = testWorkspaceIdentity(),
             description = "d",
             parameters = { null },
             execute = { yRan = true; listOf(UIMessagePart.Text("{}")) },
@@ -377,9 +385,8 @@ class WorkspaceSubagentRunnerStatsTest {
         val provider = suspend {
             sliceCalls++
             WorkspaceToolSnapshot(
-                // step1 的请求构建/审批/执行/截断读（<=4 次）仍给 tool_x；
-                // step2 请求构建起 child 面只剩 tool_y（tool_x 已热禁用）。
-                tools = if (sliceCalls <= 4) listOf(toolX) else listOf(toolY),
+                // 第一次调用完成后再改名，不依赖每步复核快照的具体次数。
+                tools = if (xRan) listOf(toolY) else listOf(toolX),
                 capabilities = WorkspaceRequestCapabilities(
                     workspaceId = "ws-1",
                     workspaceName = "ws",
@@ -423,6 +430,7 @@ class WorkspaceSubagentRunnerStatsTest {
         val holdStarted = CompletableDeferred<Unit>()
         val gated = Tool(
             name = "gated_tool",
+            workspaceIdentity = testWorkspaceIdentity(BuiltinToolIds.WORKSPACE_SHELL),
             description = "d",
             parameters = { null },
             executeWithContext = { _: kotlinx.serialization.json.JsonElement, _: ToolExecutionContext ->
@@ -437,12 +445,7 @@ class WorkspaceSubagentRunnerStatsTest {
             },
             execute = { error("execute path not used") },
         )
-        val unavailableIdentity = WorkspaceToolIdentity(
-            workspaceId = "ws-1",
-            stableId = "workspace_shell",
-            implementationId = "workspace_shell",
-            mode = WorkspaceToolMode.NORMAL,
-        )
+        val unavailableIdentity = testWorkspaceIdentity()
         val unavailable = Tool(
             name = "unavailable_tool",
             description = "d",
@@ -471,12 +474,14 @@ class WorkspaceSubagentRunnerStatsTest {
                 textStepScript("report"),
             )
         )
-        val runJob = async {
-            harness.runSubagent(childTools = listOf(gated, unavailable))
+        val parts = withTimeout(10_000) {
+            val runJob = async {
+                harness.runSubagent(childTools = listOf(gated, unavailable))
+            }
+            holdStarted.await()
+            gate.publishAndCancel("ws-1", WorkspaceChangeSpec.toolPolicy(setOf(BuiltinToolIds.WORKSPACE_SHELL))) {}
+            runJob.await()
         }
-        holdStarted.await()
-        gate.publishAndCancel("ws-1", WorkspaceChangeSpec.toolPolicy(setOf("workspace_shell"))) {}
-        val parts = runJob.await()
         val json = resultJson(parts)
         assertEquals("ok", json["status"]!!.jsonPrimitive.content)
 

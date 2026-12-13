@@ -1,10 +1,15 @@
 package me.rerere.rikkihub.ui.pages.assistant.detail
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
@@ -12,12 +17,19 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
+import me.rerere.rikkihub.ui.components.ui.FormItem
+import me.rerere.rikkihub.ui.theme.formLabel
 
 /**
  * 酒馆预设带来的几个采样参数。默认全关（不发）；打开后填数值，失焦或点完成时提交。
@@ -25,7 +37,7 @@ import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
  */
 @Composable
 fun SamplingExtras(assistant: Assistant, onUpdate: (Assistant) -> Unit, modifier: Modifier = Modifier) {
-    Column(modifier = modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(modifier = modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(stringResource(R.string.assistant_sampling_title), style = MaterialTheme.typography.titleSmall)
         Text(
             stringResource(R.string.assistant_sampling_hint),
@@ -52,20 +64,46 @@ private fun <T> OptionalRow(
     keyboard: KeyboardType,
     onChange: (T?) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(label), modifier = Modifier.weight(1f))
-            Switch(checked = value != null, onCheckedChange = { on -> onChange(if (on) default else null) })
-        }
-        if (value != null) {
+    val name = stringResource(label)
+    val qualifier = name.substringAfter('（', "").removeSuffix("）")
+    val active = value != null
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val inline = label != R.string.assistant_sampling_seed &&
+            maxWidth >= 280.dp * LocalDensity.current.fontScale
+
+        @Composable
+        fun ValueField(modifier: Modifier) {
+            if (value == null) return
             CommitOnDoneTextField(
                 value = text(value),
                 onCommit = { s -> parse(s)?.let(onChange) },
                 singleLine = true,
                 isError = { parse(it) == null },
                 keyboardOptions = KeyboardOptions(keyboardType = keyboard),
-                modifier = Modifier.fillMaxWidth(),
+                textStyle = MaterialTheme.typography.formLabel,
+                modifier = modifier.semantics { contentDescription = name },
             )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            FormItem(
+                modifier = Modifier.heightIn(min = 48.dp),
+                label = { Text(name.substringBefore('（')) },
+                description = { if (qualifier.isNotEmpty()) Text(qualifier) },
+                tail = {
+                    if (inline) ValueField(Modifier.width(108.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(width = 52.dp, height = 48.dp)
+                            .semantics { contentDescription = name }
+                            .toggleable(active, role = Role.Switch) { onChange(if (it) default else null) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Switch(checked = active, onCheckedChange = null, modifier = Modifier.scale(0.86f))
+                    }
+                },
+            )
+            if (!inline) ValueField(Modifier.fillMaxWidth())
         }
     }
 }

@@ -1,8 +1,10 @@
 package me.rerere.ai.provider.providers.openai
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
@@ -23,8 +25,11 @@ import me.rerere.ai.util.parseErrorDetail
 import me.rerere.common.http.jsonObjectOrNull
 import java.io.IOException
 
-internal class ResponseApiStreamDecoder : StreamChunkDecoder {
+internal class ResponseApiStreamDecoder(
+    interruptedFinalAnswer: ((IOException) -> Exception)? = null,
+) : StreamChunkDecoder {
     private val state = ResponseStreamState()
+    private val finalAnswer = interruptedFinalAnswer?.let(::FinalAnswerTracker)
 
     override fun accept(event: SseEvent): DecodeResult {
         if (state.finished) return DecodeResult(completed = true)
@@ -53,12 +58,72 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
 
     private fun failMissingTerminal(): Nothing {
         state.abort()
-        throw IOException("Responses stream ended without a terminal event")
+        throw streamFailure(IOException("Responses stream ended without a terminal event"))
+    }
+
+    fun streamFailure(error: IOException): Exception = finalAnswer?.failure(error) ?: error
+
+    // Codex 的 commentary 也会发 output_item.done。只有最终消息快照与实际下发的正文
+    // 一致、没有工具或后续事件时，断流才应保留首稿并交给用户决定是否重试。
+    private class FinalAnswerTracker(private val interrupted: (IOException) -> Exception) {
+        private var itemId: String? = null
+        private val text = StringBuilder()
+        private var excluded = false
+        private var received = false
+
+        fun observe(type: String, id: String?, payload: JsonObject) {
+            if (excluded) return
+            if (received || "_call" in type) {
+                excluded = true
+                return
+            }
+            when (type) {
+                "response.output_text.delta" -> {
+                    if (id != itemId) {
+                        itemId = id
+                        text.clear()
+                    }
+                    text.append(payload.string("delta").orEmpty())
+                }
+                "response.output_item.added", "response.output_item.done" -> {
+                    val item = payload["item"] as? JsonObject ?: return
+                    when (item.string("type")) {
+                        "reasoning" -> Unit
+                        "message" -> if (type == "response.output_item.done") {
+                            received = matchesFinalAnswer(item)
+                        }
+                        else -> excluded = true
+                    }
+                }
+            }
+        }
+
+        private fun matchesFinalAnswer(item: JsonObject): Boolean {
+            if (itemId.isNullOrBlank() || item.string("id") != itemId ||
+                item.string("role") != "assistant" || item.string("phase") != "final_answer" ||
+                item.string("status") != "completed" || text.isBlank()
+            ) return false
+            val content = item["content"] as? JsonArray ?: return false
+            var offset = 0
+            for (part in content) {
+                if (part !is JsonObject || part.string("type") != "output_text") return false
+                val value = part.string("text") ?: return false
+                if (!text.regionMatches(offset, value, 0, value.length)) return false
+                offset += value.length
+            }
+            return offset == text.length
+        }
+
+        private fun JsonObject.string(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
+
+        fun failure(error: IOException): Exception =
+            if (received && !excluded) interrupted(error) else error
     }
 
     private fun parseEvent(payload: JsonObject): List<StreamChunk> {
         val chunkType = payload["type"]?.jsonPrimitive?.content ?: error("chunk type not found")
         val itemId = payload["item_id"]?.jsonPrimitive?.contentOrNull
+        finalAnswer?.observe(chunkType, itemId, payload)
         val outputIndex = payload["output_index"]?.jsonPrimitive?.intOrNull
         val contentIndex = payload["content_index"]?.jsonPrimitive?.intOrNull ?: 0
         val summaryIndex = payload["summary_index"]?.jsonPrimitive?.intOrNull ?: contentIndex

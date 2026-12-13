@@ -2,8 +2,11 @@ package me.rerere.rikkihub.data.ai.transformers
 
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.workspace.WorkspaceRequestCapabilities
@@ -167,5 +170,55 @@ suspend fun List<UIMessage>.onGenerationFinish(
         } else {
             acc
         }
+    }
+}
+
+/**
+ * Records frozen into a user message when it is sent (dice results, the board state) live under their own key in the
+ * metadata of the message's first text, image or document part, so later requests reuse them unchanged.
+ */
+internal fun List<UIMessagePart>.messageRecord(key: String): JsonElement? = firstNotNullOfOrNull { it.metadata?.get(key) }
+
+/** Puts [record] under [key] on the first part that can carry metadata (dropping old copies); without one only drops them. */
+internal fun List<UIMessagePart>.withMessageRecord(key: String, record: JsonElement): List<UIMessagePart> {
+    val stripped = withoutMessageRecord(key)
+    val index = stripped.indexOfFirst { it is UIMessagePart.Text || it is UIMessagePart.Image || it is UIMessagePart.Document }
+    if (index < 0) return stripped
+    val part = stripped[index]
+    val metadata = JsonObject((part.metadata ?: JsonObject(emptyMap())) + (key to record))
+    return stripped.toMutableList().apply { this[index] = part.withMetadata(metadata) }
+}
+
+internal fun List<UIMessagePart>.withoutMessageRecord(key: String): List<UIMessagePart> {
+    if (none { it.metadata?.containsKey(key) == true }) return this
+    return map { part ->
+        val metadata = part.metadata ?: return@map part
+        if (!metadata.containsKey(key)) part
+        else part.withMetadata(JsonObject(metadata - key).takeIf { it.isNotEmpty() })
+    }
+}
+
+private fun UIMessagePart.withMetadata(metadata: JsonObject?): UIMessagePart = when (this) {
+    is UIMessagePart.Text -> copy(metadata = metadata)
+    is UIMessagePart.Image -> copy(metadata = metadata)
+    is UIMessagePart.Document -> copy(metadata = metadata)
+    is UIMessagePart.Video -> copy(metadata = metadata)
+    is UIMessagePart.Audio -> copy(metadata = metadata)
+    else -> this
+}
+
+/**
+ * Merges [prefix] into the first text part and [suffix] into the last one, so a message with one text part keeps one
+ * (some gateways only accept a string `content`); adds separate text parts only when there is no text at all.
+ */
+internal fun List<UIMessagePart>.withTextAround(prefix: String?, suffix: String?): List<UIMessagePart> {
+    val first = indexOfFirst { it is UIMessagePart.Text }
+    if (first < 0) return listOfNotNull(prefix?.let { UIMessagePart.Text(it) }) + this + listOfNotNull(suffix?.let { UIMessagePart.Text(it) })
+    val last = indexOfLast { it is UIMessagePart.Text }
+    return mapIndexed { index, part ->
+        if (part !is UIMessagePart.Text || (index != first && index != last)) return@mapIndexed part
+        val before = if (index == first) prefix.orEmpty() else ""
+        val after = if (index == last) suffix.orEmpty() else ""
+        part.copy(text = before + part.text + after)
     }
 }

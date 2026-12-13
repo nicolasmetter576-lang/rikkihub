@@ -1,0 +1,270 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.tray.entity_quick_view",
+  "kind": "preset",
+  "name": "多实体档案与备忘速查台",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "支持横向快速切换实体查看核心档案，并附带可勾选速查备忘清单。",
+  "tags": [
+    "小画板",
+    "实体",
+    "档案",
+    "备忘",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "tray.entity_quick_view",
+      "aliases": [
+        "tray.party_quick_check"
+      ],
+      "category": "tray",
+      "name": "多实体档案与备忘速查台",
+      "description": "顶部横滑切换多实体速查关键指标与摘要，底部同步展示核心备忘清单。",
+      "tags": [
+        "小画板",
+        "速查",
+        "备忘"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "themeDefaults": {
+        "trayHeight": 0.48
+      },
+      "params": {
+        "entityIds": {
+          "type": "array",
+          "required": false,
+          "maxItems": 8
+        },
+        "filterKind": {
+          "type": "string",
+          "default": "actor"
+        },
+        "selectedBind": {
+          "type": "string",
+          "default": "tray.selectedEntityId"
+        },
+        "notesTitle": {
+          "type": "string",
+          "default": "${t.notesTitle}"
+        },
+        "notesBind": {
+          "type": "string",
+          "default": "quickNotes"
+        },
+        "showSecrets": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "agentGuide": "适合需要边聊边对照多位成员/对象资料以及随时翻看关键备忘的场景。只需维护 _entities 与 quickNotes，无需修改面板结构。",
+      "panelDefaults": {
+        "type": "component",
+        "tray": true,
+        "bare": true,
+        "pinned": false,
+        "collapsed": false,
+        "dockOnly": false
+      },
+      "template": {
+        "type": "column",
+        "gap": 10,
+        "children": [
+          {
+            "type": "tabs",
+            "source": "entities",
+            "ids": "${params.entityIds}",
+            "filter": {
+              "kind": "${params.filterKind}"
+            },
+            "bind": "${params.selectedBind}",
+            "scroll": "x",
+            "limit": 8,
+            "emptyText": "${t.emptyEntities}",
+            "itemTab": {
+              "id": "{{item.id}}",
+              "label": "{{item.name}}",
+              "children": [
+                {
+                  "type": "grid",
+                  "columns": {
+                    "narrow": 1,
+                    "wide": 2
+                  },
+                  "gap": 10,
+                  "children": [
+                    {
+                      "type": "card",
+                      "compact": true,
+                      "children": [
+                        {
+                          "type": "row",
+                          "gap": 8,
+                          "align": "center",
+                          "justify": "between",
+                          "wrap": false,
+                          "children": [
+                            {
+                              "type": "row",
+                              "gap": 8,
+                              "align": "center",
+                              "wrap": false,
+                              "grow": 1,
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "src": "{{item.avatar}}",
+                                  "iconRef": "{{item.icon}}",
+                                  "fallbackIcon": "core-map-v1/unit_person",
+                                  "size": 28,
+                                  "frame": "circle",
+                                  "color": "{{item.color}}"
+                                },
+                                {
+                                  "type": "column",
+                                  "gap": 1,
+                                  "grow": 1,
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "bind": "item.name",
+                                      "style": "title",
+                                      "ellipsis": true
+                                    },
+                                    {
+                                      "type": "text",
+                                      "if": "item.subtitle",
+                                      "bind": "item.subtitle",
+                                      "style": "muted small",
+                                      "ellipsis": true
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "type": "button",
+                              "label": "${t.details}",
+                              "style": "ghost",
+                              "openEntity": "{{item.id}}"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "list",
+                          "if": "item.meters.0",
+                          "bind": "item.meters",
+                          "direction": "column",
+                          "gap": 6,
+                          "limit": 3,
+                          "item": {
+                            "type": "bar",
+                            "compact": true,
+                            "label": "{{item.label}}",
+                            "bind": "item.value",
+                            "maxBind": "item.max",
+                            "format": "{value} / {max}",
+                            "color": "{{item.color}}"
+                          }
+                        },
+                        {
+                          "type": "tags",
+                          "if": "item.tags.0",
+                          "bind": "item.tags",
+                          "limit": 6
+                        },
+                        {
+                          "type": "text",
+                          "if": "item.summary",
+                          "bind": "item.summary",
+                          "style": "muted small",
+                          "maxLines": 3
+                        },
+                        {
+                          "type": "secret_box",
+                          "if": "${params.showSecrets}",
+                          "label": "${t.hiddenNote}",
+                          "bind": "item.hidden"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "card",
+                      "title": "${params.notesTitle}",
+                      "if": "${params.notesBind}",
+                      "compact": true,
+                      "children": [
+                        {
+                          "type": "list",
+                          "bind": "${params.notesBind}",
+                          "gap": 6,
+                          "limit": 8,
+                          "emptyText": "${t.emptyNotes}",
+                          "item": {
+                            "type": "check_item",
+                            "label": "{{item.text}}",
+                            "fallback": "{{item}}",
+                            "checkedBind": "item.done",
+                            "badge": "{{item.tag}}",
+                            "togglePath": "item.done"
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "多实体档案与备忘速查台",
+          "description": "顶部横滑切换多实体速查关键指标与摘要，底部同步展示核心备忘清单。",
+          "tags": [
+            "小画板",
+            "速查",
+            "备忘"
+          ],
+          "strings": {
+            "details": "详情",
+            "emptyEntities": "暂无可速查的实体档案。",
+            "emptyNotes": "暂无备忘条目。",
+            "hiddenNote": "私密备注",
+            "notesTitle": "速查备忘"
+          }
+        },
+        "en": {
+          "name": "Entity & Notes Quick View",
+          "description": "Horizontal entity switcher paired with compact profile and checkable notes.",
+          "tags": [
+            "tray",
+            "general"
+          ],
+          "strings": {
+            "details": "Details",
+            "emptyEntities": "No profiles to show.",
+            "emptyNotes": "No notes yet.",
+            "hiddenNote": "Private notes",
+            "notesTitle": "Quick notes"
+          }
+        }
+      }
+    }
+  ]
+}

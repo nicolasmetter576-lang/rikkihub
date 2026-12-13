@@ -1,0 +1,187 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.image.framed_photo",
+  "kind": "preset",
+  "name": "框装相片 / 拍立得",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "经典留白相框与宽底注脚容器，支持日期/编号戳、可选微倾角与点击大图预览。",
+  "tags": [
+    "图像",
+    "相片",
+    "相框",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "image.framed_photo",
+      "aliases": [
+        "image.polaroid"
+      ],
+      "category": "image",
+      "name": "框装相片 / 拍立得",
+      "description": "留白框装图像展示，附底部注脚与等宽戳记，轻点放大查看原图。",
+      "tags": [
+        "图像",
+        "相框"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "src": {
+          "type": "string",
+          "required": false
+        },
+        "srcBind": {
+          "type": "string",
+          "required": false
+        },
+        "entityId": {
+          "type": "string",
+          "required": false
+        },
+        "aspect": {
+          "type": "string",
+          "default": "4:3",
+          "enum": [
+            "1:1",
+            "4:3",
+            "3:4"
+          ]
+        },
+        "caption": {
+          "type": "string",
+          "default": ""
+        },
+        "captionBind": {
+          "type": "string",
+          "required": false
+        },
+        "stamp": {
+          "type": "string",
+          "default": ""
+        },
+        "stampBind": {
+          "type": "string",
+          "required": false
+        },
+        "tiltDeg": {
+          "type": "number",
+          "default": 0,
+          "min": -3,
+          "max": 3
+        }
+      },
+      "agentGuide": "展示已有 asset:<name> 图片并附带说明和编号/日期时使用；调用前请先用 board_asset_list 确认图片存在。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "media_frame",
+        "frameStyle": "polaroid",
+        "src": {
+          "$ifParam": "srcBind",
+          "then": "{{${params.srcBind}}}",
+          "else": {
+            "$ifParam": "src",
+            "then": "${params.src}",
+            "else": {
+              "$ifParam": "entityId",
+              "then": "{{_entities.${params.entityId}.avatar}}"
+            }
+          }
+        },
+        "aspect": "${params.aspect}",
+        "fit": "cover",
+        "caption": {
+          "$ifParam": "captionBind",
+          "then": "{{${params.captionBind}}}",
+          "else": "${params.caption}"
+        },
+        "meta": {
+          "$ifParam": "stampBind",
+          "then": "{{${params.stampBind}}}",
+          "else": "${params.stamp}"
+        },
+        "tiltDeg": "${params.tiltDeg}",
+        "entityId": "${params.entityId}",
+        "lightbox": true,
+        "emptyText": "${t.emptyImage}"
+      },
+      "dockFallback": {
+        "type": "row",
+        "gap": 6,
+        "align": "center",
+        "wrap": false,
+        "compact": true,
+        "children": [
+          {
+            "type": "image",
+            "src": {
+              "$ifParam": "srcBind",
+              "then": "{{${params.srcBind}}}",
+              "else": {
+                "$ifParam": "src",
+                "then": "${params.src}",
+                "else": {
+                  "$ifParam": "entityId",
+                  "then": "{{_entities.${params.entityId}.avatar}}"
+                }
+              }
+            },
+            "height": 18
+          },
+          {
+            "type": "text",
+            "text": {
+              "$ifParam": "captionBind",
+              "then": "{{${params.captionBind}}}",
+              "else": "${params.caption}"
+            },
+            "fallback": "${t.photo}",
+            "style": "small",
+            "ellipsis": true
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "框装相片 / 拍立得",
+          "description": "留白框装图像展示，附底部注脚与等宽戳记，轻点放大查看原图。",
+          "tags": [
+            "图像",
+            "相框"
+          ],
+          "strings": {
+            "emptyImage": "未绑定图像素材",
+            "photo": "相片"
+          }
+        },
+        "en": {
+          "name": "Framed Photo",
+          "description": "Clean framed photo card with caption, monospace stamp, and lightbox zoom.",
+          "tags": [
+            "image",
+            "general"
+          ],
+          "strings": {
+            "emptyImage": "No image linked",
+            "photo": "Photo"
+          }
+        }
+      }
+    }
+  ]
+}

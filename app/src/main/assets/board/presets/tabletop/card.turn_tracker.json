@@ -1,0 +1,210 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.turn_tracker",
+  "kind": "preset",
+  "name": "回合顺位与检定台",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "融合横向回合顺位条、资源槽位与冻结骰子检定记录，支持单手推进回合与查看人物卡。",
+  "tags": [
+    "卡片",
+    "回合",
+    "顺位",
+    "骰子",
+    "跑团"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 4,
+    "modules": [
+      "tabletop",
+      "builtin.status"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.turn_tracker",
+      "aliases": [],
+      "category": "card",
+      "name": "回合顺位与检定台",
+      "description": "横向行动顺位、快捷下一位推进、资源槽位与会话冻结骰子日志一体化卡片。",
+      "tags": [
+        "卡片",
+        "回合",
+        "骰子"
+      ],
+      "requires": {
+        "minRuntimeVersion": 4,
+        "modules": [
+          "tabletop",
+          "builtin.status"
+        ]
+      },
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "turnBind": {
+          "type": "string",
+          "default": "turn"
+        },
+        "diceSource": {
+          "type": "enum",
+          "default": "conversation",
+          "enum": [
+            "conversation",
+            "state",
+            "both"
+          ]
+        },
+        "diceLimit": {
+          "type": "integer",
+          "default": 8,
+          "min": 1,
+          "max": 20
+        },
+        "showSlots": {
+          "type": "boolean",
+          "default": true
+        },
+        "showDiceLog": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "agentGuide": "在 turn.entries 维护行动顺位 [{id, name, score, entityId?, status?, hp?, maxHp?}]，用 turn.active 标记当前行动者（索引或 id）、turn.round 记录回合数；可选在 turn.resources 放入离散资源槽位，骰子记录会自动读取对话中的冻结掷骰结果。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "column",
+        "gap": 10,
+        "children": [
+          {
+            "type": "initiative",
+            "title": "${t.turnTitle}",
+            "entriesBind": "${params.turnBind}.entries",
+            "activeBind": "${params.turnBind}.active",
+            "roundBind": "${params.turnBind}.round"
+          },
+          {
+            "$ifParam": "showSlots",
+            "then": {
+              "type": "list",
+              "if": "${params.turnBind}.resources.0",
+              "bind": "${params.turnBind}.resources",
+              "direction": "row",
+              "wrap": true,
+              "gap": 10,
+              "limit": 6,
+              "item": {
+                "type": "slots",
+                "label": "{{item.label}}",
+                "bind": "item.value",
+                "maxBind": "item.max"
+              }
+            }
+          },
+          {
+            "$ifParam": "showDiceLog",
+            "then": {
+              "type": "column",
+              "gap": 6,
+              "children": [
+                {
+                  "type": "divider"
+                },
+                {
+                  "type": "dice_log",
+                  "title": "${t.diceTitle}",
+                  "source": "${params.diceSource}",
+                  "entriesBind": "${params.turnBind}.dice",
+                  "limit": "${params.diceLimit}"
+                }
+              ]
+            }
+          },
+          {
+            "type": "text",
+            "if": "${params.turnBind}.note",
+            "bind": "${params.turnBind}.note",
+            "style": "muted small"
+          }
+        ]
+      },
+      "dockFallback": {
+        "type": "row",
+        "gap": 8,
+        "align": "center",
+        "wrap": true,
+        "compact": true,
+        "children": [
+          {
+            "type": "chip",
+            "if": "${params.turnBind}.round",
+            "text": "${t.roundPrefix} {{${params.turnBind}.round}}",
+            "dot": true
+          },
+          {
+            "type": "list",
+            "if": "${params.turnBind}.resources.0",
+            "bind": "${params.turnBind}.resources",
+            "direction": "row",
+            "gap": 8,
+            "limit": 2,
+            "item": {
+              "type": "slots",
+              "label": "{{item.label}}",
+              "bind": "item.value",
+              "maxBind": "item.max"
+            }
+          },
+          {
+            "type": "text",
+            "if": "${params.turnBind}.note",
+            "bind": "${params.turnBind}.note",
+            "style": "muted small",
+            "ellipsis": true
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "回合顺位与检定台",
+          "description": "横向行动顺位、快捷下一位推进、资源槽位与会话冻结骰子日志一体化卡片。",
+          "tags": [
+            "卡片",
+            "回合",
+            "骰子"
+          ],
+          "strings": {
+            "turnTitle": "行动顺位",
+            "diceTitle": "检定记录",
+            "roundPrefix": "回合"
+          }
+        },
+        "en": {
+          "name": "Turn & Dice Tracker",
+          "description": "Initiative order strip with atomic turn advance, resource slots, and frozen dice log.",
+          "tags": [
+            "card",
+            "initiative",
+            "dice"
+          ],
+          "strings": {
+            "turnTitle": "Turn Order",
+            "diceTitle": "Dice Log",
+            "roundPrefix": "Round"
+          }
+        }
+      }
+    }
+  ]
+}

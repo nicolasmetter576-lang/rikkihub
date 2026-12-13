@@ -15,6 +15,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.utils.io.readAvailable
+import me.rerere.document.LegacyOfficeFormat
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.saveUploadFromBytes
@@ -39,6 +40,7 @@ fun Route.filesRoutes(
         post("/upload") {
             val multipart = call.receiveMultipart()
             val uploadedFiles = mutableListOf<UploadedFileDto>()
+            val rejected = mutableListOf<UploadFilesResponseDto.Rejected>()
             var partCount = 0
 
             while (true) {
@@ -54,8 +56,21 @@ fun Route.filesRoutes(
                                 ?.takeIf { it.isNotBlank() }
                                 ?: "file"
                             val displayName = sanitizeDisplayName(originalFileName)
-                            val mimeType = part.contentType?.toString() ?: "application/octet-stream"
                             val bytes = readPartBytes(part, MAX_UPLOAD_FILE_SIZE_BYTES)
+                            val mimeType = if (part.name == "legacyOffice" &&
+                                part.contentType?.withoutParameters()?.toString() == "application/x-cfb"
+                            ) {
+                                when (val type = LegacyOfficeFormat.identify(bytes)) {
+                                    LegacyOfficeFormat.DOC -> "application/msword"
+                                    LegacyOfficeFormat.XLS -> "application/vnd.ms-excel"
+                                    LegacyOfficeFormat.INVALID, LegacyOfficeFormat.ENCRYPTED, LegacyOfficeFormat.UNSUPPORTED -> {
+                                        rejected.add(UploadFilesResponseDto.Rejected(displayName, type.name.lowercase()))
+                                        continue
+                                    }
+                                }
+                            } else {
+                                part.contentType?.toString() ?: "application/octet-stream"
+                            }
                             if (bytes.isEmpty()) {
                                 throw BadRequestException("Uploaded file is empty")
                             }
@@ -77,13 +92,13 @@ fun Route.filesRoutes(
                 }
             }
 
-            if (uploadedFiles.isEmpty()) {
+            if (uploadedFiles.isEmpty() && rejected.isEmpty()) {
                 throw BadRequestException("No files uploaded")
             }
 
             call.respond(
                 status = HttpStatusCode.Created,
-                message = UploadFilesResponseDto(files = uploadedFiles)
+                message = UploadFilesResponseDto(files = uploadedFiles, rejected = rejected)
             )
         }
 

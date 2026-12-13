@@ -12,6 +12,21 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - AMOLED-Dunkelmodus
   - Intensives Schwarz
 - Oberfläche
+  - Größeneffekte für Markdown im Arbeitsbereich [switch]
+  - Codeblöcke automatisch umbrechen [switch]
+  - Codeblöcke automatisch einklappen [switch]
+  - Zeilennummern anzeigen [switch]
+- Nachrichtenanzeige
+  - Chat-Schriftart
+  - Eigene Schriftart
+  - Chat-Schriftgröße
+  - Schriftstärke
+  - Zeilenabstand
+  - Absatzabstand
+  - Buchstabenabstand
+  - Markdown rendern [switch]
+  - LaTeX-Darstellung aktivieren [switch]
+  - Zitierten Text hervorheben [switch]
   - Benutzeravatar anzeigen [switch]
   - Sprechblase für Assistenten-Nachricht anzeigen [switch]
   - Blasendeckkraft
@@ -23,15 +38,6 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Denken automatisch einklappen [switch]
   - Lange eigene Nachrichten einklappen [switch]
   - Einklappen ab (Zeichen)
-  - LaTeX-Darstellung aktivieren [switch]
-  - Zitierten Text hervorheben [switch]
-  - Größeneffekte für Markdown im Arbeitsbereich [switch]
-  - Chat-Schriftart
-  - Eigene Schriftart
-  - Chat-Schriftgröße
-  - Codeblöcke automatisch umbrechen [switch]
-  - Codeblöcke automatisch einklappen [switch]
-  - Zeilennummern anzeigen [switch]
 - Allgemein
   - Neuer Chat beim Start
   - Neuer Chat beim Assistentenwechsel
@@ -143,11 +149,12 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 ## Chat & Assistenten
 
 - Assistent
-- Subagent-Presets
+- Expertenbibliothek
 - Schnellnachrichten
 - Prompt-Bibliothek
 - Lorebook
 - Würfel
+- Board-Bibliothek
 - Feinschliff
   - Konversationskontext einbeziehen [switch]
   - Einzubeziehende Nachrichten
@@ -181,6 +188,12 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - Agent-Skills
 - Tools
   - Tool-Aufrufe parallel ausführen
+  - Assistenz oder Koordination um Hilfe bitten
+  - Fachkraft aufrufen
+  - Aufgabe an eine Fachkraft vergeben
+  - Prüfbericht senden
+  - Systemprompt für die Fusion-Assistenz
+  - Systemprompt für die Trine-Koordination
 - Prompt-Vorlagen
 
 ## Schreiben

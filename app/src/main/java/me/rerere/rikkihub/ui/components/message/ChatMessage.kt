@@ -59,6 +59,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -93,7 +94,15 @@ import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.board.isSynchronousCompanionRequest
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.text.selection.SelectionContainer
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.rikkihub.data.ai.dice.DiceRecord
+import me.rerere.rikkihub.data.board.StewardLetters
+import me.rerere.rikkihub.data.board.StewardRecord
 import me.rerere.rikkihub.data.ai.qubagu.qubaguRecords
 import me.rerere.rikkihub.data.ai.tavern.ActivationRecord
 import me.rerere.rikkihub.Screen
@@ -102,7 +111,7 @@ import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.repository.memoryId
 import me.rerere.rikkihub.ui.components.charts.ChartCard
 import me.rerere.rikkihub.ui.components.richtext.LocalFindHighlight
-import me.rerere.rikkihub.ui.components.richtext.MarkdownBlock
+import me.rerere.rikkihub.ui.components.richtext.ChatMessageBody
 import me.rerere.rikkihub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkihub.ui.components.richtext.buildMarkdownPreviewHtml
 import me.rerere.rikkihub.ui.components.webview.WebViewContentCache
@@ -149,6 +158,7 @@ fun ChatMessage(
     workspaceCwd: String? = null,
     workspaceCwdScoped: Boolean = false,
     isCliSession: Boolean = LocalIsCliSession.current,
+    conversationId: kotlin.uuid.Uuid? = null,
 ) {
     val message = node.currentMessage
     if (message.isContextCheckpoint) {
@@ -177,6 +187,7 @@ fun ChatMessage(
     val diceResults = remember(message.parts, message.role) { DiceRecord.of(message) }
     val diceActions = LocalDiceActions.current
     var showDice by remember { mutableStateOf(false) }
+    val stewardLetters = remember(message.parts, message.role) { StewardRecord.of(message)?.letters.orEmpty() }
     var showTitleEditor by remember { mutableStateOf(false) }
     val navController = LocalNavController.current
     val context = LocalContext.current
@@ -220,6 +231,7 @@ fun ChatMessage(
                 onToolAnswer = onToolAnswer,
                 onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
                 isCliSession = isCliSession,
+                conversationId = conversationId,
             )
 
             message.translation?.let { translation ->
@@ -238,6 +250,10 @@ fun ChatMessage(
 
         if (!diceResults.isNullOrEmpty()) {
             DiceBar(results = diceResults, onClick = { showDice = true })
+        }
+
+        if (stewardLetters.isNotEmpty()) {
+            StewardLettersBadge(letters = stewardLetters)
         }
 
         if (qubaguActions != null && qubaguRecords.isNotEmpty() && !loading) {
@@ -289,6 +305,7 @@ fun ChatMessage(
     if (showActionsSheet) {
         ChatMessageActionsSheet(
             message = message,
+            onOpenContextRecords = onOpenContextBreakdown,
             onEdit = onEdit,
             onDelete = onDelete,
             onShare = onShare,
@@ -403,7 +420,8 @@ private fun CollapsibleUserText(content: @Composable () -> Unit) {
     LaunchedEffect(revealForFind) { if (revealForFind) expanded = true }
     val style = LocalTextStyle.current
     val lineHeight = if (style.lineHeight.isSpecified) style.lineHeight else style.fontSize * 1.45f
-    val maxHeightPx = with(LocalDensity.current) { (lineHeight * COLLAPSED_USER_TEXT_LINES).roundToPx() }
+    val bodyLineHeight = lineHeight * LocalSettings.current.displaySetting.chatLineHeightRatio
+    val maxHeightPx = with(LocalDensity.current) { (bodyLineHeight * COLLAPSED_USER_TEXT_LINES).roundToPx() }
     Column {
         Box(
             modifier = Modifier
@@ -447,12 +465,75 @@ private fun CollapsibleUserText(content: @Composable () -> Unit) {
     }
 }
 
+@Composable
+private fun StewardLettersBadge(letters: List<StewardLetters.Letter>) {
+    var expanded by remember(letters) { mutableStateOf(false) }
+    Column(
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Surface(
+            onClick = { expanded = !expanded },
+            shape = RoundedCornerShape(8.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.testTag("steward_mail_badge"),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = if (letters.size == 1) {
+                        stringResource(R.string.board_steward_mail_badge)
+                    } else {
+                        stringResource(R.string.board_steward_mail_badge_count, letters.size)
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                Icon(
+                    imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth().testTag("steward_mail_expanded"),
+            ) {
+                SelectionContainer {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        letters.forEach { letter ->
+                            Text(
+                                text = letter.text.trim(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // 思考链折叠时默认保留的尾部步骤数
 private const val COLLAPSED_VISIBLE_STEPS = 2
 
 @OptIn(FlowPreview::class)
 @Composable
-private fun MessagePartsBlock(
+internal fun MessagePartsBlock(
     assistant: Assistant?,
     role: MessageRole,
     model: Model?,
@@ -463,6 +544,7 @@ private fun MessagePartsBlock(
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onUserMessageClick: (() -> Unit)? = null,
     isCliSession: Boolean = LocalIsCliSession.current,
+    conversationId: kotlin.uuid.Uuid? = null,
 ) {
     val context = LocalContext.current
     val contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
@@ -511,7 +593,10 @@ private fun MessagePartsBlock(
                 if (block.steps.isNotEmpty()) {
                     val isReasoningOnlyBlock = block.steps.fastAll { it is ThinkingStep.ReasoningStep }
                     // 等待审批的工具不能折叠起来，否则用户看不到审批按钮，这一轮会一直卡在等待审批
-                    val firstPendingIndex = block.steps.indexOfFirst { it is ThinkingStep.ToolStep && it.tool.isPending }
+                    val firstPendingIndex = block.steps.indexOfFirst {
+                        it is ThinkingStep.ToolStep && (it.tool.isPending ||
+                            loading && conversationId != null && it.tool.isSynchronousCompanionRequest())
+                    }
                     val collapsedVisibleCount = if (firstPendingIndex == -1) {
                         COLLAPSED_VISIBLE_STEPS
                     } else {
@@ -548,6 +633,7 @@ private fun MessagePartsBlock(
                                         onToolApproval = onToolApproval,
                                         onToolAnswer = onToolAnswer,
                                         memoryId = assistant?.memoryId,
+                                        conversationId = conversationId,
                                     )
                                 }
                             }
@@ -588,8 +674,8 @@ private fun MessagePartsBlock(
                                     onClick = { onUserMessageClick?.invoke() },
                                 ) {
                                     Column(modifier = Modifier.padding(8.dp)) {
-                                        val markdown = @Composable {
-                                            MarkdownBlock(
+                                        val body = @Composable {
+                                            ChatMessageBody(
                                                 content = displayText,
                                                 onClickCitation = handleClickCitation
                                             )
@@ -597,9 +683,9 @@ private fun MessagePartsBlock(
                                         if (settings.displaySetting.collapseLongUserMessages &&
                                             displayText.length > settings.displaySetting.collapseLongUserMessageChars.coerceAtLeast(50)
                                         ) {
-                                            CollapsibleUserText(content = markdown)
+                                            CollapsibleUserText(content = body)
                                         } else {
-                                            markdown()
+                                            body()
                                         }
                                     }
                                 }
@@ -612,7 +698,7 @@ private fun MessagePartsBlock(
                                         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
                                     ) {
                                         Column(modifier = Modifier.padding(8.dp)) {
-                                            MarkdownBlock(
+                                            ChatMessageBody(
                                                 content = displayText,
                                                 onClickCitation = handleClickCitation,
                                                 isStreaming = assistantStreaming,
@@ -620,7 +706,7 @@ private fun MessagePartsBlock(
                                         }
                                     }
                                 } else {
-                                    MarkdownBlock(
+                                    ChatMessageBody(
                                         content = displayText,
                                         onClickCitation = handleClickCitation,
                                         modifier = if (!loading) Modifier.animateContentSize() else Modifier,

@@ -144,5 +144,7 @@ class LocalSnapshotReanchorTest {
         override fun characterDao() = error("unused")
         override fun usageRecordDao() = error("unused")
         override fun lanSyncDao() = error("unused")
+        override fun boardDao() = error("unused")
+        override fun boardStewardDao() = error("unused")
     }
 }

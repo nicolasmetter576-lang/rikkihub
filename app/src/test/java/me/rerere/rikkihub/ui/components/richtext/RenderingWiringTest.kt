@@ -138,8 +138,11 @@ class RenderingWiringTest {
         assertTrue(aurora.contains("shader.setLocalMatrix(matrix)"))
 
         val drawer = appSource("ui/pages/chat/ChatDrawer.kt")
-        assertTrue(drawer.contains("300.dp.roundToPx().toFloat()"))
+        assertTrue(drawer.contains("if (!contentVisible) return"))
         assertTrue(drawer.contains("if (itemCount > 0)"))
+        val drawerHost = appSource("ui/pages/chat/ChatWorkspaceFilesDrawer.kt")
+        assertTrue(drawerHost.contains("ConversationDrawerMaxWidth = 300.dp"))
+        assertTrue(drawerHost.contains("displayedOffset.floatValue > closedOffsetPx + 0.5f"))
     }
 
     @Test fun `displayModelOrNull map overload matches provider list resolution`() {

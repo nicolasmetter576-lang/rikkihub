@@ -25,8 +25,8 @@ class ModelInfo(
 
 /**
  * What https://models.dev knows about each model: image input/output, tool calls, reasoning and the
- * context window. The app ships a snapshot of it (`scripts/models-dev/update.py` builds it, one entry per
- * model id with the providers' records already merged) and never downloads it.
+ * context window. The bundled snapshot and downloaded updates share the same compact format,
+ * with one entry per model id after merging providers.
  *
  * It only fills in what the hand-written rules in [ModelRegistry] do not cover; text is always assumed.
  */

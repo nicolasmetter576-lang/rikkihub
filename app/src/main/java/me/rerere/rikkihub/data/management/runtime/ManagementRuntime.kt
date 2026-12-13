@@ -3,15 +3,26 @@ package me.rerere.rikkihub.data.management.runtime
 import android.util.Log
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.BuiltinSkillPublisher
 import me.rerere.rikkihub.data.files.SkillFrontmatterParser
 import me.rerere.rikkihub.data.management.adapters.SettingsDomainAdapter
+import me.rerere.rikkihub.data.management.adapters.board.BoardAssetAdapter
+import me.rerere.rikkihub.data.management.adapters.board.BoardAssetCommand
 import me.rerere.rikkihub.data.management.adapters.conversation.ConversationDomainAdapter
+import me.rerere.rikkihub.data.management.adapters.collaborationDiff
+import me.rerere.rikkihub.data.management.recovery.SettingsRecoverySnapshots
 import me.rerere.rikkihub.data.management.adapters.skills.SkillAdapter
+import me.rerere.rikkihub.data.management.adapters.skills.SkillStoreOp
 import me.rerere.rikkihub.data.management.adapters.subagent.SubagentPresetAdapter
+import me.rerere.rikkihub.data.management.adapters.subagent.SubagentPresetCommand
 import me.rerere.rikkihub.data.management.audit.ManagementAuditLog
 import me.rerere.rikkihub.data.management.common.ManagementDomain
 import me.rerere.rikkihub.data.management.common.ObjectRef
@@ -26,23 +37,39 @@ import me.rerere.rikkihub.data.management.coordinator.WriteGateStatus
 import me.rerere.rikkihub.data.management.persistence.FileBackedManagementStore
 import me.rerere.rikkihub.data.management.persistence.JournalEntry
 import me.rerere.rikkihub.data.management.persistence.JournalPhase
+import me.rerere.rikkihub.data.management.ports.BoardAssetCollections
+import me.rerere.rikkihub.data.management.ports.BoardAssetManagementPort
+import me.rerere.rikkihub.data.management.ports.BoardAssetStoreOp
+import me.rerere.rikkihub.data.management.ports.CompensationResult
+import me.rerere.rikkihub.data.management.ports.CompensationStatus
 import me.rerere.rikkihub.data.management.ports.CompositeManagementReadPort
+import me.rerere.rikkihub.data.management.ports.ConversationCommandOp
 import me.rerere.rikkihub.data.management.ports.HostIdAllocator
 import me.rerere.rikkihub.data.management.ports.ManagementCommand
+import me.rerere.rikkihub.data.management.ports.OperationFact
 import me.rerere.rikkihub.data.management.ports.OperationFactStatus
+import me.rerere.rikkihub.data.management.ports.ParticipationRecord
 import me.rerere.rikkihub.data.management.ports.RoomManagementBackend
 import me.rerere.rikkihub.data.management.ports.RoomManagementPort
+import me.rerere.rikkihub.data.management.ports.SettingsCollaborationOp
 import me.rerere.rikkihub.data.management.ports.SettingsManagementPort
+import me.rerere.rikkihub.data.management.ports.SettingsRestoreOp
 import me.rerere.rikkihub.data.management.ports.SettingsStoreGateway
+import me.rerere.rikkihub.data.management.ports.SettingsTransactionOp
 import me.rerere.rikkihub.data.management.ports.SkillsBackend
 import me.rerere.rikkihub.data.management.ports.SkillsManagementPort
 import me.rerere.rikkihub.data.management.ports.StoreGateway
 import me.rerere.rikkihub.data.management.ports.StoreKind
+import me.rerere.rikkihub.data.management.ports.StoreOperation
 import me.rerere.rikkihub.data.management.ports.StoreOperationCodec
+import me.rerere.rikkihub.data.management.ports.StoreReceipt
+import me.rerere.rikkihub.data.management.ports.TokenRef
 import me.rerere.rikkihub.data.management.proposal.CreatorProposalService
 import me.rerere.rikkihub.data.management.proposal.NativeApprovalAuthority
 import me.rerere.rikkihub.data.management.proposal.NativeProposalReview
 import me.rerere.rikkihub.data.management.proposal.Proposal
+import me.rerere.rikkihub.data.management.proposal.ProposalErrorCode
+import me.rerere.rikkihub.data.management.proposal.ProposalServiceError
 import me.rerere.rikkihub.data.management.proposal.ProposalStatus
 import me.rerere.rikkihub.data.management.proposal.Provenance
 import me.rerere.rikkihub.data.management.recovery.PayloadCipher
@@ -78,11 +105,12 @@ class ManagementRuntime(
     private val mutationRuntime: MutationRuntime,
     roomBackend: RoomManagementBackend,
     skillsBackend: SkillsBackend,
-    cipher: PayloadCipher,
+    private val cipher: PayloadCipher,
     /** Write gate input; see [EvidenceBasedWriteGate]. */
     mutationAccepted: () -> Boolean,
     private val definitionVersion: () -> Int,
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    val boardAssetPort: BoardAssetManagementPort? = null,
 ) {
     val store = FileBackedManagementStore(root, cipher, nowMillis)
     val fences = ObjectFenceRegistry(store, nowMillis)
@@ -94,12 +122,12 @@ class ManagementRuntime(
     )
     val roomPort = RoomManagementPort(roomBackend, store)
     val skillsPort = SkillsManagementPort(skillsBackend, store)
-    val readPort = CompositeManagementReadPort(settingsPort, roomPort, skillsPort)
+    val readPort = CompositeManagementReadPort(settingsPort, roomPort, skillsPort, boardAssetPort)
 
     private val gateways: Map<StoreKind, StoreGateway> = mapOf(
         StoreKind.SETTINGS_DATASTORE to SettingsStoreGateway(settingsPort, store, store),
         StoreKind.MAIN_ROOM to roomPort,
-        StoreKind.USER_FILES to skillsPort,
+        StoreKind.USER_FILES to CompositeUserFilesGateway(skillsPort, boardAssetPort),
     )
 
     val gate: ManagementWriteGate = EvidenceBasedWriteGate(mutationAccepted = mutationAccepted)
@@ -123,6 +151,7 @@ class ManagementRuntime(
             ManagementDomain.ASSISTANT, ManagementDomain.MODEL_AND_PROMPT_DEFAULTS, ManagementDomain.DICE).forEach { put(it, SettingsDomainAdapter(it)) }
         put(ManagementDomain.SUBAGENT_PRESET, SubagentPresetAdapter())
         put(ManagementDomain.USER_SKILL, SkillAdapter())
+        put(ManagementDomain.BOARD_ASSET, BoardAssetAdapter { boardAssetPort })
         put(ManagementDomain.CONVERSATION, ConversationDomainAdapter())
         put(ManagementDomain.CHARACTER, me.rerere.rikkihub.data.management.adapters.character.CharacterDomainAdapter())
     }
@@ -256,19 +285,49 @@ class ManagementRuntime(
     class PlannedCommand internal constructor(
         val command: ManagementCommand,
         val plan: me.rerere.rikkihub.data.management.coordinator.PlannedMutation,
+        internal val privateUndo: ManagementCommand? = null,
     )
 
     /** Plans [command] on the current state. Pure read; nothing is stored. */
     suspend fun plan(command: ManagementCommand): PlannedCommand {
         ensureStarted()
         val ctx = PlanContext(readPort, nowMillis(), refreshEpoch(), hostIds)
+        if (command is SubagentPresetCommand) {
+            val (plan, inverse) = (adapter(command.domain) as SubagentPresetAdapter).planWithInverse(ctx, command)
+            val retention = plan.retention.copy(recycleDays = 30, recoveryMaterialsIncomplete = !cipher.available)
+            return PlannedCommand(command, plan.copy(retention = retention), inverse)
+        }
+        if (command is me.rerere.rikkihub.data.management.adapters.conversation.ConversationManagementCommand &&
+            command.command is me.rerere.rikkihub.data.mutation.ConversationMutationCommand.SetCollaboration
+        ) {
+            val (plan, inverse) = (adapter(command.domain) as ConversationDomainAdapter).planWithInverse(ctx, command)
+            val retention = plan.retention.copy(recycleDays = 30, recoveryMaterialsIncomplete = !cipher.available)
+            return PlannedCommand(command, plan.copy(retention = retention), inverse)
+        }
         return PlannedCommand(command, adapter(command.domain).plan(ctx, command))
     }
 
     /** Stores a planned command as a PENDING_APPROVAL proposal. */
-    suspend fun freeze(planned: PlannedCommand, source: Provenance): Proposal =
-        proposals.previewPlan(planned.command.domain, encodeCommand(planned.command), planned.plan, source)
-            .also { announce(it.sessionId) }
+    suspend fun freeze(planned: PlannedCommand, source: Provenance): Proposal {
+        val proposal = proposals.previewPlan(planned.command.domain, encodeCommand(planned.command), planned.plan, source)
+        val inverse = planned.privateUndo
+        if (inverse != null && !planned.plan.retention.recoveryMaterialsIncomplete) {
+            val image = buildJsonObject {
+                put("proposalId", JsonPrimitive(proposal.proposalId))
+                put("digest", JsonPrimitive(proposal.canonicalDigest))
+                put("inverse", JsonPrimitive(encodeCommand(inverse)))
+            }
+            try {
+                val meta = store.store(proposal.proposalId, image.toString().encodeToByteArray(), containsSecrets = true)
+                check(meta.encrypted && !meta.incomplete) { "Encrypted recovery storage is unavailable" }
+            } catch (error: Exception) {
+                proposals.cancel(proposal.proposalId, source.sessionId)
+                throw error
+            }
+        }
+        announce(proposal.sessionId)
+        return proposal
+    }
 
     private fun encodeCommand(command: ManagementCommand): String {
         val json = kotlinx.serialization.json.Json { encodeDefaults = true }
@@ -285,6 +344,8 @@ class ManagementRuntime(
                 json.encodeToString(me.rerere.rikkihub.data.management.adapters.subagent.SubagentPresetCommand.serializer(), command)
             is me.rerere.rikkihub.data.management.adapters.skills.SkillCommand ->
                 json.encodeToString(me.rerere.rikkihub.data.management.adapters.skills.SkillCommand.serializer(), command)
+            is BoardAssetCommand ->
+                json.encodeToString(BoardAssetCommand.serializer(), command)
             else -> throw IllegalArgumentException("Unregistered management command")
         }
     }
@@ -302,6 +363,23 @@ class ManagementRuntime(
         // The recovery image was taken in the object shapes of its own definition: no automatic undo across a definition change.
         if (applied.definitionVersion != definitionVersion()) return null
         val receipts = applied.steps.map { it.receipt ?: return null }
+        val collaboration = applied.commandDomain == ManagementDomain.CONVERSATION &&
+            applied.steps.singleOrNull()?.let {
+                (StoreOperationCodec.decode(it.opJson) as? ConversationCommandOp)
+                    ?.command is ConversationMutationCommand.SetCollaboration
+            } == true
+        val privateUndo = if (applied.commandDomain == ManagementDomain.SUBAGENT_PRESET || collaboration) {
+            if (applied.sessionId != source.sessionId || applied.retention.recoveryMaterialsIncomplete ||
+                receipts.any { it.afterTokens.isEmpty() }) return null
+            val image = store.load(applied.proposalId)?.let { Json.parseToJsonElement(it.decodeToString()).jsonObject }
+                ?: return null
+            if (image["proposalId"]?.jsonPrimitive?.content != applied.proposalId ||
+                image["digest"]?.jsonPrimitive?.content != applied.canonicalDigest) return null
+            val encoded = image.getValue("inverse").jsonPrimitive.content
+            val inverse = if (collaboration) adapter(applied.commandDomain).decodeCommand(encoded)
+                else Json.decodeFromString(SubagentPresetCommand.serializer(), encoded)
+            plan(inverse)
+        } else null
         for (receipt in receipts) for (token in receipt.afterTokens) {
             val gateway = gateways[receipt.store] ?: return null
             val current = if (token.ref.id.startsWith("collection:"))
@@ -310,13 +388,14 @@ class ManagementRuntime(
                 me.rerere.rikkihub.data.management.proposal.ProposalErrorCode.TOKEN_CONFLICT,
                 "The changed objects were modified after this proposal was applied")
         }
+        if (privateUndo != null) return freeze(privateUndo, source)
         val ctx = PlanContext(readPort, nowMillis(), refreshEpoch(), hostIds)
         val settingsSteps = applied.steps.filter { StoreOperationCodec.decode(it.opJson).store == StoreKind.SETTINGS_DATASTORE }
         if (settingsSteps.size == applied.steps.size) {
             val gateway = gateways.getValue(StoreKind.SETTINGS_DATASTORE) as SettingsStoreGateway
             val restoreOps = settingsSteps.map { step ->
                 val operationId = "${applied.proposalId}/${step.stepId}"
-                me.rerere.rikkihub.data.management.ports.SettingsRestoreOp(gateway.beforeImageRef(operationId),
+                SettingsRestoreOp(gateway.beforeImageRef(operationId),
                     StoreOperationCodec.decode(step.opJson).objectRefs, "undo-settings")
             }
             val readSet = me.rerere.rikkihub.data.management.common.ReadSet(receipts.flatMap { r ->
@@ -339,6 +418,25 @@ class ManagementRuntime(
             }.toString()
             return proposals.previewPlan(applied.commandDomain, command, plan, source)
         }
+        if (applied.commandDomain == ManagementDomain.BOARD_ASSET) {
+            val boardOps = applied.steps.map { step ->
+                StoreOperationCodec.decode(step.opJson) as? BoardAssetStoreOp ?: return null
+            }
+            val readSet = me.rerere.rikkihub.data.management.common.ReadSet(receipts.flatMap { r ->
+                r.afterTokens.map { t ->
+                    if (t.ref.id.startsWith("collection:"))
+                        me.rerere.rikkihub.data.management.common.ReadSetEntry.Collection(t.ref.id.removePrefix("collection:"), t.token)
+                    else me.rerere.rikkihub.data.management.common.ReadSetEntry.Object(t.ref, t.token)
+                }
+            }.distinct())
+            val boardAdapter = adapter(ManagementDomain.BOARD_ASSET) as BoardAssetAdapter
+            val plan = boardAdapter.planUndo(boardOps, readSet)
+            val command = kotlinx.serialization.json.buildJsonObject {
+                put("undoOf", kotlinx.serialization.json.JsonPrimitive(applied.proposalId))
+            }.toString()
+            return proposals.previewPlan(applied.commandDomain, command, plan, source)
+                .also { announce(it.sessionId) }
+        }
         val adapter = adapter(applied.commandDomain)
         val original = runCatching { adapter.decodeCommand(applied.commandJson) }.getOrNull() ?: return null
         val inverse = adapter.inverse(ctx, original) ?: return null
@@ -354,6 +452,12 @@ class ManagementRuntime(
             "settings.lorebooks" to "lorebooks", "settings.assistants" to "assistants", "settings.assistantTags" to "assistantTags",
             "settings.dice" to "dice")
         return snapshot.flatMap { (target, value) ->
+            SettingsRecoverySnapshots.collaborationOwner(target)?.let { owner ->
+                val before = current.assistants.firstOrNull { it.id == owner }?.collaboration?.let {
+                    json.encodeToJsonElement(me.rerere.rikkihub.data.model.CollaborationConfig.serializer(), it).jsonObject
+                }
+                return@flatMap collaborationDiff(target, before, value as? kotlinx.serialization.json.JsonObject)
+            }
             val key = keyOf[target]
             if (key == null) listOf(me.rerere.rikkihub.data.management.common.DiffLine(target, "current", "restore previous value"))
             else {
@@ -367,13 +471,18 @@ class ManagementRuntime(
                         ((o["id"] ?: o["identifier"]) as kotlinx.serialization.json.JsonPrimitive).content
                     }
                 val now = byId(raw[key]); val then = byId(value)
-                (now.keys + then.keys).mapNotNull { id ->
+                val changes = (now.keys + then.keys).mapNotNull { id ->
                     when {
                         id !in then -> me.rerere.rikkihub.data.management.common.DiffLine("$target[$id]", label(now.getValue(id)), null)
                         id !in now -> me.rerere.rikkihub.data.management.common.DiffLine("$target[$id]", null, label(then.getValue(id)))
                         now[id] != then[id] -> me.rerere.rikkihub.data.management.common.DiffLine("$target[$id]", label(now.getValue(id)), label(then.getValue(id)) + " (previous version)")
                         else -> null
                     }
+                }
+                if (key != "assistants") changes else changes + (then.keys - now.keys)
+                    .filterNot { "settings.assistants.$it.collaboration" in snapshot }.flatMap { id ->
+                    val config = then.getValue(id).jsonObject["collaboration"] as? kotlinx.serialization.json.JsonObject
+                    collaborationDiff("$target[$id].collaboration", null, config)
                 }
             }
         }
@@ -423,6 +532,16 @@ class ManagementRuntime(
             .sortedBy { it.createdAtMillis }
         return pending.map { proposal ->
             runCatching {
+                if (requiresIndividualCollaborationReview(proposal)) {
+                    throw ProposalServiceError.DomainError(ProposalErrorCode.FORBIDDEN_FIELD,
+                        "Review collaboration settings, specialist permissions and affected workspaces individually")
+                }
+                if (requiresIndividualScriptReview(proposal)) {
+                    throw me.rerere.rikkihub.data.management.proposal.ProposalServiceError.DomainError(
+                        me.rerere.rikkihub.data.management.proposal.ProposalErrorCode.FORBIDDEN_FIELD,
+                        "Proposal ${proposal.proposalId} contains custom script and requires individual review",
+                    )
+                }
                 val applied = approveAndApply(review(proposal.proposalId).second)
                 if (applied.status == ProposalStatus.CONFLICT && readObjectsUnchanged(proposal)) {
                     rebaseAndApply(proposal) ?: applied
@@ -442,12 +561,53 @@ class ManagementRuntime(
 
     /** Re-plans [original]'s command against the current state and applies it; null when it cannot be re-planned. */
     private suspend fun rebaseAndApply(original: Proposal): Proposal? {
+        if (requiresIndividualScriptReview(original) || requiresIndividualCollaborationReview(original)) return null
         val command = runCatching { adapter(original.commandDomain).decodeCommand(original.commandJson) }
             .getOrNull() ?: return null
         val source = Provenance(original.sessionId, original.runId ?: return null, original.callBindingId ?: return null)
         val rebased = preview(command, source)
+        if (requiresIndividualCollaborationReview(rebased)) return null
+        // P0-3: never auto-approve a rebased proposal that contains custom script or whose script digest changed.
+        if (requiresIndividualScriptReview(rebased) || scriptDigestsOf(rebased) != scriptDigestsOf(original)) {
+            throw me.rerere.rikkihub.data.management.proposal.ProposalServiceError.DomainError(
+                me.rerere.rikkihub.data.management.proposal.ProposalErrorCode.FORBIDDEN_FIELD,
+                "Rebased proposal ${rebased.proposalId} contains custom script and requires individual review",
+            )
+        }
         return approveAndApply(review(rebased.proposalId).second)
     }
+
+    private suspend fun requiresIndividualCollaborationReview(proposal: Proposal): Boolean {
+        if (proposal.commandDomain == ManagementDomain.SUBAGENT_PRESET) return proposal.requiresEnhancedConfirm
+        return proposal.steps.any { step ->
+            when (val op = StoreOperationCodec.decode(step.opJson)) {
+                is ConversationCommandOp -> op.command is ConversationMutationCommand.SetCollaboration
+                is SettingsCollaborationOp -> true
+                is SettingsTransactionOp -> op.operations.any { StoreOperationCodec.decode(it) is SettingsCollaborationOp }
+                is SettingsRestoreOp -> {
+                    val gateway = gateways.getValue(StoreKind.SETTINGS_DATASTORE) as SettingsStoreGateway
+                    proposal.diffSummary.any { it.path.startsWith("settings.assistants[") && "].collaboration." in it.path } ||
+                        gateway.loadSnapshot(op.payloadRef).keys.any { SettingsRecoverySnapshots.collaborationOwner(it) != null }
+                }
+                else -> false
+            }
+        }
+    }
+
+    /** True when [proposal] carries a Q10 custom-script marker or step requiring explicit individual review. */
+    private fun requiresIndividualScriptReview(proposal: Proposal): Boolean {
+        if (proposal.diffSummary.any { it.path == BoardAssetAdapter.Q10_SCRIPT_REVIEW_PATH }) return true
+        return proposal.steps.any { step ->
+            val op = runCatching { StoreOperationCodec.decode(step.opJson) }.getOrNull()
+            op is BoardAssetStoreOp.Put && op.containsCustomScript
+        }
+    }
+
+    private fun scriptDigestsOf(proposal: Proposal): List<Pair<String, String?>> =
+        proposal.steps.mapNotNull { step ->
+            val op = runCatching { StoreOperationCodec.decode(step.opJson) }.getOrNull() as? BoardAssetStoreOp.Put
+            op?.let { "${it.kind.wire}:${it.id}" to it.scriptDigest }
+        }.sortedBy { it.first }
 
     suspend fun reject(proposalId: String): Proposal {
         val proposal = proposals.get(proposalId)
@@ -465,6 +625,72 @@ class ManagementRuntime(
     }
 
     fun writeGateStatus(): WriteGateStatus = gate.status()
+}
+
+/**
+ * Multi-domain `StoreKind.USER_FILES` gateway routing `files.skill.v1` operations to [skills]
+ * (unchanged) and `files.board_asset.v1` operations to [boardAssets].
+ */
+private class CompositeUserFilesGateway(
+    private val skills: SkillsManagementPort,
+    private val boardAssets: BoardAssetManagementPort?,
+) : StoreGateway {
+    override val store: StoreKind = StoreKind.USER_FILES
+
+    private fun requireBoardAssets(): BoardAssetManagementPort =
+        boardAssets ?: throw IllegalStateException("Board assets store is not configured")
+
+    override suspend fun apply(
+        op: StoreOperation,
+        operationId: String,
+        expected: List<me.rerere.rikkihub.data.management.common.ReadSetEntry>,
+    ): StoreReceipt = when (op) {
+        is SkillStoreOp -> skills.apply(op, operationId, expected)
+        is BoardAssetStoreOp -> requireBoardAssets().apply(op, operationId, expected)
+        else -> throw IllegalArgumentException("Unsupported USER_FILES operation: ${op.opKind}")
+    }
+
+    override suspend fun currentToken(ref: ObjectRef): me.rerere.rikkihub.data.management.common.VersionToken? =
+        when (ref.domain) {
+            ManagementDomain.USER_SKILL -> skills.currentToken(ref)
+            ManagementDomain.BOARD_ASSET -> requireBoardAssets().currentToken(ref)
+            else -> throw IllegalArgumentException("Object does not belong to USER_FILES: $ref")
+        }
+
+    override suspend fun storageEpoch(): Long {
+        val skillEpoch = skills.storageEpoch()
+        val boardPort = boardAssets ?: return skillEpoch
+        return skillEpoch * 31L + boardPort.storageEpoch()
+    }
+
+    override suspend fun reconcile(op: StoreOperation, operationId: String): OperationFact = when (op) {
+        is SkillStoreOp -> skills.reconcile(op, operationId)
+        is BoardAssetStoreOp -> boardAssets?.reconcile(op, operationId) ?: OperationFact(OperationFactStatus.UNKNOWN)
+        else -> OperationFact(OperationFactStatus.UNKNOWN)
+    }
+
+    override suspend fun collectionToken(collectionId: String): me.rerere.rikkihub.data.management.common.VersionToken =
+        if (collectionId.startsWith(BoardAssetCollections.PREFIX)) {
+            requireBoardAssets().collectionToken(collectionId)
+        } else {
+            skills.collectionToken(collectionId)
+        }
+
+    override suspend fun compensate(
+        op: StoreOperation,
+        operationId: String,
+        afterTokens: List<TokenRef>,
+    ): CompensationResult = when (op) {
+        is SkillStoreOp -> skills.compensate(op, operationId, afterTokens)
+        is BoardAssetStoreOp -> boardAssets?.compensate(op, operationId, afterTokens)
+            ?: CompensationResult(CompensationStatus.FAILED, reason = "Board assets store is not configured")
+        else -> CompensationResult(CompensationStatus.FAILED, reason = "Unsupported USER_FILES operation")
+    }
+
+    override suspend fun writeParticipation(record: ParticipationRecord) = skills.writeParticipation(record)
+    override suspend fun readParticipation(operationId: String): ParticipationRecord? = skills.readParticipation(operationId)
+    override suspend fun pendingParticipations(): List<ParticipationRecord> = skills.pendingParticipations()
+    override suspend fun releaseParticipation(operationId: String) = skills.releaseParticipation(operationId)
 }
 
 /** Production Room backend: repositories + ChatService command channel. */
@@ -525,6 +751,14 @@ class AppRoomManagementBackend(
     }
     override suspend fun libraryDelete(presetId: String, expectedVersion: Long) { subagents.delete(presetId, expectedVersion) }
     override suspend fun libraryReorder(orderedIds: List<String>) { subagents.reorder(orderedIds) }
+    override suspend fun libraryReorder(orderedIds: List<String>, expectedVersions: Map<String, Long>) {
+        subagents.reorder(orderedIds, expectedVersions)
+    }
+    override suspend fun legacyPresetPatch(workspaceId: String?, preset: WorkspaceSubagentPreset, expectedVersion: Long) {
+        val edit = { current: WorkspaceSubagentPreset -> WorkspaceSubagentPresets.mergeLegacyEdit(current, preset) }
+        if (workspaceId == null) subagents.update(preset.id, expectedVersion, null, edit)
+        else workspaces.updateSubagentPreset(workspaceId, preset.id, expectedVersion, edit)
+    }
     override suspend fun localCreate(workspaceId: String, preset: WorkspaceSubagentPreset) {
         workspaces.createSubagentPreset(workspaceId, preset.copy(libraryPresetId = null), assignedId = preset.id)
     }

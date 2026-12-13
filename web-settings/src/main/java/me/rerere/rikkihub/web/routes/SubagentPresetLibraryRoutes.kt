@@ -14,7 +14,11 @@ import me.rerere.rikkihub.utils.JsonInstant
 
 /** Flattened canonical definitions + read-only assignment selectors. No workspace snapshot is writable. */
 @Serializable
-internal data class SubagentPresetLibraryResponse(val presets: List<JsonObject>?, val corrupt: Boolean)
+internal data class SubagentPresetLibraryResponse(
+    val presets: List<JsonObject>?,
+    val corrupt: Boolean,
+    val missingBuiltIns: List<JsonObject> = emptyList(),
+)
 
 internal interface WebSubagentPresetLibraryStore {
     suspend fun list(): SubagentPresetLibraryState
@@ -45,10 +49,19 @@ internal class WebSubagentPresetLibraryService(
     suspend fun list(): SubagentPresetLibraryResponse {
         val state = store.list()
         val workspaces = store.workspacePresets()
+        val missing = state.presets?.let { SubagentPresetRepository.missingBuiltIns(it) }.orEmpty()
+        val builtInIds = SubagentPresetRepository.builtInPresets().mapTo(hashSetOf()) { it.id }
         return SubagentPresetLibraryResponse(state.presets?.map { preset ->
             JsonObject(JsonInstant.encodeToJsonElement(preset).jsonObject +
+                ("builtIn" to JsonPrimitive(preset.id in builtInIds)) +
                 ("workspaceIds" to JsonArray(presetLibraryWorkspaceIds(preset.id, workspaces).map(::JsonPrimitive))))
-        }, state.corrupt)
+        }, state.corrupt, missing.map { preset ->
+            buildJsonObject {
+                put("id", preset.id)
+                put("key", preset.key)
+                put("name", preset.name)
+            }
+        })
     }
 
     private suspend fun validList(): List<WorkspaceSubagentPreset> {
@@ -83,6 +96,9 @@ internal class WebSubagentPresetLibraryService(
         require(body.keys.any { it in presetEditableKeys || it == "workspaceIds" }) { "No preset fields to update" }
         val current = validList().firstOrNull { it.id == id } ?: throw NoSuchElementException("Preset not found")
         if (current.version != expected) throw SubagentPresetConflictException()
+        require(current.builtinKind == null || targets.isNullOrEmpty()) {
+            "The built-in board maintainer cannot be assigned to a workspace"
+        }
         val fields = JsonObject(body - setOf("workspaceIds", "expectedVersion"))
         val next = if (fields.isEmpty()) current else mergeWebSubagentPreset(fields, current)
         validateReference(next, current)
@@ -107,6 +123,7 @@ internal class WebSubagentPresetLibraryService(
         val expected = presetExpectedVersion(body["expectedVersion"])
         val current = validList().firstOrNull { it.id == id } ?: throw NoSuchElementException("Preset not found")
         if (current.version != expected) throw SubagentPresetConflictException()
+        require(current.builtinKind == null) { "The built-in board maintainer cannot be assigned to a workspace" }
         if (enabled) validateReference(current)
         return store.setWorkspaceEnabled(workspaceId, id, enabled, expected)
     }
@@ -124,11 +141,54 @@ fun Route.subagentPresetLibraryRoutes(repository: SubagentPresetRepository, work
         override suspend fun list() = repository.list()
         override suspend fun workspacePresets() = workspaces.list().associate { it.id to it.subagentPresets }
         override suspend fun create(preset: WorkspaceSubagentPreset, workspaceIds: Set<String>) = repository.create(preset, workspaceIds)
-        override suspend fun update(preset: WorkspaceSubagentPreset, expectedVersion: Long, workspaceIds: Set<String>?) = repository.update(preset, expectedVersion, workspaceIds)
+        override suspend fun update(preset: WorkspaceSubagentPreset, expectedVersion: Long, workspaceIds: Set<String>?) =
+            repository.update(preset.id, expectedVersion, workspaceIds) { current ->
+                WorkspaceSubagentPresets.mergeLegacyEdit(current, preset)
+            }
         override suspend fun delete(presetId: String, expectedVersion: Long) = repository.delete(presetId, expectedVersion)
         override suspend fun setWorkspaceEnabled(workspaceId: String, presetId: String, enabled: Boolean, expectedVersion: Long) = repository.setWorkspaceEnabled(workspaceId, presetId, enabled, expectedVersion)
         override suspend fun reset() = repository.reset()
     }) { requireToolCapableChatModelId(settings.settingsFlow.value, it) }
+    route("/specialists") {
+        post {
+            val saved = presetApiOperation {
+                val body = readPresetBody(call)
+                val targets = if ("workspaceIds" in body) presetWorkspaceIds(body["workspaceIds"]) else emptySet()
+                val preset = mergeWebSpecialist(JsonObject(body - "workspaceIds"), null, settings.settingsFlow.value)
+                repository.create(preset, targets)
+            }
+            call.respond(HttpStatusCode.Created, saved)
+        }
+        put("/{presetId}") {
+            call.respond(presetApiOperation {
+                val body = readPresetBody(call)
+                val version = presetExpectedVersion(body["expectedVersion"])
+                val targets = if ("workspaceIds" in body) presetWorkspaceIds(body["workspaceIds"]) else null
+                val fields = JsonObject(body - setOf("workspaceIds", "expectedVersion"))
+                require(fields.isNotEmpty() || targets != null) { "No specialist fields to update" }
+                val snapshot = settings.settingsFlow.value
+                repository.update(requireNotNull(call.parameters["presetId"]), version, targets) { current ->
+                    mergeWebSpecialist(fields, current, snapshot)
+                }
+            })
+        }
+        post("/fill-missing") {
+            call.respond(presetApiOperation {
+                val body = readPresetBody(call)
+                requirePresetKeys(body, setOf("expectedVersions"))
+                repository.fillMissingBuiltIns(expectedLibraryVersions(body))
+            })
+        }
+        post("/order") {
+            call.respond(presetApiOperation {
+                val body = readPresetBody(call)
+                requirePresetKeys(body, setOf("presetIds", "expectedVersions"))
+                val ids = body["presetIds"] as? JsonArray ?: throw IllegalArgumentException("presetIds must be an array")
+                repository.reorder(ids.map { presetString(it, "presetIds") }, expectedLibraryVersions(body))
+                service.list()
+            })
+        }
+    }
     route("/subagent-presets") {
         get { call.respond(presetApiOperation { service.list() }) }
         post { call.respond(HttpStatusCode.Created, presetApiOperation { service.create(readPresetBody(call)) }) }
@@ -145,4 +205,9 @@ fun Route.subagentPresetLibraryRoutes(repository: SubagentPresetRepository, work
     post("/workspaces/{id}/subagent-presets/{presetId}/enabled") {
         call.respond(presetApiOperation { service.enabled(requireNotNull(call.parameters["id"]), requireNotNull(call.parameters["presetId"]), readPresetBody(call)) })
     }
+}
+
+private fun expectedLibraryVersions(body: JsonObject): Map<String, Long> {
+    val versions = body["expectedVersions"] as? JsonObject ?: throw IllegalArgumentException("expectedVersions must be an object")
+    return versions.mapValues { presetExpectedVersion(it.value) }
 }

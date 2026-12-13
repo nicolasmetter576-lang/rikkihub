@@ -1,0 +1,181 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.stat_radar",
+  "kind": "preset",
+  "name": "属性雷达卡",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "使用纯 SVG 多轴雷达图呈现 3-8 维属性分布，可选附带特征标签与补充参数表。",
+  "tags": [
+    "卡片",
+    "雷达",
+    "属性",
+    "数值",
+    "跑团"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 4,
+    "modules": [
+      "tabletop"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.stat_radar",
+      "aliases": [],
+      "category": "card",
+      "name": "属性雷达卡",
+      "description": "多维能力/参数雷达图卡，支持 3-8 轴自动排布与数值标注。",
+      "tags": [
+        "卡片",
+        "雷达",
+        "属性"
+      ],
+      "requires": {
+        "minRuntimeVersion": 4,
+        "modules": [
+          "tabletop"
+        ]
+      },
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "statsBind": {
+          "type": "string",
+          "default": "stats"
+        },
+        "maxValue": {
+          "type": "number",
+          "default": 100,
+          "min": 1
+        },
+        "showMax": {
+          "type": "boolean",
+          "default": false
+        },
+        "accentColor": {
+          "type": "color",
+          "required": false
+        },
+        "showDetails": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "agentGuide": "在 stats.axes 写入 3-8 项 [{label, value, max?}] 或键值对象即可渲染雷达图；可选补充 stats.title、stats.subtitle、stats.tags 与 stats.details。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "column",
+        "gap": 8,
+        "children": [
+          {
+            "type": "row",
+            "if": "${params.statsBind}.title",
+            "justify": "between",
+            "align": "baseline",
+            "gap": 8,
+            "children": [
+              {
+                "type": "text",
+                "bind": "${params.statsBind}.title",
+                "style": "title",
+                "ellipsis": true
+              },
+              {
+                "type": "text",
+                "if": "${params.statsBind}.subtitle",
+                "bind": "${params.statsBind}.subtitle",
+                "style": "muted small",
+                "ellipsis": true
+              }
+            ]
+          },
+          {
+            "type": "radar",
+            "axesBind": "${params.statsBind}.axes",
+            "max": "${params.maxValue}",
+            "showMax": "${params.showMax}",
+            "color": {
+              "$ifParam": "accentColor",
+              "then": "${params.accentColor}"
+            }
+          },
+          {
+            "type": "tags",
+            "if": "${params.statsBind}.tags.0",
+            "bind": "${params.statsBind}.tags"
+          },
+          {
+            "$ifParam": "showDetails",
+            "then": {
+              "type": "kv",
+              "if": "${params.statsBind}.details.0",
+              "bind": "${params.statsBind}.details"
+            }
+          }
+        ]
+      },
+      "dockFallback": {
+        "type": "row",
+        "gap": 6,
+        "align": "center",
+        "wrap": true,
+        "compact": true,
+        "children": [
+          {
+            "type": "chip",
+            "if": "${params.statsBind}.title",
+            "bind": "${params.statsBind}.title",
+            "dot": true
+          },
+          {
+            "type": "list",
+            "if": "${params.statsBind}.axes.0",
+            "bind": "${params.statsBind}.axes",
+            "direction": "row",
+            "gap": 6,
+            "limit": 3,
+            "item": {
+              "type": "chip",
+              "text": "{{item.label}} {{item.value}}",
+              "dot": false
+            }
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "属性雷达卡",
+          "description": "多维能力/参数雷达图卡，支持 3-8 轴自动排布与数值标注。",
+          "tags": [
+            "卡片",
+            "雷达",
+            "属性"
+          ],
+          "strings": {}
+        },
+        "en": {
+          "name": "Stat Radar Card",
+          "description": "Multi-axis SVG radar chart (3-8 axes) with optional tags and detail pairs.",
+          "tags": [
+            "card",
+            "radar",
+            "stats"
+          ],
+          "strings": {}
+        }
+      }
+    }
+  ]
+}

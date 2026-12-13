@@ -13,11 +13,14 @@ import {
   MessageSquareText,
   Settings2,
   Shrink,
+  UsersRound,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 import { Button } from "~/components/ui/button";
+import { CollaborationSettingsDialog } from "~/components/collaboration-settings";
+import { isCreatorAssistant } from "@overlay/lib/settings";
 import {
   Dialog,
   DialogContent,
@@ -315,6 +318,7 @@ export interface ConversationSettingsMenuProps {
   onOpenContextRecords?: () => void;
   onOpenContextUsage?: () => void;
   onClearContext?: () => void;
+  onMaterials?: () => void;
 }
 
 export function ConversationSettingsMenu({
@@ -326,11 +330,14 @@ export function ConversationSettingsMenu({
   onOpenContextRecords,
   onOpenContextUsage,
   onClearContext,
+  onMaterials,
 }: ConversationSettingsMenuProps) {
   const { t } = useTranslation("page");
   const [menuOpen, setMenuOpen] = React.useState(false);
   const [promptDialogOpen, setPromptDialogOpen] = React.useState(false);
   const [cwdDialogOpen, setCwdDialogOpen] = React.useState(false);
+  const [collaborationOpen, setCollaborationOpen] = React.useState(false);
+  const allowCollaboration = !isCreatorAssistant(conversation.assistantId);
 
   const allowSystemPrompt = assistant?.allowConversationSystemPrompt === true;
   const hasWorkspace = Boolean(workspaceId);
@@ -355,10 +362,10 @@ export function ConversationSettingsMenu({
   const [scopedSaving, setScopedSaving] = React.useState(false);
 
   const hasContextMenu =
-    conversation.cliSession == null &&
+    (conversation.cliSession == null || conversation.cliSession.agentId === "builtin:agy") &&
     Boolean(onOpenCompress || onOpenContextRecords || onOpenContextUsage || onClearContext);
 
-  if (!allowSystemPrompt && !hasWorkspace && !hasContextMenu) {
+  if (!allowSystemPrompt && !hasWorkspace && !hasContextMenu && !allowCollaboration) {
     return null;
   }
 
@@ -377,6 +384,12 @@ export function ConversationSettingsMenu({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-64">
+          {allowCollaboration ? (
+            <DropdownMenuItem onSelect={() => setCollaborationOpen(true)}>
+              <UsersRound className="size-4" />
+              <span className="min-w-0 flex-1 truncate">{t("workspace:collaboration.title")}</span>
+            </DropdownMenuItem>
+          ) : null}
           {allowSystemPrompt ? (
             <DropdownMenuItem
               onSelect={() => {
@@ -489,6 +502,9 @@ export function ConversationSettingsMenu({
           ) : null}
         </DropdownMenuContent>
       </DropdownMenu>
+
+      {allowCollaboration ? <CollaborationSettingsDialog scope="conversations" id={conversation.id}
+        open={collaborationOpen} onMaterials={onMaterials} onOpenChange={setCollaborationOpen} /> : null}
 
       {allowSystemPrompt ? (
         <SystemPromptDialog

@@ -67,9 +67,14 @@ data class CompressState(
     val createNewConversation: Boolean = false,
     /** [createNewConversation] 成功时新建会话的 id */
     val targetConversationId: Uuid? = null,
+    val cliOperationId: String? = null,
+    val cliNative: Boolean = false,
 )
 
 object CompressErrorCodes {
+    const val CLI_APP_SUMMARY_REQUIRED = "CLI_APP_SUMMARY_REQUIRED"
+    const val CLI_MULTIPLE_REQUESTS = "CLI_MULTIPLE_REQUESTS"
+    const val CLI_UNCONFIRMED = "CLI_UNCONFIRMED"
     /** 上一个检查点之后没有新消息 */
     const val NOTHING_TO_COMPRESS = "NOTHING_TO_COMPRESS"
     /** 有新消息，但扣掉要保留的最近几条之后没有可压缩的 */
@@ -90,7 +95,7 @@ object CompressErrorCodes {
     /** 单次压缩请求超过配置的超时 */
     const val REQUEST_TIMEOUT = "REQUEST_TIMEOUT"
     const val COMPRESS_FAILED = "COMPRESS_FAILED"
-    /** CLI 对话的历史在 CLI 里，由 CLI 自己的 /compact 压缩 */
+    /** Ordinary compression requests have no CLI control intent. */
     const val CLI_CONVERSATION = "CLI_CONVERSATION"
 }
 
@@ -621,7 +626,7 @@ internal fun Conversation.fixedContextTokens(): Int =
     lastContextTokens()?.let { (it - activeHistory().sumOf { message -> message.estimatedTokens() }).coerceAtLeast(0) } ?: 0
 
 /** 会发给模型的历史：最后一个检查点（若为清空检查点则跳过它本身）及之后的消息。 */
-private fun Conversation.activeHistory(): List<UIMessage> {
+internal fun Conversation.activeHistory(): List<UIMessage> {
     val messages = currentMessages
     val checkpoint = messages.indexOfLast { it.isContextCheckpoint }
     if (checkpoint < 0) return messages
@@ -952,11 +957,12 @@ internal class ChunkCompressionPlanner(
     private val summaryTokens: Int,
     private val renderStage: (previousSummary: String, segment: String, targetTokens: Int) -> String,
     private val renderFinal: (previousSummary: String, segment: String, targetTokens: Int) -> String,
+    private val fitsRequest: (String) -> Boolean = { true },
 ) {
     private fun effectiveTarget(budget: Int): Int = minOf(summaryTokens, (budget / 3).coerceAtLeast(128))
 
     private fun fits(prompt: String, budget: Int): Boolean =
-        prompt.length <= MAX_PROMPT_CHARS && TokenCounter.count(prompt) <= budget
+        prompt.length <= MAX_PROMPT_CHARS && TokenCounter.count(prompt) <= budget && fitsRequest(prompt)
 
     private fun fitsSegment(segment: String, segmentCapTokens: Int?): Boolean =
         segmentCapTokens == null || TokenCounter.count(segment) <= segmentCapTokens
@@ -1167,9 +1173,10 @@ internal fun prepareChunkingInputs(
     budget: Int,
     renderStage: (previousSummary: String, segment: String, targetTokens: Int) -> String,
     renderFinal: (previousSummary: String, segment: String, targetTokens: Int) -> String,
+    fitsRequest: (String) -> Boolean = { true },
 ): Pair<List<String>, String> {
     if (previousSummary.isBlank()) return materials to ""
-    val probe = ChunkCompressionPlanner(materials, summaryTokens, renderStage, renderFinal)
+    val probe = ChunkCompressionPlanner(materials, summaryTokens, renderStage, renderFinal, fitsRequest)
     return if (probe.canFitEmptyPrompts(previousSummary, budget)) {
         materials to previousSummary
     } else {

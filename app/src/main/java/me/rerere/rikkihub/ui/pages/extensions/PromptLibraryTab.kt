@@ -80,6 +80,7 @@ import me.rerere.rikkihub.ui.components.ui.Tag
 import me.rerere.rikkihub.ui.components.ui.TagType
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.CustomColors
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.utils.plus
 import me.rerere.tavern.prompt.PromptEntry
 import sh.calvin.reorderable.ReorderableItem
@@ -343,11 +344,11 @@ private fun PromptLibraryEditSheet(
                 .fillMaxWidth()
                 .fillMaxHeight(0.9f)
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = stringResource(R.string.prompt_page_edit_mode_injection),
-                style = MaterialTheme.typography.titleLarge,
+                style = MaterialTheme.typography.compactSheetTitle,
                 modifier = Modifier.align(Alignment.CenterHorizontally),
             )
             Column(

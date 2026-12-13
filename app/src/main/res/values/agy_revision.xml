@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="revision_agy_limit">The required text exceeds Antigravity’s message or turn limit. Shorten attachments, context or review selections. The original was kept.</string>
+    <string name="revision_agy_unread">Antigravity did not retrieve every page of the draft or notes. The revision is incomplete. The original was kept.</string>
+    <string name="revision_agy_attachment">An original attachment is unavailable for this isolated revision. Reattach it and try again. The original was kept.</string>
+</resources>

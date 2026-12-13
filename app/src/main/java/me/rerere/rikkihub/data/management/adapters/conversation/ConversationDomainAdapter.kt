@@ -19,6 +19,8 @@ import me.rerere.rikkihub.data.management.adapters.rejectBusy
 import me.rerere.rikkihub.data.management.adapters.rejectInvalid
 import me.rerere.rikkihub.data.management.adapters.rejectNotFound
 import me.rerere.rikkihub.data.management.adapters.rejectReserved
+import me.rerere.rikkihub.data.management.adapters.planCollaboration
+import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.management.common.DiffLine
 import me.rerere.rikkihub.data.management.common.ManagementDomain
 import me.rerere.rikkihub.data.management.common.ObjectRef
@@ -58,6 +60,7 @@ data class ConversationManagementCommand(
     override fun risk(): RiskLevel = when (val c = command) {
         is ConversationMutationCommand.DeleteCandidate,
         is ConversationMutationCommand.PruneNode,
+        is ConversationMutationCommand.SetCollaboration,
         ConversationMutationCommand.SoftDelete -> RiskLevel.HIGH
         is ConversationMutationCommand.PatchMetadata -> if (c.moveToAssistantId != null) RiskLevel.HIGH else RiskLevel.MEDIUM
         else -> RiskLevel.MEDIUM
@@ -73,8 +76,14 @@ class ConversationDomainAdapter : ManagementDomainAdapter {
     override val domain = ManagementDomain.CONVERSATION
     private val json = Json { ignoreUnknownKeys = false; encodeDefaults = true }
 
-    override suspend fun plan(ctx: PlanContext, command: ManagementCommand): PlannedMutation {
+    override suspend fun plan(ctx: PlanContext, command: ManagementCommand): PlannedMutation =
+        planWithInverse(ctx, command).first
+
+    internal suspend fun planWithInverse(
+        ctx: PlanContext, command: ManagementCommand,
+    ): Pair<PlannedMutation, ConversationManagementCommand?> {
         require(command is ConversationManagementCommand)
+        var inverse: ConversationManagementCommand? = null
         val cmd = command.command
         val entries = mutableListOf<ReadSetEntry>()
         val diff = mutableListOf<DiffLine>()
@@ -120,11 +129,12 @@ class ConversationDomainAdapter : ManagementDomainAdapter {
             diff += DiffLine("conversation[$id].title", null, cmd.title)
             cmd.initialPlainMessages.forEachIndexed { i, text -> diff += DiffLine("conversation[$id].message[$i]", null, text) }
             return planned(entries, listOf(ConversationCommandOp(id, null, cmd, ids, listOf(ref))), diff,
-                command.risk(), listOf(ref), assigned)
+                command.risk(), listOf(ref), assigned) to null
         }
 
         val id = command.conversationId ?: rejectInvalid("conversationId required")
         runCatching { Uuid.parse(id) }.getOrElse { rejectInvalid("Invalid conversation id") }
+        val token = ctx.read.objectToken(ConversationCollections.ROWS, id) ?: rejectNotFound("Conversation unavailable")
         val view = ctx.read.readObjectJson(ConversationCollections.TREE, id) ?: rejectNotFound("Conversation unavailable")
         val deleted = view["deleted"]?.jsonPrimitive?.booleanOrNull == true
         val assistantId = view.getValue("assistantId").jsonPrimitive.content
@@ -134,7 +144,6 @@ class ConversationDomainAdapter : ManagementDomainAdapter {
         } else if (deleted) rejectNotFound("Conversation unavailable")
         view["busy"]?.jsonPrimitive?.contentOrNull?.let { rejectBusy("Conversation is busy: $it") }
         val ref = ObjectRef(domain, id)
-        val token = ctx.read.objectToken(ConversationCollections.ROWS, id) ?: rejectNotFound("Conversation unavailable")
         entries += ReadSetEntry.Object(ref, token)
         val nodes = view["nodes"]?.jsonArray.orEmpty().map { it.jsonObject }
         fun node(nodeId: String): JsonObject = nodes.firstOrNull { it["id"]?.jsonPrimitive?.content == nodeId }
@@ -144,6 +153,15 @@ class ConversationDomainAdapter : ManagementDomainAdapter {
 
         var ids = ConversationHostIds(atMillis = ctx.nowMillis)
         when (cmd) {
+            is ConversationMutationCommand.SetCollaboration -> {
+                requireOrdinaryAssistant(assistantId)
+                val previous = view["collaborationOverride"]?.takeUnless { it is JsonNull }?.let {
+                    json.decodeFromJsonElement(CollaborationConfig.serializer(), it)
+                }
+                planCollaboration(ctx, settings.settings, settings, previous, cmd.config,
+                    "conversation[$id].collaborationOverride", entries, diff)
+                inverse = command.copy(command = ConversationMutationCommand.SetCollaboration(previous))
+            }
             is ConversationMutationCommand.PatchMetadata -> {
                 cmd.moveToAssistantId?.let(::requireOrdinaryAssistant)
                 requireReferences(cmd.modeInjectionIds, cmd.lorebookIds, cmd.diceIds)
@@ -224,7 +242,7 @@ class ConversationDomainAdapter : ManagementDomainAdapter {
             is ConversationMutationCommand.CreateOrdinaryConversation -> error("handled above")
         }
         val op = ConversationCommandOp(id, token, cmd, ids, listOf(ref))
-        return planned(entries, listOf(op), diff, command.risk(), listOf(ref), assigned)
+        return planned(entries, listOf(op), diff, command.risk(), listOf(ref), assigned) to inverse
     }
 
     private fun planned(

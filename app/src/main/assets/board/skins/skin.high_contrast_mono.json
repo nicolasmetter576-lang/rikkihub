@@ -1,0 +1,150 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "skin.high_contrast_mono",
+  "kind": "skin",
+  "name": "清晰终端 / 高对比",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "WCAG AAA 级高对比终端风格，等宽标题与锐利线框，适合高频数据监控、技术协作与无障碍阅读。",
+  "tags": [
+    "皮肤",
+    "终端",
+    "高对比",
+    "等宽",
+    "无障碍",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "skins": [
+    {
+      "id": "skin.high_contrast_mono",
+      "aliases": [
+        "skin.cyber_terminal"
+      ],
+      "name": "清晰终端 / 高对比",
+      "description": "极高文字与边框对比度，等宽标题排布，户外强光与暗室纯黑屏皆极度锐利。",
+      "inheritHostColors": false,
+      "recommendedDockStyle": "card",
+      "shared": {
+        "--rk-radius": "4px",
+        "--rk-card-radius": "3px",
+        "--rk-chip-radius": "3px",
+        "--rk-btn-radius": "4px",
+        "--rk-border-width": "1.5px",
+        "--rk-panel-alpha": "98%",
+        "--rk-font": "system-ui, -apple-system, Segoe UI, Roboto, Noto Sans SC, PingFang SC, sans-serif",
+        "--rk-font-display": "ui-monospace, JetBrains Mono, Roboto Mono, Noto Sans SC, monospace",
+        "--rk-mono": "ui-monospace, JetBrains Mono, Roboto Mono, monospace",
+        "--rk-surface-pattern": "none",
+        "--rk-surface-pattern-size": "auto"
+      },
+      "modes": {
+        "light": {
+          "--rk-bg": "#FFFFFF",
+          "--rk-surface-low": "#F5F6F7",
+          "--rk-surface": "#FFFFFF",
+          "--rk-surface-2": "#ECEEF0",
+          "--rk-surface-highest": "#DCE0E4",
+          "--rk-fg": "#0A0C0E",
+          "--rk-muted": "#3D444D",
+          "--rk-border": "#5A6570",
+          "--rk-hairline": "#6C7782",
+          "--rk-accent": "#005F56",
+          "--rk-accent-2": "#004C99",
+          "--rk-accent-3": "#8A4B00",
+          "--rk-accent-soft": "#D5F0EC",
+          "--rk-on-accent": "#FFFFFF",
+          "--rk-ok": "#0A6640",
+          "--rk-warn": "#8A4B00",
+          "--rk-info": "#004C99",
+          "--rk-danger": "#A8141E"
+        },
+        "dark": {
+          "--rk-bg": "#0C0F12",
+          "--rk-surface-low": "#12161A",
+          "--rk-surface": "#161B20",
+          "--rk-surface-2": "#1E252C",
+          "--rk-surface-highest": "#29323B",
+          "--rk-fg": "#EFF3F7",
+          "--rk-muted": "#B6C0CC",
+          "--rk-border": "#4F5D6B",
+          "--rk-hairline": "#42505D",
+          "--rk-accent": "#2EE6A8",
+          "--rk-accent-2": "#5CC8FF",
+          "--rk-accent-3": "#FFD15C",
+          "--rk-accent-soft": "#0E3529",
+          "--rk-on-accent": "#041A13",
+          "--rk-ok": "#34E89E",
+          "--rk-warn": "#FFD15C",
+          "--rk-info": "#5CC8FF",
+          "--rk-danger": "#FF6B78"
+        },
+        "amoled": {
+          "--rk-bg": "#000000",
+          "--rk-surface-low": "#050708",
+          "--rk-surface": "#0A0D10",
+          "--rk-surface-2": "#12171C",
+          "--rk-surface-highest": "#1D242C",
+          "--rk-fg": "#E6EBF0",
+          "--rk-muted": "#BCC6D2",
+          "--rk-border": "#5B6B7A",
+          "--rk-hairline": "#495764",
+          "--rk-accent": "#3CEBB0",
+          "--rk-accent-2": "#6CD0FF",
+          "--rk-accent-3": "#FFD66B",
+          "--rk-accent-soft": "#0B2920",
+          "--rk-on-accent": "#03140E",
+          "--rk-ok": "#3CEBB0",
+          "--rk-warn": "#FFD66B",
+          "--rk-info": "#6CD0FF",
+          "--rk-danger": "#FF7A85"
+        }
+      },
+      "amoledStrongOverrides": {
+        "--rk-bg": "#000000",
+        "--rk-surface-low": "#000000",
+        "--rk-surface": "#000000",
+        "--rk-surface-2": "#000000",
+        "--rk-surface-highest": "#12171C",
+        "--rk-panel-alpha": "100%",
+        "--rk-hairline": "#5B6B7A",
+        "--rk-surface-pattern": "none"
+      },
+      "i18n": {
+        "zh": {
+          "name": "清晰终端 / 高对比",
+          "description": "极高文字与边框对比度，等宽标题排布，户外强光与暗室纯黑屏皆极度锐利。",
+          "tags": [
+            "皮肤",
+            "终端",
+            "高对比",
+            "等宽",
+            "无障碍",
+            "通用"
+          ]
+        },
+        "en": {
+          "name": "High Contrast Mono",
+          "description": "WCAG AAA high-contrast terminal style with monospace display headings and sharp borders.",
+          "tags": [
+            "skin",
+            "terminal",
+            "high-contrast"
+          ]
+        }
+      },
+      "tags": [
+        "skin",
+        "terminal",
+        "high-contrast"
+      ]
+    }
+  ]
+}

@@ -308,6 +308,75 @@
   "title": "creator_test_provider · 说明"
  },
  {
+  "key": "tool.board_request.description",
+  "group": "13-看板",
+  "title": "board_request · 说明"
+ },
+ {
+  "key": "tool.board_message_main.description",
+  "group": "13-看板",
+  "title": "board_message_main · 说明"
+ },
+ {
+  "key": "tool.board_dispatch.description",
+  "group": "13-看板",
+  "title": "board_dispatch · 说明"
+ },
+ {
+  "key": "tool.board_steward_system.system_prompt",
+  "group": "13-看板",
+  "title": "board_steward_system · 系统提示",
+  "vars": [
+   "tool_prefix"
+  ]
+ },
+ {
+  "key": "tool.board_worker_system.system_prompt",
+  "group": "13-看板",
+  "title": "board_worker_system · 系统提示",
+  "vars": [
+   "tool_prefix"
+  ]
+ },
+ {
+  "key": "tool.companion_request.description",
+  "group": "13-看板",
+  "title": "companion_request · 说明"
+ },
+ {
+  "key": "tool.invoke_specialist.description",
+  "group": "13-看板",
+  "title": "invoke_specialist · 说明"
+ },
+ {
+  "key": "tool.dispatch_specialist.description",
+  "group": "13-看板",
+  "title": "dispatch_specialist · 说明"
+ },
+ {
+  "key": "tool.publish_report.description",
+  "group": "13-看板",
+  "title": "publish_report · 说明"
+ },
+ {
+  "key": "tool.fusion_assistant_system.system_prompt",
+  "group": "13-看板",
+  "title": "fusion_assistant_system · 系统提示",
+  "vars": [
+   "specialist_name",
+   "tool_prefix"
+  ]
+ },
+ {
+  "key": "tool.trine_steward_system.system_prompt",
+  "group": "13-看板",
+  "title": "trine_steward_system · 系统提示",
+  "vars": [
+   "parallel_specialists",
+   "tool_prefix"
+  ]
+ },
+ {
   "key": "tool.book_zh.workspace_reminder.system_prompt",
   "group": "08-作品模式",
   "title": "作品工作区系统提示（本地）",

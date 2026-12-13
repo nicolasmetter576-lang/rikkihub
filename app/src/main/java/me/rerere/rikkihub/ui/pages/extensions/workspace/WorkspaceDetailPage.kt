@@ -112,6 +112,8 @@ import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalSettings
 import kotlin.uuid.Uuid
 import me.rerere.rikkihub.ui.theme.CustomColors
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
+import me.rerere.rikkihub.ui.theme.formLabel
 import me.rerere.rikkihub.utils.fileSizeToString
 import me.rerere.workspace.RootfsInstallProgress
 import me.rerere.workspace.RootfsInstallStage
@@ -480,7 +482,7 @@ fun WorkspaceDetailPage(id: String) {
 
 /**
  * 基础页：设置页同款分组列表（CardGroup），每行一个开关或入口。Shell 状态行右侧就是安装 Rootfs；
- * 子代理设置与预设只在「工具启用」里子代理开着时显示；兼容模式放最底部。
+ * 原有项目角色和工具授权保留在进阶设置中。
  */
 @Composable
 private fun WorkspaceBasicPage(
@@ -533,6 +535,9 @@ private fun WorkspaceBasicPage(
     // null = 存储 JSON 损坏 (fail-closed: 视为全部不可用)
     val enablement = workspace?.let { WorkspaceToolEnablement.tryParse(it.toolEnablement) }
     val subagentEnabled = enablement?.toolEnabled(BuiltinToolIds.SUBAGENT) == true
+    var advanced by rememberSaveable(workspace?.id) { mutableStateOf(false) }
+    val navigator = LocalNavController.current
+    val assistants = LocalSettings.current.assistants.filter { workspace != null && it.workspaceId?.toString() == workspace.id }
     val groupModifier = Modifier.padding(horizontal = AppSpacing.xxs)
 
     LazyColumn(
@@ -887,7 +892,40 @@ private fun WorkspaceBasicPage(
             }
         }
 
-        if (subagentEnabled) {
+        item {
+            CardGroup(modifier = groupModifier) {
+                item(
+                    onClick = {
+                        val owner = assistants.singleOrNull()
+                        navigator.navigate(if (owner != null) Screen.AssistantBasic(owner.id.toString()) else Screen.Assistant)
+                    },
+                    headlineContent = { Text(stringResource(R.string.dispatch_title)) },
+                    supportingContent = { Text(stringResource(R.string.dispatch_moved)) },
+                    trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                )
+                item(
+                    onClick = { advanced = !advanced },
+                    headlineContent = { Text(stringResource(R.string.dispatch_advanced)) },
+                    supportingContent = { Text(stringResource(R.string.dispatch_advanced_hint)) },
+                    trailingContent = {
+                        Text(stringResource(if (advanced) R.string.prompt_layout_collapse else R.string.prompt_layout_expand))
+                    },
+                )
+                if (advanced && enablement != null) {
+                    item(
+                        headlineContent = { Text(stringResource(R.string.dispatch_legacy_tool)) },
+                        supportingContent = { Text(BuiltinToolIds.SUBAGENT) },
+                        trailingContent = {
+                            Switch(
+                                checked = subagentEnabled,
+                                onCheckedChange = { onToolEnablementChange(BuiltinToolIds.SUBAGENT, it) },
+                            )
+                        },
+                    )
+                }
+            }
+        }
+        if (advanced && subagentEnabled) {
             item {
                 WorkspaceSubagentGroup(
                     workspace = workspace,
@@ -1101,7 +1139,7 @@ private fun WorkspaceToolEnablementGroup(
                 },
             )
         } else {
-            WorkspaceToolEnablement.idsFor(workspace?.mode ?: WorkspaceMode.NORMAL).forEach { toolId ->
+            WorkspaceToolEnablement.idsFor(workspace?.mode ?: WorkspaceMode.NORMAL).filterNot { it == BuiltinToolIds.SUBAGENT }.forEach { toolId ->
                 // 显示 Override 后的当前 wire 名 (没 Override 时即默认名 = stable id)
                 val wireName = overrides[toolId]?.name?.trim().orEmpty().ifBlank { toolId }
                 item(
@@ -1151,7 +1189,7 @@ private fun workspaceToolLabel(toolId: String): String = when (toolId) {
     BuiltinToolIds.WORKSPACE_SHELL -> stringResource(R.string.workspace_detail_tool_shell)
     BuiltinToolIds.BASH -> stringResource(R.string.workspace_detail_tool_bash)
     BuiltinToolIds.STR_REPLACE_EDITOR -> stringResource(R.string.workspace_detail_tool_str_replace_editor)
-    BuiltinToolIds.SUBAGENT -> stringResource(R.string.workspace_detail_tool_subagent)
+    BuiltinToolIds.SUBAGENT -> stringResource(R.string.dispatch_legacy_tool)
     BuiltinToolIds.BOOK_CONTENTS -> stringResource(R.string.book_tool_contents)
     BuiltinToolIds.BOOK_READ -> stringResource(R.string.book_tool_read)
     BuiltinToolIds.BOOK_SEARCH -> stringResource(R.string.book_tool_search)
@@ -1168,6 +1206,7 @@ private fun WorkspaceToolApprovalGroup(
 ) {
     val overrides = workspace?.toolApprovalOverrides().orEmpty()
     val items = workspaceToolApprovalItemsFor(workspace?.mode ?: WorkspaceMode.NORMAL)
+    var confirmNoApproval by remember(workspace?.id, overrides) { mutableStateOf<String?>(null) }
 
     CardGroup(
         modifier = modifier,
@@ -1213,12 +1252,35 @@ private fun WorkspaceToolApprovalGroup(
                             overrides,
                             remoteEnabled = workspace?.remoteEnabled == true,
                         ),
-                        onCheckedChange = { onToolApprovalChange(toolName, it) },
+                        onCheckedChange = { enabled ->
+                            if (!enabled && toolName in setOf(
+                                    BuiltinToolIds.SUBAGENT, BuiltinToolIds.WORKSPACE_READ_FILE, BuiltinToolIds.STR_REPLACE_EDITOR,
+                                    BuiltinToolIds.BOOK_READ, BuiltinToolIds.BOOK_CONTENTS, BuiltinToolIds.BOOK_SEARCH,
+                                )
+                            ) confirmNoApproval = toolName
+                            else onToolApprovalChange(toolName, enabled)
+                        },
                         enabled = workspace != null,
                     )
                 },
             )
         }
+    }
+    confirmNoApproval?.let { tool ->
+        AlertDialog(
+            onDismissRequest = { confirmNoApproval = null },
+            title = { Text(workspaceToolLabel(tool)) },
+            text = { Text(stringResource(R.string.dispatch_no_approval, workspace?.name.orEmpty(), tool)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmNoApproval = null
+                    onToolApprovalChange(tool, false)
+                }) { Text(stringResource(R.string.common_confirm)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmNoApproval = null }) { Text(stringResource(R.string.common_cancel)) }
+            },
+        )
     }
 }
 
@@ -1250,13 +1312,13 @@ private fun CodemodeApprovalSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = 12.dp)
                 .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
                 text = stringResource(R.string.workspace_codemode_approval_title),
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.compactSheetTitle,
             )
             options.forEach { (policy, titleRes, descRes) ->
                 Row(
@@ -1267,13 +1329,14 @@ private fun CodemodeApprovalSheet(
                             role = Role.RadioButton,
                             onClick = { onSelect(policy) },
                         )
-                        .padding(vertical = 8.dp),
+                        .heightIn(min = 48.dp)
+                        .padding(vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     RadioButton(selected = selected == policy, onClick = null)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(text = stringResource(titleRes), style = MaterialTheme.typography.bodyLarge)
+                        Text(text = stringResource(titleRes), style = MaterialTheme.typography.formLabel)
                         Text(
                             text = stringResource(descRes),
                             style = MaterialTheme.typography.bodySmall,

@@ -1,0 +1,207 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.image.focal_portrait",
+  "kind": "preset",
+  "name": "焦点裁切立绘 / 人物框",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "支持焦点坐标裁切、纯渐变底部铭牌与离线色调滤镜的竖幅主体展示框。",
+  "tags": [
+    "图像",
+    "立绘",
+    "人像",
+    "焦点裁切",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "image.focal_portrait",
+      "aliases": [
+        "image.character_portrait"
+      ],
+      "category": "image",
+      "name": "焦点裁切立绘 / 人物框",
+      "description": "通过 focalPoint 锁定视觉焦点避免手机端裁切失焦，可选绑定实体直达档案卡。",
+      "tags": [
+        "图像",
+        "人物",
+        "立绘"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "entityId": {
+          "type": "string",
+          "required": false
+        },
+        "src": {
+          "type": "string",
+          "required": false
+        },
+        "srcBind": {
+          "type": "string",
+          "required": false
+        },
+        "aspect": {
+          "type": "string",
+          "default": "3:4",
+          "enum": [
+            "3:4",
+            "4:5",
+            "1:1"
+          ]
+        },
+        "focalPoint": {
+          "type": "array",
+          "default": [
+            0.5,
+            0.22
+          ]
+        },
+        "toneFilter": {
+          "type": "string",
+          "default": "none",
+          "enum": [
+            "none",
+            "mono",
+            "muted",
+            "warm",
+            "cool"
+          ]
+        },
+        "title": {
+          "type": "string",
+          "default": ""
+        },
+        "subtitle": {
+          "type": "string",
+          "default": ""
+        },
+        "maxHeightDp": {
+          "type": "integer",
+          "default": 320,
+          "min": 140,
+          "max": 420
+        }
+      },
+      "agentGuide": "展示人物立绘、主体特写或竖幅视觉资产时选用。默认 focalPoint=[0.5, 0.22] 优先保住画面上部焦点，可按构图调整。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "media_frame",
+        "frameStyle": "portrait",
+        "src": {
+          "$ifParam": "srcBind",
+          "then": "{{${params.srcBind}}}",
+          "else": {
+            "$ifParam": "src",
+            "then": "${params.src}",
+            "else": {
+              "$ifParam": "entityId",
+              "then": "{{_entities.${params.entityId}.avatar}}"
+            }
+          }
+        },
+        "aspect": "${params.aspect}",
+        "maxHeight": "${params.maxHeightDp}",
+        "fit": "cover",
+        "focalPoint": "${params.focalPoint}",
+        "toneFilter": "${params.toneFilter}",
+        "caption": {
+          "$ifParam": "entityId",
+          "then": "{{_entities.${params.entityId}.name}}",
+          "else": "${params.title}"
+        },
+        "meta": {
+          "$ifParam": "entityId",
+          "then": "{{_entities.${params.entityId}.subtitle}}",
+          "else": "${params.subtitle}"
+        },
+        "entityId": "${params.entityId}",
+        "lightbox": true,
+        "emptyText": "${t.emptyImage}"
+      },
+      "dockFallback": {
+        "type": "row",
+        "gap": 6,
+        "align": "center",
+        "wrap": false,
+        "compact": true,
+        "children": [
+          {
+            "type": "image",
+            "src": {
+              "$ifParam": "srcBind",
+              "then": "{{${params.srcBind}}}",
+              "else": {
+                "$ifParam": "src",
+                "then": "${params.src}",
+                "else": {
+                  "$ifParam": "entityId",
+                  "then": "{{_entities.${params.entityId}.avatar}}"
+                }
+              }
+            },
+            "height": 18
+          },
+          {
+            "type": "chip",
+            "text": {
+              "$ifParam": "entityId",
+              "then": "{{_entities.${params.entityId}.name}}",
+              "else": "${params.title}"
+            },
+            "fallback": "${t.subject}",
+            "dot": false,
+            "action": {
+              "$ifParam": "entityId",
+              "then": {
+                "openEntity": "${params.entityId}"
+              }
+            }
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "焦点裁切立绘 / 人物框",
+          "description": "通过 focalPoint 锁定视觉焦点避免手机端裁切失焦，可选绑定实体直达档案卡。",
+          "tags": [
+            "图像",
+            "人物",
+            "立绘"
+          ],
+          "strings": {
+            "emptyImage": "未设置主体图像",
+            "subject": "主体"
+          }
+        },
+        "en": {
+          "name": "Focal Portrait Frame",
+          "description": "Portrait frame with focal-point cropping, tone filters, and entity nameplate.",
+          "tags": [
+            "image",
+            "general"
+          ],
+          "strings": {
+            "emptyImage": "No image set",
+            "subject": "Subject"
+          }
+        }
+      }
+    }
+  ]
+}

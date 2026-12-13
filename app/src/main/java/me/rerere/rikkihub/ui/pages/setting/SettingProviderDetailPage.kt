@@ -110,6 +110,7 @@ import me.rerere.ai.provider.filterByKeywords
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.ai.ModelsDevUpdater
 import me.rerere.rikkihub.ui.components.ai.ModelAbilityTag
 import me.rerere.rikkihub.ui.components.ai.ModelModalityTag
 import me.rerere.rikkihub.ui.components.ai.ModelSelector
@@ -138,6 +139,7 @@ import me.rerere.rikkihub.ui.pages.setting.components.resetBaseUrlToDefault
 import me.rerere.rikkihub.ui.pages.setting.components.withProviderReferencePrices
 import me.rerere.rikkihub.ui.pages.setting.components.withRefreshedOAuthModels
 import me.rerere.rikkihub.ui.theme.CustomColors
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.ui.theme.extendColors
 import me.rerere.rikkihub.utils.UiState
 import me.rerere.rikkihub.utils.plus
@@ -146,6 +148,8 @@ import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
+import java.text.DateFormat
+import java.util.Date
 import kotlin.uuid.Uuid
 import me.rerere.ai.provider.MAX_MODEL_CONTEXT_LENGTH
 import me.rerere.rikkihub.utils.formatNumber
@@ -448,6 +452,9 @@ private fun ModelList(
     onFillReferencePrices: () -> Unit,
 ) {
     val providerManager = koinInject<ProviderManager>()
+    val catalogUpdater = koinInject<ModelsDevUpdater>()
+    val catalog by catalogUpdater.status.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
     // 增删、排序已添加的模型不影响远端列表，去掉 models 再作为 key，避免每次编辑都重新请求
     val listKey = remember(providerSetting) { providerSetting.copyProvider(models = emptyList()) }
     var refreshCount by remember { mutableIntStateOf(0) }
@@ -468,13 +475,13 @@ private fun ModelList(
     }
     var expanded by rememberSaveable { mutableStateOf(true) }
     // 没填价格、但 models.dev 有参考价的聊天模型：列表顶部给一个一次填好的入口
-    val unpricedWithReference = remember(providerSetting.models) {
-        providerSetting.models.filter { model ->
+    val unpricedCount = remember(providerSetting.models, catalog.updatedAt) {
+        providerSetting.models.count { model ->
             model.type == ModelType.CHAT && (model.pricing == null || model.pricing!!.isEmpty) &&
                 ModelRegistry.referencePrice(model.modelId) != null
         }
     }
-    val headerCount = if (unpricedWithReference.isNotEmpty() && providerSetting.models.isNotEmpty()) 1 else 0
+    val headerCount = 1
     val lazyListState = rememberLazyListState()
     val reorderableLazyListState = rememberReorderableLazyListState(lazyListState) { from, to ->
         if (from.index < headerCount || to.index < headerCount) return@rememberReorderableLazyListState
@@ -494,6 +501,14 @@ private fun ModelList(
             horizontalAlignment = Alignment.CenterHorizontally,
             state = lazyListState
         ) {
+            item(key = "model_catalog") {
+                ModelCatalogCard(
+                    status = catalog,
+                    onRefresh = { scope.launch { catalogUpdater.refresh() } },
+                    unpricedCount = unpricedCount,
+                    onFillReferencePrices = onFillReferencePrices,
+                )
+            }
             // 模型列表
             if (providerSetting.models.isEmpty()) {
                 item {
@@ -517,33 +532,6 @@ private fun ModelList(
                     }
                 }
             } else {
-                if (headerCount > 0) {
-                    item(key = "fill_reference_prices") {
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = AppSpacing.sm),
-                            colors = CustomColors.cardColorsOnSurfaceContainer,
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(start = AppSpacing.sm, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = stringResource(
-                                        R.string.setting_provider_page_pricing_fill_all_hint,
-                                        unpricedWithReference.size,
-                                    ),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                TextButton(onClick = onFillReferencePrices) {
-                                    Text(stringResource(R.string.setting_provider_page_pricing_fill))
-                                }
-                            }
-                        }
-                    }
-                }
                 itemsIndexed(providerSetting.models, key = { _, model -> model.id }) { index, item ->
                     ReorderableItem(
                         state = reorderableLazyListState,
@@ -601,6 +589,80 @@ private fun ModelList(
 }
 
 @Composable
+private fun ModelCatalogCard(
+    status: ModelsDevUpdater.Status,
+    onRefresh: () -> Unit,
+    unpricedCount: Int,
+    onFillReferencePrices: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(bottom = AppSpacing.sm),
+        colors = CustomColors.cardColorsOnSurfaceContainer,
+    ) {
+        val rowPadding = PaddingValues(start = AppSpacing.sm, end = 8.dp, top = 8.dp, bottom = 8.dp)
+        Row(
+            modifier = Modifier.padding(rowPadding),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = stringResource(R.string.setting_provider_page_catalog),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Text(
+                    text = if (status.updatedAt == 0L) {
+                        stringResource(R.string.setting_provider_page_catalog_built_in)
+                    } else {
+                        stringResource(
+                            R.string.setting_provider_page_catalog_updated,
+                            DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+                                .format(Date(status.updatedAt)),
+                            status.count,
+                        )
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (status.failed && !status.refreshing) {
+                    Text(
+                        text = stringResource(R.string.setting_provider_page_catalog_failed),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+            TextButton(onClick = onRefresh, enabled = !status.refreshing) {
+                Text(
+                    stringResource(
+                        if (status.refreshing) R.string.setting_provider_page_catalog_refreshing
+                        else R.string.setting_provider_page_catalog_refresh
+                    )
+                )
+            }
+        }
+        if (unpricedCount > 0) {
+            CardGroupDivider()
+            Row(
+                modifier = Modifier.padding(rowPadding),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.setting_provider_page_pricing_fill_all_hint, unpricedCount),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onFillReferencePrices) {
+                    Text(stringResource(R.string.setting_provider_page_pricing_fill))
+                }
+            }
+        }
+    }
+}
+
+private fun Model.withKnownCapabilities(): Model =
+    if (ModelRegistry.recognizes(modelId)) ModelRegistry.withDetectedCapabilities(this) else this
+
+@Composable
 private fun ModelSettingsForm(
     model: Model,
     onModelChange: (Model) -> Unit,
@@ -609,9 +671,10 @@ private fun ModelSettingsForm(
 ) {
     val pagerState = rememberPagerState { 3 }
     val scope = rememberCoroutineScope()
+    val catalog by koinInject<ModelsDevUpdater>().status.collectAsStateWithLifecycle()
 
     fun setModelId(id: String) {
-        onModelChange(ModelRegistry.withDetectedCapabilities(model.copy(modelId = id, displayName = id)))
+        onModelChange(model.copy(modelId = id, displayName = id).withKnownCapabilities())
     }
 
     Column {
@@ -700,6 +763,25 @@ private fun ModelSettingsForm(
                             }
                         )
 
+                        if (model.type == ModelType.CHAT && model.modelId.isNotBlank()) {
+                            val recognized = remember(model.modelId, catalog.updatedAt) {
+                                ModelRegistry.recognizes(model.modelId)
+                            }
+                            if (recognized) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = stringResource(R.string.setting_provider_page_capabilities_hint),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = { onModelChange(model.withKnownCapabilities()) }) {
+                                        Text(stringResource(R.string.setting_provider_page_capabilities_fill))
+                                    }
+                                }
+                            }
+                        }
+
                         ModelModalitySelector(
                             model = model,
                             inputModalities = model.inputModalities,
@@ -728,7 +810,9 @@ private fun ModelSettingsForm(
                             )
 
                             ModelPricingEditor(
-                                modelId = model.modelId,
+                                reference = remember(model.modelId, catalog.updatedAt) {
+                                    ModelRegistry.referencePrice(model.modelId)
+                                },
                                 pricing = model.pricing,
                                 onUpdate = { onModelChange(model.copy(pricing = it)) },
                             )
@@ -826,7 +910,7 @@ private fun AddModelButton(
             onRefresh = onRefresh,
             selectedModels = selectedModels,
             onModelSelected = { model ->
-                onAddModel(ModelRegistry.withDetectedCapabilities(model))
+                onAddModel(model.withKnownCapabilities())
             },
             onModelDeselected = { model ->
                 onRemoveModel(model)
@@ -837,7 +921,7 @@ private fun AddModelButton(
                         models = parentProvider.models + it.filter { model ->
                             parentProvider.models.none { existing -> existing.modelId == model.modelId }
                         }.map { model ->
-                            ModelRegistry.withDetectedCapabilities(model)
+                            model.withKnownCapabilities()
                         }
                     )
                 )
@@ -906,12 +990,12 @@ private fun AddModelButton(
                         .fillMaxWidth()
                         .fillMaxHeight(0.95f)
                         .padding(AppSpacing.sm),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
                         text = stringResource(R.string.setting_provider_page_add_model),
-                        style = MaterialTheme.typography.titleLarge
+                        style = MaterialTheme.typography.compactSheetTitle
                     )
                     Column(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -966,6 +1050,7 @@ private fun ModelPicker(
 ) {
     var showModal by remember { mutableStateOf(false) }
     if (showModal) {
+        val catalog by koinInject<ModelsDevUpdater>().status.collectAsStateWithLifecycle()
         ModalBottomSheet(
             onDismissRequest = { showModal = false },
             sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
@@ -1087,12 +1172,8 @@ private fun ModelPicker(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
-                                        val modelMeta = remember(it) {
-                                            it.copy(
-                                                inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(it.modelId),
-                                                outputModalities = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(it.modelId),
-                                                abilities = ModelRegistry.MODEL_ABILITIES.getData(it.modelId),
-                                            )
+                                        val modelMeta = remember(it, catalog.updatedAt) {
+                                            it.withKnownCapabilities()
                                         }
                                         ModelModalityTag(
                                             model = modelMeta,
@@ -1362,11 +1443,10 @@ private fun ModelContextLengthSelector(
 /** 价格（每百万 token）：只用于统计页估算花费；有 models.dev 参考价时可一键填入 */
 @Composable
 private fun ModelPricingEditor(
-    modelId: String,
+    reference: ModelPricing?,
     pricing: ModelPricing?,
     onUpdate: (ModelPricing?) -> Unit,
 ) {
-    val reference = remember(modelId) { ModelRegistry.referencePrice(modelId) }
     // 输入过程中保留原文（允许「1.」这样的中间状态），合法的数才写回
     var inputText by remember { mutableStateOf(pricing?.input?.formatPrice().orEmpty()) }
     var cachedText by remember { mutableStateOf(pricing?.cachedInput?.formatPrice().orEmpty()) }
@@ -1476,7 +1556,7 @@ private fun ModelCard(
                         .fillMaxWidth()
                         .fillMaxHeight(0.95f)
                         .padding(AppSpacing.sm),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Box(
@@ -1495,7 +1575,7 @@ private fun ModelCard(
                         }
                         Text(
                             text = stringResource(R.string.setting_provider_page_edit_model),
-                            style = MaterialTheme.typography.titleLarge,
+                            style = MaterialTheme.typography.compactSheetTitle,
                             modifier = Modifier.align(Alignment.Center),
                         )
                     }
@@ -1816,18 +1896,18 @@ private fun ProviderOverrideSettings(
                         .fillMaxWidth()
                         .fillMaxHeight(0.9f)
                         .padding(AppSpacing.sm),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
                         text = stringResource(R.string.setting_provider_page_configure_provider_override),
-                        style = MaterialTheme.typography.titleLarge,
+                        style = MaterialTheme.typography.compactSheetTitle,
                     )
 
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         ProviderConfigure(
                             provider = internalProvider,

@@ -76,10 +76,21 @@ data class Assistant(
     // 双栏助手卡片展示偏好：手写备注（留空不显示）与手动固定整行显示
     val cardNote: String = "",
     val cardWide: Boolean = false,
+    val collaboration: CollaborationConfig? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault
+    val subagents: SubagentPolicy = SubagentPolicy(),
 ) {
     /** 更新助手绑定的工作区；实际更换/解绑工作区时清空默认 CLI 与其审批覆盖，未变更（含 null -> null）时保留。 */
     fun withWorkspace(newWorkspaceId: Uuid?): Assistant = copy(
         workspaceId = newWorkspaceId,
+        subagents = if (newWorkspaceId == workspaceId) subagents else
+            subagents.copy(
+                legacyWorkspaceId = null,
+                genericDefaults = subagents.genericDefaults.takeUnless { subagents.followWorkspaceDefaults },
+                followWorkspaceDefaults = false,
+                revision = subagents.revision + 1,
+            ),
         defaultCliAgentId = if (newWorkspaceId != workspaceId) null else defaultCliAgentId,
         defaultCliPermissionMode = if (newWorkspaceId != workspaceId) null else defaultCliPermissionMode,
     )

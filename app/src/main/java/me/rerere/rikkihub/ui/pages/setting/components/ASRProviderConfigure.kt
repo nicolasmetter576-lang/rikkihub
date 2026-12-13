@@ -14,6 +14,7 @@ import androidx.compose.ui.unit.dp
 import me.rerere.asr.ASRProviderSetting
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.ui.FormItem
+import me.rerere.rikkihub.ui.components.ui.FormSwitch
 import me.rerere.rikkihub.ui.components.ui.OutlinedNumberInput
 
 @Composable
@@ -506,24 +507,17 @@ private fun StepASRConfiguration(
         )
     }
 
-    FormItem(
-        label = { Text(stringResource(R.string.setting_asr_configure_step_itn)) },
-        description = { Text(stringResource(R.string.setting_asr_configure_step_itn_desc)) }
-    ) {
-        androidx.compose.material3.Switch(
+    Column {
+        FormSwitch(
+            label = stringResource(R.string.setting_asr_configure_step_itn),
             checked = setting.enableItn,
-            onCheckedChange = { onValueChange(setting.copy(enableItn = it)) }
-        )
-    }
-
-    FormItem(
-        label = { Text(stringResource(R.string.setting_asr_configure_step_timestamp)) },
-        description = { Text(stringResource(R.string.setting_asr_configure_step_timestamp_desc)) }
-    ) {
-        androidx.compose.material3.Switch(
+            description = stringResource(R.string.setting_asr_configure_step_itn_desc),
+        ) { onValueChange(setting.copy(enableItn = it)) }
+        FormSwitch(
+            label = stringResource(R.string.setting_asr_configure_step_timestamp),
             checked = setting.enableTimestamp,
-            onCheckedChange = { onValueChange(setting.copy(enableTimestamp = it)) }
-        )
+            description = stringResource(R.string.setting_asr_configure_step_timestamp_desc),
+        ) { onValueChange(setting.copy(enableTimestamp = it)) }
     }
 
     FormItem(

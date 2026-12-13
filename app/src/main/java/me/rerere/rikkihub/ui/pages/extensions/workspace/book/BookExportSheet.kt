@@ -31,7 +31,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -63,6 +62,7 @@ import me.rerere.rikkihub.data.book.transfer.ExportFormat
 import me.rerere.rikkihub.data.book.transfer.ExportOptions
 import me.rerere.rikkihub.data.book.transfer.exportPlan
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.FormSwitch
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -176,10 +176,12 @@ fun BookExportSheet(book: Book, onDismiss: () -> Unit) {
                     })
                 }
             }
-            if (volumes.isNotEmpty()) Toggle(stringResource(R.string.book_export_volume_titles), volumeTitles) { volumeTitles = it }
-            Toggle(stringResource(R.string.book_export_final_only), finalOnly) { finalOnly = it }
-            if (format != ExportFormat.MARKDOWN) Toggle(stringResource(R.string.book_export_indent), indent) { indent = it }
-            if (format == ExportFormat.TXT) Toggle(stringResource(R.string.book_export_blank_lines), blankLines) { blankLines = it }
+            Column {
+                if (volumes.isNotEmpty()) FormSwitch(stringResource(R.string.book_export_volume_titles), volumeTitles) { volumeTitles = it }
+                FormSwitch(stringResource(R.string.book_export_final_only), finalOnly) { finalOnly = it }
+                if (format != ExportFormat.MARKDOWN) FormSwitch(stringResource(R.string.book_export_indent), indent) { indent = it }
+                if (format == ExportFormat.TXT) FormSwitch(stringResource(R.string.book_export_blank_lines), blankLines) { blankLines = it }
+            }
             Text(
                 stringResource(R.string.book_export_count, plan.chapters.size),
                 style = MaterialTheme.typography.bodySmall,
@@ -260,14 +262,6 @@ private fun ChapterChooser(book: Book, initial: Set<String>, onDismiss: () -> Un
         confirmButton = { TextButton(onClick = { onConfirm(chosen) }, enabled = chosen.isNotEmpty()) { Text(stringResource(R.string.common_confirm)) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
     )
-}
-
-@Composable
-private fun Toggle(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onChange)
-    }
 }
 
 private fun Context.share(file: File, mime: String) {

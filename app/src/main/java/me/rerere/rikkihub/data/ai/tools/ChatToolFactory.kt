@@ -2,6 +2,7 @@ package me.rerere.rikkihub.data.ai.tools
 
 import android.app.ActivityManager
 import android.content.Context
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolConcurrency
@@ -18,24 +19,35 @@ import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeIdentifier
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeToolRunner
 import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.ai.GenerationLoop
+import me.rerere.rikkihub.data.ai.UsageRecorder
 import me.rerere.rikkihub.data.ai.qubagu.Qubagu
 import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkihub.data.ai.tools.local.LocalTools
 import me.rerere.rikkihub.data.ai.tools.local.PseudoIoNames
 import me.rerere.rikkihub.data.ai.transformers.WorkspaceReminderTransformer
+import me.rerere.rikkihub.data.board.BoardAgyHost
+import me.rerere.rikkihub.data.board.BoardWorker
 import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.creator.definition.CreatorToolNamespace
 import me.rerere.rikkihub.data.creator.runtime.CreatorToolSurface
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.allowsGenericSubagent
+import me.rerere.rikkihub.data.model.canDispatchSubagents
+import me.rerere.rikkihub.data.model.genericDefaultsFor
+import me.rerere.rikkihub.data.model.specialistDispatch
+import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.MemoryRepository
+import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.data.repository.memoryId
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceDeviceConfigException
@@ -85,8 +97,22 @@ class ChatToolFactory(
     private val bookStore: BookStore? = null,
     /** 文件管理器（供 Codemode 暂存图片提交聊天附件；null 时跳过）。 */
     private val filesManager: FilesManager? = null,
+    private val agyHost: BoardAgyHost? = null,
+    private val subagentPresetRepository: SubagentPresetRepository? = null,
+    private val usageRecorder: UsageRecorder? = null,
+    private val boards: BoardRepository? = null,
+    private val boardWorker: BoardWorker? = null,
 ) {
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
+    internal val approvals = SpecialistApprovals()
+    internal val specialists: SpecialistRuntime by lazy {
+        SpecialistRuntime(
+            context, settingsStore, subagentPresetRepository, workspaceRepository, memoryRepository, mcpManager,
+            persistentBashSessionManager, bookStore, agyHost, usageRecorder,
+            WorkspaceSubagentRunner(generationLoop, settingsStore, workspaceReminderTransformer, context),
+            boards, boardWorker, approvals,
+        )
+    }
 
     suspend fun createTools(
         settings: Settings,
@@ -147,6 +173,9 @@ class ChatToolFactory(
         readActiveMessages: (() -> List<UIMessage>)? = null,
         /** 可选的当前工具卡片读口（供 Codemode 读取落盘 `CodemodeApprovalGrant`）。 */
         readCurrentToolPart: ((messageId: String?, partIndex: Int) -> UIMessagePart.Tool?)? = null,
+        conversation: Conversation? = null,
+        disabledTools: Set<String> = emptySet(),
+        dispatchCurrent: () -> Boolean = { true },
     ): ChatToolSnapshot {
         // 技能与 workspace 元数据每轮只取一次（调用方可在构造工具前预取复用）
         val allSkills = skillManager.listSkills()
@@ -155,13 +184,38 @@ class ChatToolFactory(
         val boundWorkspaceId = assistant.workspaceId?.toString()
         val overrides = settings.toolOverrides
         val toolTexts = texts.withToolNames { id -> BuiltinToolCatalog[id]?.resolvedName(overrides) }
+        val legacyWorkspace = boundWorkspaceId != null &&
+            (conversation == null || assistant.subagents.legacyWorkspaceId == boundWorkspaceId)
+        val canDispatch = conversation?.canDispatchSubagents(assistant) ?: !CreatorAssistantDefinition.isCreator(assistant.id)
+        val allowGeneric = conversation?.allowsGenericSubagent(assistant) ?: canDispatch
+        val host = WorkspaceSubagentHost(
+            conversationId = conversation?.id ?: conversationId,
+            generationHandler = generationLoop,
+            settingsStore = settingsStore,
+            reminderTransformer = workspaceReminderTransformer,
+            context = context,
+            parentAssistant = assistant,
+            parentModel = model,
+            cwd = workspaceCwd,
+            texts = toolTexts,
+            allowGeneric = allowGeneric,
+            allowNamed = conversation?.specialistDispatch(assistant) ?: canDispatch,
+            genericTools = { options ->
+                val live = settingsStore.settingsFlow.value
+                val actor = checkNotNull(live.getAssistantById(assistant.id))
+                check(actor.enabled && actor.subagents == assistant.subagents &&
+                    actor.memoryId == assistant.memoryId && actor.workspaceId == assistant.workspaceId)
+                specialists.externalTools(live, actor, options.capabilities, options)
+            },
+            dispatchCurrent = dispatchCurrent,
+        )
         val availableSkillTools = if (assistant.enabledSkills.isNotEmpty()) {
             resolveEnabledSkills(assistant.enabledSkills, allSkills)
         } else {
             emptyList()
         }
         val useSkillWireName = if (availableSkillTools.isNotEmpty()) {
-            BuiltinToolCatalog.require(BuiltinToolIds.USE_SKILL).resolvedName(overrides)
+            BuiltinToolCatalog.require(BuiltinToolIds.USE_SKILL).resolvedName(overrides).takeUnless { it in disabledTools }
         } else {
             null
         }
@@ -183,7 +237,7 @@ class ChatToolFactory(
         val scopeResult = if (workspaceCwdScoped) {
             runCatching { me.rerere.workspace.WorkspaceFilesScope.normalize(workspaceCwd) }
         } else Result.success(null)
-        val workspaceSlice = boundWorkspaceId?.let { workspaceId ->
+        val slice = boundWorkspaceId?.let { workspaceId ->
             try {
                 workspaceRuntimeGate.withSnapshot(workspaceId) { epochs ->
                     val entity = workspaceRepository.getById(workspaceId)
@@ -215,17 +269,8 @@ class ChatToolFactory(
                             workspaceRepository = workspaceRepository,
                             cwd = workspaceCwd,
                             persistentBashSessionManager = persistentBashSessionManager,
-                            subagentHost = WorkspaceSubagentHost(
-                                generationHandler = generationLoop,
-                                settingsStore = settingsStore,
-                                reminderTransformer = workspaceReminderTransformer,
-                                context = context,
-                                parentAssistant = assistant,
-                                parentModel = model,
-                                cwd = workspaceCwd,
-                                texts = toolTexts,
-                            ),
-                            includeSubagent = true,
+                            subagentHost = host,
+                            includeSubagent = canDispatch && legacyWorkspace,
                             toolRunner = workspaceToolRunner,
                             caller = WorkspaceToolCaller.PARENT,
                             loadWorkspace = { id -> workspaceRepository.getById(id) },
@@ -250,6 +295,7 @@ class ChatToolFactory(
                             remotePath = remotePath,
                             useSkillWireName = useSkillWireName,
                             texts = toolTexts,
+                            disabledTools = disabledTools,
                         )
                     }
                 }
@@ -274,6 +320,50 @@ class ChatToolFactory(
             }
         }
 
+        // 旧工具已挂载时保留其目录和审批。文字入口只复用已迁移的默认设置，绝不接入文件快照。
+        val legacyDefaults = if (legacyWorkspace) {
+            slice?.workspaceEntity ?: boundWorkspaceId?.let { workspaceRepository.getById(it) }
+        } else null
+        val defaults = assistant.subagents.genericDefaultsFor(legacyDefaults)
+        val genericWorker = if (conversation != null && canDispatch && allowGeneric && isToolCapableChatModel(model) &&
+            (!legacyWorkspace || legacyDefaults != null) &&
+            BuiltinToolCatalog.require(BuiltinToolIds.SUBAGENT).resolvedName(overrides) !in disabledTools &&
+            slice?.tools.orEmpty().none { it.workspaceIdentity?.stableId == BuiltinToolIds.SUBAGENT }
+        ) {
+            val tool = createGenericSubagentTool(host, defaults)
+            tool.withBuiltinConcurrency(settings.toolExecution).applyBuiltinOverride(
+                overrides, defaultDescriptionOverride = { tool.description }, texts = toolTexts,
+            )
+        } else null
+        val workspaceSlice = if (genericWorker != null && slice != null) {
+            val forbidden = slice.forbidden.filterNot { (name, id) ->
+                id == BuiltinToolIds.SUBAGENT && name == genericWorker.name
+            }
+            slice.copy(forbidden = forbidden, wirePolicy = slice.wirePolicy.copy(forbiddenWireNames = forbidden.keys))
+        } else slice
+        fun dispatchIdentities(codemode: Tool? = null): Map<String, (JsonElement) -> String?> {
+            // 未修改的旧工作区仍按原格式恢复审批。开关变更后用修订号隔离关闭前的委托。
+            if (conversation == null || genericWorker == null &&
+                assistant.subagents.revision == 0L && conversation.subagents.revision == 0L
+            ) return emptyMap()
+            val worker = genericWorker ?: workspaceSlice?.tools?.singleOrNull {
+                it.workspaceIdentity?.stableId == BuiltinToolIds.SUBAGENT
+            } ?: return emptyMap()
+            val identity = listOf(
+                if (genericWorker != null) "text" else "workspace",
+                conversation.id, assistant.id, assistant.subagents.revision, conversation.subagents.revision,
+                allowGeneric, defaults, legacyDefaults?.id, legacyDefaults?.subagentModelId, legacyDefaults?.subagentAllowContext,
+                legacyDefaults?.remoteEnabled, legacyDefaults?.toolApprovals, model.id, model.modelId,
+                worker.workspaceIdentity?.viewFingerprint, worker.workspaceIdentity?.implementationId,
+            ).joinToString("\u0000")
+            return buildMap {
+                if (codemode == null || slice?.workspaceEntity?.resolvedCodemodeMode != CodemodeMode.ONLY) {
+                    put(worker.name) { identity }
+                }
+                if (codemode != null) put(codemode.name) { "codemode\u0000$identity" }
+            }
+        }
+
         // 非 workspace 工具各自过一次 Override（不与切片混批）：顺序保持
         // 旧装配序，workspace 切片插在原位置（recentChats 之后、skills 之前）。
         val headTools = buildList {
@@ -288,7 +378,7 @@ class ChatToolFactory(
                 addAll(createConversationTools(conversationRepository, assistant.id))
             }
         }.applyBuiltinConcurrency(settings.toolExecution)
-            .applyBuiltinOverrides(overrides, nonWorkspacePlaceholders, texts = toolTexts)
+            .applyBuiltinOverrides(overrides, nonWorkspacePlaceholders, texts = toolTexts) + listOfNotNull(genericWorker)
 
         val skillTargets = workspaceSlice?.capabilities?.exposedTargets.orEmpty()
         val effectiveSkillPlaceholders = nonWorkspacePlaceholders + mapOf(
@@ -385,9 +475,10 @@ class ChatToolFactory(
                     availableToolNames = finalWorkspaceToolNames,
                 ),
                 isCurrent = {
-                    (workspaceSlice?.isCurrent?.invoke() ?: true) &&
+                    dispatchCurrent() && (workspaceSlice?.isCurrent?.invoke() ?: true) &&
                         settingsStore.settingsFlow.value.toolOverrides == overrides
                 },
+                collaborationIdentities = dispatchIdentities(),
                 texts = toolTexts,
                 globalTexts = globalTexts,
             )
@@ -444,7 +535,9 @@ class ChatToolFactory(
                 sid == BuiltinToolIds.SEARCH_WEB || sid == BuiltinToolIds.SCRAPE_WEB -> "search"
                 else -> "local"
             }
-            rawCallables += RawCallable(stableId = sid, originalName = sid, namespace = ns, tool = t, deferred = false)
+            rawCallables += RawCallable(
+                stableId = sid, originalName = sid, namespace = ns, tool = t, deferred = false, isSubagent = t === genericWorker,
+            )
         }
         skillTools.forEach { t ->
             val sid = stableIdOf(t)
@@ -467,8 +560,12 @@ class ChatToolFactory(
             )
         }
 
+        // Preserve JS names across policy changes so a script cannot be redirected to a similarly named tool.
         val assignedJsIds = CodemodeIdentifier.assignIdentifiers(rawCallables.map { it.originalName to it.stableId })
-        val callableEntries = rawCallables.map { rc ->
+        val codemodeName = BuiltinToolCatalog.require(BuiltinToolIds.CODEMODE).resolvedName(overrides)
+        val codemodeDisabled = codemodeName in disabledTools
+        val callableEntries = rawCallables.mapNotNull { rc ->
+            if (codemodeDisabled || rc.tool.name in disabledTools) return@mapNotNull null
             CodemodeCallableEntry(
                 stableId = rc.stableId,
                 originalName = rc.originalName,
@@ -598,11 +695,18 @@ class ChatToolFactory(
         )
 
         val foldedWorkspaceWireNames = if (codemodeMode == CodemodeMode.ONLY) {
-            workspaceTools.mapTo(LinkedHashSet()) { it.name }
+            workspaceTools.mapTo(LinkedHashSet()) { it.name }.also { names -> genericWorker?.let { names.add(it.name) } }
         } else {
             emptySet()
         }
-        val allForbiddenWireNames = workspaceSlice.forbidden.keys + foldedWorkspaceWireNames
+        val allForbiddenWireNames = buildSet {
+            addAll(workspaceSlice.forbidden.keys)
+            addAll(foldedWorkspaceWireNames)
+            if (codemodeDisabled) {
+                add(BuiltinToolIds.CODEMODE)
+                add(codemodeName)
+            }
+        }
 
         val toolCategories = buildMap {
             topHeadTools.forEach { put(it.name, ToolCategory.LOCAL) }
@@ -624,10 +728,11 @@ class ChatToolFactory(
             ),
             workspaceCapabilities = updatedCaps,
             isCurrent = {
-                workspaceSlice.isCurrent() &&
+                dispatchCurrent() && workspaceSlice.isCurrent() &&
                     settingsStore.settingsFlow.value.toolOverrides == overrides &&
                     settingsStore.settingsFlow.value.mcpServers == capturedMcpServers
             },
+            collaborationIdentities = dispatchIdentities(codemodeTool),
             texts = toolTexts,
             globalTexts = globalTexts,
         )

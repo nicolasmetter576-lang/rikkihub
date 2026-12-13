@@ -34,6 +34,7 @@ import me.rerere.hugeicons.stroke.CloudServer
 import me.rerere.hugeicons.stroke.Internet
 import me.rerere.hugeicons.stroke.TextFont
 import me.rerere.hugeicons.stroke.Notification01
+import me.rerere.hugeicons.stroke.Message02
 import me.rerere.hugeicons.stroke.PaintBoard
 import me.rerere.hugeicons.stroke.Sun01
 import me.rerere.rikkihub.ui.theme.amoledOutline
@@ -90,6 +91,7 @@ import me.rerere.hugeicons.stroke.MaskTheater01
 import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Book01
+import me.rerere.hugeicons.stroke.DashboardSquare02
 import me.rerere.hugeicons.stroke.Dices
 import me.rerere.hugeicons.stroke.Bookshelf01
 import me.rerere.hugeicons.stroke.Brain02
@@ -234,6 +236,7 @@ internal val settingBlocks = listOf(
         R.string.setting_page_group_appearance, listOf(
             SettingEntry(R.string.setting_page_preferences_theme, HugeIcons.Sun01, Screen.SettingPreferencesTheme),
             SettingEntry(R.string.setting_page_preferences_ui, HugeIcons.PaintBoard, Screen.SettingPreferencesUI),
+            SettingEntry(R.string.setting_page_message_display_settings, HugeIcons.Message02, Screen.SettingMessageDisplay),
             SettingEntry(R.string.setting_page_preferences_general, HugeIcons.Settings03, Screen.SettingPreferencesGeneral),
             SettingEntry(R.string.setting_page_preferences_notification, HugeIcons.Notification01, Screen.SettingPreferencesNotification),
             SettingEntry(R.string.setting_page_assistive_ball, HugeIcons.Sparkles, Screen.SettingAssistiveBall),
@@ -265,6 +268,7 @@ internal val settingBlocks = listOf(
             SettingEntry(R.string.prompt_page_mode_injection_tab, HugeIcons.MagicWand01, Screen.Prompts(tab = 0)),
             SettingEntry(R.string.prompt_page_lorebook_tab, HugeIcons.Book01, Screen.Prompts(tab = 1)),
             SettingEntry(R.string.prompt_page_dice_tab, HugeIcons.Dices, Screen.Prompts(tab = 2)),
+            SettingEntry(R.string.board_library_title, HugeIcons.DashboardSquare02, Screen.BoardLibrary()),
             SettingEntry(R.string.prompt_polish_title, HugeIcons.AiBeautify, Screen.SettingPromptPolish),
             SettingEntry(R.string.global_memory_title, HugeIcons.AiBrain01, Screen.GlobalMemory),
             SettingEntry(R.string.setting_memory_dream_title, HugeIcons.Brain02, Screen.SettingMemoryDream),

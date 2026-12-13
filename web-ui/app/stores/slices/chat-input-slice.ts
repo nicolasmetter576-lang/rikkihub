@@ -99,6 +99,21 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
       return { drafts: nextDrafts };
     });
   },
+  finishDraftSubmission: (sourceKey, targetKey, submitted) => {
+    set((state) => {
+      const current = state.drafts[sourceKey];
+      if (!current) return state;
+
+      const drafts = { ...state.drafts };
+      delete drafts[sourceKey];
+      // A new draft object means the user edited it, even if they typed the same text again.
+      if (current !== submitted) {
+        const parts = current.parts.filter((part) => !submitted.parts.includes(part));
+        if (current.text || parts.length) drafts[targetKey] = { text: current.text, parts };
+      }
+      return { drafts };
+    });
+  },
   isEmpty: (conversationId) => {
     const draft = get().drafts[conversationId];
     if (!draft) return true;

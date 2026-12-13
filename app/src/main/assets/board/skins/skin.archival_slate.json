@@ -1,0 +1,148 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "skin.archival_slate",
+  "kind": "skin",
+  "name": "沉稳档案 / 硬朗",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "冷静克制的石板灰档案风格，硬朗小圆角与清晰实体边界，辅以钢蓝与朱砂印章点缀。",
+  "tags": [
+    "皮肤",
+    "档案",
+    "沉稳",
+    "硬朗",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "skins": [
+    {
+      "id": "skin.archival_slate",
+      "aliases": [
+        "skin.archive_noir"
+      ],
+      "name": "沉稳档案 / 硬朗",
+      "description": "适合资料归档、调研记录、项目管理与严肃叙事的冷静硬朗视觉皮肤。",
+      "inheritHostColors": false,
+      "recommendedDockStyle": "card",
+      "shared": {
+        "--rk-radius": "6px",
+        "--rk-card-radius": "5px",
+        "--rk-chip-radius": "5px",
+        "--rk-btn-radius": "6px",
+        "--rk-border-width": "1px",
+        "--rk-panel-alpha": "96%",
+        "--rk-font": "system-ui, -apple-system, Segoe UI, Roboto, Noto Sans SC, PingFang SC, sans-serif",
+        "--rk-font-display": "system-ui, -apple-system, Segoe UI, Roboto, Noto Sans SC, PingFang SC, sans-serif",
+        "--rk-mono": "ui-monospace, JetBrains Mono, Roboto Mono, monospace",
+        "--rk-surface-pattern": "none",
+        "--rk-surface-pattern-size": "auto"
+      },
+      "modes": {
+        "light": {
+          "--rk-bg": "#F2F3F5",
+          "--rk-surface-low": "#EAECEF",
+          "--rk-surface": "#F9FAFB",
+          "--rk-surface-2": "#E5E8EC",
+          "--rk-surface-highest": "#D8DDE3",
+          "--rk-fg": "#1A1D21",
+          "--rk-muted": "#555D68",
+          "--rk-border": "#C5CCD5",
+          "--rk-hairline": "#CFD5DD",
+          "--rk-accent": "#3D5A73",
+          "--rk-accent-2": "#9E3B33",
+          "--rk-accent-3": "#7A6338",
+          "--rk-accent-soft": "#DCE4EC",
+          "--rk-on-accent": "#FFFFFF",
+          "--rk-ok": "#1F6E50",
+          "--rk-warn": "#9A5B13",
+          "--rk-info": "#2B5B8C",
+          "--rk-danger": "#B0322E"
+        },
+        "dark": {
+          "--rk-bg": "#131518",
+          "--rk-surface-low": "#181B1F",
+          "--rk-surface": "#1E2126",
+          "--rk-surface-2": "#262A31",
+          "--rk-surface-highest": "#313740",
+          "--rk-fg": "#E2E5E9",
+          "--rk-muted": "#9CA4B0",
+          "--rk-border": "#3A414C",
+          "--rk-hairline": "#323842",
+          "--rk-accent": "#82A6C7",
+          "--rk-accent-2": "#D9776C",
+          "--rk-accent-3": "#CBB07A",
+          "--rk-accent-soft": "#24313E",
+          "--rk-on-accent": "#10171E",
+          "--rk-ok": "#4DC492",
+          "--rk-warn": "#E0A84E",
+          "--rk-info": "#7AAAE0",
+          "--rk-danger": "#E06C65"
+        },
+        "amoled": {
+          "--rk-bg": "#000000",
+          "--rk-surface-low": "#0A0B0D",
+          "--rk-surface": "#101215",
+          "--rk-surface-2": "#171A1F",
+          "--rk-surface-highest": "#22272E",
+          "--rk-fg": "#DBDDE1",
+          "--rk-muted": "#A8B0BC",
+          "--rk-border": "#4A5360",
+          "--rk-hairline": "#3A424D",
+          "--rk-accent": "#8EB2D3",
+          "--rk-accent-2": "#E0857A",
+          "--rk-accent-3": "#D4BA86",
+          "--rk-accent-soft": "#1B2530",
+          "--rk-on-accent": "#0E141B",
+          "--rk-ok": "#56CC9B",
+          "--rk-warn": "#E6B25A",
+          "--rk-info": "#86B4E8",
+          "--rk-danger": "#E87871"
+        }
+      },
+      "amoledStrongOverrides": {
+        "--rk-bg": "#000000",
+        "--rk-surface-low": "#000000",
+        "--rk-surface": "#000000",
+        "--rk-surface-2": "#000000",
+        "--rk-surface-highest": "#14171B",
+        "--rk-panel-alpha": "100%",
+        "--rk-hairline": "#4A5360",
+        "--rk-surface-pattern": "none"
+      },
+      "i18n": {
+        "zh": {
+          "name": "沉稳档案 / 硬朗",
+          "description": "适合资料归档、调研记录、项目管理与严肃叙事的冷静硬朗视觉皮肤。",
+          "tags": [
+            "皮肤",
+            "档案",
+            "沉稳",
+            "硬朗",
+            "通用"
+          ]
+        },
+        "en": {
+          "name": "Archival Slate",
+          "description": "Calm neutral slate cards with crisp 1px borders and steel-blue / vermilion accents.",
+          "tags": [
+            "skin",
+            "slate",
+            "archive"
+          ]
+        }
+      },
+      "tags": [
+        "skin",
+        "slate",
+        "archive"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,263 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.goal_tracker",
+  "kind": "preset",
+  "name": "目标 / 任务进度卡",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "按分组管理目标清单、可勾选子项、进度指示与关联实体入口。",
+  "tags": [
+    "卡片",
+    "目标",
+    "任务",
+    "清单",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.goal_tracker",
+      "aliases": [
+        "card.quest_tracker"
+      ],
+      "category": "card",
+      "name": "目标 / 任务进度卡",
+      "description": "展示结构化目标列表、可勾选子步骤、完成进度与关联实体链接。",
+      "tags": [
+        "卡片",
+        "目标",
+        "进度"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "goalsBind": {
+          "type": "string",
+          "default": "goals"
+        },
+        "groupTabs": {
+          "type": "array",
+          "default": [
+            "${t.active}",
+            "${t.done}"
+          ],
+          "maxItems": 4
+        },
+        "allowUserToggle": {
+          "type": "boolean",
+          "default": true
+        },
+        "showProgressClock": {
+          "type": "boolean",
+          "default": false
+        },
+        "emptyText": {
+          "type": "string",
+          "default": "${t.empty}"
+        }
+      },
+      "agentGuide": "通过 state.goals 维护目标数组；每条目标含 title、status（active/done）、可选 progress/max 与 steps[{text,done}]。用户手动勾选会提交 USER 修订，代理应尊重用户勾选结果。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "tabs",
+        "tabs": [
+          {
+            "id": "active",
+            "label": "${t.active}",
+            "children": [
+              {
+                "type": "list",
+                "bind": "${params.goalsBind}",
+                "filter": {
+                  "statusNot": "done"
+                },
+                "gap": 8,
+                "limit": 10,
+                "emptyText": "${params.emptyText}",
+                "item": {
+                  "type": "card",
+                  "compact": true,
+                  "children": [
+                    {
+                      "type": "row",
+                      "gap": 6,
+                      "align": "center",
+                      "justify": "between",
+                      "wrap": true,
+                      "children": [
+                        {
+                          "type": "text",
+                          "bind": "item.title",
+                          "fallback": "${t.unnamedGoal}",
+                          "style": "title",
+                          "grow": 1
+                        },
+                        {
+                          "type": "chip",
+                          "if": "item.group",
+                          "bind": "item.group",
+                          "dot": false
+                        },
+                        {
+                          "type": "chip",
+                          "if": "item.entityId",
+                          "entityBind": "item.entityId",
+                          "fallback": "${t.linked}",
+                          "iconRef": "core-map-v1/place_pin",
+                          "action": {
+                            "openEntity": "{{item.entityId}}"
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "if": "item.summary",
+                      "bind": "item.summary",
+                      "style": "muted small"
+                    },
+                    {
+                      "type": "bar",
+                      "if": "item.max",
+                      "compact": true,
+                      "label": "${t.progress}",
+                      "bind": "item.progress",
+                      "maxBind": "item.max",
+                      "format": "{value} / {max}"
+                    },
+                    {
+                      "type": "list",
+                      "if": "item.steps.0",
+                      "bind": "item.steps",
+                      "gap": 4,
+                      "limit": 8,
+                      "item": {
+                        "type": "check_item",
+                        "label": "{{item.text}}",
+                        "checkedBind": "item.done",
+                        "togglePath": {
+                          "$ifParam": "allowUserToggle",
+                          "then": "item.done"
+                        }
+                      }
+                    },
+                    {
+                      "type": "secret_box",
+                      "if": "item.hidden",
+                      "label": "${t.hiddenNote}",
+                      "bind": "item.hidden"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "id": "done",
+            "label": "${t.done}",
+            "children": [
+              {
+                "type": "list",
+                "bind": "${params.goalsBind}",
+                "filter": {
+                  "status": "done"
+                },
+                "gap": 6,
+                "limit": 12,
+                "emptyText": "${t.emptyDone}",
+                "item": {
+                  "type": "card",
+                  "compact": true,
+                  "children": [
+                    {
+                      "type": "text",
+                      "bind": "item.title",
+                      "style": "muted small"
+                    },
+                    {
+                      "type": "text",
+                      "if": "item.summary",
+                      "bind": "item.summary",
+                      "style": "muted small",
+                      "maxLines": 2
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "dockFallback": {
+        "type": "list",
+        "bind": "${params.goalsBind}",
+        "filter": {
+          "statusNot": "done"
+        },
+        "direction": "row",
+        "gap": 6,
+        "limit": 2,
+        "item": {
+          "type": "chip",
+          "text": "{{item.title}}",
+          "ellipsis": true
+        }
+      },
+      "i18n": {
+        "zh": {
+          "name": "目标 / 任务进度卡",
+          "description": "展示结构化目标列表、可勾选子步骤、完成进度与关联实体链接。",
+          "tags": [
+            "卡片",
+            "目标",
+            "进度"
+          ],
+          "strings": {
+            "active": "进行中",
+            "done": "已完成",
+            "empty": "暂无记录目标。",
+            "emptyDone": "尚无已完成目标。",
+            "hiddenNote": "隐藏备注",
+            "linked": "关联档案",
+            "progress": "进度",
+            "unnamedGoal": "未命名目标"
+          }
+        },
+        "en": {
+          "name": "Goal Tracker Card",
+          "description": "Active/done goal tabs with progress bars, checkable sub-steps, and entity links.",
+          "tags": [
+            "card",
+            "general"
+          ],
+          "strings": {
+            "active": "Active",
+            "done": "Done",
+            "empty": "No goals yet.",
+            "emptyDone": "No completed goals yet.",
+            "hiddenNote": "Hidden notes",
+            "linked": "Linked profile",
+            "progress": "Progress",
+            "unnamedGoal": "Untitled goal"
+          }
+        }
+      }
+    }
+  ]
+}

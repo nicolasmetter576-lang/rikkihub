@@ -1,8 +1,11 @@
 package me.rerere.rikkihub.web.routes
 
 import me.rerere.rikkihub.data.model.promptLibraryIds
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receive
+import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
@@ -37,7 +40,14 @@ import me.rerere.rikkihub.data.cli.AcpSessionManager
 import me.rerere.rikkihub.data.cli.AgyContextPreview
 import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.AgyTranscriptTrace
+import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPermissionMode
+import me.rerere.rikkihub.data.datastore.getAssistantById
+import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.service.CompressErrorCodes
+import me.rerere.rikkihub.service.CompressOrigin
+import me.rerere.rikkihub.service.CompressRejectedException
 import me.rerere.rikkihub.data.cli.CliRemoteWorkspaceUnsupportedException
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
@@ -59,9 +69,11 @@ import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.CodedApiException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.WebAuthConfig
+import me.rerere.rikkihub.web.WebCliControlForbiddenException
 import me.rerere.rikkihub.web.WebFileForbiddenException
 import me.rerere.rikkihub.web.WebFileNotFoundException
 import me.rerere.rikkihub.web.WebFileSymlinkDeniedException
+import me.rerere.rikkihub.web.canAccessConversationDetails
 import me.rerere.rikkihub.web.requireCliControlAllowed
 import me.rerere.rikkihub.web.resolveManagedWebFile
 import me.rerere.rikkihub.web.toAssistantUuid
@@ -107,6 +119,8 @@ fun Route.conversationRoutes(
     acpSessionManager: AcpSessionManager? = null,
     authConfigProvider: (() -> WebAuthConfig)? = null,
     filesDir: File? = null,
+    filesManager: FilesManager? = null,
+    workspaceRepository: WorkspaceRepository? = null,
 ) {
     fun resolveAuthConfig(): WebAuthConfig = authConfigProvider?.invoke() ?: run {
         val current = settingsStore.settingsFlow.value
@@ -118,8 +132,15 @@ fun Route.conversationRoutes(
         )
     }
 
+    suspend fun requireContextAccess(call: ApplicationCall, id: Uuid) {
+        call.response.header(HttpHeaders.CacheControl, "no-store")
+        if (!call.canAccessConversationDetails(resolveAuthConfig())) throw WebCliControlForbiddenException()
+        if (!conversationRepo.existsConversationById(id)) throw NotFoundException("Conversation not found")
+    }
+
     route("/conversations") {
         conversationErrorDismissRoute(chatService::dismissConversationError)
+        contextRoutes(chatService, conversationRepo, filesManager, workspaceRepository, ::requireContextAccess)
 
         // GET /api/conversations - List conversations of current assistant
         get {
@@ -414,6 +435,18 @@ fun Route.conversationRoutes(
         post("/{id}/messages") {
             val uuid = call.parameters["id"].toUuid("conversation id")
             val request = call.receive<SendMessageRequest>()
+            if (request.previewToken != null) {
+                requireContextAccess(call, uuid)
+                if (!request.answer || request.previewToken.isBlank()) throw BadRequestException("Invalid preview")
+                val parts = filesManager.contextDraftParts(request.parts)
+                try {
+                    chatService.sendPreview(uuid, parts, request.previewToken)
+                } catch (_: IllegalArgumentException) {
+                    throw CodedApiException(HttpStatusCode.Conflict, "CONTEXT_CHANGED", "Refresh the preview")
+                }
+                call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+                return@post
+            }
             val folderId = request.folderId?.takeIf { it.isNotBlank() }?.toUuid("folder id")
 
             chatService.initializeConversation(uuid)
@@ -573,9 +606,16 @@ fun Route.conversationRoutes(
             val uuid = call.parameters["id"].toUuid("conversation id")
             val nodeId = call.parameters["nodeId"].toUuid("node id")
             val request = call.receive<SelectMessageNodeRequest>()
+            if ((request.expectedCurrentId == null) != (request.expectedTargetId == null)) {
+                throw BadRequestException("Both message IDs are required for a guarded selection")
+            }
 
             chatService.initializeConversation(uuid)
-            chatService.selectMessageNode(uuid, nodeId, request.selectIndex)
+            chatService.selectMessageNode(
+                uuid, nodeId, request.selectIndex,
+                expectedCurrentId = request.expectedCurrentId?.toUuid("current message id"),
+                expectedTargetId = request.expectedTargetId?.toUuid("target message id"),
+            )
 
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
@@ -838,18 +878,41 @@ fun Route.conversationRoutes(
 
         // GET /api/conversations/{id}/cli/preview - Read-only pre-send composition and transcript trace
         get("/{id}/cli/preview") {
+            call.response.header(HttpHeaders.CacheControl, "no-store")
             val uuid = call.parameters["id"].toUuid("conversation id")
             if (!conversationRepo.existsConversationById(uuid)) {
                 throw NotFoundException("Conversation not found")
             }
-            val result = chatService.buildAgyContextPreview(uuid)
+            val (preview, trace) = chatService.buildAgyContextPreview(uuid)
                 ?: throw NotFoundException("CLI preview is unavailable for this conversation")
+            val full = call.canAccessConversationDetails(resolveAuthConfig())
             call.respond(
                 HttpStatusCode.OK,
                 CliAgyPreviewDto(
                     conversationId = uuid.toString(),
-                    preview = result.first,
-                    trace = result.second,
+                    // Keep the legacy status panel usable on an open LAN without sending private prompt or trace text.
+                    preview = if (full) preview else AgyContextPreview(
+                        effectiveMode = preview.effectiveMode,
+                        resolvedAgentName = preview.resolvedAgentName,
+                        systemPromptChars = preview.systemPromptChars,
+                        postOverrideChars = preview.postOverrideChars,
+                        allowedBuiltinTools = preview.allowedBuiltinTools,
+                        strippedBuiltinTools = preview.strippedBuiltinTools,
+                        bridgedMcpTools = preview.bridgedMcpTools,
+                        allowedSubagents = preview.allowedSubagents,
+                        workspaceMainAgents = preview.workspaceMainAgents,
+                        workspaceSubagents = preview.workspaceSubagents,
+                        projectedSubagentPresets = preview.projectedSubagentPresets,
+                        runtimeAlignment = preview.runtimeAlignment,
+                        subagentProjectionIssues = preview.subagentProjectionIssues,
+                        controlledSpecialists = preview.controlledSpecialists,
+                        specialistUnavailable = preview.specialistUnavailable,
+                        canRequest = preview.canRequest,
+                        companionMode = preview.companionMode,
+                        companionName = preview.companionName,
+                    ),
+                    trace = if (full) trace else trace.copy(steps = emptyList(), timeline = emptyList()),
+                    limited = !full,
                 ),
             )
         }
@@ -887,28 +950,151 @@ fun Route.conversationRoutes(
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
 
-        // GET /api/conversations/{id}/cli/runtime - Current ACP runtime state snapshot
-        get("/{id}/cli/runtime") {
-            val uuid = call.parameters["id"].toUuid("conversation id")
-            val processState = acpSessionManager?.state?.value
-            if (processState != null && processState.conversationId == uuid) {
-                call.respond(
-                    CliRuntimeSnapshotDto(
-                        active = true,
-                        conversationId = uuid.toString(),
-                        agentId = processState.agentId,
-                        busy = processState.busy,
-                        runtime = processState.runtime.value.toDto(),
-                    )
-                )
-            } else {
-                call.respond(
-                    CliRuntimeSnapshotDto(
-                        active = false,
-                        conversationId = uuid.toString(),
-                    )
-                )
+        suspend fun cliConversation(id: Uuid): Conversation =
+            chatService.getConversationIfLoaded(id)
+                ?: conversationRepo.managedRow(id)?.takeIf { it.deletedAt == null }
+                ?: throw NotFoundException("Conversation not found")
+
+        suspend fun cliHost(conversation: Conversation): String? {
+            val settings = settingsStore.settingsFlow.value
+            val assistant = settings.getAssistantById(conversation.assistantId) ?: return null
+            return assistant.workspaceId?.toString()
+                ?: workspaceRepository?.resolveSharedCliWorkspaceId(settings.sharedCliWorkspaceId)
+        }
+
+        suspend fun cliRuntime(id: Uuid): CliRuntimeSnapshotDto {
+            val conversation = cliConversation(id)
+            val cli = conversation.cliSession
+            val process = acpSessionManager?.state?.value?.takeIf {
+                it.conversationId == id && it.agentId == cli?.agentId
             }
+            val runtime = process?.runtime?.value
+            val cached = if (cli != null && runtime?.hasCatalogChoices != true) {
+                val host = cliHost(conversation)
+                val catalog = acpSessionManager?.catalogStore
+                catalog?.ensureLoaded()
+                catalog?.resolve(cli.agentId, host)?.takeIf { it.hostKey == host && it.hasChoices }?.let {
+                    AcpRuntimeInfo(
+                        configOptions = it.configOptions.map { option ->
+                            val saved = when (option.category) {
+                                "model" -> cli.modelId
+                                "mode" -> cli.modeId
+                                else -> null
+                            } ?: cli.configValues[option.id]
+                            if (saved == null) option else option.copy(currentValue = saved)
+                        },
+                        models = it.models,
+                        currentModelId = cli.modelId ?: it.defaultModelId,
+                        modes = it.modes,
+                        currentModeId = cli.modeId ?: it.defaultModeId,
+                    ).toDto()
+                }
+            } else null
+            return CliRuntimeSnapshotDto(
+                active = process != null,
+                conversationId = id.toString(),
+                agentId = cli?.agentId,
+                busy = process?.busy == true,
+                runtime = runtime?.toDto(),
+                catalog = cached,
+                revision = conversation.revision,
+                effectiveProfileMode = if (cli?.agentId == CliAgent.AGY) chatService.resolveCliProfileMode(conversation) else null,
+                compactSupported = cli?.agentId == CliAgent.AGY,
+            )
+        }
+
+        get("/{id}/cli/runtime") {
+            val id = call.parameters["id"].toUuid("conversation id")
+            if (chatService.getConversationIfLoaded(id) == null && !conversationRepo.existsConversationById(id)) {
+                call.respond(CliRuntimeSnapshotDto(active = false, conversationId = id.toString()))
+                return@get
+            }
+            call.respond(cliRuntime(id))
+        }
+
+        post("/{id}/cli/catalog") {
+            requireCliControlAllowed(resolveAuthConfig())
+            val id = call.parameters["id"].toUuid("conversation id")
+            if (chatService.managementBusyReason(id) != null) throw ConflictException("Conversation is busy")
+            val conversation = cliConversation(id)
+            val cli = conversation.cliSession ?: throw ConflictException("CLI session changed")
+            val host = cliHost(conversation) ?: throw ConflictException("No CLI runtime available")
+            try {
+                chatService.probeCliCatalog(cli.agentId, host)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw ConflictException("Cannot load CLI options on the selected host")
+            }
+            call.respond(cliRuntime(id))
+        }
+
+        post("/{id}/cli/option") {
+            requireCliControlAllowed(resolveAuthConfig())
+            val id = call.parameters["id"].toUuid("conversation id")
+            val request = call.receive<CliOptionRequest>()
+            chatService.initializeConversation(id)
+            val snapshot = cliRuntime(id)
+            if (snapshot.agentId != request.agentId || snapshot.revision != request.expectedRevision ||
+                snapshot.busy || chatService.managementBusyReason(id) != null
+            ) {
+                throw ConflictException("CLI session changed or busy")
+            }
+            val info = snapshot.catalog ?: snapshot.runtime ?: throw ConflictException("CLI options unavailable")
+            val options = when (request.kind) {
+                "config" -> info.configOptions.firstOrNull { it.id == request.optionId }?.options
+                "model" -> info.models
+                "mode" -> info.modes
+                else -> throw BadRequestException("Invalid option kind")
+            }
+            if (options == null || options.none { it.id == request.value }) throw ConflictException("CLI option changed")
+            when (request.kind) {
+                "config" -> chatService.setCliConfigOption(id, request.optionId, request.value)
+                "model" -> chatService.setCliModel(id, request.value)
+                "mode" -> chatService.setCliMode(id, request.value)
+            }
+            call.respond(cliRuntime(id))
+        }
+
+        post("/{id}/cli/compact") {
+            requireCliControlAllowed(resolveAuthConfig())
+            val id = call.parameters["id"].toUuid("conversation id")
+            val request = call.receive<CliCompactRequest>()
+            val operationId = request.operationId.toUuid("operation id").toString()
+            if (request.target != "main" || request.expectedRevision < 0L) {
+                throw BadRequestException("Invalid compression target or revision")
+            }
+            if (!request.useAppSummary && request.followUp.isNotBlank()) {
+                throw BadRequestException("Follow-up requires explicit summary selection")
+            }
+            if (request.fileIds.isNotEmpty() && request.followUp.isBlank()) {
+                throw BadRequestException("Attachments require a follow-up task")
+            }
+            if (request.fileIds.distinct().size != request.fileIds.size) throw BadRequestException("Duplicate upload")
+            val followUp = buildList {
+                if (request.followUp.isNotBlank()) add(UIMessagePart.Text(request.followUp))
+                for (fileId in request.fileIds) add(filesManager.uploadedPart(fileId))
+            }
+            if (cliConversation(id).cliSession?.agentId != CliAgent.AGY) throw ConflictException("CLI session changed")
+            val state = try {
+                chatService.startCliCompact(
+                    conversationId = id,
+                    origin = CompressOrigin.WEB,
+                    operationId = operationId,
+                    expectedRevision = request.expectedRevision,
+                    useAppSummary = request.useAppSummary,
+                    followUp = followUp,
+                    review = request.review,
+                    confirmMultiple = request.confirmMultiple,
+                )
+            } catch (e: CompressRejectedException) {
+                val status = when (e.code) {
+                    CompressErrorCodes.NOTHING_TO_COMPRESS, CompressErrorCodes.NOT_ENOUGH_MESSAGES -> HttpStatusCode.BadRequest
+                    else -> HttpStatusCode.Conflict
+                }
+                throw CodedApiException(status, e.code, e.message ?: e.code)
+            }
+            call.respond(HttpStatusCode.Accepted, CompressStateResponse(state.toDto(id)))
         }
 
         // SSE /api/conversations/{id}/stream - Stream conversation updates
@@ -943,9 +1129,10 @@ fun Route.conversationRoutes(
                         chatService
                             .getGenerationJobStateFlow(uuid)
                             .map { it != null }
-                            .distinctUntilChanged()
-                    ) { conversation, isGenerating ->
-                        ConversationStreamPayload.Conversation(conversation, isGenerating)
+                            .distinctUntilChanged(),
+                        chatService.getReplyMessageIdFlow(uuid),
+                    ) { conversation, isGenerating, replyId ->
+                        ConversationStreamPayload.Conversation(conversation, isGenerating, replyId?.takeIf { isGenerating }?.toString())
                     }
 
                     val errorEvents = chatService.errors.map { errors ->
@@ -1053,6 +1240,7 @@ internal sealed interface ConversationStreamPayload {
     data class Conversation(
         val conversation: me.rerere.rikkihub.data.model.Conversation,
         val isGenerating: Boolean,
+        val replyMessageId: String? = null,
     ) : ConversationStreamPayload
 
     data object FlushPendingConversation : ConversationStreamPayload
@@ -1083,6 +1271,7 @@ internal suspend fun emitConversationStream(
     var sequence = 0L
     var emittedConversation: me.rerere.rikkihub.data.model.Conversation? = null
     var emittedIsGenerating = false
+    var replyMessageId: String? = null
     var pendingConversationPayload: ConversationStreamPayload.Conversation? = null
     var lastEmitMark: TimeMark? = null
     var flushTimerJob: Job? = null
@@ -1098,7 +1287,7 @@ internal suspend fun emitConversationStream(
             isGenerating = isGenerating,
             queueSize = queueState?.messages?.size ?: 0,
             queuePaused = queueState?.paused ?: false,
-        )
+        ).copy(replyMessageId = replyMessageId)
         val json = JsonInstant.encodeToString(
             ConversationSnapshotEvent(
                 seq = seq,
@@ -1127,6 +1316,7 @@ internal suspend fun emitConversationStream(
                 node = nodeDto,
                 updateAt = conversation.updateAt.toEpochMilli(),
                 isGenerating = isGenerating,
+                replyMessageId = replyMessageId,
             )
         )
         emitEvent("node_update", json)
@@ -1139,6 +1329,8 @@ internal suspend fun emitConversationStream(
 
         val conversation = payload.conversation
         val isGenerating = payload.isGenerating
+        val replyChanged = replyMessageId != payload.replyMessageId
+        replyMessageId = payload.replyMessageId
         val emitted = emittedConversation
 
         if (emitted == null) {
@@ -1192,7 +1384,7 @@ internal suspend fun emitConversationStream(
                 }
 
                 conversation.messageNodes.isNotEmpty() &&
-                    (isGenerating != emittedIsGenerating || emitted.updateAt != conversation.updateAt) -> {
+                    (replyChanged || isGenerating != emittedIsGenerating || emitted.updateAt != conversation.updateAt) -> {
                     val lastIndex = conversation.messageNodes.lastIndex
                     sequence += 1
                     emitNodeUpdate(
@@ -1232,6 +1424,7 @@ internal suspend fun emitConversationStream(
                     val emitMark = lastEmitMark
                     val immediateBarrier = baseline == null ||
                         payload.isGenerating != emittedIsGenerating ||
+                        payload.replyMessageId != replyMessageId ||
                         !payload.isGenerating ||
                         payload.conversation.messageNodes.size != baseline.messageNodes.size ||
                         !baseline.sameMetadataAs(payload.conversation) ||
@@ -1387,6 +1580,27 @@ private suspend fun applyInitialConversationInjections(
 }
 
 @Serializable
+private data class CliCompactRequest(
+    val target: String,
+    val operationId: String,
+    val expectedRevision: Long,
+    val useAppSummary: Boolean = false,
+    val followUp: String = "",
+    val fileIds: List<Long> = emptyList(),
+    val review: Boolean = false,
+    val confirmMultiple: Boolean = false,
+)
+
+@Serializable
+private data class CliOptionRequest(
+    val expectedRevision: Long,
+    val agentId: String,
+    val kind: String,
+    val optionId: String,
+    val value: String,
+)
+
+@Serializable
 private data class CliShellCommandRequest(
     val command: String,
 )
@@ -1422,6 +1636,7 @@ private data class CliRuntimeInfoDto(
     val modes: List<CliChoiceDto> = emptyList(),
     val currentModeId: String? = null,
     val commands: List<CliCommandDto> = emptyList(),
+    val commandsReady: Boolean = false,
     val usedTokens: Long? = null,
     val contextTokens: Long? = null,
     val title: String? = null,
@@ -1434,6 +1649,11 @@ private data class CliRuntimeSnapshotDto(
     val agentId: String? = null,
     val busy: Boolean = false,
     val runtime: CliRuntimeInfoDto? = null,
+    val catalog: CliRuntimeInfoDto? = null,
+    val revision: Long? = null,
+    val effectiveProfileMode: AgyProfileMode? = null,
+    val compactSupported: Boolean = false,
+    val optionControl: Boolean = true,
 )
 
 @Serializable
@@ -1441,6 +1661,7 @@ private data class CliAgyPreviewDto(
     val conversationId: String,
     val preview: AgyContextPreview,
     val trace: AgyTranscriptTrace,
+    val limited: Boolean,
 )
 
 private fun AcpRuntimeInfo.toDto(): CliRuntimeInfoDto = CliRuntimeInfoDto(
@@ -1458,6 +1679,7 @@ private fun AcpRuntimeInfo.toDto(): CliRuntimeInfoDto = CliRuntimeInfoDto(
     modes = modes.map { CliChoiceDto(it.id, it.name, it.description) },
     currentModeId = currentModeId,
     commands = commands.map { CliCommandDto(it.name, it.description, it.inputHint) },
+    commandsReady = commandsReady,
     usedTokens = usedTokens,
     contextTokens = contextTokens,
     title = title,

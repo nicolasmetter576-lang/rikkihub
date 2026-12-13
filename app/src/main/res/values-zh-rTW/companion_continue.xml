@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="companion_continue">繼續處理</string>
+    <string name="companion_continue_title">讓「%1$s」繼續處理？</string>
+    <string name="companion_continue_message">會先查看上次的進度，再接著處理。對檔案、記憶等已做的變更不會自動復原。主對話不會重新等待上次同步求助的答覆。</string>
+    <string name="companion_continue_unavailable">無法繼續，任務、角色、看板或分支可能已變更。請核對後重新提交任務。</string>
+</resources>

@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -699,10 +700,10 @@ class WorkspaceToolExecutionGuardTest {
         assertTrue(caps.hasTool(BuiltinToolIds.WORKSPACE_SHELL))
         assertEquals(BuiltinToolIds.WORKSPACE_SHELL, caps.readbackStableId)
         assertTrue(caps.exposesToolOutputs)
-        // forbidden = 非本模式(bash/editor)+其它未配置=两者；subagent 虽启用但
-        // includeSubagent=false 只是不装配, enablement 上仍启用 → 不进禁用面
+        // 父请求未装配子代理时保留其名称，防止其他工具冒用。
         assertTrue(BuiltinToolIds.BASH in snap.forbidden.keys)
-        assertTrue(BuiltinToolIds.SUBAGENT !in snap.forbidden.values)
+        assertFalse(caps.hasTool(BuiltinToolIds.SUBAGENT))
+        assertEquals(BuiltinToolIds.SUBAGENT, snap.forbidden[BuiltinToolIds.SUBAGENT])
         assertEquals(snap.forbidden.keys, snap.wirePolicy.forbiddenWireNames)
         assertEquals("w1", snap.wirePolicy.workspaceId)
         assertEquals("root:w1:mode:normal", snap.viewFingerprint)
@@ -850,6 +851,28 @@ class WorkspaceToolExecutionGuardTest {
                 overridden.toolApprovalOverrides(),
             ),
         )
+    }
+
+    @Test
+    fun `explicit null view range is rejected before opening the file repository for every command`() = runBlocking {
+        val entity = workspace(harnessMinimal = true)
+        val tool = buildWorkspaceTools(
+            workspace = entity,
+            workspaceRepository = null,
+            loadWorkspace = { entity },
+            allowedStableIds = setOf(BuiltinToolIds.STR_REPLACE_EDITOR),
+        ).single { it.name == "str_replace_editor" }
+        for (command in listOf("view", "create", "str_replace", "insert", "undo_edit")) {
+            val failure = runCatching {
+                tool.execute(buildJsonObject {
+                    put("command", command)
+                    put("path", "/workspace/SENTINEL")
+                    put("view_range", JsonNull)
+                })
+            }.exceptionOrNull()!!
+            assertTrue("$command $failure", failure.message!!.contains("view_range"))
+            assertFalse(failure.message!!.contains("SENTINEL"))
+        }
     }
 
     @Test

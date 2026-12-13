@@ -3,7 +3,8 @@ package me.rerere.rikkihub.data.management.adapters.subagent
 import kotlinx.serialization.Serializable
 import me.rerere.rikkihub.data.ai.tools.SubagentPresetGenerationConfig
 import me.rerere.rikkihub.data.ai.tools.SubagentPresetModelSelection
-import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
+import me.rerere.rikkihub.data.ai.tools.SpecialistCapability
+import me.rerere.rikkihub.data.ai.tools.SpecialistCategory
 import me.rerere.rikkihub.data.management.common.ManagementDomain
 import me.rerere.rikkihub.data.management.common.ObjectRef
 import me.rerere.rikkihub.data.management.common.RiskLevel
@@ -36,6 +37,8 @@ data class SubagentPresetDraft(
     val generationConfig: SubagentPresetGenerationConfig = SubagentPresetGenerationConfig(),
     val acceptContext: Boolean = true,
     val maxSteps: Int = 24,
+    val category: SpecialistCategory = SpecialistCategory.CUSTOM,
+    val capabilities: Set<SpecialistCapability> = setOf(SpecialistCapability.WORKSPACE_READ),
 )
 
 /**
@@ -54,6 +57,8 @@ data class SubagentPresetPatch(
     val generationConfig: SubagentPresetGenerationConfig? = null,
     val acceptContext: Boolean? = null,
     val maxSteps: Int? = null,
+    val category: SpecialistCategory? = null,
+    val capabilities: Set<SpecialistCapability>? = null,
 )
 
 @Serializable
@@ -68,7 +73,8 @@ sealed interface SubagentPresetCommand : ManagementCommand {
         override val domain = ManagementDomain.SUBAGENT_PRESET
         override fun affectedRefs() = (workspaceIds.map { ObjectRef(domain, "workspace:$it") } +
             listOf(ObjectRef(domain, "library:\$new0")))
-        override fun risk() = RiskLevel.MEDIUM
+        override fun risk() = if (draft.capabilities.any { it != SpecialistCapability.WORKSPACE_READ })
+            RiskLevel.HIGH else RiskLevel.MEDIUM
     }
 
     @Serializable
@@ -78,7 +84,7 @@ sealed interface SubagentPresetCommand : ManagementCommand {
     ) : SubagentPresetCommand {
         override val domain = ManagementDomain.SUBAGENT_PRESET
         override fun affectedRefs() = listOf(ObjectRef(domain, "library:$presetId"))
-        override fun risk() = if (patch.enabled == false || patch.acceptContext == false)
+        override fun risk() = if (patch.enabled != null || patch.acceptContext != null || patch.capabilities != null)
             RiskLevel.HIGH else RiskLevel.MEDIUM
     }
 
@@ -103,7 +109,7 @@ sealed interface SubagentPresetCommand : ManagementCommand {
     ) : SubagentPresetCommand {
         override val domain = ManagementDomain.SUBAGENT_PRESET
         override fun affectedRefs() = listOf(ObjectRef(domain, "library:$presetId"))
-        override fun risk() = RiskLevel.MEDIUM
+        override fun risk() = RiskLevel.HIGH
     }
 
     /** 全局排序：整集合 CAS。 */
@@ -126,7 +132,7 @@ sealed interface SubagentPresetCommand : ManagementCommand {
         override fun affectedRefs() =
             listOf(ObjectRef(domain, "library:$presetId")) +
                 workspaceIds.map { ObjectRef(domain, "workspace:$it") }
-        override fun risk() = RiskLevel.MEDIUM
+        override fun risk() = RiskLevel.HIGH
     }
 
     @Serializable
@@ -136,7 +142,8 @@ sealed interface SubagentPresetCommand : ManagementCommand {
     ) : SubagentPresetCommand {
         override val domain = ManagementDomain.SUBAGENT_PRESET
         override fun affectedRefs() = listOf(ObjectRef(domain, "workspace:$workspaceId"))
-        override fun risk() = RiskLevel.MEDIUM
+        override fun risk() = if (draft.capabilities.any { it != SpecialistCapability.WORKSPACE_READ })
+            RiskLevel.HIGH else RiskLevel.MEDIUM
     }
 
     @Serializable
@@ -148,7 +155,7 @@ sealed interface SubagentPresetCommand : ManagementCommand {
         override val domain = ManagementDomain.SUBAGENT_PRESET
         override fun affectedRefs() =
             listOf(ObjectRef(domain, "workspace:$workspaceId:$presetId"))
-        override fun risk() = if (patch.enabled == false || patch.acceptContext == false)
+        override fun risk() = if (patch.enabled != null || patch.acceptContext != null || patch.capabilities != null)
             RiskLevel.HIGH else RiskLevel.MEDIUM
     }
 
@@ -172,7 +179,7 @@ sealed interface SubagentPresetCommand : ManagementCommand {
         override val domain = ManagementDomain.SUBAGENT_PRESET
         override fun affectedRefs() =
             listOf(ObjectRef(domain, "workspace:$workspaceId:$presetId"))
-        override fun risk() = RiskLevel.MEDIUM
+        override fun risk() = RiskLevel.HIGH
     }
 
     @Serializable

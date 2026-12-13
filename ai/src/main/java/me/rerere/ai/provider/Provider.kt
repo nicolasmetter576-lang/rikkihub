@@ -119,6 +119,7 @@ data class TextGenerationParams(
     @kotlinx.serialization.Transient val allowStreamedToolArguments: Boolean = true,
     @kotlinx.serialization.Transient val sensitiveContent: Boolean = false,
     @kotlinx.serialization.Transient val requestConversationTitle: Boolean = false,
+    @kotlinx.serialization.Transient val requestCapture: TextRequestCapture? = null,
 ) {
     /**
      * The default identity is a copy/codec-stable provenance marker, not a second

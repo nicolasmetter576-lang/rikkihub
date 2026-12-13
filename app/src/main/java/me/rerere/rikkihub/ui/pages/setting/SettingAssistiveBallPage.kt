@@ -98,6 +98,8 @@ import me.rerere.rikkihub.ui.components.ui.switchItem
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.floating.assistive.AssistiveGridMenu
+import me.rerere.rikkihub.ui.floating.assistive.StopAssistiveDialog
+import me.rerere.rikkihub.ui.floating.assistive.requestAssistiveOverlayPermission
 import me.rerere.rikkihub.ui.floating.assistive.icon
 import me.rerere.rikkihub.ui.floating.assistive.label
 import me.rerere.rikkihub.ui.floating.assistive.title
@@ -139,6 +141,7 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
     var pickingGesture by remember { mutableStateOf<GesturePick?>(null) }
     var importEpoch by remember { mutableStateOf(0) }
     var imported by remember { mutableStateOf<AssistiveBallImport?>(null) }
+    var confirmStopAssistive by rememberSaveable { mutableStateOf(false) }
     var colorOsGuide by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(rootStatus.overlayAllowed, rootStatus.batteryExempt) {
@@ -155,14 +158,6 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
     fun appInfo() {
         val uri = "package:${context.packageName}".toUri()
         context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri))
-    }
-
-    fun requestPermission() {
-        try {
-            context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:${context.packageName}".toUri()))
-        } catch (_: ActivityNotFoundException) {
-            appInfo()
-        }
     }
 
     fun requestBatteryExemption() {
@@ -251,10 +246,16 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
                         checked = config.enabled && !local.userStoppedAssistiveBall,
                         onCheckedChange = { enabled ->
                             coordinator.setBallEnabled(enabled)
-                            if (enabled && !hasPermission && !(local.rootEnabled && local.rootKeepAliveEnabled)) requestPermission()
+                            if (enabled && !hasPermission && !(local.rootEnabled && local.rootKeepAliveEnabled)) context.requestAssistiveOverlayPermission()
                         },
                         searchKey = R.string.assistive_enabled,
                     ) { Text(stringResource(R.string.assistive_enabled)) }
+                    if (accessibility.keepAliveConnected) {
+                        item(
+                            onClick = { confirmStopAssistive = true },
+                            searchKey = R.string.assistive_stop_all,
+                        ) { Text(stringResource(R.string.assistive_stop_all)) }
+                    }
                     switchItem(config.showOnBoot, { value -> vm.updateAssistiveBall { it.copy(showOnBoot = value) } },
                         searchKey = R.string.assistive_show_on_boot) { Text(stringResource(R.string.assistive_show_on_boot)) }
                     switchItem(config.autoHide, { value -> vm.updateAssistiveBall { it.copy(autoHide = value) } },
@@ -269,7 +270,7 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
                         supportingContent = { Text(stringResource(R.string.assistive_panel_scrim_desc)) },
                         searchKey = R.string.assistive_panel_scrim) { Text(stringResource(R.string.assistive_panel_scrim)) }
                     item(
-                        onClick = ::requestPermission,
+                        onClick = { context.requestAssistiveOverlayPermission() },
                         supportingContent = { Text(stringResource(
                             if (hasPermission) R.string.assistive_overlays_granted else R.string.assistive_overlays_app_only,
                         )) },
@@ -596,6 +597,9 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
             },
             dismissButton = { TextButton(onClick = { imported = null }) { Text(stringResource(R.string.cancel)) } },
         )
+    }
+    if (confirmStopAssistive) {
+        StopAssistiveDialog(onDismiss = { confirmStopAssistive = false })
     }
     if (colorOsGuide) {
         AlertDialog(

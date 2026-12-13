@@ -37,6 +37,16 @@ import me.rerere.rikkihub.data.creator.session.CreatorObjectSummary
 import me.rerere.rikkihub.data.creator.session.CreatorReadObjectOutput
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.regexScripts
+import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.resolveCollaboration
+import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.model.SubagentPolicy
+import me.rerere.rikkihub.data.model.specialistDispatch
+import me.rerere.rikkihub.data.model.allowsGenericSubagent
+import me.rerere.rikkihub.data.repository.BoardRepository
+import me.rerere.rikkihub.data.repository.decodeSettings
 import me.rerere.rikkihub.data.management.adapters.NativeCollections
 import me.rerere.rikkihub.data.management.adapters.NativeViews
 import me.rerere.rikkihub.data.management.adapters.SettingsCollectionInterpreter
@@ -44,6 +54,9 @@ import me.rerere.rikkihub.data.management.adapters.character.CharacterCollection
 import me.rerere.rikkihub.data.management.adapters.conversation.ConversationCollections
 import me.rerere.rikkihub.data.management.adapters.skills.SkillCollections
 import me.rerere.rikkihub.data.management.adapters.subagent.SubagentCollections
+import me.rerere.rikkihub.data.management.ports.BoardAssetCollections
+import me.rerere.rikkihub.data.management.ports.BoardAssetKind
+import me.rerere.rikkihub.data.management.ports.BoardAssetManagementPort
 import me.rerere.rikkihub.data.management.ports.ManagementReadPort
 import kotlin.uuid.Uuid
 import java.time.Instant
@@ -80,6 +93,9 @@ class CreatorReadDomain(
     private val managementRead: (suspend () -> ManagementReadPort)? = null,
     /** 普通会话分页（不含创造助手的会话），按更新时间倒序；null 时会话列表不可用。 */
     private val conversationLister: (suspend (filter: String, offset: Int, limit: Int) -> List<CreatorConversationRow>)? = null,
+    /** 看板预置/皮肤/蓝图读口；null 时回退到 managementRead 或返回不可用。 */
+    private val boardAssetPort: BoardAssetManagementPort? = null,
+    private val boards: BoardRepository? = null,
 ) {
     companion object {
         const val MAX_PAGE_SIZE = 100
@@ -176,6 +192,8 @@ class CreatorReadDomain(
             "regex scripts) to list only its objects, then add text to search titles, keywords and content."
         kind == CreatorObjectKind.ASSISTANT -> "The creator assistant itself is not listed and cannot be changed."
         kind == CreatorObjectKind.SKILL -> "Built-in skills are read-only; change one with SKILL CreateBuiltinOverride."
+        kind == CreatorObjectKind.BOARD_PRESET || kind == CreatorObjectKind.BOARD_SKIN || kind == CreatorObjectKind.BOARD_BLUEPRINT ->
+            "Built-in items are read-only: Patch on a built-in id creates a new user copy by default (or pass overrideBuiltin:true to override); Delete removes user items only."
         kind == CreatorObjectKind.SUBAGENT_PRESET ->
             "Titles show the scope: [library] = shared library preset, [workspace: X] = local preset of workspace X."
         empty -> "There are no ${kind.name} objects yet."
@@ -302,6 +320,9 @@ class CreatorReadDomain(
                     }
                 }
             }
+            CreatorObjectKind.BOARD_PRESET -> boardAssetRows(BoardAssetKind.PRESET)
+            CreatorObjectKind.BOARD_SKIN -> boardAssetRows(BoardAssetKind.SKIN)
+            CreatorObjectKind.BOARD_BLUEPRINT -> boardAssetRows(BoardAssetKind.BLUEPRINT)
             CreatorObjectKind.CONVERSATION -> emptyList()
         }
     }
@@ -368,6 +389,9 @@ class CreatorReadDomain(
                 CreatorObjectKind.SKILL -> readSkill(id)
                 CreatorObjectKind.CONVERSATION -> readConversation(settings, id)
                 CreatorObjectKind.CHARACTER -> readCharacter(settings, id)
+                CreatorObjectKind.BOARD_PRESET -> readBoardAsset(kind, BoardAssetKind.PRESET, id)
+                CreatorObjectKind.BOARD_SKIN -> readBoardAsset(kind, BoardAssetKind.SKIN, id)
+                CreatorObjectKind.BOARD_BLUEPRINT -> readBoardAsset(kind, BoardAssetKind.BLUEPRINT, id)
                 CreatorObjectKind.PROVIDER -> readProvider(settings, id)
                 CreatorObjectKind.MCP_SERVER -> settings.mcpServers.firstOrNull { it.id.toString() == id }?.let { server ->
                     ok(kind, id, JsonObject(mapOf(
@@ -421,7 +445,29 @@ class CreatorReadDomain(
 
     private fun names(values: List<String>) = JsonArray(values.map(::JsonPrimitive))
 
-    private fun readAssistant(settings: Settings, id: String): DetailResult {
+    private suspend fun collaborationDetails(
+        owner: Assistant,
+        id: String?,
+        value: JsonElement? = null,
+        policy: SubagentPolicy = SubagentPolicy(),
+    ): JsonObject {
+        val individual = value?.takeUnless { it is JsonNull }?.let {
+            json.decodeFromJsonElement(CollaborationConfig.serializer(), it)
+        }
+        val explicit = if (id == null) owner.collaboration else individual
+        val settings = boards?.effectiveBoardId(id.orEmpty(), owner.id.toString())?.let { boards?.getBoard(it)?.decodeSettings() }
+        val scope = Conversation(assistantId = owner.id, messageNodes = emptyList(), collaborationOverride = individual, subagents = policy)
+        val effective = scope.resolveCollaboration(owner, settings)
+        val format = SettingsCollectionInterpreter.strictJson
+        return buildJsonObject {
+            put("collaboration", explicit?.let { format.encodeToJsonElement(CollaborationConfig.serializer(), it) } ?: JsonNull)
+            put("effectiveCollaboration", format.encodeToJsonElement(CollaborationConfig.serializer(), effective))
+            put("subagentsEnabled", JsonPrimitive(scope.specialistDispatch(owner)))
+            put("genericSubagentEnabled", JsonPrimitive(scope.allowsGenericSubagent(owner)))
+        }
+    }
+
+    private suspend fun readAssistant(settings: Settings, id: String): DetailResult {
         if (AssistantRegistry.isReservedAssistantId(id)) return DetailResult.Missing("RESERVED",
             "the creator assistant (you) cannot be read or changed through these tools; the user edits it in the app")
         val content = writable(settings, "settings.assistants", id) ?: return missing(CreatorObjectKind.ASSISTANT, id)
@@ -437,14 +483,17 @@ class CreatorReadDomain(
             assistant.workspaceId?.let { put(it.toString(), "workspace") }
         }
         val layout = assistant.promptPreset.layout().entries
+        val collaboration = collaborationDetails(assistant, null)
         return ok(CreatorObjectKind.ASSISTANT, id, content, refs = refs,
             readOnly = JsonObject(buildMap {
+                putAll(collaboration)
                 put("presetEntryCount", JsonPrimitive(layout.size))
                 put("regexScriptCount", JsonPrimitive(assistant.promptPreset.regexScripts.size))
                 put("cliActive", JsonPrimitive(assistant.defaultCliAgentId != null))
                 assistant.defaultCliAgentId?.let { put("defaultCliAgentId", JsonPrimitive(it)) }
             }),
-            hint = "To change it, send only the changed fields: Patch {targetId:\"$id\", params:{fields:{...}}}. " +
+            hint = "Use SetCollaboration with a complete copy of effectiveCollaboration or config=null to inherit. " +
+                "For other changes send only the changed fields: Patch {targetId:\"$id\", params:{fields:{...}}}. " +
                 "List fields (tags, lorebookIds, ...) are replaced as a whole. The prompt text and layout are PRESET_ENTRY objects " +
                 "(ids \"$id/<identifier>\", e.g. \"$id/main\"), its regex scripts are REGEX_SCRIPT objects; promptOptions are merged key by key.")
     }
@@ -589,8 +638,14 @@ class CreatorReadDomain(
                 "boundWorkspaceIds" to names(bound.map { it.first }),
                 "boundWorkspaceNames" to names(bound.map { it.second }),
                 "version" to JsonPrimitive(preset.version),
-            )), hint = "Library preset: change with PatchLibraryPreset {targetId:\"$id\", params:{patch:{...}}}; " +
-                "bind to workspaces with SetPresetScope. key cannot change.")
+                "builtinKind" to (preset.builtinKind?.let { JsonPrimitive(it.name) } ?: JsonNull),
+                "legacyWorkspaceAccess" to JsonPrimitive(preset.legacyWorkspaceAccess),
+            )), hint = if (preset.builtinKind != null) {
+                "Use PatchLibraryPreset to adjust the board maintainer's prompt, model or enabled state. Workspace binding is unavailable."
+            } else {
+                "Use PatchLibraryPreset {targetId:\"$id\", params:{patch:{...}}} to edit this specialist. " +
+                    "Use SetPresetScope for workspace bindings. Omit capabilities to retain existing permissions."
+            })
         }
         val local = placements.firstOrNull { it.second.id == id && it.second.libraryPresetId == null }
             ?: return missing(CreatorObjectKind.SUBAGENT_PRESET, id)
@@ -599,6 +654,7 @@ class CreatorReadDomain(
             "workspaceId" to JsonPrimitive(local.first.first),
             "workspaceName" to JsonPrimitive(local.first.second),
             "version" to JsonPrimitive(local.second.version),
+            "legacyWorkspaceAccess" to JsonPrimitive(local.second.legacyWorkspaceAccess),
         )), hint = "Workspace-local preset: change with PatchLocalPreset {targetId:\"$id\", params:{patch:{...}}} " +
             "(workspaceId is filled in for you). key cannot change.")
     }
@@ -607,7 +663,7 @@ class CreatorReadDomain(
     private fun draftJson(preset: WorkspaceSubagentPreset): JsonObject {
         val full = json.encodeToJsonElement(WorkspaceSubagentPreset.serializer(), preset).jsonObject
         return JsonObject(full.filterKeys { it in setOf("key", "name", "description", "systemPrompt", "enabled",
-            "modelSelection", "modelId", "generationConfig", "acceptContext", "maxSteps") })
+            "modelSelection", "modelId", "generationConfig", "acceptContext", "maxSteps", "category", "capabilities") })
     }
 
     private suspend fun readSkill(id: String): DetailResult {
@@ -688,13 +744,122 @@ class CreatorReadDomain(
             "cliActive" to JsonPrimitive(view["cliSession"] != null && view["cliSession"] != JsonNull),
             "omittedOlderNodes" to JsonPrimitive(nodes.size - kept.size),
             "nodes" to JsonArray(kept),
-        ))
+        ) + settings.assistants.firstOrNull { it.id.toString() == assistantId }?.let {
+            val policy = view["subagents"]?.let { value ->
+                json.decodeFromJsonElement(SubagentPolicy.serializer(), value)
+            } ?: SubagentPolicy()
+            collaborationDetails(it, id, view["collaborationOverride"], policy)
+        }.orEmpty())
         val deleted = view["deleted"]?.jsonPrimitive?.booleanOrNull == true
         return ok(CreatorObjectKind.CONVERSATION, id, content, readOnly = readOnly,
             hint = if (deleted) "This conversation is deleted; CONVERSATION Restore {targetId:\"$id\"} brings it back."
-                else "Edit metadata with PatchMetadata; messages via AppendPlainMessage / EditPlainTextAsNewCandidate " +
+                else "Use SetCollaboration with a complete copy of effectiveCollaboration or config=null to inherit. " +
+                    "Edit metadata with PatchMetadata; messages via AppendPlainMessage / EditPlainTextAsNewCandidate " +
                     "(use nodeId) / SelectCandidate / DeleteCandidate / PruneNode.")
     }
+
+    private suspend fun boardAssetRows(assetKind: BoardAssetKind): List<Row> {
+        boardAssetPort?.let { direct ->
+            return direct.listItems(assetKind).map { item ->
+                val origin = if (item.builtIn) "built-in" else "user"
+                val categoryPart = item.category?.let { " [$it]" }.orEmpty()
+                val scriptPart = if (item.containsCustomScript) ", custom script" else ""
+                val tagsPart = if (item.tags.isEmpty()) "" else " · ${item.tags.take(4).joinToString(", ")}"
+                Row(
+                    id = item.id,
+                    title = "${item.name.ifBlank { item.id }}$categoryPart ($origin$scriptPart)$tagsPart",
+                    digestSource = JsonPrimitive("${item.id}:${item.builtIn}:${item.contentDigest}"),
+                    searchText = "${item.id} ${item.category.orEmpty()} ${item.tags.joinToString(" ")} ${item.description}",
+                )
+            }
+        }
+        val port = port()
+        val collectionId = BoardAssetCollections.forKind(assetKind)
+        val ids = try {
+            port.snapshotIds(collectionId)
+        } catch (e: IllegalStateException) {
+            throw UnavailableDomain(e.message ?: "board assets are not available right now")
+        }
+        return ids.mapNotNull { id ->
+            val view = port.readObjectJson(collectionId, id) ?: return@mapNotNull null
+            val name = view["name"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { id }
+            val category = view["category"]?.jsonPrimitive?.contentOrNull
+            val builtIn = view["builtIn"]?.jsonPrimitive?.booleanOrNull == true
+            val hasScript = view["containsCustomScript"]?.jsonPrimitive?.booleanOrNull == true
+            val tags = (view["tags"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.contentOrNull }
+            val desc = view["description"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val digest = view["contentDigest"]?.jsonPrimitive?.contentOrNull ?: id
+            val origin = if (builtIn) "built-in" else "user"
+            val categoryPart = category?.let { " [$it]" }.orEmpty()
+            val scriptPart = if (hasScript) ", custom script" else ""
+            val tagsPart = if (tags.isEmpty()) "" else " · ${tags.take(4).joinToString(", ")}"
+            Row(
+                id = id,
+                title = "$name$categoryPart ($origin$scriptPart)$tagsPart",
+                digestSource = JsonPrimitive("$id:$builtIn:$digest"),
+                searchText = "$id ${category.orEmpty()} ${tags.joinToString(" ")} $desc",
+            )
+        }
+    }
+
+    private suspend fun readBoardAsset(
+        kind: CreatorObjectKind,
+        assetKind: BoardAssetKind,
+        id: String,
+    ): DetailResult {
+        val direct = boardAssetPort
+        if (direct != null) {
+            val item = direct.readItem(assetKind, id) ?: return missing(kind, id)
+            val content = runCatching { json.parseToJsonElement(item.rawJson) }.getOrElse { JsonPrimitive(item.rawJson) }
+            val readOnly = buildJsonObject {
+                put("builtIn", item.builtIn)
+                put("containsCustomScript", item.containsCustomScript)
+                put("contentDigest", item.contentDigest)
+                item.category?.let { put("category", it) }
+                put("description", item.description)
+                put("tags", JsonArray(item.tags.map(::JsonPrimitive)))
+            }
+            return ok(
+                kind = kind,
+                id = item.id,
+                content = content,
+                readOnly = readOnly,
+                hint = boardAssetReadHint(assetKind, item.id, item.builtIn),
+            )
+        }
+        val port = port()
+        val view = try {
+            port.readObjectJson(BoardAssetCollections.forKind(assetKind), id)
+        } catch (e: IllegalStateException) {
+            throw UnavailableDomain(e.message ?: "board assets are not available right now")
+        } ?: return missing(kind, id)
+        val builtIn = view["builtIn"]?.jsonPrimitive?.booleanOrNull == true
+        val content = view["spec"] ?: view["rawJson"] ?: JsonNull
+        val readOnly = buildJsonObject {
+            put("builtIn", builtIn)
+            put("containsCustomScript", view["containsCustomScript"]?.jsonPrimitive?.booleanOrNull == true)
+            view["contentDigest"]?.jsonPrimitive?.contentOrNull?.let { put("contentDigest", it) }
+            view["category"]?.jsonPrimitive?.contentOrNull?.let { put("category", it) }
+            view["description"]?.jsonPrimitive?.contentOrNull?.let { put("description", it) }
+            (view["tags"] as? JsonArray)?.let { put("tags", it) }
+        }
+        return ok(
+            kind = kind,
+            id = id,
+            content = content,
+            readOnly = readOnly,
+            hint = boardAssetReadHint(assetKind, id, builtIn),
+        )
+    }
+
+    private fun boardAssetReadHint(assetKind: BoardAssetKind, id: String, builtIn: Boolean): String =
+        if (builtIn) {
+            "Built-in ${assetKind.wire} (read-only). Patch {targetId:\"$id\", params:{patch:{...}}} creates a new user copy by default " +
+                "(pass newId to name the copy, or overrideBuiltin:true to shadow this built-in id)."
+        } else {
+            "User ${assetKind.wire}. Patch {targetId:\"$id\", params:{patch:{...}}} applies an RFC 7396 merge patch (or pass replace:true with the full spec). " +
+                "Delete {targetId:\"$id\"} removes this user ${assetKind.wire}."
+        }
 
     // ------------------------------------------------------------------ helpers
 

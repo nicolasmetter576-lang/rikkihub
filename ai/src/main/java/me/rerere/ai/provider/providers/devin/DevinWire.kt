@@ -14,6 +14,11 @@ import me.rerere.ai.provider.reportedOrNull
 import me.rerere.ai.util.json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import java.util.Base64
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -486,6 +491,46 @@ fun buildDevinGetChatMessageRequest(
         req.appendString(chatModelUid)
     }
     return req.toByteArray()
+}
+
+// Read the transmitted frame. Rebuilding it would advance the session counter and
+// regenerate IDs. In particular, never export field 1 (login token and device identity).
+internal fun devinRequestContext(frame: ByteArray): JsonObject {
+    val names = mapOf(
+        "request" to mapOf(2 to "systemPrompt", 3 to "prompts", 7 to "flags", 8 to "completionConfig",
+            10 to "tools", 15 to "session", 16 to "cascadeId", 20 to "field20", 21 to "chatModelUid"),
+        "prompts" to mapOf(1 to "messageId", 2 to "source", 3 to "content", 6 to "toolCalls", 7 to "toolCallId",
+            10 to "images", 11 to "thinking", 12 to "signatureBase64", 18 to "signatureType"),
+        "toolCalls" to mapOf(1 to "id", 2 to "name", 3 to "arguments"),
+        "images" to mapOf(1 to "base64Data", 2 to "mimeType"),
+        "tools" to mapOf(1 to "name", 2 to "description", 3 to "parameters"),
+        "completionConfig" to mapOf(1 to "field1", 2 to "maxTokens", 3 to "field3",
+            5 to "temperature", 7 to "field7", 8 to "field8"),
+        "session" to mapOf(1 to "sessionId", 2 to "turnIndex", 3 to "field3", 4 to "field4"),
+    )
+    fun decode(reader: ProtoWire.Reader, group: String): JsonObject {
+        val fields = linkedMapOf<String, JsonElement>()
+        val repeated = linkedMapOf<String, MutableList<JsonElement>>()
+        while (!reader.exhausted) {
+            val (field, type) = reader.consumeTag()
+            when (val key = names.getValue(group)[field]) {
+                null -> reader.consumeFieldValue(field, type)
+                "prompts", "tools", "images", "toolCalls" ->
+                    repeated.getOrPut(key) { mutableListOf() }.add(decode(ProtoWire.Reader(reader.consumeBytes()), key))
+                "completionConfig", "session" -> fields[key] = decode(ProtoWire.Reader(reader.consumeBytes()), key)
+                "signatureBase64" -> fields[key] = JsonPrimitive(Base64.getEncoder().encodeToString(reader.consumeBytes()))
+                else -> fields[key] = when (type) {
+                    ProtoWire.VARINT -> JsonPrimitive(reader.consumeVarint())
+                    ProtoWire.FIXED64 -> JsonPrimitive(Double.fromBits(reader.consumeFixed64()))
+                    ProtoWire.BYTES -> JsonPrimitive(reader.consumeBytes().decodeToString(throwOnInvalidSequence = true))
+                    else -> error("Unsupported Devin field")
+                }
+            }
+        }
+        repeated.forEach { (key, values) -> fields[key] = JsonArray(values) }
+        return JsonObject(fields)
+    }
+    return decode(ProtoWire.Reader(frame, 5), "request")
 }
 
 /**

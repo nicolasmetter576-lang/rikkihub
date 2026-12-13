@@ -1,11 +1,14 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.semantics.Role
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.Clean
 import me.rerere.hugeicons.stroke.Delete01
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -67,6 +70,8 @@ import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.CustomColors
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
+import me.rerere.rikkihub.ui.theme.formLabel
 import me.rerere.rikkihub.utils.fileSizeToString
 import me.rerere.rikkihub.web.routes.StorageDeleteOutcome
 import me.rerere.rikkihub.web.routes.StorageDeleter
@@ -311,39 +316,45 @@ private fun CleanFilesSheet(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 24.dp)
+            .padding(horizontal = 12.dp)
             .padding(bottom = 16.dp),
     ) {
         Text(
             text = stringResource(R.string.setting_files_page_clean_title),
-            style = MaterialTheme.typography.headlineSmall,
+            style = MaterialTheme.typography.compactSheetTitle,
         )
         Text(
             text = stringResource(R.string.setting_files_page_clean_range_description),
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 8.dp, bottom = 12.dp),
+            modifier = Modifier.padding(top = 4.dp, bottom = 8.dp),
         )
 
-        CleanRange.entries.forEach { range ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onRangeSelected(range) }
-                    .padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                RadioButton(
-                    selected = selectedRange == range,
-                    onClick = { onRangeSelected(range) },
-                )
-                Text(
-                    text = range.days?.let {
-                        stringResource(R.string.setting_files_page_clean_older_than_days, it)
-                    } ?: stringResource(R.string.setting_files_page_clean_all),
-                    style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier.padding(start = 8.dp),
-                )
+        Column(Modifier.selectableGroup()) {
+            CleanRange.entries.forEach { range ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .selectable(
+                            selected = selectedRange == range,
+                            role = Role.RadioButton,
+                            onClick = { onRangeSelected(range) },
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(
+                        selected = selectedRange == range,
+                        onClick = null,
+                    )
+                    Text(
+                        text = range.days?.let {
+                            stringResource(R.string.setting_files_page_clean_older_than_days, it)
+                        } ?: stringResource(R.string.setting_files_page_clean_all),
+                        style = MaterialTheme.typography.formLabel,
+                        modifier = Modifier.padding(start = 8.dp),
+                    )
+                }
             }
         }
 

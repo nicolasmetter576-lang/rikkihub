@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.data.ai
 
+import kotlinx.coroutines.flow.Flow
+import kotlin.uuid.Uuid
 import kotlinx.serialization.Serializable
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelPricing
@@ -215,6 +217,10 @@ class UsageStatsService(
     }
 
     /** 删掉统计页「模型」里一行（[UsageModelStat.key]）的全部流水，不限时间范围、不分提供商。 */
+    /** Input plus output tokens [source] requests of one conversation have used, as recorded. */
+    fun observeConversationTokens(source: UsageSource, conversationId: Uuid): Flow<Long> =
+        dao.observeConversationTokens(source.name, conversationId.toString())
+
     suspend fun deleteModelUsage(modelKey: String) =
         deleteRows(dao.getGroupedUsage("%Y", 0).filter { it.modelKey() == modelKey })
 

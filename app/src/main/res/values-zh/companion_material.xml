@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="material_unsupported">不支持此格式。请选择图片、文本、PDF、DOCX、PPTX 或 EPUB。</string>
+    <string name="material_empty">文件为空，请重新选择。</string>
+    <string name="material_document_limit">单个文档不能超过 20 MB，请拆分后再选。</string>
+    <string name="material_missing">无法打开文件，请检查读取权限后重新选择。</string>
+    <string name="material_no_text">未能提取可读文字，请粘贴正文或改发图片。</string>
+    <string name="material_discard_title">放弃这份草稿？</string>
+    <string name="material_discard_body">将清空整理要求、正文和附件，不会发送。</string>
+    <string name="material_discard">放弃</string>
+    <string name="material_close">收起</string>
+    <string name="material_no_recipient">已保留草稿。请切到 Fusion 或 Trine，并检查接收模型。</string>
+    <string name="material_changed">收件人、模型或协作设置已变化。请先确认新收件人。</string>
+    <string name="material_change_to">改为%1$s</string>
+    <string name="material_finish_first">请先发送或移除单独投递的附件，再编辑消息。</string>
+    <string name="material_saving">正在保存标注后的图片，请稍后再发。</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="revision_agy_limit">本次必要的資料超過 Antigravity 的訊息或單輪上限。請縮短附件、上下文或選取的建議後重試，原稿已保留。</string>
+    <string name="revision_agy_unread">Antigravity 未取完原稿或對話筆記的全部分頁。修訂未完成，原稿已保留。</string>
+    <string name="revision_agy_attachment">隔離修訂無法讀取原訊息中的某個附件。請重新附上檔案後重試，原稿已保留。</string>
+</resources>

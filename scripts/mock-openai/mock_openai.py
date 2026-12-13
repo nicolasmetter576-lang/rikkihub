@@ -30,6 +30,22 @@ POST /v1/chat/completions (stream or not):
     flagged phrase of sentence N is replaced by "〔精修〕"; a workspace file's single sentence gets three rewrites
     {"1".."3"} with the phrases replaced by "〔改法N〕". In the reply text sent as context: "[[qubagu:fail]]" returns
     HTTP 500, "[[qubagu:bad]]" answers without JSON, "[[qubagu:slow]]" holds the answer back ~5 s.
+  * The board agent (its tools include "board_apply") calls board_apply once with a state.merge (the number of user
+    turns it was shown, the last one's first 40 chars, the requests it got) plus a "Mock" panel when the board has
+    none, then reports "agent: applied". Markers in the latest user turn it was shown: "[[board:agent-bad]]" sends an
+    unknown op first and fixes it after the error, "[[board:note]]" adds a note op ("AGENT_NOTE ..."),
+    "[[board:slow]]" holds every step back ~4 s, "[[board:none]]" makes no call ("agent: nothing to change").
+    "[[board:semantic]]" walks the Phase 1 semantic tools one per round (preset list, entity and relation upsert,
+    card.entity_profile, dock.metrics_bar, the skin alias skin.pastel_vn, asset list, board_get scope=entities);
+    "[[board:semantic-relock]]" re-applies card.entity_profile onto panel card_entity_profile (refused once it is locked);
+    "[[board:apply=<presetId>]]" applies one preset by id with default parameters;
+    "[[board:map]]" walks the Phase 2 map tools (entities, map.grid_floorplan, board_map_units, board_map_canvas paint,
+    board_map_query path/describe); "[[board:map-locked]]" tests terrain refusal + unit move on a userLocked map;
+    "[[board:map-phase3]]" walks Phase 3 free canvas + fog + childMap + path/describe, "[[board:map-phase3-reveal]]"
+    reveals z_south fog, "[[board:map-terrain-locked]]" tests paint refusal vs fog/unit allow on terrainLocked=true,
+    and "[[board:map-orphan-remove]]" removes map_free to test orphan _map_units cleanup.
+  * "[[board:request]]" in the last user text, when the tools include "board_request": calls it with
+    "REQ_MARK show the gate", then answers "request sent".
   * A compression request (last user message is the structured-summary instruction "Stop the current
     task and write a structured summary ...") gets "[Summary of previous conversation]" plus a short
     section listing how many earlier user/assistant messages were sent. Put "[[compress:slow]]" in the
@@ -828,6 +844,188 @@ def dream_reply(req, messages, text):
     return {"text": "dream done (full review)" if full else "dream done", "delay": delay}
 
 
+BOARD_SEMANTIC_AVATAR = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nGO4U2FDU8QwasGoBaMWjFowa"
+                         "sGoBaMWjFowasGoBaMWDBULAMS4QFsMHHJ3AAAAAElFTkSuQmCC")
+
+
+def board_semantic_steps(last):
+    """Phase 1 semantic tool calls, one per round, for "[[board:semantic]]" / "[[board:semantic-relock]]"."""
+    applied = re.search(r"\[\[board:apply=([\w.:-]+)]]", last)
+    if applied:
+        return [("board_preset_apply", {"presetId": applied.group(1)})]
+    if "[[board:semantic-relock]]" in last:
+        return [("board_preset_apply", {"presetId": "card.entity_profile", "panelId": "card_entity_profile",
+                                        "params": {"entityId": "actor:hero", "showFields": False}})]
+    if "[[board:map-phase3-reveal]]" in last:
+        return [
+            ("board_map_canvas", {"action": "fog", "panelId": "map_free", "reveal": [{"zone": "z_south"}]}),
+        ]
+    if "[[board:map-phase3]]" in last:
+        return [
+            ("board_entity_upsert", {"entities": [
+                {"id": "actor:lin", "kind": "character", "name": "林深", "subtitle": "调查员", "group": "同行",
+                 "icon": "core-map-v1/unit_self", "summary": "手持手电，正勘察河畔场地。"},
+                {"id": "actor:enemy", "kind": "character", "name": "潜伏者", "subtitle": "暗处敌对", "group": "敌对",
+                 "icon": "core-map-v1/unit_rival", "summary": "潜伏在南岸雾中。", "hidden": "秘密携带炸药"},
+                {"id": "loc:hall", "kind": "place", "name": "西厅入口", "icon": "core-map-v1/place_building",
+                 "summary": "通往室内平面的入口。", "mapRef": "map_floor"},
+            ]}),
+            ("board_preset_apply", {"presetId": "map.free_canvas", "panelId": "map_free",
+                                    "title": "河畔场地", "flags": {"pinned": True}}),
+            ("board_map_canvas", {
+                "action": "paint",
+                "panelId": "map_free",
+                "vectors": [{"id": "v_bridge", "kind": "rect", "x": 220, "y": 190, "width": 44, "height": 58,
+                             "fill": "surface-2", "passable": "open", "label": "木桥", "zIndex": 2}],
+            }),
+            ("board_map_canvas", {
+                "action": "fog",
+                "panelId": "map_free",
+                "enabled": True,
+                "defaultHidden": True,
+                "reveal": [{"kind": "circle", "center": [120, 100], "radius": 110}],
+            }),
+            ("board_map_units", {
+                "panelId": "map_free",
+                "upsert": [
+                    {"id": "lin", "entityId": "actor:lin", "at": [120, 100],
+                     "icon": "core-map-v1/unit_self", "label": "林深", "kind": "actor"},
+                    {"id": "hall_pin", "entityId": "loc:hall", "at": [110, 92],
+                     "icon": "core-map-v1/place_building", "label": "西厅入口", "kind": "location",
+                     "childMap": {"panelId": "map_floor", "layerId": "1F"}},
+                    {"id": "ambush", "entityId": "actor:enemy", "at": [360, 280],
+                     "icon": "core-map-v1/unit_rival", "label": "潜伏者", "kind": "actor"},
+                ],
+                "current": "lin",
+            }),
+            ("board_map_query", {"panelId": "map_free", "kind": "path", "from": "lin", "to": "ambush"}),
+            ("board_map_query", {"panelId": "map_free", "kind": "describe"}),
+        ]
+    if "[[board:map-terrain-locked]]" in last:
+        return [
+            ("board_map_canvas", {
+                "action": "paint",
+                "panelId": "map_free",
+                "vectors": [{"id": "v_illegal", "kind": "rect", "x": 10, "y": 10, "width": 20, "height": 20}],
+            }),
+            ("board_map_canvas", {
+                "action": "fog",
+                "panelId": "map_free",
+                "reveal": [{"kind": "circle", "center": [350, 100], "radius": 60}],
+            }),
+            ("board_map_units", {
+                "panelId": "map_free",
+                "upsert": [{"id": "lin", "at": [160, 110]}],
+            }),
+        ]
+    if "[[board:map-orphan-remove]]" in last:
+        return [
+            ("board_apply", {"ops": [{"op": "panel.remove", "id": "map_free"}]}),
+        ]
+    if "[[board:map-locked]]" in last:
+        return [
+            ("board_map_canvas", {"action": "paint", "panelId": "map_floor",
+                                  "cells": [{"at": [0, 0], "fill": "danger-soft"}]}),
+            ("board_map_units", {"panelId": "map_floor",
+                                 "upsert": [{"id": "lin", "at": [7, 2]}]}),
+        ]
+    if "[[board:map]]" in last:
+        return [
+            ("board_entity_upsert", {"entities": [
+                {"id": "actor:lin", "kind": "character", "name": "林深", "subtitle": "调查员", "group": "同行",
+                 "icon": "core-map-v1/unit_self", "summary": "手持手电，正检查旧医院一层。",
+                 "meters": [{"label": "体力", "value": 8, "max": 10}]},
+                {"id": "actor:su", "kind": "character", "name": "苏婉", "subtitle": "医生", "group": "同行",
+                 "icon": "core-map-v1/unit_person", "summary": "熟悉医院布局。"},
+                {"id": "item:key", "kind": "item", "name": "四号病历单", "icon": "core-map-v1/obj_key",
+                 "summary": "夹在侧室柜台里的旧病历。"},
+            ]}),
+            ("board_preset_apply", {"presetId": "map.grid_floorplan", "panelId": "map_floor",
+                                    "title": "旧医院一层", "flags": {"pinned": True}}),
+            ("board_map_units", {
+                "panelId": "map_floor",
+                "upsert": [
+                    {"id": "lin", "entityId": "actor:lin", "at": [2, 2], "icon": "core-map-v1/unit_self", "label": "林深", "kind": "actor"},
+                    {"id": "su", "entityId": "actor:su", "at": [2, 2], "icon": "core-map-v1/unit_person", "label": "苏婉", "kind": "actor"},
+                    {"id": "guard", "at": [2, 2], "icon": "core-map-v1/unit_ally", "label": "值班员", "kind": "actor"},
+                    {"id": "key", "entityId": "item:key", "at": [8, 2], "icon": "core-map-v1/obj_key", "label": "四号病历单", "kind": "item"},
+                    {"id": "spy", "at": [9, 6], "label": "暗影", "kind": "actor", "hidden": True},
+                ],
+                "paths": {"upsert": [{"id": "p1", "from": "lin", "to": "key", "style": "dashed", "label": "巡查"}]},
+                "current": "lin",
+            }),
+            ("board_map_canvas", {
+                "action": "paint",
+                "panelId": "map_floor",
+                "edges": [{"between": [[5, 3], [6, 3]], "preset": "door_locked"}],
+                "cells": [{"at": [8, 1], "tag": "柜", "fill": "warn-soft"}],
+            }),
+            ("board_map_query", {"panelId": "map_floor", "kind": "path", "from": "lin", "to": "key"}),
+            ("board_map_query", {"panelId": "map_floor", "kind": "describe"}),
+        ]
+    if "[[board:semantic]]" not in last:
+        return None
+    return [
+        ("board_preset_list", {"category": "card"}),
+        ("board_entity_upsert", {"entities": [
+            {"id": "actor:hero", "kind": "character", "name": "Aria", "subtitle": "Scout of the north", "group": "Vanguard",
+             "status": "Ready", "summary": "SEM_HERO keeps watch at the gate.", "tags": ["brave", "quiet"],
+             "meters": [{"label": "HP", "value": 7, "max": 10}, {"label": "Focus", "value": 3, "max": 5}],
+             "fields": [{"label": "Home", "value": "Harbor"}], "icon": "core-map-v1/unit_person",
+             "avatar": BOARD_SEMANTIC_AVATAR, "hidden": "SEM_SECRET the hero is royal"},
+            {"id": "loc:gate", "kind": "place", "name": "North Gate", "summary": "Old stone gate."},
+        ]}),
+        ("board_relation_upsert", {"relations": [{"from": "actor:hero", "to": "loc:gate", "label": "guards"}]}),
+        ("board_preset_apply", {"presetId": "card.entity_profile", "params": {"entityId": "actor:hero"}}),
+        ("board_dock_configure", {"presetId": "dock.metrics_bar", "style": "pill", "params": {"anchorEntityId": "actor:hero"}}),
+        ("board_preset_apply", {"presetId": "skin.pastel_vn"}),
+        ("board_asset_list", {"includeIcons": True}),
+        ("board_get", {"scope": "entities"}),
+    ]
+
+
+def board_agent_reply(req, messages):
+    names = {t.get("function", {}).get("name") for t in req.get("tools", [])}
+    if "board_apply" not in names:
+        return None
+    task = next((_message_text(m) for m in messages if m.get("role") == "user"), "")
+    chat = task.split("<recent_chat>", 1)[-1].split("</recent_chat>", 1)[0]
+    users = re.findall(r"<user>(.*?)</user>", chat, re.S)
+    last = users[-1] if users else ""
+    marker = next((m for m in ("对看板的请求", "Requests for the board") if m in task), None)  # 2.97.1+ / older builds
+    requests = [line[2:] for line in task.split(marker, 1)[-1].splitlines()[1:] if line.startswith("- ")] if marker else []
+    step = {"delay": 4} if "[[board:slow]]" in last else {}
+    rounds = tool_rounds(messages)
+    semantic = board_semantic_steps(last)
+    if semantic is not None:
+        if rounds < len(semantic):
+            return {"tool": semantic[rounds][0], "args": semantic[rounds][1]}
+        return {"text": "agent: semantic done"}
+    if "[[board:none]]" in last:
+        return {**step, "text": "agent: nothing to change"}
+    ops = [{"op": "state.merge", "value": {"agent_turns": len(users), "last": last[:40], "requests": requests}}]
+    if "（还没有面板）" in task or "(no panels yet)" in task:
+        ops.append({"op": "panel.add", "id": "mock", "title": "Mock", "type": "component", "pinned": True,
+                    "content": [{"type": "text", "bind": "last", "style": "muted small"}]})
+    if "[[board:note]]" in last:
+        ops.append({"op": "note", "text": "AGENT_NOTE the gate is open"})
+    bad = "[[board:agent-bad]]" in last
+    if rounds == 0 and bad:
+        return {**step, "tool": "board_apply", "args": {"ops": [{"op": "panel.explode", "id": "x"}]}}
+    if rounds == (1 if bad else 0):
+        return {**step, "tool": "board_apply", "args": {"ops": ops}}
+    return {**step, "text": "agent: applied"}
+
+
+def board_request_reply(req, messages, text):
+    names = {t.get("function", {}).get("name") for t in req.get("tools", [])}
+    if "board_request" not in names or "[[board:request]]" not in text:
+        return None
+    if tool_rounds(messages) == 0:
+        return {"tool": "board_request", "args": {"instruction": "REQ_MARK show the gate"}}
+    return {"text": "request sent"}
+
+
 def polish_reply(text):
     """Scripted 润色 answer for the built-in prompt (the input follows the marker to the end)."""
     marker = "待润色的提示词：\n"
@@ -1103,8 +1301,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._claude(n, req)
         messages = req.get("messages", [])
         text = last_user_text(messages)
-        # dreaming first: its input quotes the chat, script markers included
-        step = dream_reply(req, messages, text)
+        # the board agent and dreaming first: their input quotes the chat, markers included
+        step = board_agent_reply(req, messages)
+        if step is None:
+            step = dream_reply(req, messages, text)
+        if step is None:
+            step = board_request_reply(req, messages, text)
         for name, turns in SCRIPTS.items():
             if step is not None:
                 break

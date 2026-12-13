@@ -24,7 +24,13 @@ internal sealed interface AssistiveRouteRequest {
     data object NewMedia : AssistiveRouteRequest
 }
 
-internal enum class AssistiveChatCommand { CAMERA, DICTATE, SCROLL_BOTTOM }
+internal sealed interface AssistiveChatCommand {
+    data object CAMERA : AssistiveChatCommand
+    data object DICTATE : AssistiveChatCommand
+    data object SCROLL_BOTTOM : AssistiveChatCommand
+    data class Context(val messageId: Uuid? = null) : AssistiveChatCommand
+    class Cli(val text: String, val accepted: () -> Unit) : AssistiveChatCommand
+}
 
 internal class PendingAssistiveChatCommand(
     val conversationId: Uuid,

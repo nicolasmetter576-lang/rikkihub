@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="revision_agy_limit">Die benötigten Inhalte überschreiten das Nachrichten- oder Rundenlimit von Antigravity. Kürze Anhänge, Kontext oder ausgewählte Vorschläge. Das Original bleibt erhalten.</string>
+    <string name="revision_agy_unread">Antigravity hat den Entwurf oder die Notizen nicht vollständig abgerufen. Die Überarbeitung ist unvollständig. Das Original bleibt erhalten.</string>
+    <string name="revision_agy_attachment">Ein ursprünglicher Anhang ist für diese isolierte Überarbeitung nicht verfügbar. Hänge die Datei erneut an. Das Original bleibt erhalten.</string>
+</resources>

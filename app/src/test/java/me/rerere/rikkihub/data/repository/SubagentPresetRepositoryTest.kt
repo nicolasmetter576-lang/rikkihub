@@ -307,7 +307,10 @@ class SubagentPresetRepositoryTest {
             }
             val builtin = SubagentPresetRepository.builtInPresets()
             assertEquals(builtin, SubagentPresetRepository.builtInPresets())
-            assertEquals(listOf("explorer", "developer", "reviewer", "tester"), builtin.map { it.key })
+            assertEquals(listOf(
+                "explorer", "developer", "reviewer", "tester", "archivist", "style_editor",
+                "lore_checker", "proofreader", "board_maintainer", "story_keeper", "researcher",
+            ), builtin.map { it.key })
             builtin.forEach {
                 assertEquals(UUID.nameUUIDFromBytes("rikkihub.shared.subagent.${it.key}".toByteArray(Charsets.UTF_8)).toString(), it.id)
                 assertNull(it.libraryPresetId)
@@ -759,7 +762,7 @@ class SubagentPresetRepositoryTest {
                 h.workspaces.applyConfigPatch(h.w2) { it.copy(subagentPresets = WorkspaceSubagentPresets.encode(listOf(linked))) }
             }
             val local = h.workspaces.createSubagentPreset(h.w2, preset("local"))
-            h.noEffects(SubagentPresetConflictException::class.java) {
+            h.noEffects(IllegalArgumentException::class.java) {
                 h.workspaces.updateSubagentPreset(h.w2, local.copy(libraryPresetId = source.id), local.version)
             }
         }

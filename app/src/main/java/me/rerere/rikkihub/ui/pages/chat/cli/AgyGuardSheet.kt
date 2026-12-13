@@ -84,8 +84,11 @@ import me.rerere.rikkihub.data.cli.AgyContextSection
 import me.rerere.rikkihub.data.cli.AgyGuardConfig
 import me.rerere.rikkihub.data.cli.AgyGuardConfigStore
 import me.rerere.rikkihub.data.cli.AgyGuardLogEntry
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.AgyProfileStore
+import me.rerere.rikkihub.data.cli.AgyProjectionIssue
 import me.rerere.rikkihub.data.cli.AgyRuntimeAlignment
 import me.rerere.rikkihub.data.cli.AgySelfTestReport
 import me.rerere.rikkihub.data.cli.AgyTranscriptEntry
@@ -188,10 +191,16 @@ fun AgyGuardSheet(
         }
     }
 
-    LaunchedEffect(workspaceId, conversationId, pagerState.settledPage, configSavedVersion, manualRefreshTick) {
-        if (pagerState.settledPage == 2) {
+    val presetSubagents = remember(workspace?.subagentPresets, usesSharedWorkspace) {
+        if (usesSharedWorkspace) emptyList()
+        else workspace?.subagentPresets?.let { WorkspaceSubagentPresets.tryParse(it) }.orEmpty()
+    }
+    val previewNeeded = pagerState.settledPage == 2 || (presetSubagents.isNotEmpty() && pagerState.settledPage < 2)
+    LaunchedEffect(workspace, conversationId, previewNeeded, configSavedVersion, manualRefreshTick, filesScope) {
+        if (previewNeeded) {
             previewLoading = true
             previewError = null
+            previewData = null
             try {
                 previewData = onBuildPreview()
             } catch (ce: CancellationException) {
@@ -213,10 +222,6 @@ fun AgyGuardSheet(
 
     val syncedTools = remember(workspace, assistant, config, usesSharedWorkspace) {
         profileStore.resolveAllowedBuiltinTools(workspace, assistant, config, usesSharedWorkspace = usesSharedWorkspace)
-    }
-    val presetSubagents = remember(workspace?.subagentPresets, usesSharedWorkspace) {
-        if (usesSharedWorkspace) emptyList()
-        else workspace?.subagentPresets?.let { WorkspaceSubagentPresets.tryParse(it) }.orEmpty()
     }
     val wsSubagents = remember(workspaceAgents, usesSharedWorkspace) {
         if (usesSharedWorkspace) emptyList() else workspaceAgents.filter { it.subagent }
@@ -329,15 +334,17 @@ fun AgyGuardSheet(
                                 usesSharedWorkspace = usesSharedWorkspace,
                                 curlAvailable = curlAvailable,
                                 syncedTools = syncedTools,
-                                allowedSubagents = (presetSubagents.filter { it.enabled }.map { it.key } +
-                                    config.allowedWorkspaceSubagents + config.customAllowedSubagents).toSet(),
+                                allowedSubagents = previewData?.first?.allowedSubagents?.toSet()
+                                    ?: (config.allowedWorkspaceSubagents + config.customAllowedSubagents).toSet(),
                                 onUpdateConfig = ::persistConfig,
                                 onOpenTerminal = onOpenTerminal,
                             )
 
                             1 -> SubagentsAndDirsTab(
                                 config = config,
-                                presetSubagents = presetSubagents.map { it.key to it.enabled },
+                                presetKeys = presetSubagents.map { it.key },
+                                preview = previewData?.first,
+                                loading = previewLoading,
                                 wsSubagents = wsSubagents,
                                 onUpdateConfig = ::persistConfig,
                             )
@@ -585,11 +592,26 @@ private fun GuardAndToolsTab(
     }
 }
 
+@Composable
+private fun projectionIssueText(issue: AgyProjectionIssue?) = stringResource(
+    when (issue) {
+        AgyProjectionIssue.DISABLED -> R.string.cli_agy_subagent_disabled
+        AgyProjectionIssue.UNMANAGED -> R.string.cli_agy_subagent_unmanaged
+        AgyProjectionIssue.NAME_CONFLICT -> R.string.cli_agy_subagent_conflict
+        AgyProjectionIssue.CONTROLLED -> R.string.cli_agy_subagent_controlled
+        AgyProjectionIssue.APPROVAL_REQUIRED -> R.string.cli_agy_subagent_approval
+        AgyProjectionIssue.TOOL_DISABLED -> R.string.cli_agy_subagent_tool_disabled
+        null -> R.string.cli_agy_subagent_no_preview
+    },
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SubagentsAndDirsTab(
     config: AgyGuardConfig,
-    presetSubagents: List<Pair<String, Boolean>>,
+    presetKeys: List<String>,
+    preview: AgyContextPreview?,
+    loading: Boolean,
     wsSubagents: List<WorkspaceAgentDescriptor>,
     onUpdateConfig: (AgyGuardConfig) -> Unit,
 ) {
@@ -599,7 +621,7 @@ private fun SubagentsAndDirsTab(
         onCheckedChange = { onUpdateConfig(config.copy(subagentWhitelistEnabled = it)) },
     )
 
-    if (presetSubagents.isNotEmpty()) {
+    if (presetKeys.isNotEmpty()) {
         AgySectionTitle(stringResource(R.string.cli_agy_subagent_presets_title))
         Text(
             stringResource(R.string.cli_agy_subagent_presets_note),
@@ -607,13 +629,19 @@ private fun SubagentsAndDirsTab(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            presetSubagents.forEach { (key, enabled) ->
+            presetKeys.forEach { key ->
+                val enabled = key in preview?.projectedSubagentPresets.orEmpty()
+                val issue = preview?.subagentProjectionIssues?.get(key)
                 Surface(
                     color = if (enabled) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                     shape = MaterialTheme.shapes.small,
                 ) {
                     Text(
-                        text = if (enabled) key else "$key (off)",
+                        text = when {
+                            enabled -> key
+                            loading -> "$key …"
+                            else -> "$key · ${projectionIssueText(issue)}"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                     )
@@ -831,6 +859,49 @@ private fun PreSendSplicingView(
 ) {
     RuntimeAlignmentCard(alignment = preview.runtimeAlignment)
 
+    val mode = when (preview.companionMode) {
+        CollaborationMode.SOLO -> "Solo"
+        CollaborationMode.FUSION -> "Fusion · " + (preview.companionName ?: stringResource(R.string.specialist_assistant))
+        CollaborationMode.TRINE -> "Trine · " + stringResource(R.string.specialist_steward)
+        null -> null
+    }
+    if (mode != null || preview.canRequest || preview.controlledSpecialists.isNotEmpty() || preview.specialistUnavailable.isNotEmpty()
+    ) {
+        val status = when {
+            preview.canRequest -> stringResource(R.string.specialist_preview_sync)
+            preview.controlledSpecialists.isNotEmpty() -> preview.controlledSpecialists.joinToString { it.name }
+            preview.companionMode == CollaborationMode.SOLO -> stringResource(R.string.specialist_preview_off)
+            else -> stringResource(R.string.specialist_preview_no_request)
+        }
+        val summary = buildString {
+            if (mode != null) appendLine(mode)
+            if (preview.controlledSpecialists.isEmpty()) appendLine(status)
+            preview.controlledSpecialists.forEach { role ->
+                appendLine("${role.name} (${role.key}) · ${role.model}")
+                if (role.description.isNotBlank()) appendLine(role.description)
+                appendLine(stringResource(if (role.acceptsContext) R.string.specialist_context_on else R.string.specialist_context_off))
+                val viewOnly = stringResource(R.string.specialist_view)
+                appendLine(if (role.tools.isEmpty()) stringResource(R.string.specialist_text_only) else role.tools.joinToString { tool ->
+                    if (role.viewOnlyEditor && tool == BuiltinToolIds.STR_REPLACE_EDITOR) "$tool ($viewOnly)" else tool
+                })
+                appendLine()
+            }
+            if (preview.specialistUnavailable.isNotEmpty()) {
+                appendLine(stringResource(R.string.specialist_unavailable))
+                preview.specialistUnavailable.forEach { (key, reason) ->
+                    appendLine(if (key == "*") reason else "$key · $reason")
+                }
+            }
+        }.trimEnd()
+        ExpandablePreviewBlock(
+            title = listOfNotNull(stringResource(R.string.specialist_preview_title), mode).joinToString(" · "),
+            subtitle = status,
+            content = summary,
+            defaultExpanded = false,
+            onCopy = { onCopy("collaboration", summary) },
+        )
+    }
+
     val baselineChars = if (preview.effectiveMode == AgyProfileMode.RAW_AGY) {
         preview.estimatedRawBaselineChars
     } else {
@@ -975,6 +1046,9 @@ private fun PreSendSplicingView(
         appendLine("Allowed subagents: ${preview.allowedSubagents.joinToString(", ").ifEmpty { "none" }}")
         if (preview.projectedSubagentPresets.isNotEmpty()) {
             appendLine("Projected presets: ${preview.projectedSubagentPresets.joinToString(", ")}")
+        }
+        for ((key, issue) in preview.subagentProjectionIssues) {
+            appendLine("$key · ${projectionIssueText(issue)}")
         }
         appendLine("Profile hash: ${preview.agentProfileHash.take(16)}")
     }

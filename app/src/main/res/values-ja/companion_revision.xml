@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="revision_automatic">自動修正 %1$d/%2$d</string>
+    <string name="revision_manual">手動修正</string>
+    <string name="revision_preserved">元の回答を保持</string>
+    <string name="revision_viewing_original">元の回答を表示中</string>
+    <string name="revision_compare">版を比較</string>
+    <string name="revision_pending">承認待ち</string>
+    <string name="revision_running">修正中…</string>
+    <string name="revision_incomplete">未完了</string>
+    <string name="revision_before">修正前</string>
+    <string name="revision_after">修正後</string>
+    <string name="revision_empty">回答の本文はまだありません。</string>
+    <string name="revision_current">現在の版</string>
+    <string name="revision_preview">プレビュー中です。会話は変わりません。</string>
+    <string name="revision_use">この版に切り替える</string>
+</resources>

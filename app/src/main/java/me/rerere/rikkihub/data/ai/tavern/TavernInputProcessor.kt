@@ -52,9 +52,10 @@ class TavernInputProcessor(private val runtime: TavernRuntime) {
         character: ActiveCharacter? = null,
         dice: List<Dice> = emptyList(),
         diceRandom: Random = Random.Default,
+        variableOverrides: JsonObject? = null,
     ): ProcessedInput {
         val scripts = RegexScripts.of(settings, assistant, character)
-        val input = InputSession(assistant, settings, model, conversationId, metadata, history, ownMacros, clock, random, character)
+        val input = InputSession(assistant, settings, model, conversationId, metadata, history, ownMacros, clock, random, character, variableOverrides)
         val session = input.session
         val processed = parts.map { part ->
             if (part !is UIMessagePart.Text) return@map part
@@ -82,10 +83,11 @@ class TavernInputProcessor(private val runtime: TavernRuntime) {
         ownMacros: Map<String, () -> String>,
         character: ActiveCharacter? = null,
         diceRandom: Random = Random.Default,
+        variableOverrides: JsonObject? = null,
     ): ProcessedInput {
         val input = InputSession(
             assistant, settings, model, conversationId, metadata, history, ownMacros,
-            SystemTavernClock, SystemTavernRandom, character,
+            SystemTavernClock, SystemTavernRandom, character, variableOverrides,
         )
         return input.result(input.rollDice(parts, dice, diceRandom))
     }
@@ -102,9 +104,10 @@ class TavernInputProcessor(private val runtime: TavernRuntime) {
         clock: TavernClock,
         random: TavernRandom,
         character: ActiveCharacter?,
+        private val variableOverrides: JsonObject?,
     ) {
         private val state = TavernConversationState.from(metadata)
-        private val local = VariableScope(state.variables)
+        private val local = state.localScope(variableOverrides)
         private val global = VariableScope(settings.tavern.globalVariables)
         val session: MacroSession
 
@@ -133,7 +136,7 @@ class TavernInputProcessor(private val runtime: TavernRuntime) {
 
         fun result(parts: List<UIMessagePart>) = ProcessedInput(
             parts = parts,
-            metadata = if (local.dirty) state.copy(variables = local.toJson()).toMetadata() else null,
+            metadata = if (local.dirty) state.copy(variables = state.savedVariables(local, variableOverrides)).toMetadata() else null,
             globalVariables = if (global.dirty) global.toJson() else null,
         )
     }

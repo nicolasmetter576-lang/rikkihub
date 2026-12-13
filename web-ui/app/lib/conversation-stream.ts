@@ -59,7 +59,7 @@ export function applyNodeUpdates(
     messages[index] = event.node;
     indices.set(event.nodeId, index);
   }
-  return { ...detail, messages, updateAt: last.updateAt, isGenerating: last.isGenerating };
+  return { ...detail, messages, updateAt: last.updateAt, isGenerating: last.isGenerating, replyMessageId: last.replyMessageId };
 }
 
 interface StreamDependencies {

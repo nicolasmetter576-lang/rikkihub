@@ -218,7 +218,7 @@ private fun UsageDetails(
                 modifier = Modifier.testTag("nerd_line_open_context_breakdown"),
             ) {
                 Text(
-                    text = stringResource(R.string.chat_page_context_usage_breakdown),
+                    text = stringResource(R.string.message_context_records),
                     style = MaterialTheme.typography.labelMedium,
                 )
             }

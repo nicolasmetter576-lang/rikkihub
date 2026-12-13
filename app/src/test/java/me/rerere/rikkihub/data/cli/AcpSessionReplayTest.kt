@@ -52,12 +52,13 @@ class AcpSessionReplayTest {
             assertTrue(info.resume && info.loadSession && info.agySystemPromptAppend)
             session.authenticate("gemini-api-key")
             val opened = session.open(null, "/workspace", buildJsonObject { put("x", 1) })
-            assertEquals(AcpOpenResult.Created("5778289a-5c4c-4ffd-b555-0f57506ab08c", previousLost = false), opened)
-            assertEquals(listOf("model", "thought_level", "mode"), session.runtime.value.configOptions.map { it.id })
+            assertEquals(AcpOpenResult.Created("5778289a-5c4c-4ffd-b555-0f57506ab08c", previousLost = false), opened.result)
+            val channel = opened.channel
+            assertEquals(listOf("model", "thought_level", "mode"), channel.runtime.value.configOptions.map { it.id })
 
             // Approve: thought, tool card completed with the command output, then the answer.
             val permissions = mutableListOf<AcpPermissionRequest>()
-            val first = agent.turn(session, "write hi") { request ->
+            val first = agent.turn(channel, "write hi") { request ->
                 permissions += request
                 AcpPermissionOutcome.Selected(request.options.first { it.kind == "allow_once" }.optionId)
             }
@@ -78,7 +79,7 @@ class AcpSessionReplayTest {
             assertTrue(agent.sent.any { it["result"]?.jsonObject?.get("outcome").toString().contains("\"allow\"") })
 
             // Reject: the call fails and agy ends the turn without asking the model again.
-            val second = agent.turn(session, "remove it") { request ->
+            val second = agent.turn(channel, "remove it") { request ->
                 AcpPermissionOutcome.Selected(request.options.first { it.kind == "reject_once" }.optionId)
             }
             val rejected = second.first.parts.single() as UIMessagePart.Tool
@@ -86,7 +87,7 @@ class AcpSessionReplayTest {
             assertEquals("[failed]", (rejected.output.single() as UIMessagePart.Text).text)
 
             // ask_question: a pending card plus the question as text; the turn just ends.
-            val third = agent.turn(session, "ask me") { fail("no permission expected"); AcpPermissionOutcome.Cancelled }
+            val third = agent.turn(channel, "ask me") { fail("no permission expected"); AcpPermissionOutcome.Cancelled }
             val question = third.first.parts[0] as UIMessagePart.Tool
             assertEquals(AcpParts.ASK_QUESTION, question.toolName)
             assertTrue(question.output.isEmpty())
@@ -95,10 +96,10 @@ class AcpSessionReplayTest {
             assertEquals("", ((finished.parts[0] as UIMessagePart.Tool).output.single() as UIMessagePart.Text).text)
 
             // The answer turn: agy completes the old question first; that must not leak into this message.
-            val fourth = agent.turn(session, "plain") { fail("no permission expected"); AcpPermissionOutcome.Cancelled }
+            val fourth = agent.turn(channel, "plain") { fail("no permission expected"); AcpPermissionOutcome.Cancelled }
             assertEquals(listOf("Plain answer."), fourth.first.parts.map { (it as UIMessagePart.Text).text })
-            assertTrue(session.runtime.value.commands.any { it.name == "compact" })
-            assertEquals(1_048_576L, session.runtime.value.contextTokens)
+            assertTrue(channel.runtime.value.commands.any { it.name == "compact" })
+            assertEquals(1_048_576L, channel.runtime.value.contextTokens)
 
             agent.assertClean()
         }
@@ -112,12 +113,13 @@ class AcpSessionReplayTest {
             assertFalse(session.initialize().resume)
             session.authenticate("gemini-api-key")
             val opened = session.open("5778289a-5c4c-4ffd-b555-0f57506ab08c", "/workspace", null)
-            assertEquals(AcpOpenResult.Resumed("5778289a-5c4c-4ffd-b555-0f57506ab08c"), opened)
+            assertEquals(AcpOpenResult.Resumed("5778289a-5c4c-4ffd-b555-0f57506ab08c"), opened.result)
+            val channel = opened.channel
 
             val message = AtomicReference(UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()))
             val asked = CompletableDeferred<Unit>()
             val turn = scope.async {
-                session.prompt(
+                channel.prompt(
                     blocks = listOf(textBlock("slow one")),
                     onUpdate = { update -> message.updateAndGet { AcpParts.fold(it, update) } },
                     onPermission = { asked.complete(Unit); awaitCancellation() },
@@ -137,7 +139,7 @@ class AcpSessionReplayTest {
             assertEquals("failed", AcpParts.status(tool))
 
             // The next turn works and contains nothing from the replayed history.
-            val after = agent.turn(session, "after") { AcpPermissionOutcome.Cancelled }
+            val after = agent.turn(channel, "after") { AcpPermissionOutcome.Cancelled }
             assertEquals(listOf("After cancel."), after.first.parts.map { (it as UIMessagePart.Text).text })
             agent.assertClean()
         }
@@ -163,13 +165,14 @@ class AcpSessionReplayTest {
             session.authenticate("gemini-api-key")
             assertEquals(
                 AcpOpenResult.Resumed("5778289a-5c4c-4ffd-b555-0f57506ab08c"),
-                session.open("5778289a-5c4c-4ffd-b555-0f57506ab08c", "/workspace", null),
+                session.open("5778289a-5c4c-4ffd-b555-0f57506ab08c", "/workspace", null).result,
             )
             assertEquals(
                 AcpOpenResult.Created("fresh", previousLost = true),
-                session.open("00000000-0000-0000-0000-000000000000", "/workspace", null),
+                session.open("00000000-0000-0000-0000-000000000000", "/workspace", null).result,
             )
-            assertEquals("fresh", session.sessionId)
+            assertEquals("fresh", session.channel("fresh")?.sessionId)
+            assertEquals("an unknown id gets no channel", null, session.channel("00000000-0000-0000-0000-000000000000"))
             agent.assertClean()
         }
     }
@@ -193,8 +196,9 @@ class AcpSessionReplayTest {
             session.authenticate("gemini-api-key")
             assertEquals(
                 AcpOpenResult.Created("fresh", previousLost = true),
-                session.open("00000000-0000-0000-0000-000000000001", "/workspace", null),
+                session.open("00000000-0000-0000-0000-000000000001", "/workspace", null).result,
             )
+            assertEquals("a lost load drops its channel", null, session.channel("00000000-0000-0000-0000-000000000001"))
             agent.assertClean()
         }
     }
@@ -268,7 +272,7 @@ class AcpSessionReplayTest {
         }
 
         suspend fun turn(
-            session: AcpSession,
+            session: AcpSession.Channel,
             text: String,
             onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
         ): Pair<UIMessage, AcpPromptResult> {

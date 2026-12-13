@@ -59,6 +59,7 @@ import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.hugeicons.stroke.TextFont
 import me.rerere.hugeicons.stroke.TextSelection
 import me.rerere.hugeicons.stroke.Translate
+import me.rerere.hugeicons.stroke.TransactionHistory
 import me.rerere.hugeicons.stroke.VolumeHigh
 import me.rerere.hugeicons.stroke.WebDesign01
 import me.rerere.rikkihub.R
@@ -258,6 +259,7 @@ fun ChatMessageActionsSheet(
     activationCount: Int = 0,
     onShowActivations: () -> Unit = {},
     onQubagu: (() -> Unit)? = null,
+    onOpenContextRecords: (() -> Unit)? = null,
     onEditTitle: (() -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
@@ -278,6 +280,12 @@ fun ChatMessageActionsSheet(
             }
             if (activationCount > 0) {
                 add(MessageSheetAction(HugeIcons.BookOpen01, stringResource(R.string.worldinfo_activations_action, activationCount), onShowActivations))
+            }
+            if (onOpenContextRecords != null) {
+                add(MessageSheetAction(
+                    HugeIcons.TransactionHistory, stringResource(R.string.message_context_records), onOpenContextRecords,
+                    testTag = "message-action-context-records",
+                ))
             }
             add(MessageSheetAction(HugeIcons.Edit01, stringResource(R.string.edit), onEdit))
             if (onEditTitle != null) {

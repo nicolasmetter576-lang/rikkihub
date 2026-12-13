@@ -122,20 +122,15 @@ internal class AccessibilityScreenshotScheduler internal constructor(
             if (isAutoWatch && manualWaitingCount.get() > 0) {
                 return ScreenCaptureResult.Busy
             }
-            var hidden = false
             val outcome = try {
-                if (beforeAttempt != null) {
-                    beforeAttempt()
-                    hidden = true
-                }
+                beforeAttempt?.invoke()
                 lastAttemptAtMs = clockMs()
                 withTimeoutOrNull(timeoutMs) {
                     runAttempt()
                 }
             } finally {
-                if (hidden) {
-                    afterAttempt?.invoke()
-                }
+                // Hiding the UI itself suspends and may be cancelled between display frames.
+                afterAttempt?.invoke()
             }
             when (outcome) {
                 null -> return ScreenCaptureResult.Failed("accessibility_timeout")

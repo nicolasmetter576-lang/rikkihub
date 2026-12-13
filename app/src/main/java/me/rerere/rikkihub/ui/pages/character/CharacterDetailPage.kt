@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.character
 
+import me.rerere.rikkihub.ui.components.ui.FormSwitch
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -22,8 +24,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -50,7 +52,10 @@ import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.Star
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.data.board.BundledBoardInfo
+import me.rerere.rikkihub.data.character.CharacterBoardExportOption
 import me.rerere.rikkihub.data.character.CharacterExportFormat
+import me.rerere.rikkihub.data.db.entity.BoardEntity
 import me.rerere.rikkihub.data.model.CharacterRecord
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.prompt.Hint
@@ -76,10 +81,17 @@ fun CharacterDetailPage(id: String, vm: CharacterVM = koinViewModel()) {
     val uuid = remember(id) { runCatching { Uuid.parse(id) }.getOrNull() }
     val record by remember(uuid) { uuid?.let { vm.observe(it) } ?: kotlinx.coroutines.flow.MutableStateFlow(null) }.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val persistentBoards by vm.persistentBoards.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     var menu by remember { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
     var addBook by rememberSaveable { mutableStateOf(false) }
+    var exportDialogFormat by remember { mutableStateOf<CharacterExportFormat?>(null) }
+    var pendingBoardExportOption by remember { mutableStateOf<CharacterBoardExportOption>(CharacterBoardExportOption.KeepExisting) }
+
+    val existingBundledBoard = remember(record?.card) {
+        record?.let { vm.inspectBundledBoard(it) }
+    }
 
     LaunchedEffect(vm) { vm.messages.collect { toaster.show(it) } }
 
@@ -87,13 +99,37 @@ fun CharacterDetailPage(id: String, vm: CharacterVM = koinViewModel()) {
         if (uri != null && uuid != null) vm.setAvatar(uuid, uri)
     }
     val exportPng = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
-        if (uri != null && uuid != null) vm.export(uuid, CharacterExportFormat.PNG, uri)
+        val option = pendingBoardExportOption
+        pendingBoardExportOption = CharacterBoardExportOption.KeepExisting
+        if (uri != null && uuid != null) vm.export(uuid, CharacterExportFormat.PNG, uri, option)
     }
     val exportJson = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        if (uri != null && uuid != null) vm.export(uuid, CharacterExportFormat.JSON, uri)
+        val option = pendingBoardExportOption
+        pendingBoardExportOption = CharacterBoardExportOption.KeepExisting
+        if (uri != null && uuid != null) vm.export(uuid, CharacterExportFormat.JSON, uri, option)
     }
     val exportCharx = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        if (uri != null && uuid != null) vm.export(uuid, CharacterExportFormat.CHARX, uri)
+        val option = pendingBoardExportOption
+        pendingBoardExportOption = CharacterBoardExportOption.KeepExisting
+        if (uri != null && uuid != null) vm.export(uuid, CharacterExportFormat.CHARX, uri, option)
+    }
+
+    fun startSafExport(name: String, format: CharacterExportFormat, option: CharacterBoardExportOption) {
+        pendingBoardExportOption = option
+        val fileName = exportFileName(name, format)
+        when (format) {
+            CharacterExportFormat.PNG -> exportPng.launch(fileName)
+            CharacterExportFormat.JSON -> exportJson.launch(fileName)
+            CharacterExportFormat.CHARX -> exportCharx.launch(fileName)
+        }
+    }
+
+    fun requestExport(r: CharacterRecord, format: CharacterExportFormat) {
+        if (persistentBoards.isNotEmpty() || existingBundledBoard != null) {
+            exportDialogFormat = format
+        } else {
+            startSafExport(r.name, format, CharacterBoardExportOption.KeepExisting)
+        }
     }
 
     Scaffold(
@@ -112,11 +148,11 @@ fun CharacterDetailPage(id: String, vm: CharacterVM = koinViewModel()) {
                         IconButton(onClick = { menu = true }) { Icon(HugeIcons.MoreVertical, null) }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text(stringResource(R.string.character_export) + " · " + stringResource(R.string.character_export_png)) },
-                                onClick = { menu = false; exportPng.launch(exportFileName(r.name, CharacterExportFormat.PNG)) })
+                                onClick = { menu = false; requestExport(r, CharacterExportFormat.PNG) })
                             DropdownMenuItem(text = { Text(stringResource(R.string.character_export) + " · " + stringResource(R.string.character_export_json)) },
-                                onClick = { menu = false; exportJson.launch(exportFileName(r.name, CharacterExportFormat.JSON)) })
+                                onClick = { menu = false; requestExport(r, CharacterExportFormat.JSON) })
                             DropdownMenuItem(text = { Text(stringResource(R.string.character_export) + " · " + stringResource(R.string.character_export_charx)) },
-                                onClick = { menu = false; exportCharx.launch(exportFileName(r.name, CharacterExportFormat.CHARX)) })
+                                onClick = { menu = false; requestExport(r, CharacterExportFormat.CHARX) })
                             DropdownMenuItem(text = { Text(stringResource(R.string.character_delete)) }, onClick = { menu = false; confirmDelete = true })
                         }
                     }
@@ -153,6 +189,18 @@ fun CharacterDetailPage(id: String, vm: CharacterVM = koinViewModel()) {
                 shape = MaterialTheme.shapes.medium,
             ) { Text(stringResource(R.string.character_start_chat)) }
             if (r.sourceName.isNotBlank()) Text(stringResource(R.string.character_source, r.sourceName), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            existingBundledBoard?.let { bundled ->
+                Text(
+                    text = stringResource(
+                        if (bundled.containsCustomScript) R.string.character_detail_bundled_board_script
+                        else R.string.character_detail_bundled_board,
+                        bundled.packName,
+                        bundled.panelCount,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (bundled.containsCustomScript) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                )
+            }
 
             CardField(R.string.character_field_tags, r.card.tags.joinToString(", "), singleLine = true) { vm.setTags(r.id, it) }
             CardField(R.string.character_field_description, r.card.description, minLines = 4) { vm.editCard(r.id, "description", it) }
@@ -191,6 +239,18 @@ fun CharacterDetailPage(id: String, vm: CharacterVM = koinViewModel()) {
             onPick = { vm.attachBook(r.id, it); addBook = false },
             onDismiss = { addBook = false },
         )
+        exportDialogFormat?.let { format ->
+            CharacterExportBoardDialog(
+                format = format,
+                existingBundled = existingBundledBoard,
+                boards = persistentBoards,
+                onDismiss = { exportDialogFormat = null },
+                onConfirm = { option ->
+                    exportDialogFormat = null
+                    startSafExport(r.name, format, option)
+                },
+            )
+        }
     }
 }
 
@@ -269,11 +329,12 @@ private fun RegexSection(r: CharacterRecord, allowed: Boolean, onAllow: (Boolean
         Hint(R.string.character_regex_none)
         return
     }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(stringResource(R.string.character_regex_allow), modifier = Modifier.weight(1f))
-        Switch(checked = allowed, onCheckedChange = onAllow)
-    }
-    Hint(R.string.character_regex_hint)
+    FormSwitch(
+        label = stringResource(R.string.character_regex_allow),
+        checked = allowed,
+        description = stringResource(R.string.character_regex_hint),
+        onCheckedChange = onAllow,
+    )
     scripts.forEach { s ->
         Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
             Text(s.scriptName.ifBlank { s.id }, style = MaterialTheme.typography.bodyMedium)
@@ -327,5 +388,146 @@ private fun AddBookDialog(books: List<Pair<Uuid, String>>, onPick: (Uuid) -> Uni
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+@Composable
+private fun CharacterExportBoardDialog(
+    format: CharacterExportFormat,
+    existingBundled: BundledBoardInfo?,
+    boards: List<BoardEntity>,
+    onDismiss: () -> Unit,
+    onConfirm: (CharacterBoardExportOption) -> Unit,
+) {
+    // mode: 0 = KeepExisting, 1 = Remove, 2 = ReplaceWithBoard
+    var mode by remember { mutableIntStateOf(0) }
+    var selectedBoardId by remember(boards) { mutableStateOf(boards.firstOrNull()?.id) }
+    var includeGmSecrets by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.character_export_dialog_title, format.extension.uppercase())) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.character_export_board_options_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().clickable { mode = 0 },
+                ) {
+                    RadioButton(selected = mode == 0, onClick = { mode = 0 })
+                    Text(
+                        text = if (existingBundled != null) {
+                            stringResource(R.string.character_export_keep_board, existingBundled.packName)
+                        } else {
+                            stringResource(R.string.character_export_no_board)
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+
+                if (existingBundled != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable { mode = 1 },
+                    ) {
+                        RadioButton(selected = mode == 1, onClick = { mode = 1 })
+                        Text(stringResource(R.string.character_export_remove_board), style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+
+                if (boards.isNotEmpty()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            mode = 2
+                            if (selectedBoardId == null) selectedBoardId = boards.firstOrNull()?.id
+                        },
+                    ) {
+                        RadioButton(
+                            selected = mode == 2,
+                            onClick = {
+                                mode = 2
+                                if (selectedBoardId == null) selectedBoardId = boards.firstOrNull()?.id
+                            },
+                        )
+                        Text(
+                            text = stringResource(
+                                if (existingBundled != null) R.string.character_export_replace_board
+                                else R.string.character_export_attach_board
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+
+                    if (mode == 2) {
+                        Column(
+                            modifier = Modifier.padding(start = 24.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            boards.forEach { board ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth().clickable { selectedBoardId = board.id },
+                                ) {
+                                    RadioButton(
+                                        selected = selectedBoardId == board.id,
+                                        onClick = { selectedBoardId = board.id },
+                                    )
+                                    Text(
+                                        text = board.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth().clickable { includeGmSecrets = !includeGmSecrets },
+                            ) {
+                                Checkbox(checked = includeGmSecrets, onCheckedChange = { includeGmSecrets = it })
+                                Column {
+                                    Text(stringResource(R.string.character_export_include_gm_secrets), style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        text = stringResource(R.string.character_export_include_gm_secrets_desc),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = mode != 2 || selectedBoardId != null,
+                onClick = {
+                    val option = when (mode) {
+                        1 -> CharacterBoardExportOption.Remove
+                        2 -> CharacterBoardExportOption.ReplaceWithBoard(
+                            boardId = selectedBoardId!!,
+                            includeGmSecrets = includeGmSecrets,
+                        )
+                        else -> CharacterBoardExportOption.KeepExisting
+                    }
+                    onConfirm(option)
+                },
+            ) { Text(stringResource(R.string.confirm)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+        },
     )
 }

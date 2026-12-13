@@ -24,6 +24,7 @@ await i18next.use(initReactI18next).init({ lng: "en-US", resources: { "en-US": {
 const role: LibrarySubagentPreset = {
   ...newSubagentPresetDraft(), id: "global-role", key: "reviewer", name: "Review role", description: "Review code",
   systemPrompt: "PRIVATE_GLOBAL_PROMPT", version: 4, executionRevision: 2, sortOrder: 0, libraryPresetId: null, workspaceIds: ["ws"],
+  builtIn: true, builtinKind: null, legacyWorkspaceAccess: false,
 };
 const linked = { ...role, id: "linked-copy", libraryPresetId: role.id, enabled: false };
 
@@ -36,25 +37,24 @@ function render(component: ReturnType<typeof createElement>, library: LibrarySub
   return renderToStaticMarkup(createElement(MemoryRouter, {}, createElement(QueryClientProvider, { client }, component)));
 }
 
-test("120 steps accepted; 121 rejected; editor explicitly selects target workspaces", () => {
+test("120 steps accepted; 121 rejected; role editor configures access independently of workspace assignment", () => {
   assert.equal(validateSubagentPresetDraft({ ...subagentPresetDraft(role), maxSteps: 120 }, []), null);
   assert.equal(validateSubagentPresetDraft({ ...subagentPresetDraft(role), maxSteps: 121 }, []), "steps_invalid");
   const html = renderToStaticMarkup(createElement(SubagentPresetEditor, {
     draft: { ...subagentPresetDraft(role), maxSteps: 120 }, immutableKey: true, models: [], busy: false, invalidModel: false,
-    workspaceAllowsContext: true, onSave: () => {}, onCancel: () => {}, onChange: () => {}, workspaceIds: ["ws"],
-    workspaceChoices: [{ id: "ws", name: "Workspace One" }, { id: "conflict", name: "Conflicting Workspace", disabledReason: en.library.blocks.key_conflict }], onWorkspaceIdsChange: () => {},
+    workspaceAllowsContext: true, onSave: () => {}, onCancel: () => {}, onChange: () => {},
   }));
   assert.ok(html.includes('max="120"'));
-  assert.ok(html.includes('checked=""'));
-  assert.ok(html.includes("It will never be overwritten"));
+  assert.ok(html.includes(en.library.workspace_access));
+  assert.ok(html.includes(en.library.capabilities.WORKSPACE_SHELL));
+  assert.ok(!html.includes(en.library.workspace_title));
   assert.ok(html.includes("Save role"));
 });
 
-test("saving locks all editable fields including workspace selection", () => {
+test("saving locks all editable role fields", () => {
   const html = renderToStaticMarkup(createElement(SubagentPresetEditor, {
     draft: subagentPresetDraft(role), immutableKey: true, models: [], busy: true, invalidModel: false,
-    workspaceAllowsContext: true, onSave: () => {}, onCancel: () => {}, onChange: () => {}, workspaceIds: ["ws"],
-    workspaceChoices: [{ id: "ws", name: "Workspace One" }], onWorkspaceIdsChange: () => {},
+    workspaceAllowsContext: true, onSave: () => {}, onCancel: () => {}, onChange: () => {},
   }));
   assert.match(html, /<form[^>]*><fieldset[^>]*disabled=""/);
   assert.match(html, /<button[^>]*type="submit"[^>]*disabled=""/);
@@ -77,7 +77,8 @@ test("workspace checkbox points to global editor and disabled definitions remain
   const html = render(createElement(WorkspaceSubagentLibrary, { workspaceId: "ws" }), [{ ...role, enabled: false }]);
   assert.ok(html.includes('checked=""'));
   assert.ok(html.includes("Globally disabled"));
-  assert.ok(html.includes("Built-in: Reviewer"));
+  assert.ok(html.includes(en.library.builtin));
+  assert.ok(html.includes(role.name));
   assert.ok(html.includes("/settings/subagent-presets?edit=global-role"));
   assert.ok(!html.includes("PRIVATE_GLOBAL_PROMPT"));
   const conflict = render(createElement(WorkspaceSubagentLibrary, { workspaceId: "ws" }), [role], [{ ...linked, libraryPresetId: null }]);
@@ -97,8 +98,10 @@ test("legacy card excludes all shared snapshots rather than exposing old edit/de
 
 test("global library lists built-ins, targets, edit/delete/clone and corrupt-only reset", () => {
   const html = render(createElement(LibraryPage));
-  assert.ok(html.includes("Global subagent presets"));
-  assert.ok(html.includes("Built-in"));
+  assert.ok(html.includes(en.library.title));
+  assert.ok(html.includes(en.library.search));
+  assert.ok(html.includes(en.library.builtin));
+  assert.ok(html.includes(en.presets.edit));
   assert.ok(html.includes("Workspace One"));
   assert.ok(html.includes("Clone"));
   assert.ok(html.includes("Delete"));
@@ -122,6 +125,8 @@ test("global API targets have absent-preserve / empty-clear semantics, exact CAS
     await subagentPresetLibraryApi.delete(role.id, 4);
     await subagentPresetLibraryApi.reset();
     assert.equal(calls[0].url, "subagent-presets");
+    assert.equal(calls[1].url, "specialists");
+    assert.equal(calls[2].url, "specialists/global-role");
     assert.deepEqual((calls[1].body as { workspaceIds: string[] }).workspaceIds, ["target"]);
     for (const key of ["id", "version", "executionRevision", "sortOrder", "libraryPresetId"]) assert.ok(!(key in (calls[1].body as object)));
     assert.ok(!("workspaceIds" in (calls[2].body as object)));
@@ -133,11 +138,11 @@ test("global API targets have absent-preserve / empty-clear semantics, exact CAS
   } finally { Object.assign(api, original); }
 });
 
-test("SSE invalidation refreshes both library and workspace projections without overwriting a draft", () => {
+test("SSE invalidation refreshes library, workspaces and collaboration settings without overwriting a draft", () => {
   const invalidated: unknown[] = [];
   const draft = subagentPresetDraft(role); draft.name = "UNSAVED";
   invalidateSubagentPresetLibrary({ invalidateQueries: ({ queryKey }) => invalidated.push(queryKey) });
-  assert.deepEqual(invalidated, [["subagent-preset-library"], ["workspaces"]]);
+  assert.deepEqual(invalidated, [["subagent-preset-library"], ["workspaces"], ["collaboration"]]);
   assert.equal(subagentPresetDraftIsStale(role.version, { ...role, version: 5 }), true);
   assert.equal(draft.name, "UNSAVED");
   assert.ok(!("libraryPresetId" in draft));

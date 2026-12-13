@@ -61,6 +61,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -111,10 +112,12 @@ import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.service.ChatError
+import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.ui.components.message.ChatMessage
 import me.rerere.rikkihub.ui.components.message.LocalIsCliSession
 import me.rerere.rikkihub.ui.components.message.LocalMessageDepthFromEnd
 import me.rerere.rikkihub.ui.components.ui.ErrorCardsDisplay
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.ListSelectableItem
 import me.rerere.rikkihub.ui.components.ui.RabbitLoadingIndicator
 import me.rerere.rikkihub.ui.components.ui.Tooltip
@@ -160,7 +163,9 @@ fun ChatList(
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
     onPreviewWorkspaceFile: ((String) -> Unit)? = null,
-    onOpenContextBreakdown: (() -> Unit)? = null,
+    onOpenContextBreakdown: ((Uuid) -> Unit)? = null,
+    onOpenCompanion: (() -> Unit)? = null,
+    acceptsCompanionReport: ((String) -> Boolean)? = null,
 ) {
     // 消息里写成工作区路径的图片（/workspace/out.png）要到这个会话的工作区里去读
     val workspaceId = settings.getAssistantById(conversation.assistantId)?.workspaceId?.toString()
@@ -243,6 +248,8 @@ fun ChatList(
                     onConversationSystemPromptChange = onConversationSystemPromptChange,
                     onPreviewWorkspaceFile = onPreviewWorkspaceFile,
                     onOpenContextBreakdown = onOpenContextBreakdown,
+                    onOpenCompanion = onOpenCompanion,
+                    acceptsCompanionReport = acceptsCompanionReport,
                     findQuery = findQuery,
                     findHits = findHits,
                     findIndex = findIndex.coerceIn(0, (findHits.size - 1).coerceAtLeast(0)),
@@ -299,7 +306,9 @@ private fun ChatListNormal(
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
     onPreviewWorkspaceFile: ((String) -> Unit)? = null,
-    onOpenContextBreakdown: (() -> Unit)? = null,
+    onOpenContextBreakdown: ((Uuid) -> Unit)? = null,
+    onOpenCompanion: (() -> Unit)? = null,
+    acceptsCompanionReport: ((String) -> Boolean)? = null,
     findQuery: String? = null,
     findHits: List<FindHit> = emptyList(),
     findIndex: Int = 0,
@@ -402,6 +411,12 @@ private fun ChatListNormal(
             )
         }
     }
+    val companion = org.koin.compose.koinInject<me.rerere.rikkihub.data.board.CompanionEngine>()
+    val companionActivity by companion.activity.collectAsStateWithLifecycle()
+    val reviews by remember(conversation.id) {
+        companion.observeReports(conversation.id)
+    }.collectAsStateWithLifecycle(emptyList())
+    val byReply = remember(reviews) { reviews.groupBy { it.anchor } }
     val turnScope = androidx.compose.runtime.rememberCoroutineScope()
     val assistant = remember(settings.assistants, conversation.assistantId) {
         settings.getAssistantById(conversation.assistantId)
@@ -424,6 +439,33 @@ private fun ChatListNormal(
     val latestOnEdit by rememberUpdatedState(onEdit)
     val latestOnForkMessage by rememberUpdatedState(onForkMessage)
     val latestOnDelete by rememberUpdatedState(onDelete)
+    var relatedDelete by remember(conversation.id) { mutableStateOf<UIMessage?>(null) }
+    relatedDelete?.let { message ->
+        AlertDialog(
+            onDismissRequest = { relatedDelete = null },
+            title = { Text(stringResource(R.string.message_context_delete_title)) },
+            text = {
+                Column {
+                    Text(stringResource(R.string.message_context_delete_notice))
+                    TextButton(onClick = {
+                        relatedDelete = null
+                        onOpenContextBreakdown?.invoke(message.id)
+                    }) {
+                        Text(stringResource(R.string.message_context_manage_records))
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    relatedDelete = null
+                    latestOnDelete(message)
+                }) { Text(stringResource(R.string.delete)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { relatedDelete = null }) { Text(stringResource(R.string.chat_page_cancel)) }
+            },
+        )
+    }
     val latestOnUpdateMessage by rememberUpdatedState(onUpdateMessage)
     val latestOnToggleFavorite by rememberUpdatedState(onToggleFavorite)
     val stableOnUpdateMessage = remember { { newNode: MessageNode -> latestOnUpdateMessage(newNode) } }
@@ -515,7 +557,17 @@ private fun ChatListNormal(
                         val handleItemRegenerate = remember(node) { { latestOnRegenerate(node.currentMessage) } }
                         val handleItemEdit = remember(node) { { latestOnEdit(node.currentMessage) } }
                         val handleItemFork = remember(node) { { latestOnForkMessage(node.currentMessage) } }
-                        val handleItemDelete = remember(node) { { latestOnDelete(node.currentMessage) } }
+                        val handleItemDelete: () -> Unit = remember(node, conversation.id, onOpenContextBreakdown) {
+                            {
+                                val message = node.currentMessage
+                                scope.launch {
+                                    val related = onOpenContextBreakdown != null && !message.isContextCheckpoint &&
+                                        ContextJournal.hasRelated(conversation.id, message.id)
+                                    if (conversationUpdated.id != conversation.id) return@launch
+                                    if (related) relatedDelete = message else latestOnDelete(message)
+                                }
+                            }
+                        }
                         val handleItemShare = remember(nodeId) {
                             {
                                 selecting = true
@@ -538,6 +590,7 @@ private fun ChatListNormal(
                             },
                         ) {
                             ChatMessage(
+                                conversationId = conversation.id,
                                 node = node,
                                 model = resolvedModel,
                                 assistant = assistant,
@@ -555,13 +608,20 @@ private fun ChatListNormal(
                                 onToolApproval = onToolApproval,
                                 onToolAnswer = onToolAnswer,
                                 onPreviewWorkspaceFile = onPreviewWorkspaceFile,
-                                onOpenContextBreakdown = onOpenContextBreakdown,
+                                onOpenContextBreakdown = onOpenContextBreakdown?.let { open -> { open(node.currentMessage.id) } },
                                 workspaceCwd = workspaceCwd,
                                 workspaceCwdScoped = workspaceCwdScoped,
                                 isCliSession = isCliSession,
                                 lastMessage = index == lastMessageIndex,
                             )
                         }
+                    }
+                    if (!selecting && node.currentMessage.role == me.rerere.ai.core.MessageRole.ASSISTANT) {
+                        CompanionReviews(
+                            conversation, node, replyMessageId, byReply[node.currentMessage.id.toString()].orEmpty(),
+                            loading, acceptsCompanionReport, onOpenCompanion, companion,
+                            companionActivity[conversation.id.toString()]?.takeIf { it.anchor == node.currentMessage.id.toString() },
+                        )
                     }
                     val notices = lockNotices[node.currentMessage.id.toString()].orEmpty()
                     val turnCard = turnCards[node.currentMessage.id.toString()]

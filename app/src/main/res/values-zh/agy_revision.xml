@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="revision_agy_limit">本次必需的材料超过 Antigravity 的消息或单轮上限。请缩短附件、上下文或选中的建议后重试，原稿已保留。</string>
+    <string name="revision_agy_unread">Antigravity 未取完原稿或会话笔记的全部分页。修订未完成，原稿已保留。</string>
+    <string name="revision_agy_attachment">隔离修订无法读取原消息中的某个附件。请重新附上文件后重试，原稿已保留。</string>
+</resources>

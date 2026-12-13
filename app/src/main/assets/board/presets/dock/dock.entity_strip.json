@@ -1,0 +1,167 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.dock.entity_strip",
+  "kind": "preset",
+  "name": "多实体横滑概览条",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "横向可滑动的多实体紧凑微卡条，显示图标/头像、名称与主进度微条，点击直开实体资料卡。",
+  "tags": [
+    "状态栏",
+    "实体",
+    "横滑",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "dock.entity_strip",
+      "aliases": [
+        "dock.party_strip"
+      ],
+      "category": "dock",
+      "name": "多实体横滑概览条",
+      "description": "以横向滚动微卡条展示 2~8 个关注实体，轻点任意条目直出完整资料卡。",
+      "tags": [
+        "状态栏",
+        "多实体",
+        "横滑"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "themeDefaults": {
+        "dockStyle": "card",
+        "dockHeight": 54,
+        "dockInteractive": true
+      },
+      "params": {
+        "entityIdsBind": {
+          "type": "string",
+          "required": false
+        },
+        "filterKind": {
+          "type": "string",
+          "default": "actor"
+        },
+        "maxItems": {
+          "type": "integer",
+          "default": 6,
+          "min": 2,
+          "max": 8
+        },
+        "showPrimaryMeter": {
+          "type": "boolean",
+          "default": true
+        },
+        "emptyText": {
+          "type": "string",
+          "default": "${t.empty}"
+        }
+      },
+      "agentGuide": "需要同时盯住多名成员、多个模块或同行单位时选用。用 board_entity_upsert 维护实体即可自动同步，也可通过 state.focusEntityIds 精确指定排序。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": true,
+        "dockOnly": true,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "list",
+        "source": "entities",
+        "idsBind": "${params.entityIdsBind}",
+        "filter": {
+          "kind": "${params.filterKind}"
+        },
+        "scroll": "x",
+        "gap": 6,
+        "limit": "${params.maxItems}",
+        "emptyText": "${params.emptyText}",
+        "item": {
+          "type": "card",
+          "compact": true,
+          "minWidth": 100,
+          "maxWidth": 124,
+          "action": {
+            "openEntity": "{{item.id}}"
+          },
+          "children": [
+            {
+              "type": "row",
+              "gap": 5,
+              "align": "center",
+              "wrap": false,
+              "children": [
+                {
+                  "type": "icon",
+                  "src": "{{item.avatar}}",
+                  "iconRef": "{{item.icon}}",
+                  "fallbackIcon": "core-map-v1/unit_person",
+                  "size": 18,
+                  "frame": "circle",
+                  "color": "{{item.color}}"
+                },
+                {
+                  "type": "text",
+                  "bind": "item.name",
+                  "fallback": "${t.unnamed}",
+                  "style": "small",
+                  "ellipsis": true,
+                  "grow": 1
+                }
+              ]
+            },
+            {
+              "type": "bar",
+              "if": "item.meters.0",
+              "compact": true,
+              "hideLabel": true,
+              "bind": "item.meters.0.value",
+              "maxBind": "item.meters.0.max",
+              "format": "{value}/{max}",
+              "color": "{{item.meters.0.color}}"
+            }
+          ]
+        }
+      },
+      "i18n": {
+        "zh": {
+          "name": "多实体横滑概览条",
+          "description": "以横向滚动微卡条展示 2~8 个关注实体，轻点任意条目直出完整资料卡。",
+          "tags": [
+            "状态栏",
+            "多实体",
+            "横滑"
+          ],
+          "strings": {
+            "empty": "暂无关注实体",
+            "unnamed": "未命名"
+          }
+        },
+        "en": {
+          "name": "Entity Scroll Strip",
+          "description": "Horizontal strip of tracked entities with icon/avatar, name, and primary meter.",
+          "tags": [
+            "dock",
+            "general"
+          ],
+          "strings": {
+            "empty": "No entities yet",
+            "unnamed": "Unnamed"
+          }
+        }
+      }
+    }
+  ]
+}

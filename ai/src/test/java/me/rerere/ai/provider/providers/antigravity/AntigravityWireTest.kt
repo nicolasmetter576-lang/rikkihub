@@ -202,6 +202,26 @@ data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"lo
     }
 
     @Test
+    fun `nested null parts preserve following answer and sanitize late errors without losing backoff`() = runBlocking {
+        val empty = """{"response":{"candidates":[{"content":{"parts":null}}]}}"""
+        val answer = """{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}"""
+        val error = """{"error":{"code":429,"message":"SENTINEL","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"12s"}]}}"""
+        suspend fun collect(last: String): List<StreamChunk> {
+            val api = AntigravityChatApi(client(mutableListOf()) { 200 to "data: $empty\n\ndata: $last\n\n" }, baseUrl = "https://daily.invalid")
+            return api.streamGenerate(AntigravityStreamRequest("tok", JsonObject(emptyMap()), "gemini-3-flash")).toList()
+        }
+        assertEquals("ok", collect(answer).filterIsInstance<StreamChunk.TextDelta>().single().text)
+        for (tail in listOf(error, """{"response":$error}""", """{"SENTINEL":""")) {
+            val failure = runCatching { collect(tail) }.exceptionOrNull()!!
+            assertTrue(!failure.stackTraceToString().contains("SENTINEL"))
+            if (tail.endsWith("}")) {
+                assertEquals(429, (failure as HttpException).statusCode)
+                assertEquals(12000L, failure.retryAfterMillis)
+            }
+        }
+    }
+
+    @Test
     fun `stream http failure carries status and retry delay`() = runBlocking {
         val api = AntigravityChatApi(
             client(mutableListOf()) {

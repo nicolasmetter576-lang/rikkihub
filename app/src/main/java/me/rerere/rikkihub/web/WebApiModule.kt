@@ -11,12 +11,15 @@ import io.ktor.server.auth.Authentication
 import io.ktor.server.auth.authenticate
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.response.header
+import io.ktor.server.response.respond
 import io.ktor.server.response.respondOutputStream
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
+import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import me.rerere.ai.provider.ProviderManager
+import me.rerere.rikkihub.data.ai.ModelsDevUpdater
 import me.rerere.rikkihub.data.ai.TranslationHandler
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FilesManager
@@ -39,6 +42,8 @@ import me.rerere.rikkihub.web.routes.filesRoutes
 import me.rerere.rikkihub.web.routes.folderRoutes
 import me.rerere.rikkihub.web.routes.WebWorkspaceTerminalManager
 import me.rerere.rikkihub.web.routes.installWebSettingsRoutes
+import me.rerere.rikkihub.web.routes.collaborationRoutes
+import me.rerere.rikkihub.web.routes.companionRoutes
 import me.rerere.rikkihub.web.routes.settingsRoutes
 import me.rerere.rikkihub.web.routes.workspaceAgyGuardRoutes
 import java.io.File
@@ -92,6 +97,7 @@ fun Application.configureWebApi(
     localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
     lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
     localhostOnly: Boolean = false,
+    modelsDevUpdater: ModelsDevUpdater? = null,
 ) {
     install(ContentNegotiation) {
         json(JsonInstant)
@@ -194,6 +200,7 @@ fun Application.configureWebApi(
                     envSetupService = envSetupService,
                     localConversion = localConversion,
                     lanSync = lanSync,
+                    modelsDevUpdater = modelsDevUpdater,
                     authConfigProvider = currentAuthConfig,
                 )
             }
@@ -248,14 +255,23 @@ private fun Route.installApiRoutes(
     localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
     lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
     authConfigProvider: (() -> WebAuthConfig)? = null,
+    modelsDevUpdater: ModelsDevUpdater? = null,
 ) {
+    if (modelsDevUpdater != null) {
+        get("/providers/models-dev") { call.respond(modelsDevUpdater.status.value) }
+        post("/providers/models-dev") { call.respond(modelsDevUpdater.refresh()) }
+    }
     conversationRoutes(
         chatService, conversationRepo, folderRepo, settingsStore, favoriteRepo,
         displayProjector = tavernRuntime?.let { me.rerere.rikkihub.web.dto.WebDisplayProjector(settingsStore, it, characterRepository) },
         acpSessionManager = acpSessionManager,
         authConfigProvider = authConfigProvider,
         filesDir = filesManager.filesDir(),
+        filesManager = filesManager,
+        workspaceRepository = workspaceRepository,
     )
+    collaborationRoutes(chatService, settingsStore, conversationRepo, workspaceRepository)
+    companionRoutes(chatService, settingsStore, conversationRepo, filesManager, authConfigProvider, workspaceRepository)
     workspaceAgyGuardRoutes(
         workspaceRepository = workspaceRepository,
         chatService = chatService,

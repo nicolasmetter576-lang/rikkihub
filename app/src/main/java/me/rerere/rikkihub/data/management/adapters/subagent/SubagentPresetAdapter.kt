@@ -2,7 +2,6 @@ package me.rerere.rikkihub.data.management.adapters.subagent
 
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
-import me.rerere.rikkihub.data.management.adapters.AdapterBudget
 import me.rerere.rikkihub.data.management.adapters.reject
 import me.rerere.rikkihub.data.management.adapters.rejectConflict
 import me.rerere.rikkihub.data.management.adapters.rejectInvalid
@@ -14,13 +13,13 @@ import me.rerere.rikkihub.data.management.common.ReadSet
 import me.rerere.rikkihub.data.management.common.ReadSetEntry
 import me.rerere.rikkihub.data.management.common.RetentionNote
 import me.rerere.rikkihub.data.management.common.RiskLevel
-import me.rerere.rikkihub.data.management.common.VersionToken
 import me.rerere.rikkihub.data.management.coordinator.ManagementDomainAdapter
 import me.rerere.rikkihub.data.management.coordinator.PlanContext
 import me.rerere.rikkihub.data.management.coordinator.PlannedMutation
 import me.rerere.rikkihub.data.management.ports.ManagementCommand
 import me.rerere.rikkihub.data.management.ports.StoreOperation
 import me.rerere.rikkihub.data.management.proposal.ProposalErrorCode
+import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.utils.JsonInstant
 
 /**
@@ -42,8 +41,15 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
         require(command is SubagentPresetCommand) {
             "SubagentPresetAdapter only handles SubagentPresetCommand"
         }
+        return planWithInverse(ctx, command).first
+    }
+
+    internal suspend fun planWithInverse(
+        ctx: PlanContext,
+        command: SubagentPresetCommand,
+    ): Pair<PlannedMutation, SubagentPresetCommand> {
         val snap = SubagentReadModel(ctx.read, ctx.storageEpoch).snapshot()
-        return when (command) {
+        val plan = when (command) {
             is SubagentPresetCommand.CreateLibraryPreset -> planCreateLibrary(ctx, command, snap)
             is SubagentPresetCommand.PatchLibraryPreset -> planPatchLibrary(ctx, command, snap)
             is SubagentPresetCommand.DeleteLibraryPreset -> planDeleteLibrary(ctx, command, snap)
@@ -56,33 +62,56 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
             is SubagentPresetCommand.RestoreLocalPreset -> planRestoreLocal(ctx, command, snap)
             is SubagentPresetCommand.ReorderLocalPresets -> planReorderLocal(ctx, command, snap)
         }
+        // The undo material belongs to this exact snapshot and these host-assigned IDs.
+        val inverse = when (command) {
+            is SubagentPresetCommand.CreateLibraryPreset ->
+                SubagentPresetCommand.DeleteLibraryPreset(plan.hostAssignedIds.getValue("\$new0"))
+            is SubagentPresetCommand.CreateLocalPreset ->
+                SubagentPresetCommand.DeleteLocalPreset(command.workspaceId, plan.hostAssignedIds.getValue("\$new0"))
+            else -> checkNotNull(inverse(snap, command))
+        }
+        return plan to inverse
     }
 
     override suspend fun inverse(ctx: PlanContext, command: ManagementCommand): ManagementCommand? =
+        inverse(SubagentReadModel(ctx.read, ctx.storageEpoch).snapshot(), command)
+
+    private fun inverse(snap: SubagentReadModel.Snapshot, command: ManagementCommand): SubagentPresetCommand? =
         when (command) {
-            is SubagentPresetCommand.CreateLibraryPreset ->
-                SubagentPresetCommand.DeleteLibraryPreset("\$new0")
-            is SubagentPresetCommand.PatchLibraryPreset -> command.copy(
-                patch = SubagentPresetPatch() // 占位：完整逆 patch 需要 before 值，由恢复/Undo 提案携带快照重建
-            )
-            is SubagentPresetCommand.DeleteLibraryPreset,
-            is SubagentPresetCommand.DeleteLocalPreset -> null // 恢复材料在回收 payload
+            is SubagentPresetCommand.PatchLibraryPreset -> snap.libraryPreset(command.presetId)?.let {
+                command.copy(patch = it.beforePatch())
+            }
+            is SubagentPresetCommand.DeleteLibraryPreset -> snap.libraryPreset(command.presetId)?.let {
+                SubagentPresetCommand.RestoreLibraryPreset(it.id, JsonInstant.encodeToString(it), snap.linkedWorkspaces(it.id))
+            }
             is SubagentPresetCommand.RestoreLibraryPreset ->
                 SubagentPresetCommand.DeleteLibraryPreset(command.presetId)
+            is SubagentPresetCommand.SetPresetScope -> command.copy(workspaceIds = snap.linkedWorkspaces(command.presetId))
+            is SubagentPresetCommand.ReorderLibrary -> command.copy(orderedPresetIds = snap.libraryPresets.map { it.id })
+            is SubagentPresetCommand.PatchLocalPreset ->
+                snap.workspacePresets[command.workspaceId]?.find { it.id == command.presetId }?.let {
+                    command.copy(patch = it.beforePatch())
+                }
+            is SubagentPresetCommand.DeleteLocalPreset ->
+                snap.workspacePresets[command.workspaceId]?.find { it.id == command.presetId }?.let {
+                    SubagentPresetCommand.RestoreLocalPreset(command.workspaceId, it.id, JsonInstant.encodeToString(it))
+                }
             is SubagentPresetCommand.RestoreLocalPreset ->
                 SubagentPresetCommand.DeleteLocalPreset(command.workspaceId, command.presetId)
-            is SubagentPresetCommand.ReorderLibrary -> null // Undo = 原 order 的新 Reorder（由审计快照重建）
-            is SubagentPresetCommand.SetPresetScope -> null
-            is SubagentPresetCommand.CreateLocalPreset ->
-                SubagentPresetCommand.DeleteLocalPreset(command.workspaceId, "\$new0")
-            is SubagentPresetCommand.PatchLocalPreset -> command.copy(patch = SubagentPresetPatch())
-            is SubagentPresetCommand.ReorderLocalPresets -> null
-            else -> rejectInvalid("unsupported subagent command")
+            is SubagentPresetCommand.ReorderLocalPresets -> command.copy(
+                orderedPresetIds = snap.workspacePresets.getValue(command.workspaceId).sortedBy { it.sortOrder }.map { it.id },
+            )
+            else -> null
         }
 
-    override fun needsRecyclePayload(command: ManagementCommand): Boolean =
-        command is SubagentPresetCommand.DeleteLibraryPreset ||
-            command is SubagentPresetCommand.DeleteLocalPreset
+    private fun WorkspaceSubagentPreset.beforePatch() = SubagentPresetPatch(
+        name = name, description = description, systemPrompt = systemPrompt, enabled = enabled,
+        modelSelection = modelSelection, modelId = modelId, clearModelId = modelId == null,
+        generationConfig = generationConfig, acceptContext = acceptContext, maxSteps = maxSteps,
+        category = category, capabilities = capabilities,
+    )
+
+    override fun needsRecyclePayload(command: ManagementCommand) = command is SubagentPresetCommand
 
     // ---- 库命令 ------------------------------------------------------------------
 
@@ -91,7 +120,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
         cmd: SubagentPresetCommand.CreateLibraryPreset,
         snap: SubagentReadModel.Snapshot,
     ): PlannedMutation {
-        if (snap.libraryPresets.size >= MAX_LIBRARY_PRESETS)
+        if (snap.libraryPresets.size >= SubagentPresetRepository.MAX_LIBRARY_PRESETS)
             reject(ProposalErrorCode.BUDGET_EXCEEDED, "library is full")
         val draft = materializeDraft(cmd.draft, ctx.hostIds.newObjectId())
         if (snap.libraryPresets.any { it.key == draft.key })
@@ -119,7 +148,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
             risk = cmd.risk(),
             retention = RetentionNote(),
             cascadeTargets = cmd.workspaceIds.map { ObjectRef(domain, "workspace:$it") },
-            requiresEnhancedConfirm = false,
+            requiresEnhancedConfirm = cmd.risk() == RiskLevel.HIGH,
             hostAssignedIds = mapOf("\$new0" to draft.id),
         )
     }
@@ -133,8 +162,8 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
             ?: rejectNotFound("library preset ${cmd.presetId} not found")
         val next = applyPatch(old, cmd.patch)
         if (next == old) rejectInvalid("patch does not change anything")
-        val execChanged = !WorkspaceSubagentPresets.sameExecution(old, next)
-        val revoke = old.enabled && (!next.enabled || (old.acceptContext && !next.acceptContext))
+        val highRisk = old.capabilities != next.capabilities || old.enabled != next.enabled ||
+            old.acceptContext != next.acceptContext
         val linked = snap.linkedWorkspaces(old.id)
         val readSet = ReadSet(listOf(
             ReadSetEntry.Object(ObjectRef(domain, "library:${old.id}"), snap.libraryObjectToken(old.id)),
@@ -148,10 +177,10 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
                 preset = next, expectedVersion = old.version,
                 objectRefs = listOf(ObjectRef(domain, "library:${old.id}")))),
             diffSummary = diffPreset(old, next, "subagentPresets.library['${old.key}']"),
-            risk = if (revoke) RiskLevel.HIGH else RiskLevel.MEDIUM,
+            risk = if (highRisk) RiskLevel.HIGH else RiskLevel.MEDIUM,
             retention = RetentionNote(),
             cascadeTargets = linked.map { ObjectRef(domain, "workspace:$it") },
-            requiresEnhancedConfirm = revoke,
+            requiresEnhancedConfirm = highRisk,
             hostAssignedIds = emptyMap(),
         )
     }
@@ -191,11 +220,11 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
     ): PlannedMutation {
         if (snap.libraryPreset(cmd.presetId) != null)
             rejectConflict("preset ${cmd.presetId} still exists")
-        val restored = runCatching {
-            JsonInstant.decodeFromString(WorkspaceSubagentPreset.serializer(), cmd.snapshotJson)
-                .also { WorkspaceSubagentPresets.validate(it) }
-        }.getOrElse { rejectInvalid("invalid tombstone snapshot") }
-        if (restored.id != cmd.presetId) rejectInvalid("snapshot id does not match restore target")
+        val restored = restoreSnapshot(cmd.snapshotJson, cmd.presetId)
+        if (snap.libraryPresets.size >= SubagentPresetRepository.MAX_LIBRARY_PRESETS)
+            reject(ProposalErrorCode.BUDGET_EXCEEDED, "library is full")
+        if (restored.builtinKind != null && cmd.workspaceIds.isNotEmpty())
+            rejectInvalid("The built-in board maintainer cannot be assigned to a workspace")
         if (snap.libraryPresets.any { it.key == restored.key })
             rejectConflict("preset key '${restored.key}' is occupied")
         val rebound = cmd.workspaceIds.filter { it in snap.knownWorkspaceIds }.toSet()
@@ -210,9 +239,9 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
                 objectRefs = listOf(ObjectRef(domain, "library:${restored.id}")))),
             diffSummary = listOf(DiffLine("subagentPresets.library['${restored.key}']", null, summarize(restored))) +
                 rebound.map { DiffLine("workspaces[$it].subagentPresets[]", null, "linked '${restored.key}'") },
-            risk = RiskLevel.MEDIUM, retention = RetentionNote(),
+            risk = RiskLevel.HIGH, retention = RetentionNote(),
             cascadeTargets = rebound.map { ObjectRef(domain, "workspace:$it") },
-            requiresEnhancedConfirm = false,
+            requiresEnhancedConfirm = true,
             hostAssignedIds = emptyMap(),
         )
     }
@@ -250,6 +279,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
         val old = snap.libraryPreset(cmd.presetId)
             ?: rejectNotFound("library preset ${cmd.presetId} not found")
         val unknown = cmd.workspaceIds - snap.knownWorkspaceIds
+        if (old.builtinKind != null) rejectInvalid("The built-in board maintainer cannot be assigned to a workspace")
         if (unknown.isNotEmpty()) rejectNotFound("unknown workspaces: ${unknown.joinToString()}")
         val current = snap.linkedWorkspaces(old.id)
         if (current == cmd.workspaceIds) rejectInvalid("scope already equals the requested set")
@@ -265,12 +295,12 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
             steps = listOf(SubagentPresetStoreOp.LibrarySetScope(
                 presetId = old.id, attachWorkspaceIds = attached, detachWorkspaceIds = detached,
                 objectRefs = listOf(ObjectRef(domain, "library:${old.id}")))),
-            diffSummary = attached.map { DiffLine("workspaces[$it].subagentPresets[]", null, "linked '${old.key}'") } +
+            diffSummary = attached.map { DiffLine("workspaces[$it].subagentPresets[]", null, summarize(old)) } +
                 detached.map { DiffLine("workspaces[$it].subagentPresets[]", "linked '${old.key}'", null) },
-            risk = if (detached.isNotEmpty()) RiskLevel.HIGH else RiskLevel.MEDIUM,
+            risk = RiskLevel.HIGH,
             retention = RetentionNote(),
             cascadeTargets = (attached + detached).map { ObjectRef(domain, "workspace:$it") },
-            requiresEnhancedConfirm = detached.isNotEmpty(),
+            requiresEnhancedConfirm = true,
             hostAssignedIds = emptyMap(),
         )
     }
@@ -303,8 +333,8 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
                 objectRefs = listOf(ObjectRef(domain, "workspace:${cmd.workspaceId}")))),
             diffSummary = listOf(DiffLine("workspaces[${cmd.workspaceId}].presets['${draft.key}']",
                 null, summarize(after))),
-            risk = RiskLevel.MEDIUM, retention = RetentionNote(),
-            cascadeTargets = emptyList(), requiresEnhancedConfirm = false,
+            risk = cmd.risk(), retention = RetentionNote(),
+            cascadeTargets = emptyList(), requiresEnhancedConfirm = cmd.risk() == RiskLevel.HIGH,
             hostAssignedIds = mapOf("\$new0" to draft.id),
         )
     }
@@ -322,7 +352,8 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
                 "linked shared projections are edited via the library, not locally")
         val next = applyPatch(old, cmd.patch)
         if (next == old) rejectInvalid("patch does not change anything")
-        val revoke = old.enabled && (!next.enabled || (old.acceptContext && !next.acceptContext))
+        val highRisk = old.capabilities != next.capabilities || old.enabled != next.enabled ||
+            old.acceptContext != next.acceptContext
         return PlannedMutation(
             readSet = ReadSet(listOf(
                 ReadSetEntry.Object(ObjectRef(domain, "workspace:${cmd.workspaceId}:${old.id}"),
@@ -334,9 +365,9 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
                 preset = next.copy(version = old.version + 1),
                 objectRefs = listOf(ObjectRef(domain, "workspace:${cmd.workspaceId}:${old.id}")))),
             diffSummary = diffPreset(old, next, "workspaces[${cmd.workspaceId}].presets['${old.key}']"),
-            risk = if (revoke) RiskLevel.HIGH else RiskLevel.MEDIUM,
+            risk = if (highRisk) RiskLevel.HIGH else RiskLevel.MEDIUM,
             retention = RetentionNote(), cascadeTargets = emptyList(),
-            requiresEnhancedConfirm = revoke,
+            requiresEnhancedConfirm = highRisk,
             hostAssignedIds = emptyMap(),
         )
     }
@@ -349,6 +380,8 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
         val ws = requireWorkspace(snap, cmd.workspaceId)
         val old = ws.firstOrNull { it.id == cmd.presetId }
             ?: rejectNotFound("preset ${cmd.presetId} not found in workspace")
+        if (old.libraryPresetId != null)
+            reject(ProposalErrorCode.FORBIDDEN_FIELD, "Linked presets must be detached through their library scope")
         return PlannedMutation(
             readSet = ReadSet(listOf(
                 ReadSetEntry.Object(ObjectRef(domain, "workspace:${cmd.workspaceId}:${old.id}"),
@@ -374,11 +407,10 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
     ): PlannedMutation {
         val ws = requireWorkspace(snap, cmd.workspaceId)
         if (ws.any { it.id == cmd.presetId }) rejectConflict("preset ${cmd.presetId} still exists")
-        val restored = runCatching {
-            JsonInstant.decodeFromString(WorkspaceSubagentPreset.serializer(), cmd.snapshotJson)
-                .also { WorkspaceSubagentPresets.validate(it) }
-        }.getOrElse { rejectInvalid("invalid tombstone snapshot") }
-        if (restored.id != cmd.presetId) rejectInvalid("snapshot id does not match restore target")
+        val restored = restoreSnapshot(cmd.snapshotJson, cmd.presetId)
+        if (restored.builtinKind != null) rejectInvalid("System specialists cannot be restored into a workspace")
+        if (ws.size >= WorkspaceSubagentPresets.MAX_PRESETS)
+            reject(ProposalErrorCode.BUDGET_EXCEEDED, "workspace preset capacity reached")
         if (ws.any { it.key == restored.key })
             rejectConflict("preset key '${restored.key}' is occupied")
         return PlannedMutation(
@@ -390,8 +422,8 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
                 objectRefs = listOf(ObjectRef(domain, "workspace:${cmd.workspaceId}:${restored.id}")))),
             diffSummary = listOf(DiffLine("workspaces[${cmd.workspaceId}].presets['${restored.key}']",
                 null, summarize(restored))),
-            risk = RiskLevel.MEDIUM, retention = RetentionNote(),
-            cascadeTargets = emptyList(), requiresEnhancedConfirm = false,
+            risk = RiskLevel.HIGH, retention = RetentionNote(),
+            cascadeTargets = emptyList(), requiresEnhancedConfirm = true,
             hostAssignedIds = emptyMap(),
         )
     }
@@ -425,6 +457,13 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
 
     // ---- 工具 ----------------------------------------------------------------------
 
+    private fun restoreSnapshot(json: String, id: String): WorkspaceSubagentPreset {
+        val old = runCatching { WorkspaceSubagentPresets.parseSnapshot(json) }
+            .getOrElse { rejectInvalid("invalid tombstone snapshot") }
+        if (old.id != id || old.libraryPresetId != null) rejectInvalid("snapshot does not match restore target")
+        return old.copy(version = old.version + 1, executionRevision = old.executionRevision + 1)
+    }
+
     private fun materializeDraft(draft: SubagentPresetDraft, hostId: String): WorkspaceSubagentPreset {
         val preset = WorkspaceSubagentPresets.normalize(
             WorkspaceSubagentPreset(
@@ -433,6 +472,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
                 modelSelection = draft.modelSelection, modelId = draft.modelId,
                 generationConfig = draft.generationConfig, acceptContext = draft.acceptContext,
                 maxSteps = draft.maxSteps, sortOrder = 0, version = 1, executionRevision = 1,
+                category = draft.category, capabilities = draft.capabilities,
             )
         )
         runCatching { WorkspaceSubagentPresets.validate(preset) }
@@ -441,20 +481,21 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
     }
 
     private fun applyPatch(old: WorkspaceSubagentPreset, patch: SubagentPresetPatch): WorkspaceSubagentPreset {
-        val merged = old.copy(
+        val merged = old.withWholePrompt(patch.systemPrompt ?: old.systemPrompt).copy(
             name = patch.name ?: old.name,
             description = patch.description ?: old.description,
-            systemPrompt = patch.systemPrompt ?: old.systemPrompt,
             enabled = patch.enabled ?: old.enabled,
             modelSelection = patch.modelSelection ?: old.modelSelection,
             modelId = if (patch.clearModelId) null else patch.modelId ?: old.modelId,
             generationConfig = patch.generationConfig ?: old.generationConfig,
             acceptContext = patch.acceptContext ?: old.acceptContext,
             maxSteps = patch.maxSteps ?: old.maxSteps,
+            category = patch.category ?: old.category,
+            capabilities = patch.capabilities ?: old.capabilities,
         )
         val normalized = WorkspaceSubagentPresets.normalize(merged)
         require(normalized.key == old.key) { "preset key is immutable" }
-        runCatching { WorkspaceSubagentPresets.validate(normalized) }
+        runCatching { WorkspaceSubagentPresets.validateEdit(old, normalized) }
             .getOrElse { rejectInvalid(it.message ?: "invalid patch") }
         return normalized
     }
@@ -471,15 +512,19 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
         d("generationConfig", old.generationConfig, next.generationConfig)
         d("acceptContext", old.acceptContext, next.acceptContext)
         d("maxSteps", old.maxSteps, next.maxSteps)
+        d("category", old.category, next.category)
+        if (!old.enabled && next.enabled) {
+            out += DiffLine("$target.access", null, summarize(next))
+        } else {
+            d("capabilities", old.capabilities, next.capabilities)
+        }
         if (old.systemPrompt != next.systemPrompt)
             out += DiffLine("$target.systemPrompt", "<${old.systemPrompt.length} chars>", "<${next.systemPrompt.length} chars>")
         return out
     }
 
     private fun summarize(p: WorkspaceSubagentPreset): String =
-        "key='${p.key}' name='${p.name}' enabled=${p.enabled} steps=${p.maxSteps}"
-
-    companion object {
-        private const val MAX_LIBRARY_PRESETS = 64
-    }
+        "key='${p.key}' name='${p.name}' enabled=${p.enabled} steps=${p.maxSteps} " +
+            "category=${p.category} capabilities=${p.capabilities} acceptContext=${p.acceptContext}" +
+            if (p.legacyWorkspaceAccess) " legacyWorkspaceAccess=true" else ""
 }

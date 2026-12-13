@@ -921,6 +921,10 @@ object FileFolders {
     /** 文件管理器的文件库：用户自己的目录结构，和 upload 互不共用文件（发送、收录都是复制）。 */
     const val LIBRARY = "library"
 
+    /** 看板的图片：每块看板一个子目录，面板里用 `asset:名字` 引用；随备份走。 */
+    const val BOARDS = "boards"
+    const val COMPANION_MATERIALS = "companion_materials"
+
     /** 子代理运行日志专用持久目录: 不在启动时清空, 重启后仍可读历史运行过程 */
     const val SUBAGENT_RUNS = "subagent_runs"
 

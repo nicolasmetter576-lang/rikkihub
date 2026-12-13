@@ -6,6 +6,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset.PromptSection
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.utils.JsonInstant
 import org.junit.Assert.assertEquals
@@ -22,6 +23,55 @@ class WorkspaceSubagentPresetCodecTest {
         key = "reviewer", name = "Reviewer", description = "Inspect correctness and safety.",
         systemPrompt = "Review the delegated scope and provide evidence.",
     )
+
+    @Test
+    fun sectionsKeepDisabledTextPrivateAndPreserveExecutionIdentityForLabelChanges() {
+        val parts = listOf(
+            PromptSection("private title", "One\n\nTwo", true),
+            PromptSection("hidden", "secret", false),
+            PromptSection("empty", "  ", true),
+            PromptSection("end", "Three", true),
+        )
+        val role = preset().withSections(parts)
+        assertEquals("One\n\nTwo\n\nThree", role.systemPrompt)
+        assertEquals(role, WorkspaceSubagentPresets.parse(WorkspaceSubagentPresets.encode(listOf(role))).single())
+        val renamed = role.withSections(parts.map { it.copy(title = "new") })
+        assertTrue(WorkspaceSubagentPresets.sameExecution(role, renamed))
+        assertEquals(WorkspaceSubagentPresets.executionFingerprint(listOf(role)),
+            WorkspaceSubagentPresets.executionFingerprint(listOf(renamed)))
+        val moved = role.withSections(parts.reversed())
+        assertEquals("Three\n\nOne\n\nTwo", moved.systemPrompt)
+        assertFalse(WorkspaceSubagentPresets.sameExecution(role, moved))
+    }
+
+    @Test
+    fun wholePromptEditLeavesAdjacentParagraphsAndDisabledBlocksIntact() {
+        val parts = listOf(
+            PromptSection("A", "First\n\nParagraph", true),
+            PromptSection("B", "Unsent", false),
+            PromptSection("C", "Last", true),
+        )
+        val changed = preset().withSections(parts).withWholePrompt("First\n\nParagraph\n\nReplacement")
+        assertEquals(parts.take(2) + parts.last().copy(content = "Replacement"), changed.promptSections)
+        val joined = changed.withWholePrompt("No separator")
+        assertEquals("No separator", joined.systemPrompt)
+        assertEquals(parts[1], joined.promptSections[1])
+        assertEquals(parts.map { it.title }, joined.promptSections.map { it.title })
+    }
+
+    @Test
+    fun inconsistentOrOverlongSectionPayloadsAreRejected() {
+        val valid = preset().withSections(listOf(PromptSection("name", "body", true)))
+        assertThrows(IllegalArgumentException::class.java) {
+            WorkspaceSubagentPresets.validate(valid.copy(systemPrompt = "stale"))
+        }
+        assertFalse(WorkspaceSubagentPresets.validPrompt(valid.withSections(valid.promptSections +
+            PromptSection("disabled", "x".repeat(SUBAGENT_MAX_FIELD_CHARS), false))))
+        val encoded = WorkspaceSubagentPresets.encode(listOf(valid))
+        assertThrows(IllegalArgumentException::class.java) {
+            WorkspaceSubagentPresets.parse(encoded.replace("\"title\":", "\"unknown\":"))
+        }
+    }
 
     @Test
     fun emptyAndRoundTripAreStable() {

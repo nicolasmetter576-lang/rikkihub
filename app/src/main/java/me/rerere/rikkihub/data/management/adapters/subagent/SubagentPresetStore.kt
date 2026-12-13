@@ -54,6 +54,7 @@ class SubagentReadModel(private val read: ManagementReadPort, private val epoch:
     }
 
     suspend fun snapshot(): Snapshot {
+        val libToken = read.collectionToken(SubagentCollections.LIBRARY)
         val libIds = read.snapshotIds(SubagentCollections.LIBRARY)
         val library = libIds.map { id ->
             val json = read.readObjectJson("room.subagentLibrary", id)
@@ -61,7 +62,6 @@ class SubagentReadModel(private val read: ManagementReadPort, private val epoch:
                     "library preset $id disappeared during plan")
             decodePresetJson(json)
         }
-        val libToken = read.collectionToken(SubagentCollections.LIBRARY)
         val wsIds = read.snapshotIds("room.workspaces").toSet()
         val wsPresets = LinkedHashMap<String, List<WorkspaceSubagentPreset>>()
         val wsTokens = LinkedHashMap<String, VersionToken>()
@@ -71,6 +71,7 @@ class SubagentReadModel(private val read: ManagementReadPort, private val epoch:
                 ?: VersionToken(epoch, 0, 0)
         }
         for (wsId in wsIds) {
+            val token = read.objectToken("room.workspacePresets", wsId) ?: continue
             val wsJson = read.readObjectJson("room.workspaces", wsId) ?: continue
             val presetsJson = (wsJson["subagentPresets"] as? kotlinx.serialization.json.JsonPrimitive)
                 ?.let { runCatching { it.jsonPrimitive.content }?.getOrNull() } ?: "[]"
@@ -78,9 +79,8 @@ class SubagentReadModel(private val read: ManagementReadPort, private val epoch:
                 ?: throw ProposalServiceError.DomainError(ProposalErrorCode.INVALID_VALUE,
                     "workspace $wsId has corrupt preset JSON; repair it before management writes")
             wsPresets[wsId] = presets
-            wsTokens[wsId] = read.objectToken("room.workspacePresets", wsId)
-                ?: VersionToken(epoch, 0, 0)
-            presets.forEach { p -> objTokens["ws:$wsId:${p.id}"] = VersionToken(epoch, 0, p.version) }
+            wsTokens[wsId] = token
+            presets.forEach { p -> objTokens["ws:$wsId:${p.id}"] = VersionToken(token.epoch, 0, p.version) }
         }
         return Snapshot(
             libraryToken = libToken,
@@ -95,11 +95,10 @@ class SubagentReadModel(private val read: ManagementReadPort, private val epoch:
 
     private fun decodePresetJson(json: JsonObject): WorkspaceSubagentPreset {
         return runCatching {
-            me.rerere.rikkihub.utils.JsonInstant.decodeFromJsonElement(
-                WorkspaceSubagentPreset.serializer(), json)
+            WorkspaceSubagentPresets.parseSnapshot(json.toString())
         }.getOrElse {
             throw ProposalServiceError.DomainError(ProposalErrorCode.INVALID_VALUE,
                 "corrupt library preset payload")
-        }.also { WorkspaceSubagentPresets.validate(it) }
+        }
     }
 }

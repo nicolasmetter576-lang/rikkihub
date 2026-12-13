@@ -40,7 +40,12 @@ sealed interface HistorySource {
     /** 对话里的模型（工具调用）；子代理的写入算在父消息上。 */
     @Serializable
     @SerialName("ai")
-    data class Ai(val conversationId: String, val messageId: String, val toolCallId: String? = null) : HistorySource {
+    data class Ai(
+        val conversationId: String,
+        val messageId: String,
+        val toolCallId: String? = null,
+        val companion: Boolean = false,
+    ) : HistorySource {
         val turn: TurnKey get() = TurnKey(conversationId, messageId)
     }
 
@@ -136,6 +141,7 @@ class BookHistory(
 
     /** 每一轮碰过哪些书（收尾只处理这些；进程重启后丢了由补收尾接上）。 */
     private val touched = ConcurrentHashMap<TurnKey, MutableSet<String>>()
+    private val companionTurns = ConcurrentHashMap.newKeySet<TurnKey>()
     private val finishing = ConcurrentHashMap<String, Mutex>()
     private val cleanedAt = ConcurrentHashMap<String, Long>()
     private val indexFlushJobs = ConcurrentHashMap<String, Job>()
@@ -306,6 +312,20 @@ class BookHistory(
         val raw = source.get()
         val context = lockContext.get()
         val source = raw ?: HistorySource.Manual
+        if (source is HistorySource.Ai) {
+            fun checkOwnership(file: File) {
+                storeOf(file)?.checkTurnAccess(file, source, companionTurns, isGenerating)
+            }
+            when (change) {
+                is WorkspaceChange.Overwrite -> checkOwnership(change.file)
+                is WorkspaceChange.Delete -> checkOwnership(change.file)
+                is WorkspaceChange.Moving -> {
+                    checkOwnership(change.from)
+                    checkOwnership(change.to)
+                }
+                is WorkspaceChange.Written, is WorkspaceChange.Created, is WorkspaceChange.Moved -> Unit
+            }
+        }
         lockGuarded {
             when (change) {
                 is WorkspaceChange.Overwrite -> storeOf(change.file)?.checkOverwrite(
@@ -700,6 +720,20 @@ class BookHistory(
      * 出错只记日志，交给补收尾（[scanAll]、[verify]，规则相同）。
      */
     fun finishTurn(conversationId: String, messageId: String) = finish(listOf(TurnKey(conversationId, messageId)))
+
+    internal suspend fun <T> withCompanionTurn(conversationId: String, messageId: String, block: suspend () -> T): T {
+        val writer = HistorySource.Ai(conversationId, messageId, companion = true)
+        companionTurns += writer.turn
+        return try {
+            withContext(sourceElement(writer)) { block() }
+        } finally {
+            companionTurns -= writer.turn
+            finishTurn(conversationId, messageId)
+        }
+    }
+
+    internal fun isCompanionGenerating(conversationId: String, messageId: String) =
+        TurnKey(conversationId, messageId) in companionTurns
 
     /** 一个对话的生成任务结束了：收尾这个对话里还没收尾的轮次（正在生成的那条跳过）。 */
     fun finishConversation(conversationId: String) = finish(touched.keys.filter { it.conversationId == conversationId })

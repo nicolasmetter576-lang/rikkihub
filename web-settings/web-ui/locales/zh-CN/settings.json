@@ -9,7 +9,7 @@
     "storage": "存储",
     "translator": "翻译",
     "cache_keep_alive": "缓存保活",
-    "subagent_presets": "子代理预设",
+    "subagent_presets": "专家库",
     "tool_execution": "工具执行",
     "prompt_templates": "提示词模板",
     "tuiqiao": "推敲",
@@ -271,6 +271,15 @@
     "stream_function_call_arguments_hint": "工具参数（如正在写入的文件正文）边生成边显示。仅支持 Vertex 上的 Gemini 3 及以后的模型；模型不接受时会自动退回原来的方式。",
     "save_config": "保存配置",
     "models_title": "模型",
+    "models_dev": {
+      "title": "models.dev 模型能力与参考价",
+      "builtin": "内置数据 · {{total}} 个型号",
+      "updated": "最近更新于 {{time}} · {{total}} 个型号",
+      "check": "检查更新",
+      "updating": "正在更新…",
+      "update_failed": "更新失败，继续使用原有数据。",
+      "status_failed": "暂时无法读取更新状态，可继续编辑模型。"
+    },
     "add_model": "添加模型",
     "fetch_remote": "拉取远程模型",
     "fetching_remote": "拉取中...",
@@ -337,12 +346,14 @@
       "custom_headers": "JSON 数组，如 [{\"name\": \"X-Header\", \"value\": \"v\"}]",
       "custom_bodies": "JSON 数组，如 [{\"key\": \"foo\", \"value\": \"bar\"}]",
       "context_length": "模型的上下文窗口（token），用于统计详情里的上下文占比；默认 1,000,000",
+      "detected_capabilities": "识别结果 · 输入 {{input}} · 输出 {{output}} · 能力 {{abilities}}",
       "pricing": "仅供统计估算，单位美元；空白表示未知，0 表示免费。",
       "pricing_reference": "models.dev 参考价（USD）：输入 {{input}} / 输出 {{output}} / 缓存 {{cached}}",
       "pricing_invalid": "请输入 0 到 1000000 之间的有效价格。"
     },
     "actions": {
-      "fill_reference_price": "填入参考价"
+      "fill_reference_price": "填入参考价",
+      "fill_capabilities": "填入识别到的能力"
     },
     "spend_limit": {
       "title": "消费上限",

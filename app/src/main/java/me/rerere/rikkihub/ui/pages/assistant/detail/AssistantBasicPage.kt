@@ -59,6 +59,9 @@ import me.rerere.rikkihub.ui.components.ui.FormItem
 import me.rerere.rikkihub.ui.components.ui.Select
 import me.rerere.rikkihub.ui.components.ui.TagsInput
 import me.rerere.rikkihub.ui.context.LocalSettings
+import me.rerere.rikkihub.ui.pages.chat.CollaborationSheet
+import me.rerere.rikkihub.ui.pages.chat.label
+import me.rerere.rikkihub.ui.pages.chat.rememberSpecialistLibrary
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.toFixed
 import org.koin.androidx.compose.koinViewModel
@@ -145,6 +148,30 @@ internal fun AssistantBasicContent(
                     )
                 }
             )
+
+            if (!CreatorAssistantDefinition.isCreator(assistant.id)) {
+                var showCollaboration by remember(assistant.id) { mutableStateOf(false) }
+                HorizontalDivider()
+                FormItem(
+                    modifier = Modifier.padding(8.dp),
+                    label = { Text(stringResource(R.string.collab_title)) },
+                    description = { Text(stringResource(R.string.collab_default_scope)) },
+                    tail = {
+                        TextButton(onClick = { showCollaboration = true }) {
+                            Text(assistant.collaboration?.mode?.label ?: stringResource(R.string.collab_auto_mode))
+                        }
+                    },
+                )
+                if (showCollaboration) {
+                    val library by rememberSpecialistLibrary()
+                    CollaborationSheet(
+                        assistant = assistant,
+                        library = library,
+                        onDismiss = { showCollaboration = false },
+                        onSave = { vm.updateCollaboration(assistant, it) },
+                    )
+                }
+            }
 
             HorizontalDivider()
 

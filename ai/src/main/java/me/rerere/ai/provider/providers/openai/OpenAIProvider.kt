@@ -10,6 +10,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -88,6 +89,7 @@ class OpenAIProvider(
 
                     val bodyStr = response.body?.string() ?: ""
                     val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+                    check(bodyJson["data"] !is JsonNull) { "OpenAI models data must be an array, received null" }
                     val data = bodyJson["data"]?.jsonArray ?: return@executeWithFailover emptyList()
 
                     data.mapNotNull { modelJson ->

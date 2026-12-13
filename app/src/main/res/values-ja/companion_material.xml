@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="material_unsupported">この形式には対応していません。画像、テキスト、PDF、DOCX、PPTX、EPUB を選んでください。</string>
+    <string name="material_empty">空のファイルです。別のファイルを選んでください。</string>
+    <string name="material_document_limit">文書は 1 件 20 MB までです。分割して選び直してください。</string>
+    <string name="material_missing">ファイルを開けません。読み取り権限を確認して選び直してください。</string>
+    <string name="material_no_text">文字を抽出できません。本文を貼り付けるか、画像を送ってください。</string>
+    <string name="material_discard_title">この下書きを破棄しますか？</string>
+    <string name="material_discard_body">指示、本文、添付ファイルを消去します。何も送信しません。</string>
+    <string name="material_discard">破棄</string>
+    <string name="material_close">閉じる</string>
+    <string name="material_no_recipient">下書きは保持されています。Fusion または Trine に切り替え、受信先のモデルを確認してください。</string>
+    <string name="material_changed">送信先、モデル、連携設定のいずれかが変わりました。新しい送信先を確認してください。</string>
+    <string name="material_change_to">%1$s に変更</string>
+    <string name="material_finish_first">メッセージの編集前に、個別送信の添付ファイルを送信または削除してください。</string>
+    <string name="material_saving">編集した画像を保存中です。保存後に送信してください。</string>
+</resources>

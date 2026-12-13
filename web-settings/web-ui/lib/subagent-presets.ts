@@ -1,5 +1,5 @@
 import type { ProviderProfile } from "../types/settings";
-import type { SubagentPresetDraft, WorkspaceSubagentPreset } from "../types/subagent-preset";
+import type { SpecialistPromptSection, SubagentPresetDraft, WorkspaceSubagentPreset } from "../types/subagent-preset";
 
 export const SUBAGENT_WORKER_PREAMBLE = [
   "You are a workspace subagent executing a delegated task for a parent assistant.",
@@ -10,6 +10,7 @@ export const SUBAGENT_WORKER_PREAMBLE = [
 export function newSubagentPresetDraft(): SubagentPresetDraft {
   return {
     key: "", name: "", description: "", systemPrompt: "", enabled: true,
+    category: "CUSTOM", capabilities: ["WORKSPACE_READ"],
     modelSelection: "workspace_default", modelId: null,
     generationConfig: { temperature: null, topP: null, maxTokens: null, reasoningLevel: "auto" },
     acceptContext: true, maxSteps: 24,
@@ -20,6 +21,8 @@ export function newSubagentPresetDraft(): SubagentPresetDraft {
 export function subagentPresetDraft(preset: SubagentPresetDraft): SubagentPresetDraft {
   return {
     key: preset.key, name: preset.name, description: preset.description, systemPrompt: preset.systemPrompt,
+    ...(preset.promptSections && { promptSections: preset.promptSections.map(({ title, content, enabled }) => ({ title, content, enabled })) }),
+    category: preset.category, capabilities: [...preset.capabilities],
     enabled: preset.enabled, modelSelection: preset.modelSelection, modelId: preset.modelId,
     generationConfig: {
       temperature: preset.generationConfig.temperature ?? null,
@@ -29,6 +32,50 @@ export function subagentPresetDraft(preset: SubagentPresetDraft): SubagentPreset
     },
     acceptContext: preset.acceptContext, maxSteps: preset.maxSteps,
   };
+}
+
+export function subagentPresetPayload(draft: SubagentPresetDraft) {
+  const data = subagentPresetDraft(draft);
+  if (!data.promptSections?.length) return data;
+  // Avoid sending the whole prompt twice, especially for long multibyte prompts.
+  const { systemPrompt: _, ...payload } = data;
+  return payload;
+}
+
+export function withPromptSections(draft: SubagentPresetDraft, promptSections: SpecialistPromptSection[]): SubagentPresetDraft {
+  const systemPrompt = promptSections.filter((part) => part.enabled && part.content.trim())
+    .map((part) => part.content).join("\n\n");
+  return { ...draft, systemPrompt, promptSections };
+}
+
+export function withWholePrompt(draft: SubagentPresetDraft, text: string): SubagentPresetDraft {
+  if (draft.systemPrompt === text) return draft;
+  if (!draft.promptSections?.length) return { ...draft, systemPrompt: text };
+  const sections = draft.promptSections.map((section) => ({ ...section }));
+  const active = sections.filter((section) => section.enabled && section.content.trim());
+  if (!active.length) {
+    const empty = sections.find((part) => part.enabled);
+    if (empty) empty.content = text;
+    else sections.push({ title: "", content: text, enabled: true });
+    return withPromptSections(draft, sections);
+  }
+  let start = 0;
+  let end = active.length - 1;
+  let middle = text;
+  while (start < end && middle.startsWith(active[start].content + "\n\n")) {
+    middle = middle.slice(active[start++].content.length + 2);
+  }
+  while (start < end && middle.endsWith("\n\n" + active[end].content)) {
+    middle = middle.slice(0, -active[end--].content.length - 2);
+  }
+  const lines = middle.split("\n\n");
+  for (let i = start; i <= end; i++) {
+    active[i].content = i === end ? lines.slice(i - start).join("\n\n") : lines[i - start] ?? "";
+  }
+  const result = withPromptSections(draft, sections);
+  if (result.systemPrompt === text || !text.trim()) return result;
+  active.forEach((section, i) => { section.content = i === 0 ? text : ""; });
+  return withPromptSections(draft, sections);
 }
 
 export function uniqueSubagentPresetKey(key: string, presets: readonly WorkspaceSubagentPreset[]): string {
@@ -43,13 +90,17 @@ export function uniqueSubagentPresetKey(key: string, presets: readonly Workspace
 }
 
 export function cloneSubagentPreset(preset: WorkspaceSubagentPreset, presets: readonly WorkspaceSubagentPreset[]): SubagentPresetDraft {
-  return { ...subagentPresetDraft(preset), key: uniqueSubagentPresetKey(preset.key, presets) };
+  return {
+    ...subagentPresetDraft(preset), key: uniqueSubagentPresetKey(preset.key, presets), category: "CUSTOM",
+    capabilities: preset.builtinKind ? preset.capabilities.filter((item) => item !== "BOARD")
+      : preset.legacyWorkspaceAccess ? ["WORKSPACE_READ"] : [...preset.capabilities],
+  };
 }
 
 /** No provider object (which can contain API keys) is retained in the model picker. */
-export function subagentPresetModels(providers: readonly ProviderProfile[] = []): Array<{ value: string; label: string }> {
+export function subagentPresetModels(providers: readonly ProviderProfile[] = [], requiresTools = true): Array<{ value: string; label: string }> {
   return providers.filter((p) => p.enabled).flatMap((p) => p.models
-    .filter((m) => m.type === "CHAT" && (m.abilities ?? []).includes("TOOL") && !disabledModelOverwrite(m.providerOverwrite))
+    .filter((m) => m.type === "CHAT" && (!requiresTools || (m.abilities ?? []).includes("TOOL")) && !disabledModelOverwrite(m.providerOverwrite))
     .map((m) => ({ value: m.id, label: `${p.name} / ${m.displayName || m.modelId}` })));
 }
 
@@ -72,7 +123,16 @@ export function subagentPresetModelConfigConflict(
   const explicitReasoning = (draft.generationConfig.reasoningLevel ?? "auto") !== "auto";
   if (explicitReasoning) ["reasoning_effort", "reasoning", "thinking", "enable_thinking", "thinking_mode", "thinking_budget", "thinkingConfig", "thinking_config", "thinkingBudget", "thinkingLevel", "includeThoughts"].forEach((key) => configured.add(key));
   const roleFields = new Set(["messages", "system", "instructions", "input", "contents", "systemInstruction", "system_instruction"]);
+  const toolFields = new Set(["tools", "functions", "toolchoice", "functioncall", "toolconfig", "functioncallingconfig",
+    "allowedfunctionnames", "allowedtools", "paralleltoolcalls", "mcpservers", "requireapproval",
+    "toolapproval", "approvalrequestid", "toolresources", "tooluse", "previousresponseid"]);
+  function overridesTools(key: string, value: unknown): boolean {
+    if (key.split(/[./[\]]/).some((part) => toolFields.has(part.toLowerCase().replaceAll("_", "")))) return true;
+    return typeof value === "object" && value != null &&
+      Object.entries(value).some(([name, child]) => overridesTools(name, child));
+  }
   return (model?.customBodies ?? []).some((body) => {
+    if (overridesTools(body.key, body.value)) return true;
     const path = body.key.split(/[./[\]]/).filter(Boolean);
     if (roleFields.has(path[0] ?? "") || (body.key === "stream" && body.value !== true)) return true;
     const objectValue = typeof body.value === "object" && body.value !== null && !Array.isArray(body.value)
@@ -89,7 +149,9 @@ export function validateSubagentPresetDraft(draft: SubagentPresetDraft, presets:
   if (presets.some((p) => p.key === draft.key && p.id !== editingId)) return "key_duplicate";
   if (!draft.name.trim() || draft.name.trim().length > 48) return "name_invalid";
   if (!draft.description.trim() || draft.description.trim().length > 240) return "description_invalid";
-  if (!draft.systemPrompt.trim() || draft.systemPrompt.length > 32768) return "prompt_invalid";
+  if (!draft.systemPrompt.trim() || draft.systemPrompt.length > 32768 ||
+      (draft.promptSections?.reduce((size, block) => size + block.content.length, 0) ?? 0) > 32768 ||
+      (draft.promptSections?.length ?? 0) > 128) return "prompt_invalid";
   if (draft.modelSelection === "fixed" && !draft.modelId) return "model_invalid";
   const { temperature, topP, maxTokens } = draft.generationConfig;
   if (temperature != null && (!Number.isFinite(temperature) || temperature < 0 || temperature > 2)) return "params_invalid";

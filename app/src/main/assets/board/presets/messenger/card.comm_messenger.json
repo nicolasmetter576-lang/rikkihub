@@ -1,0 +1,132 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.comm_messenger",
+  "kind": "preset",
+  "name": "通讯器 / 消息终端",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "多频道通讯面板，支持聊天消息、控制台终端与无线电台三种风格，附带未读标记、快捷回复与输入草稿保留。",
+  "tags": [
+    "卡片",
+    "通讯",
+    "消息",
+    "终端",
+    "电台",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 4
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.comm_messenger",
+      "aliases": [
+        "card.messenger",
+        "card.comms"
+      ],
+      "category": "card",
+      "name": "通讯器 / 消息终端",
+      "description": "在聊天、终端或电台风格中展示多频道消息流，支持未读提示、快捷回复填入与跨重绘草稿保留。",
+      "tags": [
+        "卡片",
+        "通讯",
+        "消息"
+      ],
+      "requires": {
+        "minRuntimeVersion": 4,
+        "modules": [
+          "messenger"
+        ]
+      },
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "variant": {
+          "type": "enum",
+          "default": "chat",
+          "enum": [
+            "chat",
+            "terminal",
+            "radio"
+          ],
+          "desc": "展示风格：chat（气泡聊天）/ terminal（等宽终端）/ radio（电台转录）"
+        },
+        "channelsBind": {
+          "type": "string",
+          "default": "channels",
+          "desc": "频道数组状态路径"
+        },
+        "allowInput": {
+          "type": "boolean",
+          "default": true,
+          "desc": "是否显示底部回复输入框（仅填入聊天输入框，不直接发送）"
+        },
+        "replyTemplate": {
+          "type": "string",
+          "default": "${t.replyTemplate}",
+          "desc": "快捷回复与输入框填入聊天框的格式模板，支持 {{channel}} 与 {{text}}"
+        },
+        "emptyText": {
+          "type": "string",
+          "default": "${t.empty}",
+          "desc": "无消息时的空态提示"
+        },
+        "wide": {
+          "type": "boolean",
+          "default": false,
+          "desc": "宽屏下是否通栏展示"
+        }
+      },
+      "agentGuide": "在 state.channels（或自定义 channelsBind 路径）中维护频道数组（每项含 id、name、可选 freq/status/signal/unread、messages: [{ from, side, text, time, level?, read? }] 与可选 quickReplies）。新消息到来时追加到对应频道 messages 并可更新 unread；保持每个频道精简在最近 10~20 条以内。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "messenger",
+        "variant": "${params.variant}",
+        "channelsBind": "${params.channelsBind}",
+        "allowInput": "${params.allowInput}",
+        "replyTemplate": "${params.replyTemplate}",
+        "emptyText": "${params.emptyText}",
+        "wide": "${params.wide}"
+      },
+      "i18n": {
+        "zh": {
+          "name": "通讯器 / 消息终端",
+          "description": "在聊天、终端或电台风格中展示多频道消息流，支持未读提示、快捷回复填入与跨重绘草稿保留。",
+          "tags": [
+            "卡片",
+            "通讯",
+            "消息"
+          ],
+          "strings": {
+            "empty": "暂无消息记录。",
+            "replyTemplate": "回复[{{channel}}]：{{text}}"
+          }
+        },
+        "en": {
+          "name": "Messenger / Comms Terminal",
+          "description": "Multi-channel communicator in chat, terminal, or radio style with unread indicators, quick replies, and draft persistence.",
+          "tags": [
+            "card",
+            "comms",
+            "general"
+          ],
+          "strings": {
+            "empty": "No messages yet.",
+            "replyTemplate": "Reply [{{channel}}]: {{text}}"
+          }
+        }
+      }
+    }
+  ]
+}

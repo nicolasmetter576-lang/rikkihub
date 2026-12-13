@@ -249,6 +249,35 @@ class AcpSessionManagerConcurrencyTest {
     )
 
     @Test
+    fun currentChannelLeaseNeverStartsOrReplacesTheProcess() = runBlocking {
+        withTimeout(10_000L) {
+            val (manager, _, spawned) = buildFixture { FakeAcpSubprocess() }
+            val id = Uuid.random()
+            suspend fun errorFor(sid: String) =
+                runCatching { manager.withCurrentChannel(id, sid) { Unit } }.exceptionOrNull()
+            assertTrue(errorFor("missing") is AcpClosedException)
+            assertEquals(0, spawned.size)
+            val opened = manager.withAgent(testLaunch(id)) { live ->
+                live.session.open(null, "/workspace", null).channel.also(live::useMainChannel)
+            }
+            try {
+                assertTrue(errorFor("another") is AcpClosedException)
+                manager.withCurrentChannel(id, opened.sessionId) {
+                    assertTrue(it === opened)
+                    assertTrue(manager.isRunning(id))
+                    assertTrue(errorFor(opened.sessionId) is CliBusyException)
+                }
+                assertFalse(manager.isRunning(id))
+                opened.close()
+                assertTrue(errorFor(opened.sessionId) is AcpClosedException)
+                assertEquals(1, spawned.size)
+            } finally {
+                manager.closeConversation(id)
+            }
+        }
+    }
+
+    @Test
     fun `every agent process gets its conversation's history and skills folders bound`(): Unit = runBlocking {
         withTimeout(10_000L) {
             val requests = CopyOnWriteArrayList<WorkspaceSubprocessRequest>()

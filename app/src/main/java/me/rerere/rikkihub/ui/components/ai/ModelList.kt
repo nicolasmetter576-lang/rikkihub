@@ -254,30 +254,6 @@ fun ModelSelector(
         modelFilter = modelFilter,
     )
 
-    ModelSelectorButton(
-        state = state,
-        modifier = modifier,
-        onlyIcon = onlyIcon,
-        allowClear = allowClear,
-        onClear = onClear ?: { onSelect(Model()) },
-    )
-
-    ModelListSheet(
-        state = state,
-        onSelect = onSelect,
-    )
-}
-
-@Composable
-internal fun ModelSelectorButton(
-    state: ModelListState,
-    modifier: Modifier = Modifier,
-    onlyIcon: Boolean = false,
-    allowClear: Boolean = false,
-    onClear: () -> Unit = {},
-    /** 仅图标样式下的长按动作（聊天工具栏：打开提供商页）。 */
-    onLongClick: (() -> Unit)? = null,
-) {
     val model = state.currentModel
 
     if (!onlyIcon) {
@@ -307,7 +283,7 @@ internal fun ModelSelectorButton(
             }
             if (allowClear && (model != null || state.modelId != null)) {
                 IconButton(
-                    onClick = onClear,
+                    onClick = onClear ?: { onSelect(Model()) },
                 ) {
                     Icon(
                         imageVector = HugeIcons.Cancel01,
@@ -317,17 +293,12 @@ internal fun ModelSelectorButton(
             }
         }
     } else {
-        // IconButton 没有长按：同样大小的圆形点按区，点按开模型列表
         Box(
             modifier = Modifier
                 .minimumInteractiveComponentSize()
                 .size(40.dp)
                 .clip(CircleShape)
-                .combinedClickable(
-                    role = Role.Button,
-                    onClick = { state.open() },
-                    onLongClick = onLongClick,
-                ),
+                .clickable(role = Role.Button) { state.open() },
             contentAlignment = Alignment.Center,
         ) {
             if (model != null) {
@@ -345,6 +316,11 @@ internal fun ModelSelectorButton(
             }
         }
     }
+
+    ModelListSheet(
+        state = state,
+        onSelect = onSelect,
+    )
 }
 
 @Composable

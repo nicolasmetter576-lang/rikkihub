@@ -1,0 +1,63 @@
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+
+package me.rerere.rikkihub.ui.pages.chat
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.dp
+import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.model.SubagentEdit
+import me.rerere.rikkihub.data.model.SubagentState
+import me.rerere.rikkihub.ui.theme.formLabel
+
+@Composable
+internal fun RepairRow(reason: String, editable: Boolean, onRepair: () -> Unit) {
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Hint(reason, warning = true)
+        TextButton(onClick = onRepair, enabled = editable) { Text(stringResource(R.string.dispatch_repair)) }
+    }
+}
+
+@Composable
+internal fun SubagentSwitches(
+    state: SubagentState,
+    mode: CollaborationMode,
+    defaults: Boolean,
+    editable: Boolean,
+    onEdit: (SubagentEdit) -> Unit,
+) {
+    val title = when (mode) {
+        CollaborationMode.SOLO -> R.string.dispatch_title
+        CollaborationMode.FUSION -> if (state.legacyWorkspace) R.string.dispatch_legacy_tool else return
+        CollaborationMode.TRINE -> R.string.dispatch_steward
+    }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(state.enabled, editable, Role.Switch) {
+            onEdit(SubagentEdit(state.revision, "enabled", it))
+        },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(stringResource(title), Modifier.weight(1f), style = MaterialTheme.typography.formLabel)
+        if (!defaults && state.overrideEnabled != null) {
+            TextButton(enabled = editable, onClick = { onEdit(SubagentEdit(state.revision, "enabled")) }) {
+                Text(stringResource(R.string.dispatch_restore))
+            }
+        }
+        Switch(checked = state.enabled, enabled = editable, onCheckedChange = null, modifier = Modifier.scale(0.86f))
+    }
+}

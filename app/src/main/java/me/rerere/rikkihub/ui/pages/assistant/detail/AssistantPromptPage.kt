@@ -395,7 +395,7 @@ private fun AssistantPromptContent(
             colors = CustomColors.cardColorsOnSurfaceContainer
         ) {
             FormItem(
-                modifier = Modifier.padding(8.dp),
+                modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
                 label = {
                     Text(stringResource(R.string.assistant_page_preset_messages))
                 },
@@ -404,8 +404,8 @@ private fun AssistantPromptContent(
                 }
             )
             Column(
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                modifier = Modifier.padding(AppSpacing.sm)
+                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs)
             ) {
                 assistant.presetMessages.fastForEachIndexed { index, presetMessage ->
                     Column(
@@ -498,7 +498,7 @@ private fun AssistantPromptContent(
             colors = CustomColors.cardColorsOnSurfaceContainer
         ) {
             FormItem(
-                modifier = Modifier.padding(8.dp),
+                modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
                 label = {
                     Text(stringResource(R.string.assistant_page_regex_title))
                 },
@@ -507,8 +507,8 @@ private fun AssistantPromptContent(
                 }
             )
             Column(
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                modifier = Modifier.padding(horizontal = 8.dp)
+                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs)
             ) {
                 val haptic = LocalHapticFeedback.current
                 val scripts = assistant.promptPreset.regexScripts
@@ -522,7 +522,7 @@ private fun AssistantPromptContent(
                     onSettle = { fromIndex, toIndex ->
                         updateScripts(scripts.toMutableList().apply { add(toIndex, removeAt(fromIndex)) })
                     },
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
                 ) { index, regex, isDragging ->
                     key(regex.id.ifEmpty { index.toString() }) {
                         ReorderableItem(

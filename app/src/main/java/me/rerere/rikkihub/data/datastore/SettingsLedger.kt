@@ -104,6 +104,8 @@ internal data class SettingsOperationReceipt(
     val afterCollections: Map<String, Long> = emptyMap(),
 )
 
+internal const val SHARED_CLI_WORKSPACE_KEY = "setting:sharedCliWorkspaceId"
+
 internal fun settingsObjects(settings: Settings): Map<String, Any?> = buildMap {
     settings.assistants.forEach { put("assistant:${it.id}", it) }
     settings.providers.forEach { provider ->
@@ -145,7 +147,7 @@ internal fun settingsObjects(settings: Settings): Map<String, Any?> = buildMap {
     put("setting:assistantId", settings.assistantId)
     put("setting:favoriteModels", settings.favoriteModels)
     put("setting:deletedAssistantIds", settings.deletedAssistantIds)
-    put("setting:sharedCliWorkspaceId", settings.sharedCliWorkspaceId ?: "")
+    put(SHARED_CLI_WORKSPACE_KEY, settings.sharedCliWorkspaceId ?: "")
     put("setting:defaultCliPermissionMode", settings.defaultCliPermissionMode.name)
     put("setting:cliAgentDefaults", settings.cliAgentDefaults)
     put("setting:cliHistoryPrompt", settings.cliHistoryPrompt)

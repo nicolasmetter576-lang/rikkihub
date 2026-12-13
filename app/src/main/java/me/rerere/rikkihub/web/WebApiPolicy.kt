@@ -5,6 +5,7 @@ import io.ktor.http.Cookie
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
 import io.ktor.server.application.install
@@ -159,6 +160,15 @@ fun requireCliControlAllowed(config: WebAuthConfig) {
         throw WebCliControlForbiddenException()
     }
 }
+
+internal fun ApplicationCall.canAccessConversationDetails(config: WebAuthConfig): Boolean =
+    when (webAuthState(config.jwtEnabled, config.accessPassword)) {
+        WebAuthState.ACTIVE -> principal<WebJwt>()?.let {
+            !it.id.isNullOrBlank() && (it.expiresAtMillis ?: 0) > System.currentTimeMillis()
+        } == true
+        WebAuthState.DISABLED -> config.localhostOnly && principal<WebOpenAccessPrincipal>() != null
+        WebAuthState.PASSWORD_MISSING -> false
+    }
 
 /**
  * Error serialization for the web API: stable JSON `{error, code, errorCode}`

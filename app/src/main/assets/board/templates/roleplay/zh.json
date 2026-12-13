@@ -1,0 +1,153 @@
+{
+  "name": "角色扮演",
+  "description": "场景地图、状态条、随身物品和线索卡，支持上滑小画板与自由状态栏。",
+  "guide": "这块看板跟随一场角色扮演。保持现有结构，只更新数值：\n- 场景标题（`theme.header`）显示 state 里的 `location`、`time` 和 `weather`。\n- 场景地图（背景面板）：`location` / `location_id` 保持在当前地点；剧情到达或提到新地点时加进 `places`，两地之间的路线明确后加进 `routes`。`time` 和 `weather` 按剧情设置。\n- 状态（固定在状态条上）：`meters` 是主角的数值条（当前值和上限），只在剧情明确时才改。`conditions` 是受伤、情绪之类的短标签，状态结束就删掉。\n- 随身物品：主角现在带着的东西；物品的获得、用掉和丢弃都跟着剧情走。\n- 线索：用一两行写最新的线索或悬而未决的问题；有更好的就替换掉。\n只有剧情反复出现的内容才新增面板或专用的 `tray:true` 小画板，看板保持精简。",
+  "ops": [
+    {
+      "op": "theme.set",
+      "value": {
+        "dockStyle": "card",
+        "header": {
+          "title": "location",
+          "subtitle": [
+            "time",
+            "weather"
+          ]
+        }
+      }
+    },
+    {
+      "op": "panel.add",
+      "id": "map",
+      "title": "场景地图",
+      "type": "component",
+      "background": true,
+      "content": "{\"type\":\"column\",\"children\":[{\"type\":\"row\",\"children\":[{\"type\":\"chip\",\"text\":\"{{time}} · {{weather}}\"},{\"type\":\"chip\",\"dot\":false,\"icon\":\"📍\",\"text\":\"{{location}}\"}]},{\"type\":\"map\",\"aspect\":\"4:3\",\"layerBind\":\"floor\",\"currentBind\":\"location_id\",\"markersBind\":\"places\",\"pathsBind\":\"routes\",\"action\":{\"label\":\"前往此处 ↵\",\"fill\":\"前往{{item.label}}\"},\"layers\":[{\"id\":\"1F\",\"label\":\"1F 地面\",\"svg\":\"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 300'><rect width='400' height='300' fill='#141a21'/><g stroke='#2a3440' stroke-width='1'><path d='M0 60H400M0 120H400M0 180H400M0 240H400M80 0V300M160 0V300M240 0V300M320 0V300'/></g><circle cx='120' cy='90' r='46' fill='none' stroke='#3a4a5c' stroke-width='2'/></svg>\"},{\"id\":\"2F\",\"label\":\"2F 高处\",\"svg\":\"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 300'><rect width='400' height='300' fill='#11161c'/><rect x='60' y='50' width='280' height='200' rx='18' fill='none' stroke='#3a4a5c' stroke-width='2' stroke-dasharray='6 4'/></svg>\"}]}]}"
+    },
+    {
+      "op": "panel.add",
+      "id": "status",
+      "title": "状态",
+      "type": "component",
+      "pinned": true,
+      "content": "{\"type\":\"column\",\"gap\":10,\"children\":[{\"type\":\"list\",\"bind\":\"meters\",\"item\":{\"type\":\"bar\",\"label\":\"{{item.label}}\",\"bind\":\"item.value\",\"maxBind\":\"item.max\",\"format\":\"{value} / {max}\"}},{\"type\":\"tags\",\"bind\":\"conditions\"}]}"
+    },
+    {
+      "op": "panel.add",
+      "id": "items",
+      "title": "随身物品",
+      "type": "component",
+      "content": "{\"type\":\"items\",\"bind\":\"inventory\"}"
+    },
+    {
+      "op": "panel.add",
+      "id": "clue",
+      "title": "线索",
+      "type": "free",
+      "collapsed": false,
+      "content": "<style>.t{margin:2px auto;max-width:340px;border:1px solid color-mix(in srgb,var(--rk-fg) 10%,transparent);border-radius:calc(var(--rk-radius,14px) - 2px);padding:12px 14px;background:linear-gradient(135deg,var(--rk-surface-2),var(--rk-surface-low));color:var(--rk-fg);position:relative;overflow:hidden}.t h3{margin:0 0 3px;font-size:14px;font-weight:700}.t .n{color:var(--rk-warn);font-weight:600;font-size:12px;font-variant-numeric:tabular-nums}.t p{margin:6px 0 0;font-size:12px;color:var(--rk-muted);line-height:1.5}.t .seal{position:absolute;right:12px;top:10px;width:34px;height:34px;border:1.5px solid color-mix(in srgb,var(--rk-danger) 65%,transparent);border-radius:50%;color:color-mix(in srgb,var(--rk-danger) 75%,transparent);font:700 10px/31px var(--rk-font);text-align:center;animation:spin 14s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}</style><div class='t'><div class='seal'>???</div><h3 id='name'></h3><div class='n' id='code'></div><p id='desc'></p></div><script>function draw(s){var c=s.clue||{};document.getElementById('name').textContent=c.name||'';document.getElementById('code').textContent=c.code||'';document.getElementById('desc').textContent=c.desc||'';}draw(board.state);board.onState(draw);</script>"
+    },
+    {
+      "op": "state.set",
+      "value": {
+        "time": "23:47",
+        "weather": "细雨",
+        "floor": "1F",
+        "location": "广场入口",
+        "location_id": "gate",
+        "places": [
+          {
+            "id": "gate",
+            "label": "广场入口",
+            "x": 22,
+            "y": 72,
+            "layer": "1F",
+            "desc": "你进来的地方，铁门半开着。"
+          },
+          {
+            "id": "wheel",
+            "label": "摩天轮",
+            "x": 30,
+            "y": 30,
+            "layer": "1F",
+            "desc": "停转的摩天轮，顶端的灯还亮着。"
+          },
+          {
+            "id": "carousel",
+            "label": "旋转木马",
+            "x": 68,
+            "y": 52,
+            "layer": "1F",
+            "desc": "八音盒的旋律时断时续。"
+          },
+          {
+            "id": "deck",
+            "label": "观景台",
+            "x": 50,
+            "y": 40,
+            "layer": "2F",
+            "desc": "能俯瞰整个园区。"
+          }
+        ],
+        "routes": [
+          {
+            "from": "gate",
+            "to": "wheel"
+          },
+          {
+            "from": "gate",
+            "to": "carousel"
+          },
+          {
+            "from": "wheel",
+            "to": "carousel"
+          }
+        ],
+        "meters": [
+          {
+            "label": "体力",
+            "value": 82,
+            "max": 100
+          },
+          {
+            "label": "理智",
+            "value": 64,
+            "max": 100
+          },
+          {
+            "label": "剩余时间（分钟）",
+            "value": 13,
+            "max": 60
+          }
+        ],
+        "conditions": [
+          "淋湿",
+          "警觉"
+        ],
+        "inventory": [
+          {
+            "name": "手电筒",
+            "icon": "🔦",
+            "desc": "电量不多了。"
+          },
+          {
+            "name": "旧钥匙",
+            "icon": "🗝️",
+            "desc": "钥匙柄上刻着一个数字 7。"
+          },
+          {
+            "name": "硬币",
+            "icon": "🪙",
+            "count": 3,
+            "desc": "可以投进游乐设施。"
+          }
+        ],
+        "clue": {
+          "name": "半张入场券",
+          "code": "No. 013",
+          "desc": "背面写着：须由另一半拼合方可离开。"
+        }
+      }
+    }
+  ]
+}

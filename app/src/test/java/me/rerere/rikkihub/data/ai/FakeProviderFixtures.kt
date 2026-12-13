@@ -29,6 +29,9 @@ import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.WorkspaceToolIdentity
+import me.rerere.ai.ui.WorkspaceToolMode
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.rikkihub.data.ai.tools.createWorkspaceToolSnapshot
 import me.rerere.rikkihub.data.datastore.Settings
@@ -193,6 +196,14 @@ internal fun textStepScript(
         add(StreamChunk.Finish(finishReason = finishReason))
     }
 )
+
+internal fun testWorkspaceIdentity(stableId: String = BuiltinToolIds.WORKSPACE_READ_FILE) =
+    WorkspaceToolIdentity(
+        workspaceId = "ws-1",
+        stableId = stableId,
+        implementationId = stableId,
+        mode = WorkspaceToolMode.NORMAL,
+    )
 
 /** 回显参数的最小工具 (非写路径, 不产 edited_paths) */
 internal fun echoTool(name: String = "echo_tool"): Tool = Tool(

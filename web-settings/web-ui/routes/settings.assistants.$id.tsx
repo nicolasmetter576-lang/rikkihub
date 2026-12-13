@@ -11,6 +11,8 @@ import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
 import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
+import { GenericSubagentSettings } from "~/components/subagent-access";
+import { CollaborationSettingsDialog } from "~/components/collaboration-settings";
 import {
   ConfirmDeleteDialog,
   CreateNameDialog,
@@ -69,6 +71,7 @@ export default function SettingsAssistantDetailPage() {
   const [draft, setDraft] = React.useState<AssistantProfile | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [cloning, setCloning] = React.useState(false);
+  const [collaborationOpen, setCollaborationOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [workspaces, setWorkspaces] = React.useState<Workspace[]>([]);
@@ -137,6 +140,7 @@ export default function SettingsAssistantDetailPage() {
         ...draft,
         // 模板在「提示词模板」页单独设置；带回页面打开时的旧值会覆盖别处的选择
         promptTemplateId: undefined,
+        collaboration: undefined,
         // 归一化后写回；后端按字段 presence 处理，旧客户端缺键不会清空
         localTools: normalizeLocalTools(draft.localTools) ?? [],
         chatModelId: draft.chatModelId || null,
@@ -275,6 +279,13 @@ export default function SettingsAssistantDetailPage() {
           />
         </SettingsField>
         <SamplingFields draft={draft} onChange={updateDraft} />
+        {!creator ? <SettingsField label={t("workspace:collaboration.title")} hint={t("workspace:collaboration.assistant_hint")}>
+          <Button variant="outline" type="button" onClick={() => setCollaborationOpen(true)}>
+            {t("workspace:collaboration.edit")}
+          </Button>
+          <CollaborationSettingsDialog scope="assistants" id={assistant.id}
+            open={collaborationOpen} onOpenChange={setCollaborationOpen} />
+        </SettingsField> : null}
         {creator ? (
           <SettingsField label={t("assistants.fields.workspace")} hint={t("assistants.hints.creator_no_workspace")}>
             <span className="text-sm text-muted-foreground">{t("assistants.fields.no_workspace")}</span>
@@ -499,6 +510,7 @@ export default function SettingsAssistantDetailPage() {
 
       <div className="flex flex-col gap-2">
         <span className="text-sm font-medium">{t("assistants.local_tools.title")}</span>
+        {!creator && <GenericSubagentSettings key={assistant.id} id={assistant.id} />}
         <p className="text-xs text-muted-foreground">{t("assistants.local_tools.hint")}</p>
         <div className="flex flex-col gap-1 rounded-md border p-2">
           {LOCAL_TOOL_TYPES.map((toolType) => {

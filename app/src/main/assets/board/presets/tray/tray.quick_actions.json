@@ -1,0 +1,214 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.tray.quick_actions",
+  "kind": "preset",
+  "name": "快捷操作与常用指令台",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "单手拇指友好的上滑小画板：顶部核心微摘要 + 2x3 大按钮操作网格 + 底部常用项横滑快选。",
+  "tags": [
+    "小画板",
+    "快捷操作",
+    "指令",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "tray.quick_actions",
+      "aliases": [
+        "tray.action_deck"
+      ],
+      "category": "tray",
+      "name": "快捷操作与常用指令台",
+      "description": "提供高频按钮与常用项快选，点击直接填入聊天输入框且保持小画板开启便于连点。",
+      "tags": [
+        "小画板",
+        "操作台"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "themeDefaults": {
+        "trayHeight": 0.48
+      },
+      "params": {
+        "summaryTitleBind": {
+          "type": "string",
+          "default": "context.title"
+        },
+        "summaryTitleFallback": {
+          "type": "string",
+          "default": "${t.summary}"
+        },
+        "metersBind": {
+          "type": "string",
+          "default": "meters"
+        },
+        "actionsBind": {
+          "type": "string",
+          "default": "quickActions"
+        },
+        "maxActions": {
+          "type": "integer",
+          "default": 6,
+          "min": 2,
+          "max": 8
+        },
+        "quickItemsTitle": {
+          "type": "string",
+          "default": "${t.quickItems}"
+        },
+        "quickItemsBind": {
+          "type": "string",
+          "default": "quickItems"
+        },
+        "itemFilterKind": {
+          "type": "string",
+          "default": "none"
+        }
+      },
+      "agentGuide": "当对话存在反复使用的指令、常用动作或高频道具/短语时启用。通过 state.quickActions 维护 4~6 个清晰短按钮，每项写 { label, fill, icon?, style? }，点按后把 fill 填入输入框；想点按即发送就把 fill 换成 send。state.quickItems 常用项的写法相同。",
+      "panelDefaults": {
+        "type": "component",
+        "tray": true,
+        "bare": true,
+        "pinned": false,
+        "collapsed": false,
+        "dockOnly": false
+      },
+      "template": {
+        "type": "column",
+        "gap": 10,
+        "children": [
+          {
+            "type": "card",
+            "compact": true,
+            "children": [
+              {
+                "type": "row",
+                "gap": 8,
+                "align": "center",
+                "justify": "between",
+                "wrap": true,
+                "children": [
+                  {
+                    "type": "text",
+                    "bind": "${params.summaryTitleBind}",
+                    "fallback": "${params.summaryTitleFallback}",
+                    "style": "title",
+                    "ellipsis": true
+                  },
+                  {
+                    "type": "list",
+                    "bind": "${params.metersBind}",
+                    "direction": "row",
+                    "gap": 8,
+                    "limit": 2,
+                    "item": {
+                      "type": "bar",
+                      "compact": true,
+                      "label": "{{item.label}}",
+                      "bind": "item.value",
+                      "maxBind": "item.max",
+                      "format": "{value}/{max}",
+                      "color": "{{item.color}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "list",
+            "bind": "${params.actionsBind}",
+            "layout": "grid",
+            "columns": {
+              "narrow": 2,
+              "wide": 3
+            },
+            "gap": 8,
+            "limit": "${params.maxActions}",
+            "emptyText": "${t.empty}",
+            "item": {
+              "type": "button",
+              "label": "{{item.label}}",
+              "iconRef": "{{item.icon}}",
+              "style": "{{item.style}}",
+              "size": "touch",
+              "fill": "{{item.fill}}{{item.action.fill}}",
+              "send": "{{item.send}}{{item.action.send}}"
+            }
+          },
+          {
+            "type": "column",
+            "gap": 5,
+            "if": "${params.quickItemsBind}",
+            "children": [
+              {
+                "type": "text",
+                "text": "${params.quickItemsTitle}",
+                "style": "muted small"
+              },
+              {
+                "type": "list",
+                "bind": "${params.quickItemsBind}",
+                "scroll": "x",
+                "gap": 6,
+                "limit": 12,
+                "item": {
+                  "type": "chip",
+                  "text": "{{item.label}}",
+                  "iconRef": "{{item.icon}}",
+                  "dot": false,
+                  "action": {
+                    "fill": "{{item.fill}}{{item.action.fill}}",
+                    "send": "{{item.send}}{{item.action.send}}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "快捷操作与常用指令台",
+          "description": "提供高频按钮与常用项快选，点击直接填入聊天输入框且保持小画板开启便于连点。",
+          "tags": [
+            "小画板",
+            "操作台"
+          ],
+          "strings": {
+            "empty": "暂无快捷操作，可由代理按对话动态补充。",
+            "quickItems": "常用项",
+            "summary": "快捷操作台"
+          }
+        },
+        "en": {
+          "name": "Quick Actions Deck",
+          "description": "One-handed tray with summary header, 2x3 action buttons, and quick-pick strip.",
+          "tags": [
+            "tray",
+            "general"
+          ],
+          "strings": {
+            "empty": "No quick actions yet; they are added as the chat goes on.",
+            "quickItems": "Shortcuts",
+            "summary": "Quick actions"
+          }
+        }
+      }
+    }
+  ]
+}

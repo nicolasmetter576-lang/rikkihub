@@ -24,6 +24,8 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.privilege.PrivilegeLocalStore
@@ -84,12 +86,17 @@ class RikkihubAccessibilityService : AccessibilityService() {
             ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
             contentResolver.registerContentObserver(Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), false, enabledObserver)
             contentResolver.registerContentObserver(Settings.Secure.getUriFor(Settings.Secure.ACCESSIBILITY_ENABLED), false, enabledObserver)
-            localObserver = scope.launch { local.state.collect { refreshStatus() } }
+            localObserver = scope.launch {
+                combine(local.state, coordinator.ballEnabled) { config, enabled ->
+                    enabled && !config.userStoppedAssistiveBall && config.accessibilitySelectionCapture
+                }.distinctUntilChanged().collect { refreshStatus() }
+            }
         }
         refreshStatus()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        if (!coordinator.ballEnabled.value || local.state.value.userStoppedAssistiveBall) return
         val eventType = event.eventType
         val hasWindowWatchers = windowEventListeners.isNotEmpty()
         val selectionActive = current.value.selectionReadable && local.state.value.accessibilitySelectionCapture
@@ -274,7 +281,9 @@ class RikkihubAccessibilityService : AccessibilityService() {
         val screenshotCapable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
             connected &&
             (capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) != 0
-        val readable = windowContent && local.state.value.accessibilitySelectionCapture
+        val config = local.state.value
+        val readable = windowContent && coordinator.ballEnabled.value &&
+            !config.userStoppedAssistiveBall && config.accessibilitySelectionCapture
         if (!readable) selections.clear()
         val justConnected = connected && !current.value.keepAliveConnected
         current.value = AssistiveAccessibilityStatus(

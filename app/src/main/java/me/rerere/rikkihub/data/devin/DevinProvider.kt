@@ -126,6 +126,7 @@ class DevinProvider(
             cascadeId = params.sessionId.orEmpty(),
             customHeaders = providerSetting.mergeCustomHeaders(params.customHeaders),
             sensitiveContent = params.sensitiveContent,
+            requestCapture = params.requestCapture,
         )
         // 工作区禁用工具的最终 wire 保护：Devin 无 JSON body / tool_choice，
         // 这里在 GetChatMessage 编码发出之前检查 Field 10 的工具名；命中禁用

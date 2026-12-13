@@ -27,7 +27,7 @@ internal class FrozenPromptHost(
     /** 组装预算有限时要真实计数；预算不设限（默认）时历史用估算，省掉每步给全部历史分词。 */
     private val exactHistoryTokens: Boolean,
 ) : PromptHost {
-    private val memo = HashMap<String, String>()
+    private val memo = LinkedHashMap<String, String>()
     private val tokenCache = object : LinkedHashMap<String, Int>(256, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?) = size > TOKEN_CACHE_SIZE
     }
@@ -39,6 +39,8 @@ internal class FrozenPromptHost(
         val result = evaluate(text)
         return synchronized(memo) { memo.getOrPut(text) { result } }
     }
+
+    fun evaluations() = synchronized(memo) { memo.toMap() }
 
     override fun countTokens(text: String): Int {
         if (text.startsWith(OPAQUE_PREFIX)) {

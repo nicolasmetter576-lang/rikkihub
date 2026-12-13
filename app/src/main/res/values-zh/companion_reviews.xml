@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="review_automatic">已自动修订 %1$d/%2$d · 原稿已保留</string>
+    <string name="review_manual">已按建议修订 · 原稿已保留</string>
+    <string name="review_info">已检查</string>
+    <string name="review_suggestion">建议</string>
+    <string name="review_critical">严重问题</string>
+    <string name="review_expand">展开巡检报告</string>
+    <string name="review_collapse">收起巡检报告</string>
+    <string name="review_revise">按建议修订</string>
+    <string name="review_next">下轮参考</string>
+    <string name="review_log">查看运行日志</string>
+    <string name="review_open">查看协作对话</string>
+    <string name="review_ignore">忽略</string>
+    <string name="review_queued">已选意见会随你的下一条消息发出。</string>
+    <string name="review_keep_draft">修订会新增一个回复分支，随时可切回原稿。</string>
+    <string name="review_history">这是旧版报告，只能修订当前最后一条回复。</string>
+    <string name="review_private">当前未向主会话开放协作消息。</string>
+    <string name="review_busy">请等主会话回复结束。</string>
+    <string name="review_unavailable">暂时无法应用，请检查最新回复、接收者和待处理任务。</string>
+    <string name="review_running">%1$s 正在巡检</string>
+    <string name="review_waiting">排队 %1$d</string>
+    <string name="review_stop">停止</string>
+    <string name="review_stopping">停止中…</string>
+    <string name="review_role_change">已从%1$s切换到%2$s。接下来按当前职责和可用工具处理。</string>
+    <string name="review_switch">角色切换</string>
+    <string name="review_cli_unsupported">要直接调用专家，请使用内置 Antigravity 或支持工具的聊天模型。</string>
+    <string name="review_api_limit">仅本次内容就约需 %1$d 个词元，当前模型可用约 %2$d 个。请拆分资料或切换模型。</string>
+    <string name="review_continue_request">请查看上轮未完成的任务，先核对已经保存的改动，再继续处理剩余部分。不要重复已完成的操作。请在这里回复。</string>
+    <string name="review_incomplete">未完成</string>
+    <string name="review_incomplete_hint">未完成的任务不会用于修订或转交主会话。详情见运行日志。</string>
+    <string name="review_wrong_target">角色、看板或分支已变化。这份报告仅供查看。</string>
+    <string name="review_auto_summaries">生成报告时，待发空间只够放下所有建议和严重问题的摘要。</string>
+    <string name="review_auto_full">生成报告时待发空间不足，未将意见排入下轮。</string>
+    <string name="review_reference_full">待发空间不足，原选择已保留。请减少勾选或等其他信件送出后重试。</string>
+    <string name="review_reference_too_long">有单条意见超过 4,000 字，请取消勾选后重试。原选择已保留。</string>
+</resources>

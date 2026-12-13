@@ -1,0 +1,218 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.map.grid_floorplan",
+  "kind": "preset",
+  "name": "室内与场地网格图",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "标准方格平面图起步模板，带外墙、内隔断、出入口与命名分区，适合各类室内或场地空间布局。",
+  "tags": [
+    "地图",
+    "方格",
+    "平面图",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "map.grid_floorplan",
+      "category": "map",
+      "name": "室内与场地网格图",
+      "description": "12×8 标准方格场地平面，预置外墙、隔断、门与三个基础区域。",
+      "tags": [
+        "地图",
+        "方格",
+        "平面图"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "layerId": {
+          "type": "string",
+          "default": "1F",
+          "desc": "图层编号"
+        },
+        "layerLabel": {
+          "type": "string",
+          "default": "${t.layerLabel}",
+          "desc": "图层显示名称"
+        },
+        "cellSize": {
+          "type": "integer",
+          "default": 32,
+          "min": 12,
+          "max": 64,
+          "desc": "单格像素边长"
+        },
+        "scaleUnit": {
+          "type": "string",
+          "default": "${t.scaleUnit}",
+          "desc": "比例尺单位"
+        },
+        "scalePerCell": {
+          "type": "number",
+          "default": 2,
+          "min": 0.1,
+          "max": 1000,
+          "desc": "每格代表的实际距离"
+        }
+      },
+      "agentGuide": "用 board_map_canvas(action=\"paint\") 按场景调整房间、墙和门，用 board_map_units 摆放并移动单位标注；改行列数时调用 board_map_canvas(action=\"grid\")。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "map",
+        "version": 2,
+        "editable": true,
+        "iconPack": "core-map-v1",
+        "layers": [
+          {
+            "id": "${params.layerId}",
+            "label": "${params.layerLabel}",
+            "cols": 12,
+            "rows": 8,
+            "grid": {
+              "type": "square",
+              "cellSize": "${params.cellSize}",
+              "cellGap": 0,
+              "visible": true,
+              "coordLabels": true,
+              "color": "var(--rk-hairline)",
+              "width": 1,
+              "dash": "solid",
+              "opacity": 0.35
+            },
+            "scale": {
+              "perCell": "${params.scalePerCell}",
+              "unit": "${params.scaleUnit}"
+            },
+            "rules": [
+              {
+                "op": "rect_fill",
+                "from": [0, 0],
+                "to": [11, 7],
+                "fill": "surface-low",
+                "pattern": "tile"
+              },
+              {
+                "op": "rect_fill",
+                "from": [0, 0],
+                "to": [5, 4],
+                "fill": "accent-soft",
+                "pattern": "wood"
+              },
+              {
+                "op": "rect_border",
+                "from": [0, 0],
+                "to": [5, 4],
+                "preset": "wall"
+              },
+              {
+                "op": "rect_fill",
+                "from": [6, 0],
+                "to": [11, 4],
+                "fill": "surface-2",
+                "pattern": "tile"
+              },
+              {
+                "op": "rect_border",
+                "from": [6, 0],
+                "to": [11, 4],
+                "preset": "wall"
+              },
+              {
+                "op": "rect_fill",
+                "from": [0, 5],
+                "to": [11, 7],
+                "fill": "surface-low",
+                "pattern": "dots"
+              },
+              {
+                "op": "rect_border",
+                "from": [0, 0],
+                "to": [11, 7],
+                "preset": "wall_thick"
+              }
+            ],
+            "cells": {},
+            "edges": {
+              "v:2:6": { "preset": "door_open" },
+              "h:5:2": { "preset": "door_open" },
+              "h:5:9": { "preset": "door_closed" },
+              "h:8:5": { "preset": "door_open" }
+            },
+            "zones": [
+              {
+                "id": "z_a",
+                "label": "${t.zoneA}",
+                "from": [0, 0],
+                "to": [5, 4]
+              },
+              {
+                "id": "z_b",
+                "label": "${t.zoneB}",
+                "from": [6, 0],
+                "to": [11, 4]
+              },
+              {
+                "id": "z_corridor",
+                "label": "${t.zoneCorridor}",
+                "from": [0, 5],
+                "to": [11, 7]
+              }
+            ]
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "室内与场地网格图",
+          "description": "12×8 标准方格场地平面，预置外墙、隔断、门与三个基础区域。",
+          "tags": [
+            "地图",
+            "方格",
+            "平面图"
+          ],
+          "strings": {
+            "layerLabel": "一层",
+            "scaleUnit": "米",
+            "zoneA": "主区域 A",
+            "zoneB": "侧区域 B",
+            "zoneCorridor": "过道"
+          }
+        },
+        "en": {
+          "name": "Grid Floorplan",
+          "description": "12×8 square floorplan starter with outer walls, partitions, doors, and three named zones.",
+          "tags": [
+            "map",
+            "square",
+            "floorplan"
+          ],
+          "strings": {
+            "layerLabel": "Floor 1",
+            "scaleUnit": "m",
+            "zoneA": "Main Area A",
+            "zoneB": "Side Area B",
+            "zoneCorridor": "Corridor"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -6,9 +6,11 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -23,8 +25,13 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import me.rerere.ai.core.TokenUsage
+import me.rerere.rikkihub.service.ContextRun
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 
 /** What the agent declared in `initialize`. */
 data class AcpAgentInfo(
@@ -69,6 +76,7 @@ data class AcpRuntimeInfo(
     val usedTokens: Long? = null,
     val contextTokens: Long? = null,
     val title: String? = null,
+    val commandsReady: Boolean = commands.isNotEmpty(),
 ) {
     val hasCatalogChoices: Boolean
         get() = configOptions.isNotEmpty() || models.isNotEmpty() || modes.isNotEmpty()
@@ -104,12 +112,31 @@ sealed interface AcpOpenResult {
     data class Created(override val sessionId: String, val previousLost: Boolean) : AcpOpenResult
 }
 
-data class AcpPromptResult(val stopReason: String, val usage: JsonObject?)
+data class AcpPromptResult(
+    val stopReason: String,
+    val usage: JsonObject?,
+    val hasExplicitStopReason: Boolean = true,
+) {
+    /** The turn's token counts as the agent reported them; null when it reported none. */
+    fun tokenUsage(): TokenUsage? = usage?.let { usage ->
+        fun count(key: String) = (usage[key] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
+        TokenUsage(
+            promptTokens = count("inputTokens"),
+            completionTokens = count("outputTokens"),
+            cachedTokens = count("cachedReadTokens"),
+            totalTokens = count("totalTokens"),
+        )
+    }
+}
+
+/** A session [AcpSession.open] opened or reopened, and how. */
+data class AcpOpened(val channel: AcpSession.Channel, val result: AcpOpenResult)
 
 /**
- * One ACP agent process serving one conversation: handshake, opening a session (resume first,
- * see [open]), prompt turns with their updates and permission requests, and session settings.
- * [closeProcess] tells the process to go away (stdin EOF, then signals).
+ * One ACP agent process: handshake and the sessions opened in it ([open]), each a [Channel] with
+ * its own prompt turns, updates, permission requests and settings. Updates and permission requests
+ * are routed by their `sessionId`; ones for sessions without a channel are dropped (answered
+ * `cancelled`). [closeProcess] tells the process to go away (stdin EOF, then signals).
  */
 class AcpSession(
     stdout: InputStream,
@@ -121,6 +148,7 @@ class AcpSession(
     private class Turn(
         val onUpdate: (JsonObject) -> Unit,
         val onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
+        val record: ContextRun?,
     ) {
         val scope = CoroutineScope(SupervisorJob())
     }
@@ -134,18 +162,9 @@ class AcpSession(
         onNotification = ::onNotification,
     )
 
-    @Volatile private var turn: Turn? = null
-    // Session whose updates we accept; set before new/load/resume so load replays are seen.
-    @Volatile private var listeningSessionId: String? = null
-    @Volatile private var replayHadHistory = false
-
-    private val _runtime = MutableStateFlow(AcpRuntimeInfo())
-    val runtime: StateFlow<AcpRuntimeInfo> = _runtime.asStateFlow()
+    private val channels = ConcurrentHashMap<String, Channel>()
 
     lateinit var agent: AcpAgentInfo
-        private set
-
-    var sessionId: String? = null
         private set
 
     val closed get() = client.closed
@@ -153,11 +172,16 @@ class AcpSession(
 
     fun stderrTail(): String = client.stderrTail()
 
-    suspend fun initialize(): AcpAgentInfo {
+    /** The open session [id], if it has a channel. */
+    fun channel(id: String): Channel? = channels[id]
+
+    suspend fun initialize(advertiseCompaction: Boolean = false): AcpAgentInfo {
         client.start()
         val result = client.request("initialize", buildJsonObject {
             put("protocolVersion", 1)
-            putJsonObject("clientCapabilities") {}
+            putJsonObject("clientCapabilities") {
+                if (advertiseCompaction) putJsonObject("session") { putJsonObject("compaction") {} }
+            }
         }) as JsonObject
         val capabilities = result.obj("agentCapabilities")
         val sessionCapabilities = capabilities?.obj("sessionCapabilities")
@@ -188,150 +212,108 @@ class AcpSession(
     }
 
     /**
-     * Opens the conversation's session. A saved id is resumed when the agent supports it (no
-     * replay; an unknown id is an error). Otherwise it is loaded, ignoring the replayed history,
-     * and a replay without any user message counts as lost: agy "loads" unknown ids as empty
-     * sessions. A lost or missing id becomes a new session carrying [newSessionMeta]. Auth errors propagate.
+     * Opens a session. A saved id is resumed when the agent supports it (no replay; an unknown id is
+     * an error). Otherwise it is loaded, ignoring the replayed history, and a replay without any user
+     * message counts as lost: agy "loads" unknown ids as empty sessions. A lost or missing id becomes
+     * a new session carrying [newSessionMeta]. [reopenMeta] is sent with resume/load: agy keeps the
+     * appended system prompt of a resumed session only when it is sent again. Auth errors propagate.
      */
     suspend fun open(
         savedSessionId: String?,
         cwd: String,
         newSessionMeta: JsonObject?,
         mcpServers: JsonArray = JsonArray(emptyList()),
-    ): AcpOpenResult {
+        reopenMeta: JsonObject? = null,
+    ): AcpOpened {
         if (savedSessionId != null) {
-            if (tryReopen(savedSessionId, cwd, mcpServers)) return AcpOpenResult.Resumed(savedSessionId)
-            listeningSessionId = null
+            tryReopen(savedSessionId, cwd, mcpServers, reopenMeta)?.let {
+                return AcpOpened(it, AcpOpenResult.Resumed(savedSessionId))
+            }
         }
-        val result = client.request("session/new", buildJsonObject {
+        val params = buildJsonObject {
             put("cwd", cwd)
             put("mcpServers", mcpServers)
             newSessionMeta?.let { put("_meta", it) }
-        }) as JsonObject
-        val id = result.str("sessionId") ?: throw AcpException(AcpException.INTERNAL_ERROR, "session/new returned no sessionId")
-        activate(id, result)
-        return AcpOpenResult.Created(id, previousLost = savedSessionId != null)
+        }
+        // Register on the reader before the next frame: the command list can immediately follow the response.
+        val registration = Any()
+        var created: Channel? = null
+        var aborted = false
+        try {
+            client.request("session/new", params) { value ->
+                val result = value as? JsonObject
+                val id = result?.str("sessionId")?.takeIf { it.isNotBlank() }
+                    ?: throw AcpException(AcpException.INTERNAL_ERROR, "session/new returned no sessionId")
+                val channel = Channel(id, newSessionMeta, cwd, mcpServers)
+                channel.applySessionState(result)
+                synchronized(registration) {
+                    if (!aborted) {
+                        if (channels.putIfAbsent(id, channel) != null) {
+                            throw AcpException(AcpException.INTERNAL_ERROR, "session/new returned an active sessionId")
+                        }
+                        created = channel
+                    }
+                }
+            }
+            val channel = checkNotNull(created)
+            return AcpOpened(channel, AcpOpenResult.Created(channel.sessionId, previousLost = savedSessionId != null))
+        } catch (error: Throwable) {
+            synchronized(registration) {
+                aborted = true
+                created?.let { channels.remove(it.sessionId, it) }
+            }
+            throw error
+        }
     }
 
     private suspend fun tryReopen(
         id: String,
         cwd: String,
-        mcpServers: JsonArray = JsonArray(emptyList()),
-    ): Boolean {
+        mcpServers: JsonArray,
+        meta: JsonObject?,
+    ): Channel? {
         val params = buildJsonObject {
             put("sessionId", id)
             put("cwd", cwd)
             put("mcpServers", mcpServers)
+            meta?.let { put("_meta", it) }
+        }
+        if (!agent.resume && !agent.loadSession) return null
+        // Registered before the request so updates sent while reopening (a load's replay) reach it.
+        val channel = Channel(id, meta, cwd, mcpServers, reopened = true)
+        if (channels.putIfAbsent(id, channel) != null) {
+            throw AcpException(AcpException.INTERNAL_ERROR, "session already open")
         }
         try {
-            when {
-                agent.resume -> {
-                    listeningSessionId = id
-                    activate(id, client.request("session/resume", params) as? JsonObject)
-                    return true
-                }
-                agent.loadSession -> {
-                    listeningSessionId = id
-                    replayHadHistory = false
-                    val result = client.request("session/load", params) as? JsonObject
-                    if (!replayHadHistory) return false
-                    activate(id, result)
-                    return true
-                }
-                else -> return false
+            if (agent.resume) {
+                channel.applySessionState(client.request("session/resume", params) as? JsonObject)
+                return channel
             }
-        } catch (error: AcpException) {
-            if (error.code == AcpException.AUTH_REQUIRED) throw error
-            return false
+            val result = client.request("session/load", params) as? JsonObject
+            if (!channel.replayHadHistory) {
+                channels.remove(id, channel)
+                return null
+            }
+            channel.applySessionState(result)
+            return channel
+        } catch (error: Throwable) {
+            channels.remove(id, channel)
+            if (error !is AcpException || error.code == AcpException.AUTH_REQUIRED) throw error
+            return null
         }
-    }
-
-    private fun activate(id: String, result: JsonObject?) {
-        sessionId = id
-        listeningSessionId = id
-        _runtime.update { it.copy(usedTokens = null, contextTokens = null) }
-        result?.let { applySessionState(it) }
     }
 
     /**
-     * One prompt turn. Updates of this session go to [onUpdate] (the user-message echo is dropped)
-     * until the turn ends; permission requests go to [onPermission]. Cancelling the caller answers
-     * open permission requests with `cancelled`, sends `session/cancel` and waits up to
-     * [CANCEL_WAIT_MS] for the agent to end the turn, closing the process if it does not.
+     * Stops listening to session [id] if it has a channel and, best effort, tells the agent it may
+     * drop it (prompt changed, conversation reset); also for ids opened by an earlier process.
      */
-    suspend fun prompt(
-        blocks: List<JsonObject>,
-        onUpdate: (JsonObject) -> Unit,
-        onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
-    ): AcpPromptResult {
-        val id = checkNotNull(sessionId) { "No ACP session is open" }
-        val current = Turn(onUpdate, onPermission)
-        turn = current
-        try {
-            val response = client.call("session/prompt", buildJsonObject {
-                put("sessionId", id)
-                put("prompt", JsonArray(blocks))
-            })
-            try {
-                val result = response.await() as? JsonObject
-                return AcpPromptResult(result?.str("stopReason") ?: "end_turn", result?.obj("usage"))
-            } catch (cancel: CancellationException) {
-                withContext(NonCancellable) {
-                    current.scope.cancel()
-                    runCatching { client.notify("session/cancel", buildJsonObject { put("sessionId", id) }) }
-                    val ended = withTimeoutOrNull(CANCEL_WAIT_MS) { runCatching { response.await() } } != null
-                    if (!ended) closeProcess()
-                }
-                throw cancel
-            }
-        } finally {
-            current.scope.cancel()
-            if (turn === current) turn = null
-        }
-    }
-
-    suspend fun setConfigOption(configId: String, value: String) {
-        val id = checkNotNull(sessionId)
-        val result = client.request("session/set_config_option", buildJsonObject {
-            put("sessionId", id)
-            put("configId", configId)
-            put("value", value)
-        }) as? JsonObject
-        val options = result?.get("configOptions") as? JsonArray
-        if (options != null) {
-            _runtime.update { it.copy(configOptions = parseConfigOptions(options)) }
-        } else {
-            _runtime.update { info ->
-                info.copy(configOptions = info.configOptions.map { if (it.id == configId) it.copy(currentValue = value) else it })
-            }
-        }
-    }
-
-    suspend fun setModel(modelId: String) {
-        client.request("session/set_model", buildJsonObject {
-            put("sessionId", checkNotNull(sessionId))
-            put("modelId", modelId)
-        })
-        _runtime.update { it.copy(currentModelId = modelId) }
-    }
-
-    suspend fun setMode(modeId: String) {
-        client.request("session/set_mode", buildJsonObject {
-            put("sessionId", checkNotNull(sessionId))
-            put("modeId", modeId)
-        })
-        _runtime.update { it.copy(currentModeId = modeId) }
-    }
-
-    /** Best effort: tells the agent it may drop [id] (prompt changed, conversation reset). */
     suspend fun closeSession(id: String) {
-        if (!agent.close) return
-        runCatching { client.request("session/close", buildJsonObject { put("sessionId", id) }) }
-        if (sessionId == id) sessionId = null
+        channels.remove(id)?.cancelTurn()
+        if (agent.close) runCatching { client.request("session/close", buildJsonObject { put("sessionId", id) }) }
     }
 
     fun close() {
-        turn?.scope?.cancel()
+        channels.values.forEach { it.cancelTurn() }
         closeProcess()
     }
 
@@ -342,7 +324,6 @@ class AcpSession(
         if (method != "session/request_permission") {
             throw AcpException(AcpException.METHOD_NOT_FOUND, "Method not supported: $method")
         }
-        val current = turn
         val request = AcpPermissionRequest(
             toolCallId = params.obj("toolCall")?.str("toolCallId").orEmpty(),
             toolCall = params.obj("toolCall") ?: JsonObject(emptyMap()),
@@ -351,15 +332,7 @@ class AcpSession(
                 AcpPermissionOption(obj.str("optionId") ?: return@mapNotNull null, obj.str("name").orEmpty(), obj.str("kind").orEmpty())
             },
         )
-        val outcome = if (current == null || params.str("sessionId") != sessionId) {
-            AcpPermissionOutcome.Cancelled
-        } else {
-            try {
-                current.scope.async { current.onPermission(request) }.await()
-            } catch (_: CancellationException) {
-                AcpPermissionOutcome.Cancelled
-            }
-        }
+        val outcome = params.str("sessionId")?.let { channels[it] }?.askPermission(request) ?: AcpPermissionOutcome.Cancelled
         return buildJsonObject {
             putJsonObject("outcome") {
                 when (outcome) {
@@ -374,49 +347,208 @@ class AcpSession(
     }
 
     private fun onNotification(method: String, params: JsonObject) {
-        if (method != "session/update" || params.str("sessionId") != listeningSessionId) return
-        val update = params.obj("update") ?: return
-        when (update.str("sessionUpdate")) {
-            "available_commands_update" -> _runtime.update { info ->
-                info.copy(commands = update.arr("availableCommands").mapNotNull { command ->
-                    val obj = command as? JsonObject ?: return@mapNotNull null
-                    AcpCommand(
-                        name = obj.str("name") ?: return@mapNotNull null,
-                        description = obj.str("description").orEmpty(),
-                        inputHint = obj.obj("input")?.str("hint"),
-                    )
-                })
-            }
-            "current_mode_update" -> _runtime.update { it.copy(currentModeId = update.str("currentModeId")) }
-            "config_option_update" -> _runtime.update { info ->
-                info.copy(configOptions = parseConfigOptions(update["configOptions"] as? JsonArray ?: JsonArray(emptyList())))
-            }
-            "usage_update" -> _runtime.update {
-                it.copy(usedTokens = update.long("used"), contextTokens = update.long("size"))
-            }
-            "session_info_update" -> update.str("title")?.let { title -> _runtime.update { it.copy(title = title) } }
-            "user_message_chunk" -> if (turn == null) replayHadHistory = true
-            else -> turn?.onUpdate?.invoke(update)
-        }
+        if (method != "session/update") return
+        val channel = params.str("sessionId")?.let { channels[it] } ?: return
+        channel.onUpdate(params.obj("update") ?: return)
     }
 
-    private fun applySessionState(result: JsonObject) {
-        _runtime.update { info ->
-            val models = result.obj("models")
-            val modes = result.obj("modes")
-            info.copy(
-                configOptions = (result["configOptions"] as? JsonArray)?.let(::parseConfigOptions) ?: info.configOptions,
-                models = models?.arr("availableModels")?.mapNotNull { model ->
-                    val obj = model as? JsonObject ?: return@mapNotNull null
-                    AcpChoice(obj.str("modelId") ?: return@mapNotNull null, obj.str("name").orEmpty(), obj.str("description"))
-                } ?: info.models,
-                currentModelId = models?.str("currentModelId") ?: info.currentModelId,
-                modes = modes?.arr("availableModes")?.mapNotNull { mode ->
-                    val obj = mode as? JsonObject ?: return@mapNotNull null
-                    AcpChoice(obj.str("id") ?: return@mapNotNull null, obj.str("name").orEmpty(), obj.str("description"))
-                } ?: info.modes,
-                currentModeId = modes?.str("currentModeId") ?: info.currentModeId,
-            )
+    /** One session of this process. */
+    inner class Channel internal constructor(
+        val sessionId: String,
+        meta: JsonObject? = null,
+        internal val cwd: String = "",
+        mcpServers: JsonArray = JsonArray(emptyList()),
+        internal val reopened: Boolean = false,
+    ) {
+        internal val mcpName = (mcpServers.singleOrNull() as? JsonObject)?.str("name")
+        internal var recordedProfile: AgyReconstruction.Profile? = null
+        internal val systemAppend = meta?.obj("antigravity")?.obj("systemPrompt")?.str("append")
+        @Volatile internal var lastPromptUsed: Long? = null
+            private set
+        @Volatile private var turn: Turn? = null
+        @Volatile internal var replayHadHistory = false
+
+        private val _runtime = MutableStateFlow(AcpRuntimeInfo())
+        val runtime: StateFlow<AcpRuntimeInfo> = _runtime.asStateFlow()
+        private val openedAt = TimeSource.Monotonic.markNow()
+
+        /** Only command routing waits, sharing a single deadline with startup and model selection. */
+        suspend fun awaitCommands(): AcpRuntimeInfo {
+            val current = runtime.value
+            if (current.commandsReady || !isOpen) return current
+            return withTimeoutOrNull(300.milliseconds - openedAt.elapsedNow()) {
+                runtime.first { it.commandsReady }
+            } ?: runtime.value
+        }
+
+        val agent: AcpAgentInfo get() = this@AcpSession.agent
+
+        /** False once [close]d or given up after a cancel the agent did not answer. */
+        val isOpen: Boolean get() = channels[sessionId] === this && !isClosed
+
+        /**
+         * One prompt turn. Updates of this session go to [onUpdate] (the user-message echo is dropped)
+         * until the turn ends; permission requests go to [onPermission]. Cancelling the caller answers
+         * open permission requests with `cancelled`, sends `session/cancel` and waits up to
+         * [CANCEL_WAIT_MS] for the agent to end the turn. If it does not, this channel is given up
+         * (later updates of the session are dropped), and the process is closed unless another
+         * session of it is in a turn.
+         */
+        suspend fun prompt(
+            blocks: List<JsonObject>,
+            onUpdate: (JsonObject) -> Unit,
+            onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
+        ): AcpPromptResult {
+            check(isOpen) { "ACP session $sessionId is not open" }
+            val record = currentCoroutineContext()[ContextRun]?.takeIf { it.source == "agy" }
+            val current = Turn(onUpdate, onPermission, record)
+            lastPromptUsed = null
+            turn = current
+            try {
+                val params = buildJsonObject {
+                    put("sessionId", sessionId)
+                    put("prompt", JsonArray(blocks))
+                }
+                record?.add("acp", "交给 CLI 的原文", params.toString(), "session/prompt")
+                val response = client.call("session/prompt", params)
+                try {
+                    val result = response.await() as? JsonObject
+                    val reason = result?.str("stopReason")
+                    record?.add("status", "CLI 回合结果", buildJsonObject {
+                        reason?.let { put("stopReason", it) }
+                        result?.obj("usage")?.let { put("usage", it) }
+                    }.toString(), "session/prompt")
+                    return AcpPromptResult(reason ?: "end_turn", result?.obj("usage"), hasExplicitStopReason = reason != null)
+                } catch (cancel: CancellationException) {
+                    withContext(NonCancellable) {
+                        current.scope.cancel()
+                        runCatching { client.notify("session/cancel", buildJsonObject { put("sessionId", sessionId) }) }
+                        val ended = withTimeoutOrNull(CANCEL_WAIT_MS) { runCatching { response.await() } } != null
+                        if (!ended) {
+                            channels.remove(sessionId, this@Channel)
+                            if (channels.values.none { it.turn != null }) closeProcess()
+                        }
+                    }
+                    throw cancel
+                }
+            } finally {
+                current.scope.cancel()
+                if (turn === current) turn = null
+            }
+        }
+
+        suspend fun setConfigOption(configId: String, value: String) {
+            val result = client.request("session/set_config_option", buildJsonObject {
+                put("sessionId", sessionId)
+                put("configId", configId)
+                put("value", value)
+            }) as? JsonObject
+            val options = result?.get("configOptions") as? JsonArray
+            if (options != null) {
+                _runtime.update { it.copy(configOptions = parseConfigOptions(options)) }
+            } else {
+                _runtime.update { info ->
+                    info.copy(configOptions = info.configOptions.map { if (it.id == configId) it.copy(currentValue = value) else it })
+                }
+            }
+        }
+
+        suspend fun setModel(modelId: String) {
+            client.request("session/set_model", buildJsonObject {
+                put("sessionId", sessionId)
+                put("modelId", modelId)
+            })
+            _runtime.update { it.copy(currentModelId = modelId) }
+        }
+
+        suspend fun setMode(modeId: String) {
+            client.request("session/set_mode", buildJsonObject {
+                put("sessionId", sessionId)
+                put("modeId", modeId)
+            })
+            _runtime.update { it.copy(currentModeId = modeId) }
+        }
+
+        /** Stops listening to this session and, best effort, tells the agent it may drop it. */
+        suspend fun close() = closeSession(sessionId)
+
+        internal fun cancelTurn() {
+            turn?.scope?.cancel()
+            _runtime.update { it.copy(commands = emptyList(), commandsReady = false) }
+        }
+
+        internal suspend fun askPermission(request: AcpPermissionRequest): AcpPermissionOutcome {
+            val current = turn ?: return AcpPermissionOutcome.Cancelled
+            return try {
+                current.scope.async { current.onPermission(request) }.await()
+            } catch (_: CancellationException) {
+                AcpPermissionOutcome.Cancelled
+            }
+        }
+
+        internal fun onUpdate(update: JsonObject) {
+            val kind = update.str("sessionUpdate") ?: return
+            turn?.record?.let { record ->
+                when (kind) {
+                    "tool_call", "tool_call_update" -> record.add("tool", "CLI 工具事件", JsonObject(update - "_meta").toString(), kind)
+                    "compaction_update" -> record.add("status", "CLI 压缩进度", JsonObject(update - "_meta").toString(), kind)
+                    "usage_update" -> {
+                        val info = runtime.value
+                        val model = info.configOptions.firstOrNull { it.category == "model" }?.currentValue ?: info.currentModelId
+                        record.usage(update.long("used"), update.long("size"), model)
+                        record.add("status", "CLI 上下文用量", JsonObject(update - "_meta").toString(), kind)
+                    }
+                    else -> Unit
+                }
+            }
+            when (kind) {
+                "available_commands_update" -> {
+                    val entries = update["availableCommands"] as? JsonArray ?: return
+                    val commands = entries.mapNotNull { entry ->
+                        val obj = entry as? JsonObject ?: return
+                        val name = obj.str("name")?.removePrefix("/") ?: return
+                        if (name.isEmpty() || name.startsWith('/') || name.any { it.isWhitespace() || it.isISOControl() }) {
+                            return@mapNotNull null
+                        }
+                        AcpCommand(name, obj.str("description").orEmpty(), obj.obj("input")?.str("hint"))
+                    }.distinctBy { it.name }
+                    if (entries.isNotEmpty() && commands.isEmpty()) return
+                    _runtime.update { it.copy(commands = commands, commandsReady = true) }
+                }
+                "current_mode_update" -> _runtime.update { it.copy(currentModeId = update.str("currentModeId")) }
+                "config_option_update" -> _runtime.update { info ->
+                    info.copy(configOptions = parseConfigOptions(update["configOptions"] as? JsonArray ?: JsonArray(emptyList())))
+                }
+                "usage_update" -> {
+                    val used = update.long("used")
+                    if (turn != null) lastPromptUsed = used
+                    _runtime.update { it.copy(usedTokens = used, contextTokens = update.long("size")) }
+                }
+                "session_info_update" -> update.str("title")?.let { title -> _runtime.update { it.copy(title = title) } }
+                "user_message_chunk" -> if (turn == null) replayHadHistory = true
+                else -> turn?.onUpdate?.invoke(update)
+            }
+        }
+
+        internal fun applySessionState(result: JsonObject?) {
+            result ?: return
+            _runtime.update { info ->
+                val models = result.obj("models")
+                val modes = result.obj("modes")
+                info.copy(
+                    configOptions = (result["configOptions"] as? JsonArray)?.let(::parseConfigOptions) ?: info.configOptions,
+                    models = models?.arr("availableModels")?.mapNotNull { model ->
+                        val obj = model as? JsonObject ?: return@mapNotNull null
+                        AcpChoice(obj.str("modelId") ?: return@mapNotNull null, obj.str("name").orEmpty(), obj.str("description"))
+                    } ?: info.models,
+                    currentModelId = models?.str("currentModelId") ?: info.currentModelId,
+                    modes = modes?.arr("availableModes")?.mapNotNull { mode ->
+                        val obj = mode as? JsonObject ?: return@mapNotNull null
+                        AcpChoice(obj.str("id") ?: return@mapNotNull null, obj.str("name").orEmpty(), obj.str("description"))
+                    } ?: info.modes,
+                    currentModeId = modes?.str("currentModeId") ?: info.currentModeId,
+                )
+            }
         }
     }
 

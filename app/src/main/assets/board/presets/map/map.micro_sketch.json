@@ -1,0 +1,192 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.map.micro_sketch",
+  "kind": "preset",
+  "name": "高密度微格草图",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "32×24 细密微格画板，适合精细轮廓、复杂建筑群与近似自由手绘的场地布局。",
+  "tags": [
+    "地图",
+    "微格",
+    "草图",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "map.micro_sketch",
+      "category": "map",
+      "name": "高密度微格草图",
+      "description": "细密格距方格画板，默认淡色辅助线，兼顾自由构图与精确对齐。",
+      "tags": [
+        "地图",
+        "微格",
+        "草图"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "layerId": {
+          "type": "string",
+          "default": "sketch",
+          "desc": "图层编号"
+        },
+        "layerLabel": {
+          "type": "string",
+          "default": "${t.layerLabel}",
+          "desc": "图层显示名称"
+        },
+        "cellSize": {
+          "type": "integer",
+          "default": 12,
+          "min": 8,
+          "max": 20,
+          "desc": "微格像素边长"
+        },
+        "scaleUnit": {
+          "type": "string",
+          "default": "${t.scaleUnit}",
+          "desc": "比例尺单位"
+        },
+        "scalePerCell": {
+          "type": "number",
+          "default": 1,
+          "min": 0.1,
+          "max": 1000,
+          "desc": "每格代表的实际距离"
+        }
+      },
+      "agentGuide": "微格画板下用 rect_fill、region_border 和 edge_line 成片绘制地形，不要逐格输出单格覆写；需要无网格效果时可用 board_map_canvas(action=\"grid\") 把 grid.visible 设为 false。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "map",
+        "version": 2,
+        "editable": true,
+        "iconPack": "core-map-v1",
+        "layers": [
+          {
+            "id": "${params.layerId}",
+            "label": "${params.layerLabel}",
+            "cols": 32,
+            "rows": 24,
+            "grid": {
+              "type": "square",
+              "cellSize": "${params.cellSize}",
+              "cellGap": 0,
+              "visible": true,
+              "coordLabels": false,
+              "color": "var(--rk-hairline)",
+              "width": 0.6,
+              "dash": "dotted",
+              "opacity": 0.22
+            },
+            "scale": {
+              "perCell": "${params.scalePerCell}",
+              "unit": "${params.scaleUnit}"
+            },
+            "rules": [
+              {
+                "op": "rect_fill",
+                "from": [0, 0],
+                "to": [31, 23],
+                "fill": "surface-low",
+                "pattern": "solid"
+              },
+              {
+                "op": "rect_fill",
+                "from": [2, 2],
+                "to": [14, 11],
+                "fill": "surface-2",
+                "pattern": "tile"
+              },
+              {
+                "op": "rect_border",
+                "from": [2, 2],
+                "to": [14, 11],
+                "preset": "wall"
+              },
+              {
+                "op": "rect_fill",
+                "from": [18, 12],
+                "to": [29, 21],
+                "fill": "ok-soft",
+                "pattern": "foliage"
+              },
+              {
+                "op": "rect_border",
+                "from": [18, 12],
+                "to": [29, 21],
+                "preset": "dashed"
+              }
+            ],
+            "cells": {},
+            "edges": {},
+            "zones": [
+              {
+                "id": "z_block_1",
+                "label": "${t.zoneBlock1}",
+                "from": [2, 2],
+                "to": [14, 11]
+              },
+              {
+                "id": "z_block_2",
+                "label": "${t.zoneBlock2}",
+                "from": [18, 12],
+                "to": [29, 21]
+              }
+            ]
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "高密度微格草图",
+          "description": "细密格距方格画板，默认淡色辅助线，兼顾自由构图与精确对齐。",
+          "tags": [
+            "地图",
+            "微格",
+            "草图"
+          ],
+          "strings": {
+            "layerLabel": "场地草图",
+            "scaleUnit": "米",
+            "zoneBlock1": "主地块",
+            "zoneBlock2": "绿地区"
+          }
+        },
+        "en": {
+          "name": "Micro-Grid Sketch",
+          "description": "32×24 dense square canvas with subtle gridlines for detailed blocks and site layouts.",
+          "tags": [
+            "map",
+            "micro",
+            "sketch"
+          ],
+          "strings": {
+            "layerLabel": "Site Sketch",
+            "scaleUnit": "m",
+            "zoneBlock1": "Main Block",
+            "zoneBlock2": "Green Area"
+          }
+        }
+      }
+    }
+  ]
+}

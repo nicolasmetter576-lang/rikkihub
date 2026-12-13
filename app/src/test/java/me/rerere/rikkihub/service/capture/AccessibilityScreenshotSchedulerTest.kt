@@ -2,7 +2,11 @@ package me.rerere.rikkihub.service.capture
 
 import android.graphics.Bitmap
 import android.os.Build
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -190,5 +194,35 @@ class AccessibilityScreenshotSchedulerTest {
             hideTime - firstTime >= AccessibilityScreenshotScheduler.API31_MIN_INTERVAL_MS,
         )
         assertTrue(events.last().startsWith("restore@"))
+    }
+
+    @Test
+    fun cancellingDuringOverlayHideRestoresUiAndAllowsNextManualCapture() = runTest {
+        val hidden = CompletableDeferred<Unit>()
+        var restores = 0
+        var captures = 0
+        val scheduler = AccessibilityScreenshotScheduler(
+            clockMs = { testScheduler.currentTime },
+            apiLevel = Build.VERSION_CODES.S,
+            attemptCapture = {
+                captures++
+                AccessibilityScreenshotScheduler.AttemptOutcome.SecureWindow
+            },
+        )
+        val watch = launch {
+            scheduler.captureAutoWatchFullscreen(
+                beforeAttempt = {
+                    hidden.complete(Unit)
+                    awaitCancellation()
+                },
+                afterAttempt = { restores++ },
+            )
+        }
+        hidden.await()
+        watch.cancelAndJoin()
+        assertEquals(1, restores)
+        assertEquals(0, captures)
+        assertEquals(ScreenCaptureResult.SecureWindow, scheduler.capture())
+        assertEquals(1, captures)
     }
 }

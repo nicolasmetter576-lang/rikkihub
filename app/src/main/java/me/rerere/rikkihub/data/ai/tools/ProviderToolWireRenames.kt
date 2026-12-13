@@ -117,6 +117,8 @@ internal fun ChatToolSnapshot.withProviderWireToolRenames(
         bindings = buildToolBindings(finalTools),
         workspaceCapabilities = newCapabilities,
         wireRenames = renames,
+        toolCategories = toolCategories.mapKeys { (name, _) -> renames[name] ?: name },
+        collaborationIdentities = collaborationIdentities.mapKeys { (name, _) -> renames[name] ?: name },
     )
 }
 

@@ -153,6 +153,7 @@ class DeepSeekTitleGeneratorTest {
         val fakeDao = object : UsageRecordDAO {
             override fun observeRevision() = kotlinx.coroutines.flow.flowOf(1L)
             override suspend fun insert(record: me.rerere.rikkihub.data.db.entity.UsageRecordEntity) = Unit
+            override fun observeConversationTokens(source: String, conversationId: String) = kotlinx.coroutines.flow.flowOf(0L)
             override suspend fun getGroupedUsage(format: String, since: Long) = listOf(
                 UsageGroupRow(
                     bucket = "2026-12-06",

@@ -1,0 +1,116 @@
+/* Board extension module B: interactive progress clock styles (4-state skin adaptive, 360dp friendly) */
+
+.rk-mod-clock {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.rk-mod-clock.with-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.rk-clock-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.rk-clock-seg,
+.rk-clock-wedge {
+  transition: fill .18s ease, opacity .14s ease;
+}
+
+.rk-clock-wedge.interactive {
+  cursor: pointer;
+}
+
+.rk-clock-wedge.interactive:active {
+  opacity: 0.78;
+}
+
+.rk-clock-controls {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.rk-clock-step {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 6px;
+  border-radius: 8px;
+  border: var(--rk-border-width, 1px) solid var(--rk-border);
+  background: var(--rk-surface-low);
+  color: var(--rk-fg);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  transition: background .14s ease, border-color .14s ease, transform .1s ease;
+}
+
+.rk-clock-step:active {
+  transform: scale(0.92);
+  border-color: var(--rk-accent);
+  background: color-mix(in srgb, var(--rk-accent) 14%, var(--rk-surface-low));
+}
+
+.rk-clock-step:disabled {
+  opacity: 0.36;
+  cursor: default;
+  pointer-events: none;
+}
+
+.rk-clock-val {
+  min-width: 30px;
+  text-align: center;
+  font-family: var(--rk-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--rk-fg);
+  white-space: nowrap;
+}
+
+.rk-clock-dock {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px 0 3px;
+  border-radius: var(--rk-chip-radius);
+  background: var(--rk-surface-2);
+  border: var(--rk-border-width, 1px) solid var(--rk-hairline);
+  font-size: 11px;
+  line-height: 1;
+  color: var(--rk-fg);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.rk-clock-dock-label {
+  max-width: 96px;
+  color: var(--rk-fg);
+  font-weight: 500;
+}
+
+.rk-clock-dock-val {
+  font-family: var(--rk-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--rk-muted);
+  white-space: nowrap;
+}

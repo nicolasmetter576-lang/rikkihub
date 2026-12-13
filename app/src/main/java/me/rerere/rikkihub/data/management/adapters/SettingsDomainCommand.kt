@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonElement
 import me.rerere.rikkihub.data.management.common.*
 import me.rerere.rikkihub.data.management.ports.ManagementCommand
 import me.rerere.rikkihub.data.management.ports.SettingsManagementPort
+import me.rerere.rikkihub.data.model.CollaborationConfig
 
 /** Closed domain actions; field values pass the per-domain whitelist and typed serializers. */
 @Serializable
@@ -21,6 +22,7 @@ sealed interface SettingsAction {
     @Serializable data class SetField(val fieldId: String, val value: JsonElement) : SettingsAction
     @Serializable data class BindAssistant(val assistantId: String, val targetId: String, val enabled: Boolean) : SettingsAction
     @Serializable data class ResetPrompt(val slot: String) : SettingsAction
+    @Serializable data class SetCollaboration(val id: String, val config: CollaborationConfig?) : SettingsAction
 }
 
 @Serializable
@@ -33,6 +35,7 @@ data class SettingsDomainCommand(
 ) : ManagementCommand {
     override val domain: ManagementDomain get() = SettingsManagementPort.domainForCollection(collectionId)
     override fun affectedRefs(): List<ObjectRef> = when (val a = action) {
+        is SettingsAction.SetCollaboration -> listOf(ObjectRef(domain, a.id))
         is SettingsAction.Patch -> listOf(ObjectRef(domain, a.id))
         is SettingsAction.Delete -> listOf(ObjectRef(domain, a.id))
         is SettingsAction.Clone -> listOf(ObjectRef(domain, a.id))
@@ -42,7 +45,7 @@ data class SettingsDomainCommand(
     }
     override fun risk(): RiskLevel = when (action) {
         is SettingsAction.Delete, is SettingsAction.DeleteMany, is SettingsAction.Clone, is SettingsAction.SetField,
-        is SettingsAction.ResetPrompt, is SettingsAction.BindAssistant -> RiskLevel.HIGH
+        is SettingsAction.ResetPrompt, is SettingsAction.BindAssistant, is SettingsAction.SetCollaboration -> RiskLevel.HIGH
         is SettingsAction.Reorder -> RiskLevel.LOW
         else -> if (domain == ManagementDomain.ASSISTANT || domain == ManagementDomain.MODEL_AND_PROMPT_DEFAULTS)
             RiskLevel.HIGH else RiskLevel.MEDIUM

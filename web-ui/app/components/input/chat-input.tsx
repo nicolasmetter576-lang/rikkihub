@@ -69,6 +69,11 @@ import {
 } from "@overlay/lib/prompt-polish";
 import { getModelDisplayName } from "~/lib/display";
 import {
+  cliCompactInput,
+  cliPanelSection,
+  cliSuggestions,
+  type CliPanelSection,
+  type CliRuntimeSnapshot,
   isCliControlForbiddenError,
   isUnsupportedWebCliInput,
   parseCliInput,
@@ -85,6 +90,9 @@ export interface ChatInputProps {
   attachments: UIMessagePart[];
   suggestions?: string[];
   conversation?: ConversationDto | null;
+  cliSnapshot?: CliRuntimeSnapshot | null;
+  onOpenCliSection?: (section: CliPanelSection) => void;
+  onCliCompact?: (review: boolean, followUp: string, fileIds: number[]) => Promise<boolean>;
   draftKey?: string | null;
   ready?: boolean;
   disabled?: boolean;
@@ -98,6 +106,7 @@ export interface ChatInputProps {
   onSend: () => Promise<void> | void;
   /** Secondary send: enqueue the message without triggering a generation. */
   onSendNoAnswer?: () => Promise<void> | void;
+  companion?: { label: string; disabled: boolean; send: () => Promise<void> };
   onStop?: () => Promise<void> | void;
   onCancelEdit?: () => void;
   onSuggestionClick?: (suggestion: string) => void;
@@ -250,43 +259,35 @@ function QubaguTile({ disabled, onOpenSettings }: { disabled: boolean; onOpenSet
   );
 }
 
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+const LEGACY_OFFICE_HINTS = {
+  "application/msword": "chat.legacy_word_hint",
+  "application/vnd.ms-excel": "chat.legacy_excel_hint",
+} as const;
 const ALLOWED_DOCUMENT_MIMES = new Set([
+  ...Object.keys(LEGACY_OFFICE_HINTS),
   "application/pdf",
-  "application/msword",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  "application/vnd.ms-excel",
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   "application/vnd.ms-powerpoint",
   "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 ]);
 
-async function detectUploadFile(
-  file: globalThis.File,
-): Promise<{ allowed: boolean; mimeType: string }> {
-  const buffer = await file.slice(0, 4100).arrayBuffer();
+async function detectUploadFile(file: globalThis.File): Promise<string | undefined> {
+  if (!file.size || file.size > MAX_UPLOAD_BYTES) return;
+  const header = new Uint8Array(await file.slice(0, 4100).arrayBuffer());
   // Dynamic import: file-type pulls a large signature table, only needed on upload.
-  const { fileTypeFromBuffer } = await import("file-type");
-  const detected = await fileTypeFromBuffer(buffer);
+  const { fileTypeFromBlob, fileTypeFromBuffer } = await import("file-type");
+  // Office ZIP entries can extend past the signature buffer. Let the detector seek in the file.
+  const zip = header[0] === 0x50 && header[1] === 0x4b && header[2] === 0x03 && header[3] === 0x04;
+  const detected = zip ? await fileTypeFromBlob(file) : await fileTypeFromBuffer(header);
+  // 无特征文本用 text/plain，避免操作系统将 CSV 标成 Excel、将 .ts 标成视频。
+  return detected?.mime ?? (zip ? undefined : "text/plain");
+}
 
-  // 无法识别 magic bytes → 文本文件 → 允许，强制 text/plain 防止 OS MIME 映射污染（如 .ts → video/mp2t）
-  if (!detected) return { allowed: true, mimeType: "text/plain" };
-
-  // 识别为图片 / 视频 / 音频 → 允许，使用 magic bytes 检测到的 MIME
-  if (
-    detected.mime.startsWith("image/") ||
-    detected.mime.startsWith("video/") ||
-    detected.mime.startsWith("audio/")
-  ) {
-    return { allowed: true, mimeType: detected.mime };
-  }
-
-  // 允许常见文档格式
-  if (ALLOWED_DOCUMENT_MIMES.has(detected.mime)) {
-    return { allowed: true, mimeType: detected.mime };
-  }
-
-  // 其他可识别的二进制格式（exe、zip 等）→ 拒绝
-  return { allowed: false, mimeType: detected.mime };
+function isAttachmentMime(mime: string) {
+  return mime === "text/plain" || mime.startsWith("image/") || mime.startsWith("video/") ||
+    mime.startsWith("audio/") || ALLOWED_DOCUMENT_MIMES.has(mime);
 }
 
 function toMessagePart(file: UploadFilesResponseDto["files"][number]): UIMessagePart {
@@ -369,6 +370,9 @@ function ChatInputInner({
   attachments,
   suggestions = [],
   conversation = null,
+  cliSnapshot,
+  onOpenCliSection,
+  onCliCompact,
   draftKey = null,
   ready = true,
   disabled = false,
@@ -381,6 +385,7 @@ function ChatInputInner({
   onRemovePart,
   onSend,
   onSendNoAnswer,
+  companion,
   onStop,
   onCancelEdit,
   onSuggestionClick,
@@ -403,6 +408,15 @@ function ChatInputInner({
   );
   const { currentAssistant, settings } = useCurrentAssistant();
   const isCliSession = Boolean(conversation?.cliSession);
+  const agy = !isEditing && conversation?.cliSession?.agentId === "builtin:agy";
+  const compact = agy ? cliCompactInput(value) : null;
+  const appFollowUp = !!compact && cliSnapshot?.compactSupported && cliSnapshot.effectiveProfileMode !== "raw_agy";
+  const [dismissedCommand, setDismissedCommand] = React.useState<string | null>(null);
+  const [pickedCommand, setPickedCommand] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    setPickedCommand(null);
+    setDismissedCommand(null);
+  }, [conversation?.id, conversation?.cliSession?.agentId]);
 
   const quickMessages = React.useMemo(() => {
     const ids = currentAssistant?.quickMessageIds;
@@ -540,6 +554,7 @@ function ChatInputInner({
   const canSwitchModel = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canUseQuickMessage = ready && !disabled && !uploading && !submitting && !polishing;
   const actionDisabled = submitting || uploading || polishing || (!canStop && !canSend);
+  const secondaryDisabled = submitting || uploading || polishing || !canSend;
   const canPolish = ready && !disabled && value.trim().length > 0;
 
   React.useEffect(() => {
@@ -557,36 +572,61 @@ function ChatInputInner({
       }
 
       const allFiles = Array.from(fileList);
-      const results = await Promise.all(
-        allFiles.map(async (f) => ({ file: f, ...(await detectUploadFile(f)) })),
-      );
-      const uploadableFiles = results.filter((r) => r.allowed);
-      const skippedFiles = results.filter((r) => !r.allowed);
-
-      if (skippedFiles.length > 0) {
-        toast.warning(t("chat.unsupported_file_skipped", { count: skippedFiles.length }));
-      }
-
-      if (uploadableFiles.length === 0) {
-        return;
-      }
-
-      const formData = new FormData();
-      uploadableFiles.forEach(({ file, mimeType }) => {
-        // 用 magic bytes 检测结果覆盖浏览器的 file.type，修正跨平台 MIME 歧义
-        const safeFile =
-          file.type !== mimeType
-            ? new globalThis.File([file], file.name, { type: mimeType })
-            : file;
-        formData.append("files", safeFile, safeFile.name);
-      });
-
       setUploading(true);
       setError(null);
       try {
+        const results = await Promise.allSettled(allFiles.map(detectUploadFile));
+        const formData = new FormData();
+        const unreadable: string[] = [];
+        const oversized: string[] = [];
+        let unsupported = 0;
+        for (const [index, result] of results.entries()) {
+          const file = allFiles[index];
+          if (file.size > MAX_UPLOAD_BYTES) {
+            oversized.push(file.name);
+            continue;
+          }
+          if (result.status === "rejected" || !result.value) {
+            unreadable.push(file.name);
+            continue;
+          }
+          const mimeType = result.value;
+          // A CFB signature only qualifies the file for server-side DOC/XLS detection.
+          const compound = mimeType === "application/x-cfb";
+          if (!compound && !isAttachmentMime(mimeType)) {
+            unsupported++;
+            continue;
+          }
+          // 用 magic bytes 检测结果覆盖浏览器的 file.type，修正跨平台 MIME 歧义
+          const safeFile = file.type !== mimeType
+            ? new globalThis.File([file], file.name, { type: mimeType })
+            : file;
+          formData.append(compound ? "legacyOffice" : "files", safeFile, safeFile.name);
+        }
+        if (unsupported) toast.warning(t("chat.unsupported_file_skipped", { count: unsupported }));
+        if (unreadable.length) {
+          toast.warning(t("chat.unreadable_file_skipped", { files: unreadable.join(", ") }));
+        }
+        if (oversized.length) {
+          toast.warning(t("chat.oversized_file_skipped", { files: oversized.join(", ") }));
+        }
+        if (!formData.has("files") && !formData.has("legacyOffice")) return;
+
         const response = await api.postMultipart<UploadFilesResponseDto>("files/upload", formData);
-        const parts = response.files.map(toMessagePart);
-        onAddParts(parts);
+        const rejected = [...(response.rejected ?? [])];
+        const parts: UIMessagePart[] = [];
+        for (const file of response.files) {
+          if (formData.has("legacyOffice") && !isAttachmentMime(file.mime)) {
+            rejected.push({ fileName: file.fileName, reason: "unsupported" });
+          } else {
+            parts.push(toMessagePart(file));
+          }
+        }
+        for (const reason of ["unsupported", "invalid", "encrypted"] as const) {
+          const names = rejected.filter((item) => item.reason === reason).map((item) => item.fileName);
+          if (names.length) toast.warning(t(`chat.legacy_office_${reason}`, { files: names.join(", ") }));
+        }
+        if (parts.length) onAddParts(parts);
       } catch (uploadError) {
         const message =
           uploadError instanceof Error ? uploadError.message : t("chat.upload_failed");
@@ -598,17 +638,43 @@ function ChatInputInner({
     [onAddParts, ready, t],
   );
 
-  const handleWebCliInput = React.useCallback(async (): Promise<boolean> => {
-    if (!isCliSession || isEditing) {
-      return false;
+  const candidates = !isEditing && !composing && conversation?.cliSession && dismissedCommand !== value
+    ? cliSuggestions(value, conversation.cliSession, cliSnapshot) : [];
+  const pickCommand = (item: (typeof candidates)[number]) => {
+    const next = "/" + item.name + (item.source === "app" ? "" : " ");
+    if (next === value) textareaRef.current?.focus();
+    else pendingCaretRef.current = next.length;
+    setPickedCommand(item.source === "agent" ? item.name : null);
+    setDismissedCommand(next);
+    onValueChange(next);
+  };
+  const token = value.trimStart().split(/\s/u, 1)[0];
+  const listed = cliSnapshot?.runtime?.commandsReady && cliSnapshot.runtime.commands.some((entry) => "/" + entry.name === token);
+  const staleCommand = pickedCommand !== null && token === "/" + pickedCommand &&
+    cliSnapshot?.runtime?.commandsReady && !listed;
+  const handleWebCliInput = React.useCallback(async (continueAfter = false): Promise<boolean> => {
+    if (!isCliSession || isEditing) return false;
+    if (staleCommand) {
+      setError(t("chat.cli_changed"));
+      return true;
+    }
+    const parsed = parseCliInput(value);
+    const section = parsed.kind === "local" ? cliPanelSection(parsed.command) : null;
+    const bareCompact = compact === "" && onCliCompact;
+    if (parsed.kind === "prompt" && !bareCompact && !continueAfter) return false;
+    if (attachments.length && !continueAfter) {
+      setError(t("chat.cli_remove_files"));
+      return true;
+    }
+    if (section && onOpenCliSection && cliSnapshot?.optionControl) {
+      onOpenCliSection(section);
+      onValueChange("");
+      setError(null);
+      return true;
     }
     if (isUnsupportedWebCliInput(value)) {
       setError(t("chat.cli_command_unsupported"));
       return true;
-    }
-    const parsed = parseCliInput(value);
-    if (parsed.kind !== "shell" && !(parsed.kind === "local" && parsed.command === "/restart")) {
-      return false;
     }
     if (parsed.kind === "shell" && isGenerating) {
       setError(t("chat.cli_shell_busy"));
@@ -618,16 +684,32 @@ function ChatInputInner({
       setError(t("chat.send_failed"));
       return true;
     }
+    if (bareCompact && cliSnapshot && cliSnapshot.compactSupported === undefined) return false;
+    const store = useChatInputStore.getState();
+    const submitted = draftKey ? store.drafts[draftKey] : null;
     setSubmitting(true);
     setError(null);
     try {
       if (parsed.kind === "shell") {
         await runConversationCliShell(conversation.id, parsed.command);
-      } else {
+      } else if (parsed.kind === "local") {
         await restartConversationCli(conversation.id);
         toast.success(t("chat.cli_restarted"));
+      } else {
+        if (!onCliCompact || !cliSnapshot?.compactSupported || compact === null) {
+          setError(t("chat.cli_sync"));
+          return true;
+        }
+        const fileIds = attachments.map((part) => {
+          const id = getPartFileId(part);
+          if (id === null || !Number.isSafeInteger(id)) throw new Error(t("chat.cli_upload_only"));
+          return id;
+        });
+        if (!await onCliCompact(false, compact, fileIds)) return true;
       }
-      onValueChange("");
+      if (draftKey && submitted) {
+        store.finishDraftSubmission(draftKey, draftKey, submitted);
+      } else onValueChange("");
     } catch (submitError) {
       const message = isCliControlForbiddenError(submitError)
         ? t("common:cli_control_forbidden")
@@ -639,7 +721,8 @@ function ChatInputInner({
       setSubmitting(false);
     }
     return true;
-  }, [conversation?.id, isCliSession, isEditing, isGenerating, onValueChange, t, value]);
+  }, [conversation?.id, isCliSession, isEditing, isGenerating, onValueChange, t, value, attachments, draftKey,
+    staleCommand, compact, onOpenCliSection, onCliCompact, cliSnapshot]);
 
   const handlePrimaryAction = React.useCallback(async () => {
     if (actionDisabled) {
@@ -678,12 +761,8 @@ function ChatInputInner({
     }
   }, [actionDisabled, canSend, canStop, handleWebCliInput, onSend, onStop, t]);
 
-  const handleSecondaryAction = React.useCallback(async () => {
-    if (!canSend || !onSendNoAnswer || polishing) {
-      return;
-    }
-
-    if (await handleWebCliInput()) {
+  const handleSecondaryAction = React.useCallback(async (direct = false) => {
+    if (secondaryDisabled || !onSendNoAnswer) {
       return;
     }
 
@@ -691,24 +770,27 @@ function ChatInputInner({
     setError(null);
 
     try {
-      await onSendNoAnswer();
+      if (direct) await companion?.send();
+      else await onSendNoAnswer();
     } catch (submitError) {
       const message = submitError instanceof Error ? submitError.message : t("chat.send_failed");
       setError(message);
     } finally {
       setSubmitting(false);
     }
-  }, [canSend, handleWebCliInput, onSendNoAnswer, polishing, t]);
+  }, [companion, onSendNoAnswer, secondaryDisabled, t]);
 
   const handleTextChange = React.useCallback(
     (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+      setDismissedCommand(null);
+      if (pickedCommand && event.target.value.trimStart().split(/\s/u, 1)[0] !== "/" + pickedCommand) setPickedCommand(null);
       onValueChange(event.target.value);
       if (error) {
         setError(null);
       }
       completion.refresh();
     },
-    [completion, error, onValueChange],
+    [completion, error, onValueChange, pickedCommand],
   );
 
   const handleQuickMessageSelect = React.useCallback(
@@ -755,6 +837,13 @@ function ChatInputInner({
         return;
       }
 
+      if (candidates.length && (event.key === "Escape" || event.key === "Tab" && !event.shiftKey)) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === "Tab") pickCommand(candidates[0]);
+        else setDismissedCommand(value);
+        return;
+      }
       if (event.key !== "Enter") return;
 
       // 镜像逻辑：
@@ -766,15 +855,18 @@ function ChatInputInner({
       event.preventDefault();
       void handlePrimaryAction();
     },
-    [completion, handlePrimaryAction, isGenerating, sendOnEnter],
+    [completion, handlePrimaryAction, sendOnEnter, candidates, pickCommand, value],
   );
 
   const handleUploadInputChange = React.useCallback(
     async (event: React.ChangeEvent<HTMLInputElement>) => {
       // currentTarget is nulled after the await; capture target (the <input>) first.
       const input = event.target;
-      await uploadFiles(input.files);
-      input.value = "";
+      try {
+        await uploadFiles(input.files);
+      } finally {
+        input.value = "";
+      }
     },
     [uploadFiles],
   );
@@ -919,6 +1011,44 @@ function ChatInputInner({
             </div>
           ) : null}
 
+          {candidates.length > 0 && (
+            <div className="flex max-h-32 flex-wrap gap-1 overflow-y-auto px-1 text-xs" data-testid="cli-slash-list">
+              {candidates.map((item) => (
+                <button type="button" key={item.name} className="flex max-w-full items-center gap-1 rounded bg-muted px-2 py-1 hover:bg-accent"
+                  disabled={actionDisabled} onClick={() => pickCommand(item)}>
+                  <span className="truncate font-medium">/{item.name}</span>
+                  <span className="truncate text-muted-foreground">
+                    {item.source === "app" ? t("chat.cli_app") : item.source === "pending"
+                      ? t("chat.cli_pending") : item.detail || t("chat.cli_agent")}
+                  </span>
+                </button>
+              ))}
+              {!cliSnapshot?.runtime?.commandsReady && <span className="my-auto text-muted-foreground">{t("chat.cli_waiting")}</span>}
+            </div>
+          )}
+          {compact !== null && cliSnapshot?.compactSupported && (
+            <div className="flex flex-wrap items-center gap-2 px-1 text-xs text-muted-foreground">
+              <span>{t(cliSnapshot.effectiveProfileMode === "raw_agy" ? "chat.cli_native" : "chat.cli_summary")}</span>
+              {appFollowUp && (
+                <>
+                  <Button type="button" size="xs" disabled={actionDisabled} onClick={() => void handleWebCliInput(true)}>
+                    {t("chat.cli_continue")}
+                  </Button>
+                  <Button type="button" size="xs" variant="outline" disabled={actionDisabled} onClick={() => void handlePrimaryAction()}>
+                    {t("chat.cli_text")}
+                  </Button>
+                </>
+              )}
+            </div>
+          )}
+          {agy && listed && ["/goal", "/schedule", "/browser"].includes(token) &&
+            <span className="px-1 text-xs text-muted-foreground">{t("chat.cli_context_hint")}</span>}
+          {agy && compact === null && !listed && /^\/(?:model|mode|effort|thinking|clear|help|goal|schedule|browser)(?:\s|$)/.test(value.trimStart()) &&
+            parseCliInput(value).kind === "prompt" && <div role="status" className="px-1 text-xs text-muted-foreground">
+              {t("chat.cli_literal_hint")}
+              {token === "/model" && cliSnapshot?.optionControl &&
+                <button type="button" className="ml-2 underline" onClick={() => onOpenCliSection?.("model")}>{t("chat.cli_pick_model")}</button>}
+            </div>}
           {suggestions.length > 0 ? (
             <div className="flex gap-2 overflow-x-auto rounded-lg px-1 py-1">
               {suggestions.map((suggestion, index) => (
@@ -985,6 +1115,15 @@ function ChatInputInner({
                     </button>
                   </div>
                 );
+              })}
+              {Object.entries(LEGACY_OFFICE_HINTS).map(([mime, hint]) => {
+                const files = attachments.flatMap((part) =>
+                  part.type === "document" && part.mime === mime ? [part.fileName] : []);
+                return files.length ? (
+                  <p key={mime} className="w-full break-words text-xs text-muted-foreground">
+                    {t(hint, { files: files.join(", ") })}
+                  </p>
+                ) : null;
               })}
             </div>
           ) : null}
@@ -1142,7 +1281,7 @@ function ChatInputInner({
                         navigate(`/settings/assistants/${currentAssistant?.id}`);
                       }}
                     />
-                    {!isCliSession && onCompressConversation && (
+                    {onCompressConversation && (
                       <MoreTile
                         icon={Shrink}
                         label={t("chat.compress_conversation")}
@@ -1154,7 +1293,7 @@ function ChatInputInner({
                         }}
                       />
                     )}
-                    {!isCliSession && onOpenContextBreakdown && (
+                    {onOpenContextBreakdown && (
                       <MoreTile
                         icon={BarChart3}
                         label={t("chat.context_breakdown")}
@@ -1316,7 +1455,7 @@ function ChatInputInner({
                     <Button
                       aria-label={t("chat.send_more_options")}
                       title={t("chat.send_more_options")}
-                      disabled={!canSend || submitting || polishing}
+                      disabled={secondaryDisabled}
                       size="icon"
                       variant="ghost"
                       className="size-9 shrink-0 rounded-full text-muted-foreground hover:text-foreground"
@@ -1325,7 +1464,15 @@ function ChatInputInner({
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent side="top" align="end" className="min-w-48">
+                    {companion && (
+                      <DropdownMenuItem disabled={companion.disabled || secondaryDisabled}
+                        onClick={() => void handleSecondaryAction(true)}>
+                        <MessageSquareText className="size-4" />
+                        {companion.label}
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuItem
+                      disabled={secondaryDisabled}
                       onClick={() => {
                         void handleSecondaryAction();
                       }}

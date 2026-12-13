@@ -67,6 +67,8 @@ data class WorkspaceRequestCapabilities(
     val codemodeManagedToolCount: Int = 0,
     /** Deferred MCP tools callable inside Codemode without top-level schema bloat. */
     val codemodeDeferredMcpCount: Int = 0,
+    /** 子代理可能只拥有极简编辑器的 view 命令。 */
+    val editorViewOnly: Boolean = false,
 ) {
     /** [stableId] 对应的本次 wire 名（null = 未启用/不在快照）。 */
     fun wireNameOf(stableId: String): String? = availableToolNames[stableId]

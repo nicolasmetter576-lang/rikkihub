@@ -8,11 +8,17 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,6 +34,7 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -54,6 +61,8 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.service.ContextCheckpointRecord
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
+import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.utils.formatNumber
 import java.time.Instant
 import java.time.LocalDateTime
@@ -72,12 +81,20 @@ fun ContextRecordsSheet(
     onJumpToNode: (Uuid) -> Unit,
     onRevoke: (checkpointNodeId: Uuid, cascadeLater: Boolean) -> Unit,
     onClearContext: () -> Unit,
+    conversationId: Uuid? = null,
+    initialAnchor: String? = null,
+    initialRole: String = "main",
+    onInspectRole: ((String) -> Unit)? = null,
+    agy: Boolean = false,
 ) {
     var pendingCascadeRecord by remember { mutableStateOf<ContextCheckpointRecord?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var journal by remember(conversationId, initialAnchor) { mutableStateOf(conversationId != null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        // Keep top insets outside the moving surface so dragging cannot change the expanded anchor.
+        modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
         sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
@@ -87,6 +104,7 @@ fun ContextRecordsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .then(if (conversationId != null) Modifier.fillMaxHeight() else Modifier)
                 .padding(horizontal = 12.dp)
                 .padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -124,7 +142,28 @@ fun ContextRecordsSheet(
                 }
             }
 
-            if (records.isEmpty()) {
+            if (conversationId != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+                    CliChoiceChip(
+                        label = stringResource(R.string.journal_turns),
+                        selected = journal,
+                        onClick = { journal = true },
+                        modifier = Modifier.weight(1f).testTag("journal_turns"),
+                    )
+                    CliChoiceChip(
+                        label = stringResource(R.string.journal_checkpoints),
+                        selected = !journal,
+                        onClick = { journal = false },
+                        modifier = Modifier.weight(1f).testTag("journal_checkpoints"),
+                    )
+                }
+            }
+
+            if (journal && conversationId != null) {
+                key(conversationId, initialAnchor, initialRole) {
+                    ContextJournalPanel(conversationId, initialAnchor, initialRole, onInspectRole)
+                }
+            } else if (records.isEmpty()) {
                 Text(
                     text = stringResource(R.string.chat_page_context_records_empty),
                     style = MaterialTheme.typography.bodySmall,
@@ -212,7 +251,9 @@ fun ContextRecordsSheet(
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
             title = { Text(stringResource(R.string.chat_page_context_clear_confirm_title)) },
-            text = { Text(stringResource(R.string.chat_page_context_clear_confirm_message)) },
+            text = {
+                Text(stringResource(if (agy) R.string.context_acy_clear_detail else R.string.chat_page_context_clear_confirm_message))
+            },
             confirmButton = {
                 TextButton(
                     onClick = {

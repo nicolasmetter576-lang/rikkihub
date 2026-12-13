@@ -11,6 +11,7 @@ import {
   cloneSubagentPreset, isSubagentPresetConflict, newSubagentPresetDraft, subagentPresetCataloguePreview,
   subagentPresetDraft, subagentPresetDraftIsStale, subagentPresetModels, subagentPresetModelConfigConflict, subagentPresetOrderRequest,
   subagentPresetWorkerPreview, uniqueSubagentPresetKey, validateSubagentPresetDraft,
+  withPromptSections, withWholePrompt, subagentPresetPayload,
 } from "../app/overlay/lib/subagent-presets";
 import { workspaceQueryKeys, workspaceSubagentPresetsApi } from "../app/overlay/lib/workspace";
 import api from "../app/services/api";
@@ -24,7 +25,7 @@ await i18next.use(initReactI18next).init({ lng: "en-US", resources: { "en-US": {
 
 const role: WorkspaceSubagentPreset = {
   ...newSubagentPresetDraft(), key: "reviewer", name: "Review role", description: "Review code",
-  systemPrompt: "PRIVATE_ROLE_PROMPT: do not modify files", id: "role-1", version: 4, executionRevision: 2, sortOrder: 0,
+  systemPrompt: "PRIVATE_ROLE_PROMPT: do not modify files", id: "role-1", version: 4, executionRevision: 2, sortOrder: 0, builtinKind: null, legacyWorkspaceAccess: false,
 };
 
 test("editable projection/clone never includes server-owned fields", () => {
@@ -113,7 +114,7 @@ test("workspace_update detail invalidation covers preset query; local draft reta
   assert.equal(isSubagentPresetConflict({ code: 400 }), false);
 });
 
-test("controlled role editor renders immutable key, model repair, explicit save and sandbox warning", () => {
+test("controlled role editor renders immutable key, model repair, explicit save and access restrictions", () => {
   const html = renderToStaticMarkup(createElement(SubagentPresetEditor, {
     draft: { ...subagentPresetDraft(role), modelSelection: "fixed", modelId: "stale" },
     immutableKey: true, models: [], onChange: () => {}, onSave: () => {}, onCancel: () => {},
@@ -123,7 +124,8 @@ test("controlled role editor renders immutable key, model repair, explicit save 
   assert.ok(keyInput?.includes('disabled=""'));
   assert.ok(html.includes("Save role"));
   assert.ok(html.includes("Unavailable model"));
-  assert.ok(html.includes("not a hard sandbox"));
+  assert.ok(html.includes(en.presets.prompt_help));
+  assert.ok(html.includes(en.library.access_hint));
   assert.ok(html.includes("workspace currently blocks"));
   assert.ok(html.includes("PRIVATE_ROLE_PROMPT"), "prompt is visible only inside the deliberate editor/preview");
 });
@@ -171,12 +173,16 @@ test("API wrappers use target create, explicit CAS and dedicated collection endp
     await workspaceSubagentPresetsApi.reorder("source", subagentPresetOrderRequest([role], role.id, 1));
     await workspaceSubagentPresetsApi.reset("source");
     assert.equal(calls[1].url, "subagent-presets/templates");
-    assert.equal(calls[2].url, "workspaces/target/subagent-presets");
+    assert.equal(calls[0].url, "workspaces/source/subagent-presets");
+    assert.equal(calls[2].url, "workspaces/target/specialists");
+    assert.equal(calls[3].url, "workspaces/source/specialists/role-1");
+    assert.deepEqual((calls[2].body as WorkspaceSubagentPreset).capabilities, role.capabilities);
     assert.ok(!("id" in (calls[2].body as object)));
     assert.equal((calls[3].body as { expectedVersion: number }).expectedVersion, 4);
     assert.equal(calls[4].url, "workspaces/source/subagent-presets/role-1?expectedVersion=4");
     assert.deepEqual(calls[6].body, { confirm: true });
-    assert.ok(calls.every((call) => call.url.includes("subagent-presets")));
+    assert.equal(calls[5].url, "workspaces/source/subagent-presets/order");
+    assert.equal(calls[6].url, "workspaces/source/subagent-presets/reset");
   } finally { Object.assign(api, original); }
 });
 
@@ -185,4 +191,20 @@ test("English and Chinese preset locale key sets are identical", () => {
     ? Object.entries(value).flatMap(([key, entry]) => leaves(entry, `${prefix}.${key}`)).sort() : [prefix];
   assert.deepEqual(leaves(en.presets), leaves(zh.presets));
   assert.deepEqual(Object.keys(workspaceSubagentPresetsApi).sort(), ["create", "delete", "list", "reorder", "reset", "templates", "update"]);
+});
+
+test("section prompts keep titles and disabled content out of model input and survive whole edits", () => {
+  const parts = [
+    { title: "First", content: "a\n\nb", enabled: true },
+    { title: "Hidden", content: "private", enabled: false },
+    { title: "Last", content: "c", enabled: true },
+  ];
+  const draft = withPromptSections(subagentPresetDraft(role), parts);
+  assert.equal(draft.systemPrompt, "a\n\nb\n\nc");
+  const edited = withWholePrompt(draft, "a\n\nb\n\nd");
+  assert.deepEqual(edited.promptSections, [...parts.slice(0, 2), { ...parts[2], content: "d" }]);
+  const payload = subagentPresetPayload(edited);
+  assert.equal("systemPrompt" in payload, false);
+  assert.deepEqual(payload.promptSections, edited.promptSections);
+  assert.equal(parts[2].content, "c");
 });

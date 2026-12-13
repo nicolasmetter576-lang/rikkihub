@@ -6,10 +6,13 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.rikkihub.data.ai.tavern.ActiveCharacter
+import me.rerere.rikkihub.data.board.BoardCharacterPackBridge
+import me.rerere.rikkihub.data.board.BoardPresetRegistry
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.CharacterLocalSettings
 import me.rerere.rikkihub.data.model.CharacterRecord
 import me.rerere.rikkihub.data.model.Lorebook
+import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.CharacterRepository
 import me.rerere.tavern.card.CardFormatException
 import me.rerere.tavern.card.CardFiles
@@ -30,6 +33,16 @@ enum class CharacterExportFormat(val extension: String, val mimeType: String) {
 }
 
 class ExportedCharacter(val fileName: String, val mimeType: String, val bytes: ByteArray)
+
+/** Controls how `extensions.rikkihub_board` is handled when exporting a character card (P1-4). */
+sealed interface CharacterBoardExportOption {
+    data object KeepExisting : CharacterBoardExportOption
+    data object Remove : CharacterBoardExportOption
+    data class ReplaceWithBoard(
+        val boardId: String,
+        val includeGmSecrets: Boolean = false,
+    ) : CharacterBoardExportOption
+}
 
 /** 卡内世界书导入后的结果。 */
 sealed interface BookOutcome {
@@ -52,6 +65,8 @@ data class ImportReport(
     val greetings: Int,
     val hasDepthPrompt: Boolean,
     val assets: Int,
+    val bundledBoardName: String? = null,
+    val bundledBoardHasScript: Boolean = false,
 )
 
 class ImportedRecord(val record: CharacterRecord, val report: ImportReport)
@@ -66,6 +81,8 @@ class CharacterService(
     private val updateSettings: suspend ((Settings) -> Settings) -> Unit,
     /** 非 PNG 的卡面（JPEG、WebP……）转成 PNG；转不了返回 null，导出就用占位图。 */
     private val toPng: (ByteArray, String?) -> ByteArray? = { _, _ -> null },
+    private val boardRepository: BoardRepository? = null,
+    private val boardPresetRegistry: BoardPresetRegistry? = null,
 ) {
     /** 读一个卡文件并建成角色（PNG / CHARX / JSON，按内容认）。 */
     suspend fun import(bytes: ByteArray, fileName: String): ImportedRecord {
@@ -82,6 +99,7 @@ class CharacterService(
             sourceName = fileName,
             local = CharacterLocalSettings(embeddedBookId = book?.bookId),
         )
+        val bundledBoard = BoardCharacterPackBridge.extractBundledPack(storedCard, boardPresetRegistry)
         return ImportedRecord(
             record,
             ImportReport(
@@ -92,6 +110,8 @@ class CharacterService(
                 greetings = card.greetings.size,
                 hasDepthPrompt = card.depthPrompt.prompt.isNotBlank(),
                 assets = imported.assets.size,
+                bundledBoardName = bundledBoard?.packName,
+                bundledBoardHasScript = bundledBoard?.containsCustomScript == true,
             ),
         )
     }
@@ -149,6 +169,7 @@ class CharacterService(
                 sourceName = fileName,
                 local = CharacterLocalSettings(embeddedBookId = book?.bookId),
             )
+            val bundledBoard = BoardCharacterPackBridge.extractBundledPack(storedCard, boardPresetRegistry)
             return ImportedRecord(
                 record,
                 ImportReport(
@@ -159,6 +180,8 @@ class CharacterService(
                     greetings = card.greetings.size,
                     hasDepthPrompt = card.depthPrompt.prompt.isNotBlank(),
                     assets = unpacked.assetCount,
+                    bundledBoardName = bundledBoard?.packName,
+                    bundledBoardHasScript = bundledBoard?.containsCustomScript == true,
                 ),
             )
         } catch (e: Throwable) {
@@ -195,31 +218,75 @@ class CharacterService(
     private fun numbered(base: String) = Regex("^" + Regex.escape(base) + " \\(\\d+\\)$")
 
     /** 导出：卡里的世界书换成角色当前挂着的卡内世界书（编辑过的内容跟着走），不带“收藏”标记。 */
-    suspend fun export(id: Uuid, format: CharacterExportFormat): ExportedCharacter {
+    suspend fun export(
+        id: Uuid,
+        format: CharacterExportFormat,
+        boardExportOption: CharacterBoardExportOption = CharacterBoardExportOption.KeepExisting,
+    ): ExportedCharacter {
         val out = java.io.ByteArrayOutputStream()
-        val fileName = exportTo(id, format, out)
+        val fileName = exportTo(id, format, out, boardExportOption = boardExportOption)
         return ExportedCharacter(fileName, format.mimeType, out.toByteArray())
     }
 
     /** 流式导出角色到 [output]（不关闭 [output]），返回建议下载文件名。 */
-    suspend fun exportTo(id: Uuid, format: CharacterExportFormat, output: OutputStream): String = withContext(Dispatchers.IO) {
+    suspend fun exportTo(
+        id: Uuid,
+        format: CharacterExportFormat,
+        output: OutputStream,
+        boardExportOption: CharacterBoardExportOption = CharacterBoardExportOption.KeepExisting,
+        boardRepository: BoardRepository? = this.boardRepository,
+        boardPresetRegistry: BoardPresetRegistry? = this.boardPresetRegistry,
+    ): String = withContext(Dispatchers.IO) {
         val record = repository.get(id) ?: throw NoSuchElementException("No character with id $id")
-        val card = cardForExport(record)
+        val baseCard = cardForExport(record)
+        val card = when (boardExportOption) {
+            CharacterBoardExportOption.KeepExisting -> baseCard
+            CharacterBoardExportOption.Remove -> BoardCharacterPackBridge.removeBoardPack(baseCard)
+            is CharacterBoardExportOption.ReplaceWithBoard -> {
+                val repo = boardRepository
+                    ?: throw IllegalStateException("Board repository is not configured for board attachment export")
+                val packJson = BoardCharacterPackBridge.exportBoardPackForCard(
+                    boardId = boardExportOption.boardId,
+                    includeGmSecrets = boardExportOption.includeGmSecrets,
+                    repository = repo,
+                    registry = boardPresetRegistry,
+                ).getOrThrow()
+                BoardCharacterPackBridge.attachBoardPack(baseCard, packJson)
+            }
+        }
         val fileName = safeFileName(card.name) + "." + format.extension
         val avatarFile = repository.avatarFile(record)
         val ext = record.avatarPath.substringAfterLast('.', "").lowercase().ifEmpty { null }
         when (format) {
             CharacterExportFormat.PNG -> {
                 val avatar = avatarFile?.readBytes()
-                output.write(CardFiles.toPng(card, avatar?.let { if (ext == "png") it else toPng(it, ext) }))
+                val pngBytes = CardFiles.toPng(card, avatar?.let { if (ext == "png") it else toPng(it, ext) })
+                if (pngBytes.size.toLong() > MAX_PNG_CARD_BYTES) {
+                    throw CardFormatException("The exported PNG card exceeds the 128 MiB limit")
+                }
+                output.write(pngBytes)
                 output.flush()
             }
             CharacterExportFormat.JSON -> {
-                output.write(CardFiles.toJson(card))
+                val jsonBytes = CardFiles.toJson(card)
+                if (jsonBytes.size.toLong() > MAX_JSON_CARD_BYTES) {
+                    throw CardFormatException("The exported JSON card exceeds the 32 MiB limit")
+                }
+                output.write(jsonBytes)
                 output.flush()
             }
             CharacterExportFormat.CHARX -> {
+                val cardJsonSize = CardFiles.toJson(card).size.toLong()
+                if (cardJsonSize > MAX_JSON_CARD_BYTES) {
+                    throw CardFormatException("The exported CHARX card metadata exceeds the 32 MiB limit")
+                }
                 val assets = repository.assetFiles(id)
+                val estimatedTotal = cardJsonSize +
+                    (avatarFile?.takeIf { it.isFile }?.length() ?: 0L) +
+                    assets.values.sumOf { if (it.isFile) it.length() else 0L }
+                if (boardExportOption is CharacterBoardExportOption.ReplaceWithBoard && estimatedTotal > MAX_JSON_CARD_BYTES) {
+                    throw CardFormatException("The exported CHARX card with attached board exceeds the 32 MiB limit")
+                }
                 Charx.writeTo(
                     output = output,
                     card = card,

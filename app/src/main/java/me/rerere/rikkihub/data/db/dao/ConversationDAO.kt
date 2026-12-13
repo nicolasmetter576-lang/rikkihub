@@ -62,6 +62,9 @@ interface ConversationDAO {
     @Query("SELECT id FROM conversationentity WHERE deleted_at IS NULL")
     suspend fun getAllIds(): List<String>
 
+    @Query("SELECT id FROM conversationentity WHERE deleted_at IS NULL AND id IN (SELECT conversation_id FROM board_steward_inbox)")
+    suspend fun getConversationsWithCompanionInbox(): List<String>
+
     @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE id IN (:ids) AND deleted_at IS NULL")
     suspend fun getLightConversationsByIds(ids: List<String>): List<LightConversationEntity>
 
@@ -111,7 +114,7 @@ interface ConversationDAO {
             "custom_system_prompt=:customSystemPrompt, mode_injection_ids=:modeInjectionIds, " +
             "lorebook_ids=:lorebookIds, dice_ids=:diceIds, workspace_cwd=:workspaceCwd, workspace_cwd_scoped=:workspaceCwdScoped, " +
             "folder_id=:folderId, tavern_metadata=:tavernMetadata, character_id=:characterId, " +
-            "cli_session=:cliSession, compression=:compression, revision=revision+1 " +
+            "cli_session=:cliSession, compression=:compression, collaboration_override=:collaborationOverride, revision=revision+1 " +
             "WHERE id=:id AND revision=:expectedRevision AND generation=:expectedGeneration AND deleted_at IS NULL"
     )
     suspend fun updateCas(
@@ -136,6 +139,7 @@ interface ConversationDAO {
         characterId: String,
         cliSession: String,
         compression: String,
+        collaborationOverride: String?,
     ): Int
 
     /** 软删除（tombstone）：同事务置 deleted_at、generation+1（防 ABA）、revision+1。 */
@@ -221,6 +225,12 @@ interface ConversationDAO {
 
     @Query("UPDATE conversationentity SET compression = :compression, revision=revision+1 WHERE id = :id AND deleted_at IS NULL")
     suspend fun updateCompression(id: String, compression: String)
+
+    @Query(
+        "UPDATE conversationentity SET collaboration_override=:config, revision=revision+1 " +
+            "WHERE id=:id AND revision=:expectedRevision AND generation=:expectedGeneration AND deleted_at IS NULL"
+    )
+    suspend fun updateCollaboration(id: String, config: String?, expectedRevision: Long, expectedGeneration: Long): Int
 
     @Query("UPDATE conversationentity SET workspace_cwd = :workspaceCwd, revision=revision+1 WHERE id = :id AND deleted_at IS NULL")
     suspend fun updateWorkspaceCwd(id: String, workspaceCwd: String)

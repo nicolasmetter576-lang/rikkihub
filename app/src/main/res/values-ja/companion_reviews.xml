@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="review_automatic">自動修正 %1$d/%2$d · 元の回答を保持</string>
+    <string name="review_manual">提案に沿って修正 · 元の回答を保持</string>
+    <string name="review_info">確認済み</string>
+    <string name="review_suggestion">提案</string>
+    <string name="review_critical">重大な問題</string>
+    <string name="review_expand">レビューを表示</string>
+    <string name="review_collapse">レビューを閉じる</string>
+    <string name="review_revise">回答を修正</string>
+    <string name="review_next">次の返信で参照</string>
+    <string name="review_log">実行ログ</string>
+    <string name="review_open">連携チャットを開く</string>
+    <string name="review_ignore">閉じて無視</string>
+    <string name="review_queued">選択した内容は次のメッセージと一緒に送ります。</string>
+    <string name="review_keep_draft">別の回答として修正します。元の回答にも戻せます。</string>
+    <string name="review_history">以前の回答へのレビューです。修正できるのは最新の回答だけです。</string>
+    <string name="review_private">メインチャットへの共有はオフです。</string>
+    <string name="review_busy">メインチャットの返信が終わるまでお待ちください。</string>
+    <string name="review_unavailable">最新の回答、宛先、処理中の作業をご確認ください。</string>
+    <string name="review_running">%1$s が確認中</string>
+    <string name="review_waiting">待機 %1$d</string>
+    <string name="review_stop">停止</string>
+    <string name="review_stopping">停止中…</string>
+    <string name="review_role_change">%1$s から %2$s に切り替えました。現在の役割とツールで続けてください。</string>
+    <string name="review_switch">役割の変更</string>
+    <string name="review_cli_unsupported">専門家の呼び出しには内蔵 Antigravity またはツール対応のチャットモデルを使ってください。</string>
+    <string name="review_api_limit">今回の内容だけで約 %1$d トークン必要です。使えるのは約 %2$d です。資料を分けるかモデルを切り替えてください。</string>
+    <string name="review_continue_request">前回中断した作業について、すでに保存した変更を確認し、残りを進めてください。完了した操作は繰り返さず、ここで返信してください。</string>
+    <string name="review_incomplete">未完了</string>
+    <string name="review_incomplete_hint">未完了のタスクは修正やメインへの転送から除外されます。詳細は実行ログで確認できます。</string>
+    <string name="review_wrong_target">役割、ボード、または分岐が変わったため、このレポートは閲覧のみ可能です。</string>
+    <string name="review_auto_summaries">レポート作成時は空き容量が少なく、すべての提案と重大な問題の要約だけを送信待ちにしました。</string>
+    <string name="review_auto_full">レポート作成時は空き容量がなく、指摘を送信待ちに追加できませんでした。</string>
+    <string name="review_reference_full">空き容量が不足しています。前の選択は保持されています。選択を減らすか、ほかのメッセージの送信後に再試行してください。</string>
+    <string name="review_reference_too_long">4,000 文字を超える指摘があります。該当項目を外して再試行してください。前の選択は保持されています。</string>
+</resources>

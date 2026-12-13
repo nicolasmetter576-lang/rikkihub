@@ -1,0 +1,145 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.relation_graph",
+  "kind": "preset",
+  "name": "人物关系图谱卡",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "基于 _entities 与 _relations 自动排布环形或阵营聚类关系图谱，支持点击高亮关联边、查看关系摘要与直达实体档案。",
+  "tags": [
+    "卡片",
+    "关系",
+    "图谱",
+    "实体",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 4,
+    "modules": [
+      "graph"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.relation_graph",
+      "aliases": [
+        "card.entity_graph"
+      ],
+      "category": "card",
+      "name": "人物关系图谱卡",
+      "description": "纯声明式矢量关系网络图，支持环形与分组聚类布局、连线亲密度配色与点击检视详情。",
+      "tags": [
+        "卡片",
+        "关系",
+        "图谱"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "requires": {
+        "minRuntimeVersion": 4,
+        "modules": [
+          "graph"
+        ]
+      },
+      "params": {
+        "title": {
+          "type": "string",
+          "default": "${t.title}"
+        },
+        "layout": {
+          "type": "enum",
+          "default": "ring",
+          "enum": [
+            "ring",
+            "faction"
+          ],
+          "desc": "图谱排布方式：ring（环形）或 faction（按分组聚类）"
+        },
+        "filterKind": {
+          "type": "string",
+          "default": "all",
+          "desc": "可选按实体类型筛选（all / actor / location / group 等）"
+        },
+        "maxNodes": {
+          "type": "integer",
+          "default": 12,
+          "min": 2,
+          "max": 18
+        },
+        "idsBind": {
+          "type": "string",
+          "required": false,
+          "desc": "可选 state 路径，提供要展示的实体 ID 数组"
+        },
+        "nodesBind": {
+          "type": "string",
+          "required": false,
+          "desc": "可选自定义节点数组路径（默认读取 _entities）"
+        },
+        "edgesBind": {
+          "type": "string",
+          "required": false,
+          "desc": "可选自定义连线数组路径（默认读取 _relations）"
+        },
+        "emptyText": {
+          "type": "string",
+          "default": "${t.empty}"
+        }
+      },
+      "agentGuide": "优先通过 board_entity_upsert 与 board_relation_upsert 维护实体与关系，图谱会自动布局并按非 GM 视角裁剪隐藏端点。layout 可选 ring 或 faction（按 group/faction 聚类）。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "graph",
+        "title": "${params.title}",
+        "layout": "${params.layout}",
+        "maxNodes": "${params.maxNodes}",
+        "filter": {
+          "kind": "${params.filterKind}"
+        },
+        "idsBind": "${params.idsBind}",
+        "nodesBind": "${params.nodesBind}",
+        "edgesBind": "${params.edgesBind}",
+        "emptyText": "${params.emptyText}"
+      },
+      "i18n": {
+        "zh": {
+          "name": "人物关系图谱卡",
+          "description": "纯声明式矢量关系网络图，支持环形与分组聚类布局、连线亲密度配色与点击检视详情。",
+          "tags": [
+            "卡片",
+            "关系",
+            "图谱"
+          ],
+          "strings": {
+            "title": "关系图谱",
+            "empty": "暂无可展示的实体或关系。"
+          }
+        },
+        "en": {
+          "name": "Relationship Graph Card",
+          "description": "Declarative SVG network graph with ring or group-clustered layout, affinity edge tones, and tap inspection.",
+          "tags": [
+            "card",
+            "graph",
+            "general"
+          ],
+          "strings": {
+            "title": "Relation Graph",
+            "empty": "No entities or relations to display."
+          }
+        }
+      }
+    }
+  ]
+}

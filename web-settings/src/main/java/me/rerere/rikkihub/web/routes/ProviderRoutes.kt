@@ -87,6 +87,7 @@ data class ModelCapabilitiesResponse(
     val contextLength: Int?,
     /** models.dev 参考价（美元 / 百万 token），网页端「填入参考价」用 */
     val referencePrice: me.rerere.ai.provider.ModelPricing? = null,
+    val recognized: Boolean = false,
 )
 
 internal fun modelCapabilitiesFor(modelId: String): ModelCapabilitiesResponse {
@@ -97,6 +98,7 @@ internal fun modelCapabilitiesFor(modelId: String): ModelCapabilitiesResponse {
         abilities = detected.abilities,
         contextLength = ModelRegistry.MODEL_CONTEXT_LENGTH.getData(modelId)?.let { detected.contextLength },
         referencePrice = ModelRegistry.referencePrice(modelId),
+        recognized = ModelRegistry.recognizes(modelId),
     )
 }
 

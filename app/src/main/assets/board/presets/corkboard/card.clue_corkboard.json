@@ -1,0 +1,141 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.clue_corkboard",
+  "kind": "preset",
+  "name": "线索推理软木板",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "可自由拖拽排布的线索图钉画板，支持红/蓝/黄悬链推理连线、本地布局记忆、点选展阅与关联实体直达。",
+  "tags": [
+    "卡片",
+    "线索",
+    "推理",
+    "软木板",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 4,
+    "modules": [
+      "corkboard"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.clue_corkboard",
+      "aliases": [
+        "card.corkboard"
+      ],
+      "category": "card",
+      "name": "线索推理软木板",
+      "description": "纯声明式交互线索墙：单指拖拽图钉卡自动落盘到本地布局，轻点卡片或连线中点徽章展开完整推理摘录。",
+      "tags": [
+        "卡片",
+        "线索",
+        "推理"
+      ],
+      "requires": {
+        "minRuntimeVersion": 4,
+        "modules": [
+          "corkboard"
+        ]
+      },
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "boardBind": {
+          "type": "string",
+          "default": "clues"
+        },
+        "title": {
+          "type": "string",
+          "default": "${t.title}"
+        },
+        "emptyText": {
+          "type": "string",
+          "default": "${t.empty}"
+        }
+      },
+      "agentGuide": "在 clues.notes 维护线索卡 [{id, title, text, kind?, color?, image?, entityId?, x?, y?}]（省略 x/y 会自动按错落网格落位），在 clues.links 维护推理连线 [{from, to, tone?: \"red\"|\"blue\"|\"yellow\", label?, note?}]；可选补充 clues.summary 展示当前核心推论。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "column",
+        "gap": 8,
+        "children": [
+          {
+            "type": "corkboard",
+            "title": "${params.title}",
+            "notesBind": "${params.boardBind}.notes",
+            "linksBind": "${params.boardBind}.links",
+            "emptyText": "${params.emptyText}"
+          },
+          {
+            "type": "text",
+            "if": "${params.boardBind}.summary",
+            "bind": "${params.boardBind}.summary",
+            "style": "muted small"
+          }
+        ]
+      },
+      "dockFallback": {
+        "type": "row",
+        "gap": 6,
+        "align": "center",
+        "wrap": true,
+        "compact": true,
+        "children": [
+          {
+            "type": "chip",
+            "text": "${params.title}",
+            "dot": true
+          },
+          {
+            "type": "text",
+            "if": "${params.boardBind}.summary",
+            "bind": "${params.boardBind}.summary",
+            "style": "muted small",
+            "ellipsis": true
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "线索推理软木板",
+          "description": "纯声明式交互线索墙：单指拖拽图钉卡自动落盘到本地布局，轻点卡片或连线中点徽章展开完整推理摘录。",
+          "tags": [
+            "卡片",
+            "线索",
+            "推理"
+          ],
+          "strings": {
+            "title": "线索推理板",
+            "empty": "暂无线索卡，随着调查推进会自动钉上画板。"
+          }
+        },
+        "en": {
+          "name": "Clue Corkboard",
+          "description": "Interactive pinned-clue board with draggable cards, color-coded catenary links, and tap-to-inspect notes.",
+          "tags": [
+            "card",
+            "clues",
+            "mystery"
+          ],
+          "strings": {
+            "title": "Clue Board",
+            "empty": "No clues pinned yet."
+          }
+        }
+      }
+    }
+  ]
+}

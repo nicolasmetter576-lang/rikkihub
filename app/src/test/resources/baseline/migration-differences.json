@@ -687,5 +687,61 @@
         ]
       }
     }
+  },
+  "attachments-wrapper": {
+    "reasons": [
+      "文档无法读取且没有可回读原件的工作区工具时，省略模型无法使用的文档路径。有效 URI 指向不存在的文件时报告文件缺失。图片路径不受影响。"
+    ],
+    "expected": {
+      "name": "attachments-wrapper",
+      "note": "附件包裹格式：图片带工作区路径、文档的 <UploadFile>（文档内容在 JVM 单测里是错误文本，见类注释）",
+      "messages": [
+        {
+          "role": "system",
+          "synthetic": true,
+          "parts": [
+            {
+              "type": "text",
+              "text": "You are a helpful assistant."
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "synthetic": false,
+          "parts": [
+            {
+              "type": "text",
+              "text": "<UploadFile kind=\"image\" path=\"/workspace/a.png\" />"
+            },
+            {
+              "type": "text",
+              "text": "                                  <UploadFile name=\"notes.txt\">\n                                  ```\n                                  [ERROR, file not found: notes.txt]\n                                  ```\n                                  </UploadFile>"
+            },
+            {
+              "type": "text",
+              "text": "what is in these?"
+            },
+            {
+              "type": "image",
+              "url": "https://example.com/a.png"
+            },
+            {
+              "type": "document",
+              "fileName": "notes.txt",
+              "mime": "text/*"
+            }
+          ]
+        }
+      ],
+      "params": {
+        "model": "scripted-chat",
+        "temperature": null,
+        "topP": null,
+        "maxTokens": null,
+        "reasoningLevel": "AUTO",
+        "tools": []
+      }
+    }
   }
 }

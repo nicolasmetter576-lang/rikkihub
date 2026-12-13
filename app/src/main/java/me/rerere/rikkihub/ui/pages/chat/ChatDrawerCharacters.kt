@@ -46,6 +46,7 @@ import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.pages.character.CharacterAvatar
 import me.rerere.rikkihub.ui.pages.character.CharacterRow
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 
 /** 抽屉里的角色入口：一行“角色”（点开选择层），有收藏的角色时下面跟一条头像，点一下直接开聊。 */
 @Composable
@@ -155,7 +156,7 @@ internal fun CharacterPickerSheet(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = stringResource(R.string.character_page_title),
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.compactSheetTitle,
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(onClick = onManage) { Text(stringResource(R.string.character_picker_manage)) }

@@ -1,0 +1,148 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "skin.editorial_paper",
+  "kind": "skin",
+  "name": "编辑纸张 / 典籍",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "温润纸张与编辑排版风格，系统衬线标题配暖调层次与克制赤陶点缀，亮暗与 AMOLED 舒适可读。",
+  "tags": [
+    "皮肤",
+    "纸张",
+    "编辑",
+    "阅读",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "skins": [
+    {
+      "id": "skin.editorial_paper",
+      "aliases": [
+        "skin.fantasy_parchment"
+      ],
+      "name": "编辑纸张 / 典籍",
+      "description": "适合阅读摘录、写作规划、人文档案与古典质感展示的温润纸感皮肤。",
+      "inheritHostColors": false,
+      "recommendedDockStyle": "card",
+      "shared": {
+        "--rk-radius": "8px",
+        "--rk-card-radius": "6px",
+        "--rk-chip-radius": "6px",
+        "--rk-btn-radius": "6px",
+        "--rk-border-width": "1px",
+        "--rk-panel-alpha": "96%",
+        "--rk-font": "system-ui, -apple-system, Segoe UI, Roboto, Noto Sans SC, PingFang SC, sans-serif",
+        "--rk-font-display": "ui-serif, Georgia, Cambria, Noto Serif SC, Songti SC, serif",
+        "--rk-mono": "ui-monospace, JetBrains Mono, Roboto Mono, monospace",
+        "--rk-surface-pattern": "none",
+        "--rk-surface-pattern-size": "auto"
+      },
+      "modes": {
+        "light": {
+          "--rk-bg": "#F7F4EE",
+          "--rk-surface-low": "#F2EDE4",
+          "--rk-surface": "#FBF9F5",
+          "--rk-surface-2": "#EFE9DD",
+          "--rk-surface-highest": "#E4DDD0",
+          "--rk-fg": "#26211B",
+          "--rk-muted": "#635B50",
+          "--rk-border": "#D6CEC0",
+          "--rk-hairline": "#DDD5C8",
+          "--rk-accent": "#9A4D2E",
+          "--rk-accent-2": "#6B5B3E",
+          "--rk-accent-3": "#3B6E6C",
+          "--rk-accent-soft": "#EFE0D6",
+          "--rk-on-accent": "#FFFFFF",
+          "--rk-ok": "#266D49",
+          "--rk-warn": "#9C5C08",
+          "--rk-info": "#2B5B84",
+          "--rk-danger": "#B33A3A"
+        },
+        "dark": {
+          "--rk-bg": "#171513",
+          "--rk-surface-low": "#1D1A17",
+          "--rk-surface": "#221F1B",
+          "--rk-surface-2": "#2B2722",
+          "--rk-surface-highest": "#37322B",
+          "--rk-fg": "#EAE3D7",
+          "--rk-muted": "#ADA394",
+          "--rk-border": "#3D3730",
+          "--rk-hairline": "#352F29",
+          "--rk-accent": "#E08B63",
+          "--rk-accent-2": "#C8AE7E",
+          "--rk-accent-3": "#78B4B0",
+          "--rk-accent-soft": "#3B281E",
+          "--rk-on-accent": "#1E120B",
+          "--rk-ok": "#56C28B",
+          "--rk-warn": "#E8AF4F",
+          "--rk-info": "#7CB0DC",
+          "--rk-danger": "#E8716B"
+        },
+        "amoled": {
+          "--rk-bg": "#000000",
+          "--rk-surface-low": "#0A0908",
+          "--rk-surface": "#100E0C",
+          "--rk-surface-2": "#181512",
+          "--rk-surface-highest": "#24201C",
+          "--rk-fg": "#E4DDD2",
+          "--rk-muted": "#B4AA9B",
+          "--rk-border": "#4D463E",
+          "--rk-hairline": "#3B352E",
+          "--rk-accent": "#E4956E",
+          "--rk-accent-2": "#CDB486",
+          "--rk-accent-3": "#82BEB9",
+          "--rk-accent-soft": "#2D1E16",
+          "--rk-on-accent": "#180E08",
+          "--rk-ok": "#5CCA93",
+          "--rk-warn": "#EDB85C",
+          "--rk-info": "#86B8E3",
+          "--rk-danger": "#EE7C76"
+        }
+      },
+      "amoledStrongOverrides": {
+        "--rk-bg": "#000000",
+        "--rk-surface-low": "#000000",
+        "--rk-surface": "#000000",
+        "--rk-surface-2": "#000000",
+        "--rk-surface-highest": "#161310",
+        "--rk-panel-alpha": "100%",
+        "--rk-hairline": "#4D463E",
+        "--rk-surface-pattern": "none"
+      },
+      "i18n": {
+        "zh": {
+          "name": "编辑纸张 / 典籍",
+          "description": "适合阅读摘录、写作规划、人文档案与古典质感展示的温润纸感皮肤。",
+          "tags": [
+            "皮肤",
+            "纸张",
+            "编辑",
+            "阅读",
+            "通用"
+          ]
+        },
+        "en": {
+          "name": "Editorial Paper",
+          "description": "Warm paper tones, serif display titles, terracotta accents, and subtle 8px corners.",
+          "tags": [
+            "skin",
+            "paper",
+            "editorial"
+          ]
+        }
+      },
+      "tags": [
+        "skin",
+        "paper",
+        "editorial"
+      ]
+    }
+  ]
+}

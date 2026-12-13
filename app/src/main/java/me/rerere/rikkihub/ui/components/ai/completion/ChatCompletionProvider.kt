@@ -15,6 +15,7 @@ data class ChatCompletionList(
     val providerId: String,
     val replacementRange: TextRange,
     val items: List<ChatCompletionItem>,
+    val displayLimit: Int = 8,
 )
 
 data class ChatCompletionItem(

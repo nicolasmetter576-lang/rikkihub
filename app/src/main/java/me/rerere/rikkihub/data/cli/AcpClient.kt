@@ -65,7 +65,11 @@ class AcpClient(
     private val output = output.buffered()
     private val writeMutex = Mutex()
     private val nextId = AtomicLong(1)
-    private val pending = ConcurrentHashMap<Long, CompletableDeferred<JsonElement>>()
+    private class Pending(val beforeResume: ((JsonElement) -> Unit)?) {
+        val response = CompletableDeferred<JsonElement>()
+    }
+
+    private val pending = ConcurrentHashMap<Long, Pending>()
     private val failure = AtomicReference<AcpClosedException?>(null)
     private val stderrTail = StringBuilder()
 
@@ -81,15 +85,30 @@ class AcpClient(
         )
     }
 
-    suspend fun request(method: String, params: JsonObject = JsonObject(emptyMap())): JsonElement =
-        call(method, params).await()
+    suspend fun request(
+        method: String,
+        params: JsonObject = JsonObject(emptyMap()),
+        beforeResume: ((JsonElement) -> Unit)? = null,
+    ): JsonElement {
+        val response = call(method, params, beforeResume)
+        return try {
+            response.await()
+        } finally {
+            if (!response.isCompleted) response.cancel()
+        }
+    }
 
     /** Sends a request; the response can still be awaited after the caller was cancelled (prompt turns). */
-    suspend fun call(method: String, params: JsonObject = JsonObject(emptyMap())): Deferred<JsonElement> {
+    suspend fun call(
+        method: String,
+        params: JsonObject = JsonObject(emptyMap()),
+        beforeResume: ((JsonElement) -> Unit)? = null,
+    ): Deferred<JsonElement> {
         failure.get()?.let { throw it }
         val id = nextId.getAndIncrement()
-        val response = CompletableDeferred<JsonElement>()
-        pending[id] = response
+        val entry = Pending(beforeResume)
+        val response = entry.response
+        pending[id] = entry
         response.invokeOnCompletion { pending.remove(id) }
         // Closing between the check above and registration: fail it here, the reader has already swept.
         failure.get()?.let { response.completeExceptionally(it) }
@@ -154,7 +173,7 @@ class AcpClient(
         }
         failure.compareAndSet(null, reason)
         val final = failure.get()!!
-        pending.values.forEach { it.completeExceptionally(final) }
+        pending.values.forEach { it.response.completeExceptionally(final) }
         closed.complete(final)
     }
 
@@ -166,7 +185,8 @@ class AcpClient(
             method != null && id != null -> scope.launch { answer(id, method, params) }
             method != null -> runCatching { onNotification(method, params) }
             id != null -> {
-                val waiter = (id as? JsonPrimitive)?.longOrNull?.let { pending[it] } ?: return
+                val call = (id as? JsonPrimitive)?.longOrNull?.let { pending.remove(it) } ?: return
+                val waiter = call.response
                 val error = frame["error"] as? JsonObject
                 if (error != null) {
                     waiter.completeExceptionally(
@@ -177,7 +197,13 @@ class AcpClient(
                         )
                     )
                 } else {
-                    waiter.complete(frame["result"] ?: JsonNull)
+                    val result = frame["result"] ?: JsonNull
+                    try {
+                        call.beforeResume?.invoke(result)
+                        waiter.complete(result)
+                    } catch (error: Exception) {
+                        waiter.completeExceptionally(error)
+                    }
                 }
             }
         }

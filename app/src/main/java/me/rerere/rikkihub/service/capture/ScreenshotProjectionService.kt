@@ -129,69 +129,54 @@ internal object MediaProjectionHub {
         expectedMode: ProjectionMode,
         timeoutMs: Long = 3_000L,
     ): Boolean {
-        val session: PendingSession
-        val singleHandle: ProjectionServiceHandle?
-        val contHandle: ContinuousProjectionHandle?
-        synchronized(lock) {
-            val current = active
-            if (current == null || current.requestId != requestId || current.mode != expectedMode) {
-                return false
-            }
-            session = current
-            current.stopRequested = true
-            if (current.state == ProjectionSessionState.AWAITING_CONSENT) {
-                current.state = ProjectionSessionState.CLOSED
-                current.resultData = null
-                current.consentOutcome.complete(ConsentOutcome.Cancelled)
-                current.serviceReady.complete(null)
-                current.continuousReady.complete(null)
-                current.closed.complete(Unit)
-                active = null
-                return true
-            }
-            if (current.state != ProjectionSessionState.CLOSED) {
-                current.state = ProjectionSessionState.STOPPING
-            }
-            singleHandle = current.activeHandle
-            contHandle = current.activeContinuousHandle
-        }
-
-        singleHandle?.abort()
-        contHandle?.stop()
-        withTimeoutOrNull(timeoutMs) {
-            session.closed.await()
-        }
-        synchronized(lock) {
-            if (active === session) {
-                session.state = ProjectionSessionState.CLOSED
-                session.resultData = null
-                session.closed.complete(Unit)
-                active = null
-            }
-        }
-        return true
+        val session = requestStop(requestId, expectedMode) ?: return false
+        return withTimeoutOrNull(timeoutMs) { session.closed.await() } != null
     }
 
-    fun release(requestId: String) = synchronized(lock) {
-        val current = active ?: return@synchronized
-        if (current.requestId == requestId) {
-            current.state = ProjectionSessionState.CLOSED
-            current.resultData = null
-            current.closed.complete(Unit)
-            active = null
+    // Cancellation can win the race with delivery of an already running service handle.
+    fun release(requestId: String) {
+        requestStop(requestId, expectedMode = null)
+    }
+
+    private fun requestStop(requestId: String, expectedMode: ProjectionMode?): PendingSession? {
+        val session: PendingSession
+        val single: ProjectionServiceHandle?
+        val continuous: ContinuousProjectionHandle?
+        synchronized(lock) {
+            session = active ?: return null
+            if (session.requestId != requestId || (expectedMode != null && session.mode != expectedMode)) {
+                return null
+            }
+            if (session.stopRequested) return session
+            session.stopRequested = true
+            session.resultData = null
+            single = session.activeHandle
+            continuous = session.activeContinuousHandle
+            if (single == null && continuous == null) {
+                // A late service callback will reject and stop a runner for this request.
+                markClosed(requestId)
+            } else {
+                session.state = ProjectionSessionState.STOPPING
+            }
         }
+        single?.abort()
+        continuous?.stop()
+        return session
     }
 
     fun markClosed(requestId: String) = synchronized(lock) {
-        val current = active ?: return@synchronized
-        if (current.requestId == requestId) {
-            current.state = ProjectionSessionState.CLOSED
-            current.resultData = null
-            current.activeHandle = null
-            current.activeContinuousHandle = null
-            current.closed.complete(Unit)
-            active = null
-        }
+        val current = active?.takeIf { it.requestId == requestId } ?: return@synchronized
+        active = null
+        current.stopRequested = true
+        current.state = ProjectionSessionState.CLOSED
+        current.resultData = null
+        current.activeHandle = null
+        current.activeContinuousHandle = null
+        current.consentOutcome.complete(ConsentOutcome.Cancelled)
+        current.serviceReady.complete(null)
+        current.continuousReady.complete(null)
+        current.closed.complete(Unit)
+        Unit
     }
 
     fun onActivityCreated(requestId: String): Boolean = synchronized(lock) {
@@ -326,10 +311,12 @@ class ScreenshotProjectionService : Service() {
     private var activeSingleRunner: SingleShotProjectionRunner? = null
     private var activeContinuousRunner: ContinuousProjectionRunner? = null
     private var activeRequestId: String? = null
+    private var latestStartId = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         val action = intent?.action
         if (action == ACTION_STOP_CONTINUOUS) {
             val reqId = intent.getStringExtra(EXTRA_REQUEST_ID)
@@ -337,6 +324,7 @@ class ScreenshotProjectionService : Service() {
                 MediaProjectionHub.notifyNotificationStop(reqId)
                 activeContinuousRunner?.stop()
             }
+            stopIfNoActiveRunner()
             return START_NOT_STICKY
         }
 
@@ -362,7 +350,7 @@ class ScreenshotProjectionService : Service() {
                 if (continuous) MediaProjectionHub.onContinuousReady(requestId, null)
                 else MediaProjectionHub.onServiceReady(requestId, null)
             }
-            stopIfNoActiveRunner(startId)
+            stopIfNoActiveRunner()
             return START_NOT_STICKY
         }
 
@@ -370,7 +358,7 @@ class ScreenshotProjectionService : Service() {
         if (consent == null) {
             if (continuous) MediaProjectionHub.onContinuousReady(requestId, null)
             else MediaProjectionHub.onServiceReady(requestId, null)
-            stopIfNoActiveRunner(startId)
+            stopIfNoActiveRunner()
             return START_NOT_STICKY
         }
 
@@ -379,7 +367,7 @@ class ScreenshotProjectionService : Service() {
         if (projection == null) {
             if (consent.third == ProjectionMode.CONTINUOUS) MediaProjectionHub.onContinuousReady(requestId, null)
             else MediaProjectionHub.onServiceReady(requestId, null)
-            stopIfNoActiveRunner(startId)
+            stopIfNoActiveRunner()
             return START_NOT_STICKY
         }
 
@@ -401,7 +389,7 @@ class ScreenshotProjectionService : Service() {
                             activeContinuousRunner = null
                             if (activeRequestId == finishedRunner.requestId) {
                                 activeRequestId = null
-                                stopSelf(startId)
+                                stopIfNoActiveRunner()
                             }
                         }
                     }
@@ -414,10 +402,9 @@ class ScreenshotProjectionService : Service() {
                     activeRequestId = null
                 }
                 MediaProjectionHub.onContinuousReady(requestId, null)
-                stopIfNoActiveRunner(startId)
+                stopIfNoActiveRunner()
                 return START_NOT_STICKY
             }
-            MediaProjectionHub.onContinuousReady(requestId, runner)
             return START_NOT_STICKY
         }
 
@@ -431,7 +418,7 @@ class ScreenshotProjectionService : Service() {
                         activeSingleRunner = null
                         if (activeRequestId == finishedRunner.requestId) {
                             activeRequestId = null
-                            stopSelf(startId)
+                            stopIfNoActiveRunner()
                         }
                     }
                 }
@@ -444,7 +431,7 @@ class ScreenshotProjectionService : Service() {
                 activeRequestId = null
             }
             MediaProjectionHub.onServiceReady(requestId, null)
-            stopIfNoActiveRunner(startId)
+            stopIfNoActiveRunner()
             return START_NOT_STICKY
         }
 
@@ -452,9 +439,10 @@ class ScreenshotProjectionService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun stopIfNoActiveRunner(startId: Int) {
-        if (activeSingleRunner == null && activeContinuousRunner == null) {
-            stopSelf(startId)
+    private fun stopIfNoActiveRunner() {
+        // A notification stop is another start command, so the capture's original startId is stale.
+        if (activeSingleRunner == null && activeContinuousRunner == null && stopSelfResult(latestStartId)) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
         }
     }
 
@@ -603,7 +591,7 @@ class ScreenshotProjectionService : Service() {
                 cont.invokeOnCancellation {
                     abort()
                 }
-                handler.post {
+                val queued = handler.post {
                     if (terminated) {
                         deliver(ScreenCaptureResult.Failed("projection_already_stopped"))
                         return@post
@@ -617,9 +605,9 @@ class ScreenshotProjectionService : Service() {
                     currentWidth = w
                     currentHeight = h
                     currentDensityDpi = dpi
-                    val reader = createReaderOnHandler(w, h)
-                    currentReader = reader
                     try {
+                        val reader = createReaderOnHandler(w, h)
+                        currentReader = reader
                         virtualDisplay = projection.createVirtualDisplay(
                             "RikkiHub-Screenshot-${requestId.take(8)}",
                             w,
@@ -644,6 +632,7 @@ class ScreenshotProjectionService : Service() {
                     timeoutRunnable = timeout
                     handler.postDelayed(timeout, timeoutMs)
                 }
+                if (!queued) deliver(ScreenCaptureResult.Failed("projection_already_stopped"))
             }
 
         override fun abort() {
@@ -681,7 +670,7 @@ class ScreenshotProjectionService : Service() {
 
         private fun rebindReaderOnHandler(vd: VirtualDisplay, newWidth: Int, newHeight: Int) {
             val oldReader = currentReader
-            oldReader?.setOnImageAvailableListener(null, null)
+            runCatching { oldReader?.setOnImageAvailableListener(null, null) }
             val newReader = try {
                 createReaderOnHandler(newWidth, newHeight)
             } catch (_: Throwable) {
@@ -710,7 +699,7 @@ class ScreenshotProjectionService : Service() {
             terminated = true
             timeoutRunnable?.let { handler.removeCallbacks(it) }
             timeoutRunnable = null
-            currentReader?.setOnImageAvailableListener(null, null)
+            runCatching { currentReader?.setOnImageAvailableListener(null, null) }
             runCatching { virtualDisplay?.release() }
             virtualDisplay = null
             runCatching { currentReader?.close() }
@@ -779,19 +768,16 @@ class ScreenshotProjectionService : Service() {
                 handler = Handler(thread.looper)
                 projection.registerCallback(projectionCallback, handler)
                 callbackRegistered = true
-                val created = CompletableDeferred<Boolean>()
                 handler.post {
-                    val (w, h, dpi) = currentDisplayGeometry(service)
-                    if (w <= 0 || h <= 0) {
-                        created.complete(false)
-                        return@post
-                    }
-                    currentWidth = w
-                    currentHeight = h
-                    currentDensityDpi = dpi
-                    val reader = createReaderOnHandler(w, h)
-                    currentReader = reader
-                    val vd = runCatching {
+                    if (terminated) return@post
+                    val display = runCatching {
+                        val (w, h, dpi) = currentDisplayGeometry(service)
+                        if (w <= 0 || h <= 0) return@runCatching null
+                        currentWidth = w
+                        currentHeight = h
+                        currentDensityDpi = dpi
+                        val reader = createReaderOnHandler(w, h)
+                        currentReader = reader
                         projection.createVirtualDisplay(
                             "RikkiHub-AutoWatch-${requestId.take(8)}",
                             w,
@@ -803,12 +789,13 @@ class ScreenshotProjectionService : Service() {
                             handler,
                         )
                     }.getOrNull()
-                    virtualDisplay = vd
-                    created.complete(vd != null)
+                    virtualDisplay = display
+                    if (display == null) {
+                        finishTerminal(notifySystemStop = false)
+                    } else {
+                        MediaProjectionHub.onContinuousReady(requestId, this)
+                    }
                 }
-                // Wait synchronously on main thread only briefly? No—VirtualDisplay creation is fast on handler.
-                // Let prepare() return true and validate vd lazily in captureCroppedFrame if needed, OR wait cleanly.
-                true
             } catch (_: Throwable) {
                 stop()
                 false
@@ -838,7 +825,7 @@ class ScreenshotProjectionService : Service() {
                     }
                 }
             }
-            handler.post {
+            val queued = handler.post {
                 if (terminated) {
                     deliver(ScreenCaptureResult.Failed("projection_already_stopped"))
                     return@post
@@ -858,7 +845,7 @@ class ScreenshotProjectionService : Service() {
                 }
                 val sizeChanged = (w != currentWidth || h != currentHeight || dpi != currentDensityDpi)
                 val oldReader = currentReader
-                oldReader?.setOnImageAvailableListener(null, null)
+                runCatching { oldReader?.setOnImageAvailableListener(null, null) }
 
                 val freshReader = try {
                     createReaderOnHandler(w, h)
@@ -892,6 +879,7 @@ class ScreenshotProjectionService : Service() {
                 sampleTimeoutRunnable = timeout
                 handler.postDelayed(timeout, timeoutMs)
             }
+            if (!queued) deliver(ScreenCaptureResult.Failed("projection_already_stopped"))
         }
 
         override fun updateNotificationPaused(paused: Boolean) {
@@ -955,7 +943,7 @@ class ScreenshotProjectionService : Service() {
             if (terminated) return
             terminated = true
             cancelPendingSampleOnHandler(ScreenCaptureResult.Failed("projection_stopped"))
-            currentReader?.setOnImageAvailableListener(null, null)
+            runCatching { currentReader?.setOnImageAvailableListener(null, null) }
             runCatching { virtualDisplay?.release() }
             virtualDisplay = null
             runCatching { currentReader?.close() }

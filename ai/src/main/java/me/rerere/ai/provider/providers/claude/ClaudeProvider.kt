@@ -3,6 +3,7 @@ package me.rerere.ai.provider.providers.claude
 import me.rerere.ai.util.httpFailure
 import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
+import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.util.tagSensitiveIf
 import okhttp3.RequestBody
 import android.content.Context
@@ -22,6 +23,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -314,6 +316,7 @@ class ClaudeProvider(
 
                     val bodyStr = response.body?.string() ?: ""
                     val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+                    check(bodyJson["data"] !is JsonNull) { "Claude models data must be an array, received null" }
                     val data = bodyJson["data"]?.jsonArray ?: return@use emptyList()
 
                     data.mapNotNull { modelJson ->
@@ -387,6 +390,7 @@ class ClaudeProvider(
                     }
                 }
                 .tagSensitiveIf(params.sensitiveContent)
+                .captureTextRequest(params.requestCapture, "Claude Messages")
                 .configureReferHeaders(providerSetting.baseUrl)
                 .applyClaudeCodeDisguise(params)
                 .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))
@@ -407,6 +411,7 @@ class ClaudeProvider(
                 // 从 JsonObject 中提取必要的信息
                 val id = bodyJson["id"]?.jsonPrimitive?.contentOrNull ?: ""
                 val model = bodyJson["model"]?.jsonPrimitive?.contentOrNull ?: ""
+                check(bodyJson["content"] !is JsonNull) { "Claude content must be an array, received null" }
                 val content = bodyJson["content"]?.jsonArray ?: JsonArray(emptyList())
                 val stopReason = bodyJson["stop_reason"]?.jsonPrimitive?.contentOrNull ?: "unknown"
                 val usage = ClaudeUsageNormalizer().update(bodyJson).accumulateUsage()
@@ -480,6 +485,7 @@ class ClaudeProvider(
                 }
             }
             .tagSensitiveIf(params.sensitiveContent)
+            .captureTextRequest(params.requestCapture, "Claude Messages")
             .configureReferHeaders(providerSetting.baseUrl)
             .applyClaudeCodeDisguise(params)
             .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))

@@ -1,0 +1,391 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.context_overview",
+  "kind": "preset",
+  "name": "场景 / 环境概览卡",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "展示当前环境/场所/阶段的横幅图、上下文标签、描述、关联对象芯片、关注要点与快捷跳转。",
+  "tags": [
+    "卡片",
+    "场景",
+    "环境",
+    "概览",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.context_overview",
+      "aliases": [
+        "card.scene_stage"
+      ],
+      "category": "card",
+      "name": "场景 / 环境概览卡",
+      "description": "集中展示当前场景或工作上下文的环境属性、关联实体芯片、关注要点与出口。",
+      "tags": [
+        "卡片",
+        "环境",
+        "场景"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "entityId": {
+          "type": "string",
+          "required": false
+        },
+        "contextBind": {
+          "type": "string",
+          "default": "context"
+        },
+        "showBanner": {
+          "type": "boolean",
+          "default": true
+        },
+        "bannerAspect": {
+          "type": "string",
+          "default": "21:9",
+          "enum": [
+            "16:9",
+            "21:9",
+            "3:1"
+          ]
+        },
+        "presentLabel": {
+          "type": "string",
+          "default": "${t.present}"
+        },
+        "poiLabel": {
+          "type": "string",
+          "default": "${t.poi}"
+        },
+        "exitsLabel": {
+          "type": "string",
+          "default": "${t.exits}"
+        }
+      },
+      "agentGuide": "用于呈现当前所处环境、地点或工作阶段。切换环境时只需更新 context 或对应的 location 实体，关联对象芯片自动联动 _entities。兴趣点 pointsOfInterest 的条目带上 action: { label?, fill } 才会显示按钮；出口 exits 每项写 { label, fill }。点按后把 fill 填入输入框，想点按即发送就把 fill 换成 send。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "column",
+        "gap": 10,
+        "children": [
+          {
+            "type": "media_frame",
+            "if": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.avatar",
+              "else": "${params.contextBind}.banner"
+            },
+            "src": {
+              "$ifParam": "entityId",
+              "then": "{{_entities.${params.entityId}.avatar}}",
+              "else": "{{${params.contextBind}.banner}}"
+            },
+            "aspect": "${params.bannerAspect}",
+            "frameStyle": "banner",
+            "overlayPattern": "vignette",
+            "caption": {
+              "$ifParam": "entityId",
+              "then": "{{_entities.${params.entityId}.name}}",
+              "else": "{{${params.contextBind}.title}}"
+            },
+            "meta": {
+              "$ifParam": "entityId",
+              "then": "{{_entities.${params.entityId}.subtitle}}",
+              "else": "{{${params.contextBind}.subtitle}}"
+            },
+            "lightbox": true
+          },
+          {
+            "type": "row",
+            "gap": 6,
+            "align": "center",
+            "justify": "between",
+            "wrap": true,
+            "children": [
+              {
+                "type": "text",
+                "unless": {
+                  "$ifParam": "entityId",
+                  "then": "_entities.${params.entityId}.avatar",
+                  "else": "${params.contextBind}.banner"
+                },
+                "bind": {
+                  "$ifParam": "entityId",
+                  "then": "_entities.${params.entityId}.name",
+                  "else": "${params.contextBind}.title"
+                },
+                "fallback": "${t.currentScene}",
+                "style": "title"
+              },
+              {
+                "type": "tags",
+                "bind": {
+                  "$ifParam": "entityId",
+                  "then": "_entities.${params.entityId}.tags",
+                  "else": "${params.contextBind}.tags"
+                },
+                "limit": 6
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "if": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.summary",
+              "else": "${params.contextBind}.summary"
+            },
+            "bind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.summary",
+              "else": "${params.contextBind}.summary"
+            },
+            "style": "muted small"
+          },
+          {
+            "type": "column",
+            "gap": 5,
+            "if": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.presentIds.0",
+              "else": "${params.contextBind}.presentIds.0"
+            },
+            "children": [
+              {
+                "type": "text",
+                "text": "${params.presentLabel}",
+                "style": "muted small"
+              },
+              {
+                "type": "list",
+                "source": "entities",
+                "idsBind": {
+                  "$ifParam": "entityId",
+                  "then": "_entities.${params.entityId}.presentIds",
+                  "else": "${params.contextBind}.presentIds"
+                },
+                "direction": "row",
+                "gap": 6,
+                "limit": 12,
+                "item": {
+                  "type": "chip",
+                  "text": "{{item.name}}",
+                  "iconRef": "{{item.icon}}",
+                  "color": "{{item.color}}",
+                  "action": {
+                    "openEntity": "{{item.id}}"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "type": "column",
+            "gap": 5,
+            "if": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.pointsOfInterest.0",
+              "else": "${params.contextBind}.pointsOfInterest.0"
+            },
+            "children": [
+              {
+                "type": "text",
+                "text": "${params.poiLabel}",
+                "style": "muted small"
+              },
+              {
+                "type": "list",
+                "bind": {
+                  "$ifParam": "entityId",
+                  "then": "_entities.${params.entityId}.pointsOfInterest",
+                  "else": "${params.contextBind}.pointsOfInterest"
+                },
+                "direction": "column",
+                "gap": 5,
+                "limit": 6,
+                "item": {
+                  "type": "card",
+                  "compact": true,
+                  "children": [
+                    {
+                      "type": "row",
+                      "gap": 8,
+                      "align": "center",
+                      "justify": "between",
+                      "wrap": false,
+                      "children": [
+                        {
+                          "type": "column",
+                          "gap": 2,
+                          "grow": 1,
+                          "children": [
+                            {
+                              "type": "text",
+                              "bind": "item.label",
+                              "style": "small",
+                              "ellipsis": true
+                            },
+                            {
+                              "type": "text",
+                              "if": "item.summary",
+                              "bind": "item.summary",
+                              "style": "muted small",
+                              "maxLines": 2
+                            }
+                          ]
+                        },
+                        {
+                          "type": "button",
+                          "if": "item.action",
+                          "label": "{{item.action.label}}",
+                          "fallback": "${t.view}",
+                          "style": "ghost",
+                          "fill": "{{item.action.fill}}",
+                          "send": "{{item.action.send}}"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "type": "secret_box",
+            "if": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.hidden",
+              "else": "${params.contextBind}.hidden"
+            },
+            "label": "${t.hiddenNote}",
+            "bind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.hidden",
+              "else": "${params.contextBind}.hidden"
+            }
+          },
+          {
+            "type": "column",
+            "gap": 5,
+            "if": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.exits.0",
+              "else": "${params.contextBind}.exits.0"
+            },
+            "children": [
+              {
+                "type": "text",
+                "text": "${params.exitsLabel}",
+                "style": "muted small"
+              },
+              {
+                "type": "list",
+                "bind": {
+                  "$ifParam": "entityId",
+                  "then": "_entities.${params.entityId}.exits",
+                  "else": "${params.contextBind}.exits"
+                },
+                "direction": "row",
+                "gap": 6,
+                "limit": 6,
+                "item": {
+                  "type": "button",
+                  "label": "{{item.label}}",
+                  "style": "ghost",
+                  "size": "touch",
+                  "fill": "{{item.fill}}{{item.action.fill}}",
+                  "send": "{{item.send}}{{item.action.send}}"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "dockFallback": {
+        "type": "row",
+        "gap": 6,
+        "align": "center",
+        "wrap": false,
+        "compact": true,
+        "children": [
+          {
+            "type": "chip",
+            "bind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.name",
+              "else": "${params.contextBind}.title"
+            },
+            "fallback": "${t.currentScene}",
+            "iconRef": "core-map-v1/place_pin",
+            "ellipsis": true
+          },
+          {
+            "type": "text",
+            "bind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.subtitle",
+              "else": "${params.contextBind}.subtitle"
+            },
+            "style": "muted small",
+            "ellipsis": true,
+            "grow": 1
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "场景 / 环境概览卡",
+          "description": "集中展示当前场景或工作上下文的环境属性、关联实体芯片、关注要点与出口。",
+          "tags": [
+            "卡片",
+            "环境",
+            "场景"
+          ],
+          "strings": {
+            "currentScene": "当前环境",
+            "exits": "快捷前往",
+            "hiddenNote": "环境隐藏说明",
+            "poi": "关注要点",
+            "present": "关联对象",
+            "view": "查看"
+          }
+        },
+        "en": {
+          "name": "Context Overview Card",
+          "description": "Environment banner, summary, linked entity chips, points of interest, and exits.",
+          "tags": [
+            "card",
+            "general"
+          ],
+          "strings": {
+            "currentScene": "Current scene",
+            "exits": "Go to",
+            "hiddenNote": "Hidden scene notes",
+            "poi": "Points of interest",
+            "present": "Related",
+            "view": "View"
+          }
+        }
+      }
+    }
+  ]
+}

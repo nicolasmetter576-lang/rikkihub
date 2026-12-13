@@ -71,6 +71,7 @@ import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.CustomColors
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -487,8 +488,8 @@ private fun SkillImportSheet(
         ) {
             Text(
                 text = stringResource(R.string.skills_page_add_title),
-                style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.compactSheetTitle,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
             )
             SkillImportSheetItem(
                 icon = { Icon(HugeIcons.Add01, contentDescription = null) },

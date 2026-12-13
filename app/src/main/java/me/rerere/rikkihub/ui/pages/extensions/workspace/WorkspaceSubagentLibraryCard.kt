@@ -56,7 +56,8 @@ fun WorkspaceSubagentLibraryCard(workspace: WorkspaceEntity?, vm: WorkspaceDetai
             if (!library.loading && !library.corrupt && library.presets?.isEmpty() == true) {
                 Text(stringResource(R.string.subagent_library_page_empty))
             }
-            if (!library.corrupt) library.presets.orEmpty().sortedWith(compareBy({ it.sortOrder }, { it.key })).forEach { preset ->
+            if (!library.corrupt) library.presets.orEmpty().filter { it.builtinKind == null }
+                .sortedWith(compareBy({ it.sortOrder }, { it.key })).forEach { preset ->
                 // Do not derive applicability from enabled: global disabling does not remove assignments.
                 val assigned = projections?.any { it.libraryPresetId == preset.id } == true
                 val reason = workspace?.let { subagentBindingBlock(preset, it) }
@@ -69,6 +70,7 @@ fun WorkspaceSubagentLibraryCard(workspace: WorkspaceEntity?, vm: WorkspaceDetai
                         Column(Modifier.weight(1f)) {
                             Text("${preset.name} (${preset.key})", style = MaterialTheme.typography.titleSmall)
                             Text(preset.description, style = MaterialTheme.typography.bodySmall)
+                            SpecialistAccessSummary(preset, workspace.takeIf { assigned })
                         }
                     }
                     if (!preset.enabled) Text(stringResource(R.string.subagent_library_page_globally_disabled),

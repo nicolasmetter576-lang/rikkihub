@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="collab_preview_legacy">Прежний управляющий доской поручает только её обслуживание. Чтобы подключить других специалистов, выберите Trine или сохраните настройки совместной работы.</string>
+    <string name="collab_preview_solo_off">Вызов специалистов и запросы к доске из основного чата отключены. Их можно включить ниже.</string>
+    <string name="collab_preview_board_off">Специалист по обслуживанию доски отключён. Включите его в библиотеке специалистов.</string>
+    <string name="collab_preview_board_only">Эта роль предназначена только для обслуживания доски. Выберите другого помощника.</string>
+    <string name="collab_preview_activate">Включить Trine</string>
+    <string name="collab_preview_scope">Выбор специалистов</string>
+    <string name="collab_preview_manual">Вручную · включено в библиотеке %1$d</string>
+    <string name="collab_preview_failed">Предпросмотр недоступен. Показан только выбор из библиотеки.</string>
+    <string name="collab_preview_tools">Доступные инструменты · %1$d</string>
+    <string name="collab_preview_count">Доступные специалисты · %1$d</string>
+    <string name="collab_preview_no_tools">Дополнительных инструментов нет. Общение и проверка по-прежнему доступны.</string>
+    <string name="collab_preview_empty">Специалисты не выбраны. Измените выбор, чтобы разрешить вызовы.</string>
+    <string name="dispatch_title">Разрешить вызов экспертов</string>
+    <string name="dispatch_default">По умолчанию для ассистента</string>
+    <string name="dispatch_following">Как у ассистента</string>
+    <string name="dispatch_restore">Как у ассистента</string>
+    <string name="dispatch_hint">Только для разовых задач. Доступ к файлам выдаётся отдельно.</string>
+    <string name="dispatch_paused">Вызов экспертов приостановлен.</string>
+    <string name="dispatch_generic">Универсальный субагент</string>
+    <string name="dispatch_repair">Исправить</string>
+    <string name="dispatch_missing">Не выбрана рабочая область для чтения файлов.</string>
+    <string name="dispatch_approval">Каждое чтение требует подтверждения. Фоновые задачи не могут подтвердить его за вас.</string>
+    <string name="dispatch_disabled">В рабочей области не включено средство чтения файлов.</string>
+    <string name="dispatch_denied">Роль не разрешает чтение файлов.</string>
+    <string name="dispatch_workspace">Настройки рабочей области</string>
+    <string name="dispatch_moved">Настройте универсального субагента на странице ассистента. Экспертов выбирайте в режиме совместной работы.</string>
+    <string name="dispatch_advanced">Дополнительно · прежние привязки</string>
+    <string name="dispatch_advanced_hint">Привязки нужны для прежнего инструмента субагентов рабочей области. В режиме совместной работы роли доступны напрямую из библиотеки.</string>
+    <string name="dispatch_legacy_tool">Старый инструмент субагентов</string>
+    <string name="dispatch_no_approval">Все ассистенты области «%1$s» с доступом к %2$s смогут запускать инструмент без запроса. Отключить подтверждение?</string>
+    <string name="dispatch_follow_model">Модель родительского чата</string>
+    <string name="dispatch_context">Разрешить передачу отрывков</string>
+    <string name="dispatch_ask">Спрашивать перед запуском</string>
+    <string name="dispatch_generic_limit">Только для общих задач этого ассистента. Для прежних инструментов сохраняются ограничения рабочей области на отрывки и подтверждение запуска.</string>
+    <string name="dispatch_confirm_model">Передать задачу модели %1$s?</string>
+    <string name="dispatch_task">Содержание задачи</string>
+    <string name="dispatch_steward">Координатор назначает экспертов</string>
+    <string name="generic_web_search">Поиск в интернете</string>
+    <string name="generic_web_read">Чтение веб-страниц</string>
+    <string name="generic_external_read">Внешние инструменты только для чтения без подтверждения</string>
+    <string name="generic_inherit">Доступны только инструменты ассистента. Текстовые модели получают только текстовые задачи. Настройки общие для всех режимов.</string>
+</resources>

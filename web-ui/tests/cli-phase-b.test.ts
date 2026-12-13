@@ -15,9 +15,15 @@ import i18next from "i18next";
 import { initReactI18next } from "react-i18next";
 import ts from "typescript";
 
-import { ApiError } from "../app/services/api";
+import api, { ApiError } from "../app/services/api";
 import {
   EVENT_CLI_RUNTIME,
+  cliCompactInput,
+  cliSuggestions,
+  cliOptionGroups,
+  cliPanelSection,
+  requestCliCompact,
+  type CliRuntimeSnapshot,
   WEB_CLI_CONTROL_FORBIDDEN_CODE,
   isCliControlForbiddenError,
   isUnsupportedWebCliInput,
@@ -148,6 +154,15 @@ test("ChatInput handleWebCliInput handles !cmd, busy guard, /restart, unsupporte
     const handleWebCliInput = extractExecutable("components/input/chat-input.tsx", "handleWebCliInput", {
       React: { useCallback: (cb: unknown) => cb },
       isCliSession: true,
+      staleCommand: false,
+      cliPanelSection,
+      attachments: [],
+      draftKey: null,
+      compact: null,
+      onOpenCliSection: undefined,
+      onCliCompact: undefined,
+      cliSnapshot: undefined,
+      useChatInputStore: { getState: () => ({}) },
       isEditing: false,
       value,
       isGenerating,
@@ -264,4 +279,98 @@ test("conversations.tsx subscribes to cli_runtime and en-US/zh-CN Phase B locale
   assert.equal(typeof enInput.chat.cli_restarted, "string");
   assert.equal(typeof zhInput.chat.cli_restarted, "string");
   assert.deepEqual(Object.keys(enPage.conversations.cli).sort(), Object.keys(zhPage.conversations.cli).sort());
+});
+
+test("CLI command completion distinguishes unknown and empty lists and filters stale agents", () => {
+  const session: ConversationCliSession = { agentId: "builtin:agy", permissionMode: "ask" };
+  const snapshot: CliRuntimeSnapshot = {
+    active: true, busy: false, conversationId: "id", agentId: session.agentId, compactSupported: true,
+    runtime: { models: [], configOptions: [], modes: [], commands: [], commandsReady: true },
+  };
+  assert.deepEqual(cliSuggestions("/pl", session, null).map((v) => v.source), ["pending"]);
+  assert.deepEqual(cliSuggestions("/pl", session, snapshot), []);
+  snapshot.runtime!.commands = ["plan", "goal", "/model", "not valid", "bad/command", "plan"].map((name) =>
+    ({ name, description: "first\nsecond" }));
+  const choices = cliSuggestions("/", session, snapshot);
+  assert.equal(choices.filter((x) => x.name === "model").length, 1);
+  assert.equal(choices.find((x) => x.name === "model")?.source, "app");
+  assert.deepEqual(choices.filter((x) => x.source === "agent").map((x) => x.name), ["plan", "goal"]);
+  assert.deepEqual(cliSuggestions("/goal", session, { ...snapshot, agentId: "other" }), []);
+  assert.deepEqual(cliSuggestions("/plan task", session, snapshot), []);
+  assert.deepEqual(cliSuggestions("/etc/hosts", session, snapshot), []);
+});
+
+test("Slash compact requires an exact leading token and distinct option IDs retain their category", () => {
+  for (const value of ["/COMPACT", "/compact-more", "text /compact", "/compact/dir", "> /compact"]) {
+    assert.equal(cliCompactInput(value), null, value);
+  }
+  assert.equal(cliCompactInput("  /compact\t "), "");
+  assert.equal(cliCompactInput(" /compact　hello\n  keep spaces  "), "hello\n  keep spaces  ");
+  assert.equal(cliPanelSection("/thinking"), "effort");
+  const options = cliOptionGroups({
+    conversationId: "id", active: true, busy: false,
+    runtime: {
+      currentModeId: "m", models: [{ name: "Old model", id: "old" }], modes: [{ name: "Old mode", id: "m" }],
+      configOptions: ["model", "thought_level"].map((category, i) => ({
+        id: "opt-" + i, name: "local", category, currentValue: "new", options: [{ id: "new", name: "Next" }],
+      })), commands: [],
+    },
+  });
+  assert.deepEqual(options.map((g) => [g.id, g.section]), [["opt-0", "model"], ["opt-1", "effort"], ["mode", "mode"]]);
+});
+
+test("Web compact reuses its id only after explicit preflight confirmation and never falls back to chat", async (ctx) => {
+  const calls: Record<string, unknown>[] = [];
+  const errors: Error[] = [];
+  ctx.mock.method(api, "post", async (url: string, body: Record<string, unknown>, options: { retry: number }) => {
+    assert.equal(url, "conversations/chat/cli/compact");
+    assert.equal(options.retry, 0);
+    calls.push({ ...body });
+    if (errors.length) throw errors.shift();
+    return { state: { status: "running" } };
+  });
+  const request = { operationId: "same", expectedRevision: 9, useAppSummary: false, followUp: "", fileIds: [], review: false };
+  errors.push(new ApiError("mode", 409, "CLI_APP_SUMMARY_REQUIRED"), new ApiError("fee", 409, "CLI_MULTIPLE_REQUESTS"));
+  assert.equal((await requestCliCompact("chat", request, () => true))?.status, "running");
+  assert.deepEqual(calls.map((x) => [x.operationId, x.useAppSummary, x.confirmMultiple]), [
+    ["same", false, undefined], ["same", true, undefined], ["same", true, true],
+  ]);
+  errors.push(new ApiError("mode", 409, "CLI_APP_SUMMARY_REQUIRED"));
+  assert.equal(await requestCliCompact("chat", request, () => false), null);
+  assert.equal(calls.length, 4);
+  for (const error of [new ApiError("denied", 403), new ApiError("stale", 409), new Error("offline")]) {
+    errors.push(error);
+    const count: number = calls.length;
+    await assert.rejects(requestCliCompact("chat", request, () => true), error);
+    assert.equal(calls.length, count + 1);
+  }
+});
+
+test("Compact fetches the live revision on each submission and does not cross conversation or profile changes", async () => {
+  const displayed = {
+    compactSupported: true, effectiveProfileMode: "native_aligned", agentId: "builtin:agy", conversationId: "id", revision: 1,
+  };
+  let latest = { ...displayed, revision: 13 };
+  const submitted: number[] = [];
+  const activeCli = { current: "id" };
+  const start = extractExecutable("routes/conversations.tsx", "compactCli", {
+    activeId: "id", activeCli, cliSnapshot: displayed, cliAgent: displayed.agentId,
+    compactRequest: { current: null }, uuidv4: () => "op", t: (key: string) => key,
+    fetchCliRuntime: async () => latest,
+    requestCliCompact: async (id: string, request: { expectedRevision: number; operationId: string }) => {
+      submitted.push(request.expectedRevision);
+      return { status: "running", conversationId: id, cliOperationId: request.operationId };
+    },
+  });
+  assert.equal(await start(false), true);
+  latest.revision = 18;
+  assert.equal(await start(false), true);
+  latest = { ...latest, effectiveProfileMode: "raw_agy" };
+  await assert.rejects(start(false), /unavailable/);
+  latest = { ...displayed, revision: 19, conversationId: "other" };
+  await assert.rejects(start(false), /unavailable/);
+  activeCli.current = "other";
+  latest = { ...displayed, revision: 20 };
+  await assert.rejects(start(false), /unavailable/);
+  assert.deepEqual(submitted, [13, 18]);
 });

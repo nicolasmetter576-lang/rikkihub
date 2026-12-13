@@ -1,0 +1,205 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.relation_overview",
+  "kind": "preset",
+  "name": "关系 / 关联概览卡",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "基于 _relations 与 _entities 展示实体间的方向关联、关系标签、强度微条与点击直达资料卡。",
+  "tags": [
+    "卡片",
+    "关系",
+    "关联",
+    "实体",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.relation_overview",
+      "aliases": [
+        "card.relation_web"
+      ],
+      "category": "card",
+      "name": "关系 / 关联概览卡",
+      "description": "纯声明式呈现多实体关联列表与强度指标，数据结构与关系图谱模块 100% 同构。",
+      "tags": [
+        "卡片",
+        "关系",
+        "图谱"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "focusEntityId": {
+          "type": "string",
+          "required": false
+        },
+        "showStrengthBar": {
+          "type": "boolean",
+          "default": true
+        },
+        "maxItems": {
+          "type": "integer",
+          "default": 10,
+          "min": 2,
+          "max": 20
+        },
+        "emptyText": {
+          "type": "string",
+          "default": "${t.empty}"
+        }
+      },
+      "agentGuide": "用 board_relation_upsert 维护实体间关系即可自动渲染；传入 focusEntityId 可聚焦展示单个核心实体的关系圈。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "list",
+        "source": "relations",
+        "filter": {
+          "involvesEntityId": "${params.focusEntityId}"
+        },
+        "gap": 7,
+        "limit": "${params.maxItems}",
+        "emptyText": "${params.emptyText}",
+        "item": {
+          "type": "card",
+          "compact": true,
+          "children": [
+            {
+              "type": "row",
+              "gap": 6,
+              "align": "center",
+              "justify": "between",
+              "wrap": true,
+              "children": [
+                {
+                  "type": "row",
+                  "gap": 5,
+                  "align": "center",
+                  "wrap": true,
+                  "grow": 1,
+                  "children": [
+                    {
+                      "type": "chip",
+                      "text": "{{item._from.name}}",
+                      "iconRef": "{{item._from.icon}}",
+                      "color": "{{item._from.color}}",
+                      "ellipsis": true,
+                      "action": {
+                        "openEntity": "{{item.from}}"
+                      }
+                    },
+                    {
+                      "type": "text",
+                      "bind": "item._arrow",
+                      "fallback": "→",
+                      "style": "muted small"
+                    },
+                    {
+                      "type": "chip",
+                      "text": "{{item._to.name}}",
+                      "iconRef": "{{item._to.icon}}",
+                      "color": "{{item._to.color}}",
+                      "ellipsis": true,
+                      "action": {
+                        "openEntity": "{{item.to}}"
+                      }
+                    }
+                  ]
+                },
+                {
+                  "type": "chip",
+                  "bind": "item.label",
+                  "color": "{{item.color}}",
+                  "dot": true
+                }
+              ]
+            },
+            {
+              "type": "bar",
+              "if": "item.max",
+              "compact": true,
+              "hideLabel": true,
+              "bind": "item.value",
+              "maxBind": "item.max",
+              "format": "{value} / {max}",
+              "color": "{{item.color}}"
+            },
+            {
+              "type": "text",
+              "if": "item.summary",
+              "bind": "item.summary",
+              "style": "muted small",
+              "maxLines": 2
+            },
+            {
+              "type": "secret_box",
+              "if": "item.hidden",
+              "label": "${t.hiddenNote}",
+              "bind": "item.hidden"
+            }
+          ]
+        }
+      },
+      "dockFallback": {
+        "type": "list",
+        "source": "relations",
+        "filter": {
+          "involvesEntityId": "${params.focusEntityId}"
+        },
+        "direction": "row",
+        "gap": 6,
+        "limit": 2,
+        "item": {
+          "type": "chip",
+          "text": "{{item._from.name}} · {{item.label}} · {{item._to.name}}",
+          "color": "{{item.color}}",
+          "ellipsis": true
+        }
+      },
+      "i18n": {
+        "zh": {
+          "name": "关系 / 关联概览卡",
+          "description": "纯声明式呈现多实体关联列表与强度指标，数据结构与关系图谱模块 100% 同构。",
+          "tags": [
+            "卡片",
+            "关系",
+            "图谱"
+          ],
+          "strings": {
+            "empty": "暂无实体关联记录。",
+            "hiddenNote": "未公开关系说明"
+          }
+        },
+        "en": {
+          "name": "Relation Overview Card",
+          "description": "Declarative entity relationship list with direction arrows and strength bars.",
+          "tags": [
+            "card",
+            "general"
+          ],
+          "strings": {
+            "empty": "No relations yet.",
+            "hiddenNote": "Undisclosed notes"
+          }
+        }
+      }
+    }
+  ]
+}

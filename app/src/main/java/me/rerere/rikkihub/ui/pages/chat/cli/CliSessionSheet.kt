@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.pages.chat.cli
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -8,15 +9,18 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -52,6 +56,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -81,6 +87,7 @@ import me.rerere.rikkihub.data.cli.AgyTranscriptTrace
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliCatalogSnapshot
 import me.rerere.rikkihub.data.cli.CliCatalogStore
+import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.data.cli.CliPermissionMode
 import me.rerere.rikkihub.data.cli.CliProcessState
 import me.rerere.rikkihub.data.cli.ConversationCliSession
@@ -90,6 +97,7 @@ import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.ui.components.ai.ChatModelButton
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.pages.setting.upsertCliAgentDefault
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -137,26 +145,12 @@ fun CliModelCapsule(
         ?: runtime?.currentModelName
         ?: runtime?.currentModeName
         ?: agentName
-    Surface(
+    ChatModelButton(
+        label = label,
         onClick = onClick,
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.secondaryContainer,
         modifier = Modifier.testTag("cli_model_capsule"),
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(HugeIcons.CommandLine, contentDescription = null, modifier = Modifier.size(18.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 120.dp),
-            )
-        }
+        Icon(HugeIcons.CommandLine, contentDescription = null, modifier = Modifier.size(16.dp))
     }
 }
 
@@ -228,7 +222,7 @@ private suspend fun WorkspaceRepository.installedExecutables(workspaceId: String
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun CliSessionSheet(
+internal fun CliSessionSheet(
     conversation: Conversation,
     assistant: Assistant,
     settings: Settings,
@@ -258,6 +252,7 @@ fun CliSessionSheet(
     onRunAgySelfTest: suspend () -> AgySelfTestReport = { AgySelfTestReport(0, 0, emptyList()) },
     onOpenCliSettings: () -> Unit = {},
     onProbeCatalog: (suspend (agentId: String) -> AcpRuntimeInfo)? = null,
+    target: CliInput.Local? = null,
 ) {
     val workspaceRepository: WorkspaceRepository = koinInject()
     val agyGuardConfigStore: AgyGuardConfigStore = koinInject()
@@ -309,7 +304,7 @@ fun CliSessionSheet(
     var showAgyGuardSheet by remember { mutableStateOf(false) }
     val cli = conversation.cliSession
     val selected = cli?.let { current -> agents.firstOrNull { it.id == current.agentId } }
-    val live = processState?.takeIf { it.conversationId == conversation.id }
+    val live = processState?.takeIf { it.conversationId == conversation.id && it.agentId == cli?.agentId }
     val runtime by (live?.runtime ?: remember { MutableStateFlow(AcpRuntimeInfo()) }).collectAsState()
     var probing by remember(selected?.id, workspaceId) { mutableStateOf(false) }
     var probeError by remember(selected?.id, workspaceId) { mutableStateOf<String?>(null) }
@@ -319,16 +314,33 @@ fun CliSessionSheet(
     val compactBtnPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
     val chipRowH = Arrangement.spacedBy(5.dp)
     val chipRowV = Arrangement.spacedBy(4.dp)
+    val scroll = rememberScrollState()
+    val dragging by scroll.interactionSource.collectIsDraggedAsState()
+    var targetY by remember(target) { mutableStateOf<Int?>(null) }
+    var located by remember(target) { mutableStateOf(false) }
+    val marker = if (target == null || located) Modifier else Modifier.onPlaced {
+        targetY = (it.positionInParent().y.toInt() + scroll.value).coerceAtLeast(0)
+    }
+    LaunchedEffect(dragging, targetY) {
+        if (dragging) located = true
+        val y = targetY ?: return@LaunchedEffect
+        if (!located) {
+            located = true
+            scroll.scrollTo(y)
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        // 在抽屉外预留顶部安全区，避免内容下拉时内边距随位移变化，反复重算展开位置。
+        modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
         sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
     ) {
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scroll)
                 .padding(horizontal = AppSpacing.sm)
                 .padding(bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -474,6 +486,25 @@ fun CliSessionSheet(
 
             if (cli != null && selected != null) {
                 HorizontalDivider(color = dividerColor, modifier = Modifier.padding(vertical = 1.dp))
+                if (target == CliInput.Local.STATUS) {
+                    val model = catalogSnapshot.resolveModelLabel(cli, runtime, workspaceId)
+                    val state = when {
+                        live == null -> R.string.cli_state_stopped
+                        live.busy -> R.string.cli_state_running
+                        else -> R.string.cli_state_idle
+                    }
+                    val commands = if (runtime.commandsReady) {
+                        stringResource(R.string.cli_commands_count, runtime.commands.size)
+                    } else stringResource(R.string.cli_commands_waiting)
+                    Text(
+                        text = listOfNotNull(
+                            selected.name, live?.agent?.version?.takeIf(String::isNotBlank), model,
+                            runtime.currentModeName, stringResource(state), commands,
+                        ).joinToString(" · "),
+                        modifier = marker.padding(horizontal = 4.dp).testTag("cli_command_status"),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
                 CliSectionHeader(stringResource(R.string.cli_permission))
                 FlowRow(
                     horizontalArrangement = chipRowH,
@@ -589,15 +620,35 @@ fun CliSessionSheet(
 
                 HorizontalDivider(color = dividerColor, modifier = Modifier.padding(vertical = 1.dp))
                 val liveHasChoices = live != null && runtime.hasCatalogChoices
-                val cachedCatalog = remember(catalogSnapshot, selected.id, workspaceId) {
-                    catalogSnapshot.resolve(selected.id, workspaceId)
+                val cachedCatalog = remember(catalogSnapshot, selected.id, workspaceId, target) {
+                    catalogSnapshot.resolve(selected.id, workspaceId)?.takeIf {
+                        target == null || target == CliInput.Local.STATUS || it.hostKey == workspaceId
+                    }
                 }
                 val hasCachedChoices = cachedCatalog?.hasChoices == true
+                val options = if (liveHasChoices) runtime.configOptions else cachedCatalog?.configOptions.orEmpty()
+                val targetOption = options.firstOrNull { option ->
+                    when (target) {
+                        CliInput.Local.MODEL -> option.category == "model" || option.id == "model"
+                        CliInput.Local.MODE -> option.category == "mode" || option.id == "mode"
+                        CliInput.Local.EFFORT -> listOf(option.category, option.id).any {
+                            it in setOf("thought_level", "effort", "thinking", "reasoning_effort")
+                        }
+                        else -> false
+                    }
+                }
+                val missingTarget = when {
+                    target == null || target == CliInput.Local.STATUS -> false
+                    options.isNotEmpty() -> targetOption?.options.isNullOrEmpty()
+                    target == CliInput.Local.MODEL -> if (liveHasChoices) runtime.models.isEmpty() else cachedCatalog?.models.isNullOrEmpty()
+                    target == CliInput.Local.MODE -> if (liveHasChoices) runtime.modes.isEmpty() else cachedCatalog?.modes.isNullOrEmpty()
+                    else -> true
+                }
                 val canSaveCurrentAsDefault = liveHasChoices ||
                     (hasCachedChoices && (cli.configValues.isNotEmpty() || !cli.modelId.isNullOrBlank() || !cli.modeId.isNullOrBlank()))
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().then(if (missingTarget) marker else Modifier),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
@@ -653,7 +704,7 @@ fun CliSessionSheet(
                             )
                         }
                     }
-                    if (!liveHasChoices && workspaceId != null && onProbeCatalog != null) {
+                    if ((!liveHasChoices || missingTarget) && workspaceId != null && onProbeCatalog != null) {
                         TextButton(
                             enabled = !probing,
                             onClick = {
@@ -693,7 +744,7 @@ fun CliSessionSheet(
                             } else {
                                 Text(
                                     text = stringResource(
-                                        if (hasCachedChoices) R.string.cli_refresh_options else R.string.cli_load_options,
+                                        if (hasCachedChoices || liveHasChoices) R.string.cli_refresh_options else R.string.cli_load_options,
                                     ),
                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
                                 )
@@ -702,6 +753,14 @@ fun CliSessionSheet(
                     }
                 }
 
+                if (missingTarget && (hasCachedChoices || liveHasChoices)) {
+                    Text(
+                        text = stringResource(R.string.cli_option_missing, target!!.command),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
                 if (!probeError.isNullOrBlank()) {
                     Text(
                         text = probeError.orEmpty(),
@@ -718,7 +777,7 @@ fun CliSessionSheet(
                                 text = option.name,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 4.dp),
+                                modifier = (if (option == targetOption && !missingTarget) marker else Modifier).padding(horizontal = 4.dp),
                             )
                             FlowRow(
                                 horizontalArrangement = chipRowH,
@@ -739,7 +798,7 @@ fun CliSessionSheet(
                                 text = stringResource(R.string.cli_model),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 4.dp),
+                                modifier = (if (target == CliInput.Local.MODEL) marker else Modifier).padding(horizontal = 4.dp),
                             )
                             FlowRow(
                                 horizontalArrangement = chipRowH,
@@ -759,7 +818,7 @@ fun CliSessionSheet(
                                 text = stringResource(R.string.cli_mode),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 4.dp),
+                                modifier = (if (target == CliInput.Local.MODE) marker else Modifier).padding(horizontal = 4.dp),
                             )
                             FlowRow(
                                 horizontalArrangement = chipRowH,
@@ -793,7 +852,7 @@ fun CliSessionSheet(
                                 text = option.name,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 4.dp),
+                                modifier = (if (option == targetOption && !missingTarget) marker else Modifier).padding(horizontal = 4.dp),
                             )
                             FlowRow(
                                 horizontalArrangement = chipRowH,
@@ -815,7 +874,7 @@ fun CliSessionSheet(
                                 text = stringResource(R.string.cli_model),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 4.dp),
+                                modifier = (if (target == CliInput.Local.MODEL) marker else Modifier).padding(horizontal = 4.dp),
                             )
                             FlowRow(
                                 horizontalArrangement = chipRowH,
@@ -836,7 +895,7 @@ fun CliSessionSheet(
                                 text = stringResource(R.string.cli_mode),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 4.dp),
+                                modifier = (if (target == CliInput.Local.MODE) marker else Modifier).padding(horizontal = 4.dp),
                             )
                             FlowRow(
                                 horizontalArrangement = chipRowH,

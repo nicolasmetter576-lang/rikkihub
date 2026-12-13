@@ -31,16 +31,17 @@ internal object SettingsFieldMerge {
     private val EMPTY_TAVERN = TavernSettings()
 
     fun merge(base: Settings, next: Settings, latest: Settings): Settings {
+        val sameAssistants = base.assistants === next.assistants || base.assistants == next.assistants
+        val incoming = if (sameAssistants) next else next.preservingAssistantCollaboration(latest)
         if (base.readRevision >= 0 &&
             base.readRevision == latest.readRevision &&
             base.readEpoch == latest.readEpoch
         ) {
-            return next.copy(readRevision = latest.readRevision, readEpoch = latest.readEpoch)
+            return incoming.copy(readRevision = latest.readRevision, readEpoch = latest.readEpoch)
         }
 
         val sameLorebooks = base.lorebooks === next.lorebooks || base.lorebooks == next.lorebooks
         val sameProviders = base.providers === next.providers || base.providers == next.providers
-        val sameAssistants = base.assistants === next.assistants || base.assistants == next.assistants
         val samePromptLibrary = base.promptLibrary === next.promptLibrary || base.promptLibrary == next.promptLibrary
         val sameTavern = base.tavern === next.tavern || base.tavern == next.tavern
         val samePromptTemplates = base.promptTemplates === next.promptTemplates || base.promptTemplates == next.promptTemplates
@@ -59,8 +60,10 @@ internal object SettingsFieldMerge {
             )
         }
 
-        val b = encode(stripUnchangedHeavyFields(base))
-        val n = encode(stripUnchangedHeavyFields(next))
+        // A concurrent policy edit is independent of ordinary edits, but still conflicts with deletion.
+        val baseline = if (sameAssistants) base else base.preservingAssistantCollaboration(incoming)
+        val b = encode(stripUnchangedHeavyFields(baseline))
+        val n = encode(stripUnchangedHeavyFields(incoming))
         val l = encode(stripUnchangedHeavyFields(latest))
         val result = l.toMutableMap()
         for (key in b.keys + n.keys) {

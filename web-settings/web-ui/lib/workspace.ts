@@ -1,4 +1,5 @@
 import api, { ApiError, requestWebAuthTicket, sse } from "~/services/api";
+import { subagentPresetPayload } from "./subagent-presets";
 import type { ToolOverride } from "@overlay/types/settings";
 import type {
   Workspace,
@@ -1625,9 +1626,9 @@ export const workspaceSubagentPresetsApi = {
   list: (workspaceId: string) => api.get<SubagentPresetsResponse>(presetPath(workspaceId)),
   templates: () => api.get<WorkspaceSubagentPreset[]>("subagent-presets/templates"),
   create: (workspaceId: string, draft: SubagentPresetDraft) =>
-    api.post<WorkspaceSubagentPreset>(presetPath(workspaceId), draft),
+    api.post<WorkspaceSubagentPreset>(`workspaces/${encodeURIComponent(workspaceId)}/specialists`, subagentPresetPayload(draft)),
   update: (workspaceId: string, presetId: string, draft: SubagentPresetDraft, expectedVersion: number) =>
-    api.put<WorkspaceSubagentPreset>(`${presetPath(workspaceId)}/${encodeURIComponent(presetId)}`, { ...draft, expectedVersion }),
+    api.put<WorkspaceSubagentPreset>(`workspaces/${encodeURIComponent(workspaceId)}/specialists/${encodeURIComponent(presetId)}`, { ...subagentPresetPayload(draft), expectedVersion }),
   delete: (workspaceId: string, presetId: string, expectedVersion: number) =>
     api.delete<void>(`${presetPath(workspaceId)}/${encodeURIComponent(presetId)}?expectedVersion=${expectedVersion}`),
   reorder: (workspaceId: string, request: { presetIds: string[]; expectedVersions: Record<string, number> }) =>

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="review_automatic">Automatisch überarbeitet %1$d/%2$d · Original erhalten</string>
+    <string name="review_manual">Nach Prüfung überarbeitet · Original erhalten</string>
+    <string name="review_info">Geprüft</string>
+    <string name="review_suggestion">Vorschlag</string>
+    <string name="review_critical">Kritisch</string>
+    <string name="review_expand">Prüfung anzeigen</string>
+    <string name="review_collapse">Prüfung ausblenden</string>
+    <string name="review_revise">Antwort überarbeiten</string>
+    <string name="review_next">Nächstes Mal nutzen</string>
+    <string name="review_log">Protokoll ansehen</string>
+    <string name="review_open">Begleitchat öffnen</string>
+    <string name="review_ignore">Verwerfen</string>
+    <string name="review_queued">Die Auswahl wird mit der nächsten Nachricht gesendet.</string>
+    <string name="review_keep_draft">Eine neue Version entsteht. Das Original bleibt verfügbar.</string>
+    <string name="review_history">Die Prüfung betrifft eine ältere Version. Nur die letzte Antwort lässt sich überarbeiten.</string>
+    <string name="review_private">Der Hauptchat empfängt keine Hinweise.</string>
+    <string name="review_busy">Auf die Antwort im Hauptchat warten.</string>
+    <string name="review_unavailable">Bitte letzte Antwort, Empfänger und ausstehende Aufgaben prüfen.</string>
+    <string name="review_running">%1$s prüft</string>
+    <string name="review_waiting">%1$d warten</string>
+    <string name="review_stop">Stopp</string>
+    <string name="review_stopping">Stoppt…</string>
+    <string name="review_role_change">Rolle von %1$s zu %2$s geändert. Mit der aktuellen Rolle und ihren Werkzeugen fortfahren.</string>
+    <string name="review_switch">Rollenwechsel</string>
+    <string name="review_cli_unsupported">Für Fachaufgaben bitte das integrierte Antigravity oder ein Chatmodell mit Werkzeugaufrufen nutzen.</string>
+    <string name="review_api_limit">Allein die neuen Inhalte benötigen etwa %1$d Tokens. Verfügbar sind etwa %2$d. Material aufteilen oder Modell wechseln.</string>
+    <string name="review_continue_request">Prüfe den letzten abgebrochenen Auftrag und bereits gespeicherte Änderungen. Setze die offenen Schritte fort. Wiederhole keine abgeschlossenen Aktionen. Antworte hier.</string>
+    <string name="review_incomplete">Unvollständig</string>
+    <string name="review_incomplete_hint">Unfertige Aufgaben werden weder zur Überarbeitung verwendet noch weitergeleitet. Details stehen im Protokoll.</string>
+    <string name="review_wrong_target">Rolle, Board oder Zweig hat sich geändert. Dieser Bericht kann nur gelesen werden.</string>
+    <string name="review_auto_summaries">Beim Erstellen des Berichts war nur Platz für die Zusammenfassungen aller Vorschläge und kritischen Probleme.</string>
+    <string name="review_auto_full">Beim Erstellen des Berichts war kein Platz für die Hinweise in der Warteschlange.</string>
+    <string name="review_reference_full">Nicht genug Platz in der Warteschlange. Deine bisherige Auswahl bleibt erhalten. Wähle weniger Hinweise aus oder warte, bis andere Nachrichten gesendet wurden.</string>
+    <string name="review_reference_too_long">Einzelne Hinweise sind länger als 4.000 Zeichen. Wähle sie ab und versuche es erneut. Deine bisherige Auswahl bleibt erhalten.</string>
+</resources>

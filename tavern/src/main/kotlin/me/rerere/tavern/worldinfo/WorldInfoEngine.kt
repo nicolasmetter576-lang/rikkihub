@@ -87,6 +87,10 @@ data class WorldInfoCheckResult(
  * 世界书激活引擎，逐段移植 `ST:public/scripts/world-info.js` 的 `checkWorldInfo` 及其依赖。
  */
 class WorldInfoEngine(private val host: WorldInfoHost) {
+    enum class Omission {
+        DISABLED, TRIGGER, CHARACTER, DELAY, COOLDOWN, RECURSION, DECORATOR, KEYWORD, SECONDARY,
+        GROUP, OVERRIDDEN, PROBABILITY, DRY_RUN, BUDGET, EMPTY, OUTLET, POSITION,
+    }
 
     /**
      * ST:public/scripts/world-info.js:892 getWorldInfoPrompt + :4709 checkWorldInfo
@@ -106,6 +110,7 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
         character: WorldInfoCharacterContext = WorldInfoCharacterContext(),
         injectedScanTexts: List<String> = emptyList(),
         dryRunProbability: DryRunProbability = DryRunProbability.NEVER_ACTIVATE,
+        onDecision: ((book: String, entry: WorldInfoEntry, omitted: Omission?, output: String?) -> Unit)? = null,
     ): WorldInfoCheckResult {
         val trigger = generationType.wire
         // ST:public/script.js:4624 chatForWI
@@ -118,6 +123,7 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
         var tokenBudgetOverflowed = false
         var count = 0
         val allActivatedEntries = LinkedHashMap<String, ScanEntry>()
+        val omitted = IdentityHashMap<ScanEntry, Omission>()
         val failedProbabilityChecks: MutableSet<ScanEntry> = Collections.newSetFromMap(IdentityHashMap())
         var allActivatedText = ""
 
@@ -159,43 +165,47 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
                 // Already processed, considered and then skipped entries should still be skipped
                 if (scan in failedProbabilityChecks || allActivatedEntries.containsKey(timedKey(scan.world, entry.uid))) continue
 
-                if (entry.disable) continue
-
-                // Check for generation type trigger filter
-                if (entry.triggers.isNotEmpty() && trigger !in entry.triggers) continue
-
-                // Check if this entry applies to the character or if it's excluded
                 val filter = entry.characterFilter
-                if (filter != null && filter.names.isNotEmpty()) {
-                    val nameIncluded = character.fileName != null && character.fileName in filter.names
-                    val filtered = if (filter.isExclude) nameIncluded else !nameIncluded
-                    if (filtered) continue
+                val rejected = when {
+                    entry.disable -> Omission.DISABLED
+                    entry.triggers.isNotEmpty() && trigger !in entry.triggers -> Omission.TRIGGER
+                    filter != null && filter.names.isNotEmpty() &&
+                        (character.fileName != null && character.fileName in filter.names) == filter.isExclude -> Omission.CHARACTER
+                    filter != null && filter.tags.isNotEmpty() && character.tagIds != null &&
+                        character.tagIds.any { it in filter.tags } == filter.isExclude -> Omission.CHARACTER
+                    else -> null
                 }
-                if (filter != null && filter.tags.isNotEmpty() && character.tagIds != null) {
-                    val includesTag = character.tagIds.any { it in filter.tags }
-                    val filtered = if (filter.isExclude) includesTag else !includesTag
-                    if (filtered) continue
+                if (rejected != null) {
+                    omitted[scan] = rejected
+                    continue
                 }
 
                 val isSticky = timed.isStickyActive(scan)
                 val isCooldown = timed.isCooldownActive(scan)
                 val isDelay = timed.isDelayActive(scan)
 
-                if (isDelay) continue
-                if (isCooldown && !isSticky) continue
-
-                // Only use checks for recursion flags if the scan step was activated by recursion
-                if (scanState != ScanState.RECURSION && entry.delayUntilRecursion != 0 && !isSticky) continue
-                if (scanState == ScanState.RECURSION && entry.delayUntilRecursion != 0 &&
-                    entry.delayUntilRecursion > currentRecursionDelayLevel && !isSticky
-                ) continue
-                if (scanState == ScanState.RECURSION && settings.recursive && entry.excludeRecursion && !isSticky) continue
+                val delayed = when {
+                    isDelay -> Omission.DELAY
+                    isSticky -> null
+                    isCooldown -> Omission.COOLDOWN
+                    entry.delayUntilRecursion != 0 && (scanState != ScanState.RECURSION ||
+                        entry.delayUntilRecursion > currentRecursionDelayLevel) -> Omission.RECURSION
+                    scanState == ScanState.RECURSION && settings.recursive && entry.excludeRecursion -> Omission.RECURSION
+                    else -> null
+                }
+                if (delayed != null) {
+                    omitted.putIfAbsent(scan, delayed)
+                    continue
+                }
 
                 if ("@@activate" in scan.decorators) {
                     activatedNow.add(scan)
                     continue
                 }
-                if ("@@dont_activate" in scan.decorators) continue
+                if ("@@dont_activate" in scan.decorators) {
+                    omitted[scan] = Omission.DECORATOR
+                    continue
+                }
 
                 // 偏离: 不支持 WORLDINFO_FORCE_ACTIVATE（只有向量扩展会触发，向量化不在移植范围）。
 
@@ -209,7 +219,10 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
                     continue
                 }
 
-                if (entry.key.isEmpty()) continue
+                if (entry.key.isEmpty()) {
+                    omitted[scan] = Omission.KEYWORD
+                    continue
+                }
 
                 // Cache the text slice to scan before the loop, it won't change its content
                 val sliceToScan = buffer.getSlice(entry, scanState)
@@ -224,7 +237,10 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
                     }
                 }
                 // 上游 `find` 的结果还要过一次真值判断：空串键不会成为命中键（本来也无法命中）。
-                if (primaryKeyMatch.isNullOrEmpty()) continue
+                if (primaryKeyMatch.isNullOrEmpty()) {
+                    omitted[scan] = Omission.KEYWORD
+                    continue
+                }
 
                 val hasSecondaryKeywords = entry.selective && entry.keysecondary.isNotEmpty()
                 if (!hasSecondaryKeywords) {
@@ -234,6 +250,7 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
 
                 // SECONDARY KEYWORDS
                 if (matchSecondaryKeys(entry, sliceToScan, buffer)) activatedNow.add(scan)
+                else omitted[scan] = Omission.SECONDARY
             }
 
             // Sort the entries for the probability and the budget limit checks
@@ -251,19 +268,21 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
             var newContent = ""
             val textToScanTokens = stTextTokens(allActivatedText)
 
-            filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanState, timed, settings)
-
-            var ignoresBudget = newEntries.count { it.entry.ignoreBudget }
+            filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanState, timed, settings, omitted)
 
             for (scan in newEntries) {
                 val entry = scan.entry
-                if (entry.ignoreBudget) ignoresBudget -= 1
                 if (tokenBudgetOverflowed && !entry.ignoreBudget) {
-                    if (ignoresBudget > 0) continue
-                    break
+                    omitted[scan] = Omission.BUDGET
+                    continue
                 }
 
-                if (!verifyProbability(scan, timed, failedProbabilityChecks, dryRun, dryRunProbability)) continue
+                if (!verifyProbability(scan, timed, failedProbabilityChecks, dryRun, dryRunProbability)) {
+                    omitted[scan] = if (dryRun && dryRunProbability == DryRunProbability.NEVER_ACTIVATE) {
+                        Omission.DRY_RUN
+                    } else Omission.PROBABILITY
+                    continue
+                }
 
                 // Substitute macros inline, for both this checking and also future processing
                 scan.content = host.substitute(scan.content)
@@ -271,6 +290,7 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
 
                 if (!entry.ignoreBudget && (textToScanTokens + stTextTokens(newContent)) >= budget) {
                     tokenBudgetOverflowed = true
+                    omitted[scan] = Omission.BUDGET
                     continue
                 }
 
@@ -334,6 +354,15 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
             val entry = scan.entry
             val regexDepth = if (entry.position == WorldInfoPosition.AT_DEPTH) entry.depth else null
             val content = host.applyWorldInfoRegex(scan.content, regexDepth)
+            if (onDecision != null) {
+                val reason = when {
+                    content.isEmpty() -> Omission.EMPTY
+                    entry.position == WorldInfoPosition.OUTLET && entry.outletName.isEmpty() -> Omission.OUTLET
+                    entry.position !in WorldInfoPosition.BEFORE..WorldInfoPosition.OUTLET -> Omission.POSITION
+                    else -> null
+                }
+                onDecision(scan.world, entry, reason, content)
+            }
 
             if (content.isEmpty()) continue
 
@@ -357,6 +386,15 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
                 }
 
                 else -> Unit
+            }
+        }
+
+        if (onDecision != null) {
+            // A later recursive scan may activate an entry that missed earlier.
+            for (scan in sortedEntries) {
+                if (allActivatedEntries[timedKey(scan.world, scan.entry.uid)] !== scan) {
+                    onDecision(scan.world, scan.entry, omitted[scan] ?: Omission.OVERRIDDEN, null)
+                }
             }
         }
 
@@ -456,6 +494,7 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
         scanState: ScanState,
         timed: WorldInfoTimedEffects,
         settings: WorldInfoSettings,
+        omitted: MutableMap<ScanEntry, Omission>,
     ) {
         val grouped = LinkedHashMap<String, MutableList<ScanEntry>>()
         for (item in newEntries) {
@@ -469,15 +508,18 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
 
         // 注意：上游 `newEntries.splice(newEntries.indexOf(entry), 1)`，entry 已不在列表里时 indexOf 为 -1，
         // 会删掉最后一个元素。一个条目属于多个包含组时就会触发。这里照搬这个行为，保持与真酒馆一致。
-        fun removeEntry(entry: ScanEntry) {
+        fun removeEntry(entry: ScanEntry, reason: Omission = Omission.GROUP) {
             val idx = newEntries.indexOfFirst { it === entry }
-            if (idx >= 0) newEntries.removeAt(idx) else if (newEntries.isNotEmpty()) newEntries.removeAt(newEntries.size - 1)
+            if (newEntries.isNotEmpty()) {
+                val removed = newEntries.removeAt(if (idx >= 0) idx else newEntries.lastIndex)
+                omitted[removed] = reason
+            }
         }
 
-        fun removeAllBut(group: List<ScanEntry>, chosen: ScanEntry?) {
+        fun removeAllBut(group: List<ScanEntry>, chosen: ScanEntry?, reason: Omission = Omission.GROUP) {
             for (entry in group) {
                 if (entry === chosen) continue
-                removeEntry(entry)
+                removeEntry(entry, reason)
             }
         }
 
@@ -549,7 +591,7 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
             // Check for group prio
             val prios = group.filter { it.entry.groupOverride }.sortedWith(compareByDescending { it.entry.order })
             if (prios.isNotEmpty()) {
-                removeAllBut(group, prios[0])
+                removeAllBut(group, prios[0], Omission.OVERRIDDEN)
                 continue
             }
 

@@ -324,7 +324,7 @@ function extractExecutable(relativePath: string, name: string, bindings: Record<
   return new Function(...Object.keys(bindings), compiled)(...Object.values(bindings));
 }
 
-test("ChatInput send handlers block !cmd and local slash commands in CLI mode without clearing input, while allowing /compact", async () => {
+test("Primary routes CLI actions, while save-only never executes controls", async () => {
   for (const handlerName of ["handlePrimaryAction", "handleSecondaryAction"] as const) {
     let sent = 0;
     let lastError: string | null = null;
@@ -336,6 +336,8 @@ test("ChatInput send handlers block !cmd and local slash commands in CLI mode wi
       const fn = extractExecutable("components/input/chat-input.tsx", handlerName, {
         React: { useCallback: (cb: unknown) => cb },
         actionDisabled: false,
+        secondaryDisabled: false,
+        companion: undefined,
         canStop: false,
         canSend: true,
         isCliSession,
@@ -371,6 +373,15 @@ test("ChatInput send handlers block !cmd and local slash commands in CLI mode wi
       assert.equal(submitting, false);
     };
 
+    if (handlerName === "handleSecondaryAction") {
+      for (const value of ["!ls", "/restart", "/model", "/compact", "/compact 文本"]) {
+        await run(value, true);
+        assert.equal(sent, 1, value);
+        assert.equal(lastError, null, value);
+      }
+      continue;
+    }
+
     await run("!ls", true);
     assert.equal(sent, 0);
     assert.equal(lastError, null);
@@ -383,7 +394,7 @@ test("ChatInput send handlers block !cmd and local slash commands in CLI mode wi
     assert.equal(sent, 0);
     assert.equal(lastError, "chat.cli_command_unsupported");
 
-    // /compact MUST go through to the ACP agent
+    // Legacy clients and non-agy sessions retain prompt handling.
     await run("/compact", true);
     assert.equal(sent, 1);
     assert.equal(lastError, null);

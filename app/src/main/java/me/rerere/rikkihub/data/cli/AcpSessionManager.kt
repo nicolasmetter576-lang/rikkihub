@@ -7,6 +7,7 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -65,6 +66,13 @@ data class CliLaunch(
     val mountConversationFolders: Boolean = true,
     /** Explicit isolated `/workspace` directory for ephemeral probes so shared pure-chat workspace is never touched. */
     val explicitWorkspaceDir: java.io.File? = null,
+    /** Shell run in the guest before a managed `agy` starts (the board agent's agy process copies shared login/settings there); null = none. */
+    val setupScript: String? = null,
+    /** 同一挂载路径可被原地重写。进程只能复用签发时的代理内容和执行身份。 */
+    val agyProfileHash: String? = null,
+    /** A different audience or specialist catalogue must not inherit a previous process's MCP cache. */
+    val collaborationIdentity: String? = null,
+    val historyCheckpointId: Uuid? = null,
 )
 
 /** Another conversation's CLI is running a turn; only one agent process is kept (memory). */
@@ -146,9 +154,38 @@ class AcpSessionManager internal constructor(
         internal val promptHostFile: java.io.File? = null,
         val bridge: AcpLocalBridge? = null,
         initialMonoMs: Long = System.nanoTime() / 1_000_000L,
+        private val scope: CoroutineScope,
     ) {
         internal var token: WorkspaceHandleToken? = null
         internal var catalogObserver: Job? = null
+        private var runtimeMirror: Job? = null
+        private val _runtime = MutableStateFlow(AcpRuntimeInfo())
+
+        /** Runtime of the conversation's current session ([mainChannel]); empty before one is open. */
+        val runtime: StateFlow<AcpRuntimeInfo> = _runtime.asStateFlow()
+
+        /** The conversation's current session in this process. */
+        @Volatile var mainChannel: AcpSession.Channel? = null
+            private set
+
+        @Synchronized fun useMainChannel(channel: AcpSession.Channel) {
+            mainChannel = channel
+            runtimeMirror?.cancel()
+            runtimeMirror = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                channel.runtime.collect {
+                    synchronized(this@Live) {
+                        if (mainChannel === channel) _runtime.value = it
+                    }
+                }
+            }
+        }
+
+        internal fun stopObservers() {
+            catalogObserver?.cancel()
+            catalogObserver = null
+            runtimeMirror?.cancel()
+            runtimeMirror = null
+        }
         @Volatile internal var busy = false
         private val worldInfoLock = Any()
         private var worldInfoSessionId: String? = null
@@ -272,7 +309,29 @@ class AcpSessionManager internal constructor(
      * Runs [block] with the conversation's agent process, started and initialized if needed,
      * inside a gate GENERATION operation so workspace changes wait for (or cancel) the turn.
      */
-    suspend fun <T> withAgent(launch: CliLaunch, block: suspend (Live) -> T): T {
+    suspend fun <T> withAgent(launch: CliLaunch, block: suspend (Live) -> T): T =
+        withAgent(launch, null, block)
+
+    /** An operation on a specific live history must never start a replacement process or switch sessions. */
+    internal suspend fun <T> withCurrentChannel(
+        conversationId: Uuid,
+        sessionId: String,
+        block: suspend (AcpSession.Channel) -> T,
+    ): T {
+        val current = live?.takeIf { it.launch.conversationId == conversationId }
+        val channel = current?.mainChannel?.takeIf { it.sessionId == sessionId }
+            ?: throw AcpClosedException("CLI session is no longer active")
+        return withAgent(current.launch, channel) { process ->
+            if (process.mainChannel !== channel || !channel.isOpen) throw AcpClosedException("CLI session closed")
+            block(channel)
+        }
+    }
+
+    private suspend fun <T> withAgent(
+        launch: CliLaunch,
+        requiredChannel: AcpSession.Channel?,
+        block: suspend (Live) -> T,
+    ): T {
         val callerJob = currentCoroutineContext()[Job]
         var acquired: Live? = null
         try {
@@ -280,6 +339,9 @@ class AcpSessionManager internal constructor(
             var victimToRetire: Live? = null
             val reused = mutex.withLock {
                 val existing = live
+                if (requiredChannel != null && (existing?.mainChannel !== requiredChannel || !requiredChannel.isOpen)) {
+                    throw AcpClosedException("CLI session changed")
+                }
                 if (existing != null && reusable(existing, launch)) {
                     existing.busy = true
                     acquired = existing
@@ -287,12 +349,9 @@ class AcpSessionManager internal constructor(
                     publishStateLocked()
                     return@withLock existing
                 }
-                if (existing != null) {
-                    if (existing.busy) {
-                        throw CliBusyException(existing.launch.conversationId)
-                    }
-                    victimToRetire = detachLiveLocked(existing)
-                }
+                if (existing?.busy == true) throw CliBusyException(existing.launch.conversationId)
+                if (requiredChannel != null) throw AcpClosedException("CLI session expired")
+                if (existing != null) victimToRetire = detachLiveLocked(existing)
                 starting?.let { active ->
                     if (active.launch.conversationId != launch.conversationId) {
                         throw CliBusyException(active.launch.conversationId)
@@ -384,6 +443,26 @@ class AcpSessionManager internal constructor(
         }
     }
 
+    /**
+     * Starts a separate process for [launch] that never becomes a conversation's live one (the board process). It is not
+     * counted against the one-process limit; its owner runs work in it with [withSideOperation] and closes it with [retireSide].
+     * Workspace changes close it as they close any CLI process.
+     */
+    suspend fun startSide(launch: CliLaunch): Live = start(launch)
+
+    /** Runs [block] on [side] as a generation, so workspace changes wait for it (or cancel it) as they do for a chat turn. */
+    suspend fun <T> withSideOperation(side: Live, block: suspend () -> T): T =
+        workspaceRepository.runtimeGate.withOperation(
+            workspaceId = workspaceRepository.cliHostGateId(side.launch.workspaceId),
+            kind = WorkspaceOperationKind.GENERATION,
+            handleClass = WorkspaceHandleClass.CLI_SESSION,
+        ) { block() }
+
+    suspend fun retireSide(side: Live) = retireHandle(side)
+
+    /** Whether [side]'s agent is still running. */
+    fun isSideAlive(side: Live): Boolean = !side.session.isClosed && side.process.isAlive
+
     /** Records an observed ACP runtime catalog snapshot immediately (e.g. right after `session/new` before applying user overrides). */
     suspend fun recordRuntimeCatalog(agentId: String, workspaceId: String, runtime: AcpRuntimeInfo) {
         catalogStore?.record(agentId, workspaceId, runtime)
@@ -424,9 +503,9 @@ class AcpSessionManager internal constructor(
                     freshToken &&
                     existing.launch.agent == agent &&
                     existing.launch.workspaceId == workspaceId &&
-                    existing.session.runtime.value.hasCatalogChoices
+                    existing.runtime.value.hasCatalogChoices
                 ) {
-                    return@withLock existing.session.runtime.value
+                    return@withLock existing.runtime.value
                 }
             }
             starting?.let { active -> throw CliBusyException(active.launch.conversationId) }
@@ -468,9 +547,9 @@ class AcpSessionManager internal constructor(
                                     newSessionMeta = null,
                                 )
                             }
-                            val captured = liveProbe.session.runtime.value
+                            val captured = opened.channel.runtime.value
                             withTimeoutOrNull(PROBE_CLOSE_SESSION_MS) {
-                                liveProbe.session.closeSession(opened.sessionId)
+                                opened.channel.close()
                             }
                             captured
                         }
@@ -507,9 +586,13 @@ class AcpSessionManager internal constructor(
         }
     }
 
-    /** The conversation's agent session while its process is alive. */
+    /** The conversation's agent process while it is alive. */
     fun liveSession(conversationId: Uuid): AcpSession? =
         live?.takeIf { it.launch.conversationId == conversationId && !it.session.isClosed }?.session
+
+    /** The conversation's current agent session while its process is alive and one is open. */
+    fun liveChannel(conversationId: Uuid): AcpSession.Channel? =
+        live?.takeIf { it.launch.conversationId == conversationId && !it.session.isClosed }?.mainChannel
 
     /** The conversation's process-scoped local bridge while its process is alive. */
     fun liveBridge(conversationId: Uuid): AcpLocalBridge? =
@@ -531,7 +614,7 @@ class AcpSessionManager internal constructor(
     /** Non-blocking read-only snapshot of the conversation's live process without starting or locking it. */
     fun livePreviewSnapshot(conversationId: Uuid, acpSessionId: String?): LivePreviewSnapshot? {
         val current = live?.takeIf { it.launch.conversationId == conversationId && !it.session.isClosed } ?: return null
-        val activeId = current.session.sessionId
+        val activeId = current.mainChannel?.sessionId
         val dedupSession = acpSessionId ?: activeId
         return LivePreviewSnapshot(
             processAlive = true,
@@ -627,8 +710,7 @@ class AcpSessionManager internal constructor(
 
     private suspend fun retireHandle(existing: Live) {
         withContext(NonCancellable) {
-            existing.catalogObserver?.cancel()
-            existing.catalogObserver = null
+            existing.stopObservers()
             val token = existing.token
             runCatching {
                 if (token != null) {
@@ -640,9 +722,7 @@ class AcpSessionManager internal constructor(
                 }
             }.onFailure { Log.w(TAG, "closing CLI process failed", it) }
             runCatching { existing.bridge?.close() }
-            if (existing.launch.agyProfileMountSource != null) {
-                profileStore?.clearRuntimeEnv(existing.launch.conversationId)
-            }
+            existing.launch.agyProfileMountSource?.let { profileStore?.clearRuntimeEnv(it) }
             deletePromptFileQuietly(existing.launch.workspaceId, existing.promptFile, existing.promptHostFile)
         }
     }
@@ -682,8 +762,7 @@ class AcpSessionManager internal constructor(
             workspaceId = gateId,
             handleClass = WorkspaceHandleClass.CLI_SESSION,
             close = { it: Live ->
-                it.catalogObserver?.cancel()
-                it.catalogObserver = null
+                it.stopObservers()
                 it.session.close()
                 runCatching { it.bridge?.close() }
             },
@@ -692,12 +771,9 @@ class AcpSessionManager internal constructor(
                     check(it.process.awaitClosed(CLOSE_AWAIT_MS)) { "CLI process did not exit within ${CLOSE_AWAIT_MS}ms" }
                     withTimeoutOrNull(CLOSE_AWAIT_MS) { it.session.awaitReaders() }
                 } finally {
-                    it.catalogObserver?.cancel()
-                    it.catalogObserver = null
+                    it.stopObservers()
                     runCatching { it.bridge?.close() }
-                    if (it.launch.agyProfileMountSource != null) {
-                        profileStore?.clearRuntimeEnv(it.launch.conversationId)
-                    }
+                    it.launch.agyProfileMountSource?.let { dir -> profileStore?.clearRuntimeEnv(dir) }
                     deletePromptFileQuietly(it.launch.workspaceId, it.promptFile, it.promptHostFile)
                 }
             },
@@ -713,7 +789,7 @@ class AcpSessionManager internal constructor(
                 try {
                     if (hasAgyProfile && bridge != null) {
                         profileStore?.writeRuntimeEnv(
-                            conversationId = launch.conversationId,
+                            profileDir = launch.agyProfileMountSource!!,
                             hookUrl = bridge.hookEndpointUrl,
                             hookToken = bridge.hookToken,
                         )
@@ -736,7 +812,7 @@ class AcpSessionManager internal constructor(
                         if (launch.mountConversationFolders) {
                             add(
                                 WorkspaceBindMount(
-                                    source = history.mountSource(launch.conversationId),
+                                    source = history.mountSource(launch.conversationId, launch.historyCheckpointId),
                                     target = CliHistory.GUEST_DIR,
                                     required = true,
                                 ),
@@ -762,7 +838,7 @@ class AcpSessionManager internal constructor(
                     val process = workspaceRepository.openSubprocess(
                         launch.workspaceId,
                         WorkspaceSubprocessRequest(
-                            command = buildLaunchCommand(agent.executable, args, hasAgyProfile),
+                            command = buildLaunchCommand(agent.executable, args, hasAgyProfile, launch.setupScript),
                             cwd = launch.cwd,
                             env = env,
                             mounts = if (launch.usesSharedWorkspace) {
@@ -785,11 +861,12 @@ class AcpSessionManager internal constructor(
                         promptHostFile = promptHostFile,
                         bridge = bridge,
                         initialMonoMs = nowMonoMs(),
+                        scope = scope,
                     )
                 } catch (t: Throwable) {
                     withContext(NonCancellable) {
                         runCatching { bridge?.close() }
-                        if (hasAgyProfile) profileStore?.clearRuntimeEnv(launch.conversationId)
+                        if (hasAgyProfile) profileStore?.clearRuntimeEnv(launch.agyProfileMountSource!!)
                         deletePromptFileQuietly(launch.workspaceId, promptFile, promptHostFile)
                     }
                     throw t
@@ -798,17 +875,17 @@ class AcpSessionManager internal constructor(
         )
         val started = handle.value.also { it.token = handle.token }
         try {
-            started.session.initialize()
+            started.session.initialize(advertiseCompaction = launch.agent.id == CliAgent.AGY)
             env.keys.firstNotNullOfOrNull { agent.apiKeyAuth[it] }
                 ?.takeIf { method -> started.session.agent.authMethods.any { it.id == method } }
                 ?.let { started.session.authenticate(it) }
             if (catalogStore != null && launch.mountConversationFolders) {
                 started.catalogObserver = scope.launch {
-                    started.session.runtime
+                    started.runtime
                         .map { Triple(it.configOptions, it.models, it.modes) }
                         .distinctUntilChanged()
                         .collect {
-                            val current = started.session.runtime.value
+                            val current = started.runtime.value
                             if (current.hasCatalogChoices) {
                                 catalogStore.record(launch.agent.id, launch.workspaceId, current)
                             }
@@ -845,7 +922,7 @@ class AcpSessionManager internal constructor(
                 conversationId = it.launch.conversationId,
                 agentId = it.launch.agent.id,
                 agent = runCatching { it.session.agent }.getOrNull(),
-                runtime = it.session.runtime,
+                runtime = it.runtime,
                 busy = it.busy,
             )
         }
@@ -873,8 +950,10 @@ class AcpSessionManager internal constructor(
             executable: String,
             args: List<String>,
             hasAgyProfile: Boolean,
+            setupScript: String? = null,
         ): List<String> = if (hasAgyProfile) {
-            listOf("/bin/sh", "-c", MANAGED_AGY_PREAMBLE, "sh", executable) + args
+            val preamble = setupScript?.let { "{ $it\n} || exit \$?; $MANAGED_AGY_PREAMBLE" } ?: MANAGED_AGY_PREAMBLE
+            listOf("/bin/sh", "-c", preamble, "sh", executable) + args
         } else {
             listOf(executable) + args
         }

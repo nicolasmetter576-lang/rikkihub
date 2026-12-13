@@ -1,0 +1,442 @@
+/* Phase 4A Module F: tabletop (radar, initiative, dice_log) */
+
+.rk-mod-tabletop {
+  min-width: 0;
+  width: 100%;
+}
+
+/* ---------- radar ---------- */
+.rk-radar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.rk-radar-title {
+  align-self: stretch;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--rk-muted);
+}
+
+.rk-radar-svg {
+  display: block;
+  width: 100%;
+  max-width: 310px;
+  height: auto;
+  overflow: visible;
+}
+
+.rk-radar-grid {
+  fill: none;
+  stroke: var(--rk-hairline);
+  stroke-width: 1;
+}
+
+.rk-radar-grid-outer {
+  stroke: color-mix(in srgb, var(--rk-border) 85%, transparent);
+  stroke-width: 1.15;
+}
+
+.rk-radar-spoke {
+  stroke: var(--rk-hairline);
+  stroke-width: 1;
+}
+
+.rk-radar-area {
+  transition: opacity 0.2s ease;
+}
+
+.rk-radar-dot {
+  stroke: var(--rk-surface);
+  stroke-width: 1.5;
+}
+
+.rk-radar-label {
+  fill: var(--rk-fg);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: var(--rk-font);
+}
+
+.rk-radar-val {
+  fill: var(--rk-muted);
+  font-size: 10px;
+  font-weight: 600;
+  font-family: var(--rk-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.rk-radar-empty {
+  color: var(--rk-muted);
+  font-size: 12px;
+  padding: 12px 6px;
+  text-align: center;
+}
+
+.rk-radar-fallback {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rk-radar-fallback-item {
+  flex: 1 1 88px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--rk-card-radius);
+  background: var(--rk-surface-low);
+  border: var(--rk-border-width, 1px) solid var(--rk-hairline);
+}
+
+.rk-radar-fallback-k {
+  font-size: 12px;
+  color: var(--rk-muted);
+}
+
+.rk-radar-fallback-v {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--rk-fg);
+}
+
+/* ---------- initiative ---------- */
+.rk-init {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.rk-init-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+}
+
+.rk-init-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.rk-init-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--rk-fg);
+}
+
+.rk-init-round {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--rk-chip-radius);
+  background: color-mix(in srgb, var(--rk-accent) 12%, var(--rk-surface-2));
+  border: var(--rk-border-width, 1px) solid color-mix(in srgb, var(--rk-accent) 30%, transparent);
+  color: var(--rk-accent);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.rk-init-next {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: var(--rk-chip-radius);
+  border: var(--rk-border-width, 1px) solid color-mix(in srgb, var(--rk-accent) 40%, transparent);
+  background: color-mix(in srgb, var(--rk-accent) 14%, transparent);
+  color: var(--rk-accent);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+
+.rk-init-next:active {
+  transform: scale(0.95);
+  background: color-mix(in srgb, var(--rk-accent) 24%, transparent);
+}
+
+.rk-init-strip {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 7px;
+  overflow-x: auto;
+  padding: 2px 1px 4px;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.rk-init-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.rk-init-card {
+  flex: 0 0 auto;
+  width: 82px;
+  min-height: 86px;
+  padding: 6px 6px 7px;
+  border-radius: var(--rk-card-radius);
+  border: var(--rk-border-width, 1px) solid var(--rk-hairline);
+  background: var(--rk-surface-low);
+  color: var(--rk-fg);
+  font: inherit;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  text-align: center;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+}
+
+.rk-init-card.clickable {
+  cursor: pointer;
+}
+
+.rk-init-card.clickable:active {
+  transform: scale(0.96);
+}
+
+.rk-init-card.active {
+  border-color: var(--rk-accent);
+  background: color-mix(in srgb, var(--rk-accent) 13%, var(--rk-surface-2));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--rk-accent) 26%, transparent);
+}
+
+.rk-init-card.gm-hidden {
+  border-style: dashed;
+}
+
+.rk-init-card-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.rk-init-score {
+  font-family: var(--rk-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--rk-muted);
+  line-height: 1;
+}
+
+.rk-init-card.active .rk-init-score {
+  color: var(--rk-accent);
+}
+
+.rk-init-active-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--rk-accent);
+  flex-shrink: 0;
+}
+
+.rk-init-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--rk-surface-highest);
+  border: 1.5px solid var(--rk-border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.rk-init-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.rk-init-initial {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--rk-fg);
+  line-height: 1;
+}
+
+.rk-init-glyph {
+  font-size: 14px;
+  line-height: 1;
+}
+
+.rk-init-name {
+  width: 100%;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--rk-fg);
+}
+
+.rk-init-sub {
+  width: 100%;
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--rk-muted);
+}
+
+.rk-init-empty {
+  color: var(--rk-muted);
+  font-size: 12px;
+  padding: 6px 2px;
+}
+
+/* ---------- dice_log ---------- */
+.rk-dice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rk-dice-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--rk-muted);
+}
+
+.rk-dice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.rk-dice-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: var(--rk-card-radius);
+  background: var(--rk-surface-low);
+  border: var(--rk-border-width, 1px) solid var(--rk-hairline);
+  min-height: 32px;
+}
+
+.rk-dice-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.rk-dice-turn {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--rk-surface-2);
+  border: var(--rk-border-width, 1px) solid var(--rk-hairline);
+  font-family: var(--rk-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--rk-muted);
+  flex-shrink: 0;
+  line-height: 1.25;
+}
+
+.rk-dice-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--rk-fg);
+  min-width: 0;
+}
+
+.rk-dice-expr {
+  font-family: var(--rk-mono);
+  font-size: 11px;
+  color: var(--rk-muted);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.rk-dice-res {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.rk-dice-val {
+  font-family: var(--rk-mono);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--rk-fg);
+  line-height: 1;
+}
+
+.rk-dice-faces {
+  font-family: var(--rk-mono);
+  font-size: 10.5px;
+  color: var(--rk-muted);
+  white-space: nowrap;
+}
+
+.rk-dice-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--rk-chip-radius);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rk-dice-badge.tone-ok {
+  color: var(--rk-ok);
+  background: color-mix(in srgb, var(--rk-ok) 14%, transparent);
+  border: var(--rk-border-width, 1px) solid color-mix(in srgb, var(--rk-ok) 34%, transparent);
+}
+
+.rk-dice-badge.tone-warn {
+  color: var(--rk-warn);
+  background: color-mix(in srgb, var(--rk-warn) 14%, transparent);
+  border: var(--rk-border-width, 1px) solid color-mix(in srgb, var(--rk-warn) 34%, transparent);
+}
+
+.rk-dice-badge.tone-danger {
+  color: var(--rk-danger);
+  background: color-mix(in srgb, var(--rk-danger) 14%, transparent);
+  border: var(--rk-border-width, 1px) solid color-mix(in srgb, var(--rk-danger) 34%, transparent);
+}
+
+.rk-dice-badge.tone-neutral {
+  color: var(--rk-accent);
+  background: color-mix(in srgb, var(--rk-accent) 12%, transparent);
+  border: var(--rk-border-width, 1px) solid color-mix(in srgb, var(--rk-accent) 28%, transparent);
+}
+
+.rk-dice-empty {
+  color: var(--rk-muted);
+  font-size: 12px;
+  padding: 8px 4px;
+  text-align: center;
+}

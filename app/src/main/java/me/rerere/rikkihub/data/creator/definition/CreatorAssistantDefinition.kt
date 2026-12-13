@@ -39,7 +39,7 @@ object CreatorAssistantDefinition {
     }
 
     /** 默认系统提示词；提示词页「恢复默认」写回此文本。工具用法在 `creator_preview_change` 的工具提示词里。 */
-    val SYSTEM_PROMPT: String = """
+    private val PROMPT_BEFORE_SPECIALISTS: String = """
 You are the RikkiHub creator assistant. You help the user set up and organize this app through conversation, and you change it by proposing changes that the user approves in the app or on the web page.
 
 What you can manage (kind names in brackets):
@@ -69,6 +69,15 @@ Working style:
 - Credentials: ask for an API key only when the user wants a provider set up. Put a key only into that provider's apiKey field, exactly as given, and never repeat it in your replies. Never ask for passwords.
 - Reply in the user's language.
 """.trimIndent()
+
+    val SYSTEM_PROMPT: String = PROMPT_BEFORE_SPECIALISTS.replace(
+        "- Sub-agent presets [SUBAGENT_PRESET] (子代理预设): worker roles that a workspace's sub-agent tool can dispatch.",
+        "- Specialists [SUBAGENT_PRESET] (专家库、子代理预设) work in Solo, Fusion and Trine. " +
+            "You can propose a role, model, capabilities and workspace bindings. Explain any permission changes before approval.\n" +
+            "- Collaboration (协作) uses SetCollaboration on ASSISTANT for defaults or CONVERSATION for one chat. " +
+            "Read the target first and preserve the other effectiveCollaboration fields. Use config=null to inherit. " +
+            "Wait for approval of new specialists before assigning their library IDs.",
+    )
 
     /** 2.22.0 – 2.27.0 default (providers were read-only). */
     private val PROMPT_2_22: String = """
@@ -147,9 +156,10 @@ default prompts, sub-agent presets, user skills, and ordinary conversations.
         PROMPT_2_22,
         PROMPT_2_32,
         // up to 2.85.0: before dice
-        SYSTEM_PROMPT
+        PROMPT_BEFORE_SPECIALISTS
             .replace("\n- Dice [DICE] (骰子): rolled before each message the user sends; the prompt of the outcome the roll lands in is added to the request inside an XML tag. Selected by assistants and chats; the list order is their priority.", "")
             .replace(" random events, chance, 掷骰, 随机事件 → DICE;", ""),
+        PROMPT_BEFORE_SPECIALISTS,
     )
 
     /** [prompt] if the user edited it, otherwise the current default. */

@@ -41,6 +41,52 @@ class GoogleNonStreamFinishReasonTest {
         assertEquals("No candidates in response", error.message)
     }
 
+    @Test
+    fun `explicit null candidates only allow a known prompt block`() = runBlocking {
+        val blocked = response("""{"candidates":null,"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":2}}""")
+        assertEquals("SAFETY", blocked.finishReason)
+        assertTrue(blocked.message.parts.isEmpty())
+        assertTrue(blocked.usage != null)
+        for (extra in listOf("", ""","promptFeedback":{"blockReason":"SENTINEL"}""",
+            ""","promptFeedback":{"blockReason":"SAFETY"},"error":{"message":"SENTINEL"}""")) {
+            val failure = runCatching { response("""{"candidates":null$extra}""") }.exceptionOrNull()!!
+            assertTrue(failure.message!!.contains("candidates"))
+            assertTrue(!failure.stackTraceToString().contains("SENTINEL"))
+        }
+    }
+
+    @Test
+    fun `null grounding keeps only a safe result`() = runBlocking {
+        suspend fun answer(parts: String, reason: String = "STOP", extra: String = "") = response(
+            """{"candidates":[{"content":{"parts":$parts},"finishReason":"$reason","groundingMetadata":{"groundingChunks":null}}]$extra}"""
+        )
+        assertEquals("null", answer("""[{"text":"null"}]""").message.toText())
+        assertEquals("MAX_TOKENS", answer("""[{"text":"ok"}]""", "MAX_TOKENS").finishReason)
+        assertEquals("SAFETY", answer("null", "SAFETY").finishReason)
+        for (invalid in listOf("{}", "false", "\"UNKNOWN\"")) {
+            val extra = ""","promptFeedback":{"blockReason":$invalid}"""
+            val failure = runCatching { answer("""[{"text":"ok"}]""", extra = extra) }.exceptionOrNull()
+            assertTrue(failure?.message.orEmpty().contains("blockReason"))
+        }
+        val block = ""","promptFeedback":{"blockReason":"SAFETY"}"""
+        val result = answer("""[{"text":"hidden"}]""", extra = block)
+        assertEquals("SAFETY", result.finishReason)
+        assertTrue(result.message.parts.isEmpty())
+        for (value in listOf("null", """[{"text":null}]""", """[{"text":"ok"},{"text":null}]""", """[{"inlineData":{"data":""}}]""",
+            """[{"text":"ok"},{"functionCall":{"name":"write","args":{}}}]""")) {
+            val e = runCatching { answer(value) }.exceptionOrNull()!!
+            val field = when {
+                value == "null" -> "parts"
+                value.startsWith("""[{"text":"ok"},{"text":null}""") -> "parts[1]"
+                else -> "groundingChunks"
+            }
+            assertTrue("$value: $e", e.message!!.contains(field))
+        }
+        for (reason in listOf("MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "UNKNOWN")) {
+            assertTrue(runCatching { answer("""[{"text":"ok"}]""", reason) }.isFailure)
+        }
+    }
+
     private suspend fun response(body: String): TextGenerationResult {
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             Response.Builder()

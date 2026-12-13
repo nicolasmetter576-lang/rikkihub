@@ -9,7 +9,7 @@
     "storage": "Storage",
     "translator": "Translator",
     "cache_keep_alive": "Cache keep-alive",
-    "subagent_presets": "Subagent Presets",
+    "subagent_presets": "Specialists",
     "tool_execution": "Tool execution",
     "prompt_templates": "Prompt templates",
     "tuiqiao": "Refine",
@@ -271,6 +271,15 @@
     "stream_function_call_arguments_hint": "Show long tool arguments, such as the text of a file being written, while the model generates them. Gemini 3 and later on Vertex only; falls back automatically if the model rejects it.",
     "save_config": "Save configuration",
     "models_title": "Models",
+    "models_dev": {
+      "title": "Model capabilities and reference prices from models.dev",
+      "builtin": "Built-in data · {{total}} models",
+      "updated": "Last updated {{time}} · {{total}} models",
+      "check": "Check for updates",
+      "updating": "Updating…",
+      "update_failed": "Update failed. The previous data is still in use.",
+      "status_failed": "Update status is unavailable. You can still edit models."
+    },
     "add_model": "Add model",
     "fetch_remote": "Fetch remote models",
     "fetching_remote": "Fetching...",
@@ -337,12 +346,14 @@
       "custom_headers": "JSON array, e.g. [{\"name\": \"X-Header\", \"value\": \"v\"}]",
       "custom_bodies": "JSON array, e.g. [{\"key\": \"foo\", \"value\": \"bar\"}]",
       "context_length": "The model's context window in tokens, used for the context share in usage details; default 1,000,000",
+      "detected_capabilities": "Detected · Input {{input}} · Output {{output}} · Abilities {{abilities}}",
       "pricing": "For estimates only, in USD. Blank means unknown; 0 means free.",
       "pricing_reference": "models.dev reference (USD): input {{input}} / output {{output}} / cached {{cached}}",
       "pricing_invalid": "Enter a valid price between 0 and 1000000."
     },
     "actions": {
-      "fill_reference_price": "Use reference price"
+      "fill_reference_price": "Use reference price",
+      "fill_capabilities": "Use detected capabilities"
     },
     "spend_limit": {
       "title": "Spending limit",

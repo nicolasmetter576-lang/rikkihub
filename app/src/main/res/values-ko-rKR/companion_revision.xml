@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="revision_automatic">자동 수정 %1$d/%2$d</string>
+    <string name="revision_manual">수동 수정</string>
+    <string name="revision_preserved">원본 보존됨</string>
+    <string name="revision_viewing_original">원본 표시 중</string>
+    <string name="revision_compare">버전 비교</string>
+    <string name="revision_pending">승인 대기 중</string>
+    <string name="revision_running">수정 중…</string>
+    <string name="revision_incomplete">미완료</string>
+    <string name="revision_before">수정 전 원본</string>
+    <string name="revision_after">수정본</string>
+    <string name="revision_empty">아직 답변 내용이 없습니다.</string>
+    <string name="revision_current">현재 버전</string>
+    <string name="revision_preview">미리 보는 중입니다. 대화는 변경되지 않았습니다.</string>
+    <string name="revision_use">이 버전 사용</string>
+</resources>

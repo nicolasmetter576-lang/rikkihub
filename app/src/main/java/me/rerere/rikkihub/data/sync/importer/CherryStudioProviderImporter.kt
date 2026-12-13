@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.sync.importer
 
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -36,13 +37,13 @@ object CherryStudioProviderImporter {
             ?: throw IllegalArgumentException("Invalid Cherry Studio backup: llm settings missing")
         val llm = JsonInstant.parseToJsonElement(llmRaw).jsonObject
 
-        return llm["providers"]?.jsonArray
-            ?.mapNotNull { it.jsonObjectOrNull?.let(::parseProvider) }
+        return llm["providers"]?.takeUnless { it is JsonNull }?.jsonArray
+            ?.mapIndexedNotNull { index, item -> item.jsonObjectOrNull?.let { parseProvider(it, index) } }
             ?.distinctBy { importedProviderKey(it) }
             .orEmpty()
     }
 
-    private fun parseProvider(provider: JsonObject): ProviderSetting? {
+    private fun parseProvider(provider: JsonObject, index: Int): ProviderSetting? {
         val apiKey = provider["apiKey"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         if (apiKey.isBlank()) return null
 
@@ -50,7 +51,10 @@ object CherryStudioProviderImporter {
         val name = provider["name"]?.jsonPrimitive?.contentOrNull?.ifBlank { null } ?: "Cherry Studio"
         val apiHost = provider["apiHost"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val enabled = provider["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
-        val models = parseModels(provider["models"]?.jsonArray)
+        val rawModels = provider["models"]
+        require(rawModels !is JsonNull) { "Cherry Studio providers[$index].models must be an array, received null" }
+        val modelArray = rawModels?.jsonArray
+        val models = parseModels(modelArray)
 
         return when (type) {
             "anthropic" -> ProviderSetting.Claude(
@@ -78,7 +82,7 @@ object CherryStudioProviderImporter {
             )
 
             else -> {
-                val useResponseApi = type == "openai-response" || provider["models"]?.jsonArray?.any {
+                val useResponseApi = type == "openai-response" || modelArray?.any {
                     it.jsonObjectOrNull?.get("endpoint_type")?.jsonPrimitive?.contentOrNull == "openai-response"
                 } == true
                 ProviderSetting.OpenAI(

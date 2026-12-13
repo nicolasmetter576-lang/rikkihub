@@ -14,7 +14,7 @@ import re
 import sys
 
 DEFAULT_DIR = pathlib.Path(__file__).resolve().parents[3].parent / "docs" / "工具提示词替换清单-2026-12-03"
-FILES = ["01", "02", "03", "04", "05", "07", "08", "09", "10", "11"]
+FILES = ["01", "02", "03", "04", "05", "07", "08", "09", "10", "11", "13"]
 MARK = re.compile(r"\*\*(原版|扮演)·(中|英)\*\*")
 HEAD = re.compile(r"^### ([A-Z]+-\d+)　(.*)$")
 PARAM = re.compile(r"^\*\*([A-Z]+-P\d+)\*\*\s+`([^`]+)`(?:（([^）]*)）)?\s*$")

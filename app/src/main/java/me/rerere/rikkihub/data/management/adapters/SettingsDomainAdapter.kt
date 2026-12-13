@@ -4,7 +4,14 @@ import kotlinx.serialization.json.*
 import me.rerere.rikkihub.data.ai.prompts.*
 import me.rerere.rikkihub.data.creator.definition.AssistantRegistry
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.datastore.findModelById
+import me.rerere.rikkihub.data.datastore.findProvider
+import me.rerere.rikkihub.data.ai.tools.isToolCapableChatModel
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.data.management.common.*
+import me.rerere.rikkihub.data.management.adapters.subagent.SubagentCollections
 import me.rerere.rikkihub.data.management.coordinator.*
 import me.rerere.rikkihub.data.management.ports.*
 import me.rerere.rikkihub.data.management.proposal.ProposalErrorCode
@@ -118,6 +125,14 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                 "deleting, cloning or reordering them is done by the user in the app")
 
         when (val action = command.action) {
+            is SettingsAction.SetCollaboration -> {
+                if (collection != "settings.assistants") rejectForbidden("Collaboration requires an ordinary assistant")
+                objectBaseline(action.id)
+                val owner = settings.assistants.first { it.id.toString() == action.id }
+                planCollaboration(ctx, settings, snapshot, owner.collaboration, action.config,
+                    "$collection[${action.id}].collaboration", acc.entries, acc.diff)
+                acc.operations += SettingsCollaborationOp(action.id, action.config)
+            }
             is SettingsAction.Create -> {
                 val id = SettingsCollectionInterpreter.nextObjectId(settings, collection) ?: ctx.hostIds.newObjectId()
                 acc.assigned[label] = id
@@ -369,6 +384,70 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
             collection == SettingsCollectionInterpreter.PROVIDERS -> "providers"
             collection.endsWith(".models") -> "the models of this provider"
             else -> NativeCollections.resolve(collection)?.label ?: collection
+        }
+    }
+}
+
+internal fun collaborationDiff(path: String, previous: JsonObject?, next: JsonObject?): List<DiffLine> = buildList {
+    if ((previous == null) != (next == null)) {
+        add(DiffLine("$path.source", if (previous == null) "inherited" else "custom", if (next == null) "inherited" else "custom"))
+    }
+    (previous.orEmpty().keys + next.orEmpty().keys).forEach { field ->
+        if (previous?.get(field) != next?.get(field)) {
+            fun display(value: JsonElement?) = when {
+                field == "enabledSpecialistIds" && value is JsonNull -> "All enabled library specialists (including future additions)"
+                field == "enabledSpecialistIds" && value is JsonArray && value.isEmpty() -> "No specialists"
+                else -> value?.toString()
+            }
+            add(DiffLine("$path.$field", display(previous?.get(field)), display(next?.get(field))))
+        }
+    }
+}
+
+/** Pin the selected definitions and model to the versions shown at review. */
+internal suspend fun planCollaboration(
+    ctx: PlanContext,
+    settings: Settings,
+    snapshot: ManagementSettingsSnapshot,
+    previous: CollaborationConfig?,
+    next: CollaborationConfig?,
+    path: String,
+    entries: MutableList<ReadSetEntry>,
+    diff: MutableList<DiffLine>,
+) {
+    if (previous == next) rejectInvalid("Collaboration configuration is unchanged")
+    val json = SettingsCollectionInterpreter.strictJson
+    fun fields(value: CollaborationConfig?) = value?.let { json.encodeToJsonElement(CollaborationConfig.serializer(), it).jsonObject }
+    diff += collaborationDiff(path, fields(previous), fields(next))
+    if (next == null) return
+    if (next.enabledSpecialistIds == null) {
+        entries += ReadSetEntry.Collection(SubagentCollections.LIBRARY, ctx.read.collectionToken(SubagentCollections.LIBRARY))
+    }
+    val ids = buildSet {
+        addAll(next.enabledSpecialistIds.orEmpty())
+        next.fusionSpecialistId?.let(::add)
+        if (next.mode == CollaborationMode.FUSION) add(next.fusionSpecialistId ?: SubagentPresetRepository.archivistId)
+    }
+    if (ids.size > SubagentPresetRepository.MAX_LIBRARY_PRESETS) rejectInvalid("Too many specialist IDs")
+    for (id in ids) {
+        val token = ctx.read.objectToken("room.subagentLibrary", id)
+        val role = ctx.read.readObjectJson("room.subagentLibrary", id)
+        if (token == null || role == null || role["builtinKind"]?.jsonPrimitive?.contentOrNull != null ||
+            role["enabled"]?.jsonPrimitive?.booleanOrNull != true
+        ) rejectNotFound("Choose an enabled library specialist for '$id'")
+        if (role["version"]?.jsonPrimitive?.longOrNull != token.revision) rejectConflict("Specialist changed while planning")
+        entries += ReadSetEntry.Object(ObjectRef(ManagementDomain.SUBAGENT_PRESET, "library:$id"), token)
+        diff += DiffLine("$path.specialist[$id]", null, role["name"]?.jsonPrimitive?.content.orEmpty() +
+            " " + role["capabilities"].toString())
+    }
+    next.stewardModelId?.let { id ->
+        val model = runCatching { Uuid.parse(id) }.getOrNull()?.let { settings.findModelById(it) }
+            ?: rejectNotFound("Unknown collaboration model '$id'")
+        if (!isToolCapableChatModel(model) || model.findProvider(settings.providers, checkOverwrite = false)?.enabled != true) {
+            rejectInvalid("Choose an enabled collaboration model with chat and tool support")
+        }
+        snapshot.objects["model:$id"]?.let {
+            entries += ReadSetEntry.Object(ObjectRef(ManagementDomain.MODEL_AND_PROMPT_DEFAULTS, id), it)
         }
     }
 }

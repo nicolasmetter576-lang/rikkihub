@@ -113,7 +113,9 @@ class RikkihubGuideSkillTest {
     fun `settings paths and button names match the Chinese UI and the web page`() {
         val zh = strings("values-zh").values.toSet()
         val pages = settingBlocks.flatMap { it.entries }.map { strings("values-zh").getValue(resourceNames.getValue(it.title)) }.toSet()
-        val web = File(root, "web-ui/app").walkTopDown().filter { it.isFile && it.extension in setOf("json", "tsx", "ts") }
+        val web = listOf("web-ui/app", "web-settings/web-ui").asSequence()
+            .flatMap { File(root, it).walkTopDown() }
+            .filter { it.isFile && it.extension in setOf("json", "tsx", "ts") }
             .joinToString("\n") { it.readText() }
         val failures = mutableListOf<String>()
         files.filter { it.extension == "md" && !rel(it).startsWith("settings-map/") }.forEach { file ->

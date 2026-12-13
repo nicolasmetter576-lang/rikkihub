@@ -352,12 +352,12 @@ class BackupManager(
 
         private val ATTACHMENT_FOLDERS = listOf(
             FileFolders.UPLOAD, FileFolders.SKILLS, FileFolders.FONTS, FileFolders.MEDIA_CREATION,
-            FileFolders.CHARACTERS, FileFolders.LIBRARY,
+            FileFolders.CHARACTERS, FileFolders.LIBRARY, FileFolders.BOARDS, FileFolders.COMPANION_MATERIALS,
         )
 
         /** 连同子目录一起备份；其余目录只有顶层文件。 */
         private val NESTED_ATTACHMENT_FOLDERS =
-            setOf(FileFolders.SKILLS, FileFolders.MEDIA_CREATION, FileFolders.CHARACTERS, FileFolders.LIBRARY)
+            setOf(FileFolders.SKILLS, FileFolders.MEDIA_CREATION, FileFolders.CHARACTERS, FileFolders.LIBRARY, FileFolders.BOARDS, FileFolders.COMPANION_MATERIALS)
 
         internal fun shouldStoreUncompressed(entryName: String): Boolean {
             val ext = entryName.substringAfterLast('.', missingDelimiterValue = "").lowercase(Locale.ROOT)

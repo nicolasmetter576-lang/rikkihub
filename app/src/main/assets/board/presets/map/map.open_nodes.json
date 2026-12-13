@@ -1,0 +1,178 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.map.open_nodes",
+  "kind": "preset",
+  "name": "开放节点路线图",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "隐藏辅助网格的开放节点导览图，突出地点标牌、交通连线与分区色块。",
+  "tags": [
+    "地图",
+    "节点",
+    "路线",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "map.open_nodes",
+      "category": "map",
+      "name": "开放节点路线图",
+      "description": "16×10 无网格干扰视图，重点呈现地点节点、连通路径与区域色块。",
+      "tags": [
+        "地图",
+        "节点",
+        "路线"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "layerId": {
+          "type": "string",
+          "default": "overview",
+          "desc": "图层编号"
+        },
+        "layerLabel": {
+          "type": "string",
+          "default": "${t.layerLabel}",
+          "desc": "图层显示名称"
+        },
+        "scaleUnit": {
+          "type": "string",
+          "default": "${t.scaleUnit}",
+          "desc": "比例尺单位"
+        },
+        "scalePerCell": {
+          "type": "number",
+          "default": 2,
+          "min": 0.1,
+          "max": 1000,
+          "desc": "每格代表的实际距离"
+        }
+      },
+      "agentGuide": "适合地点节点与路线导览。用 board_map_units 摆放地点、角色标注并用 paths 连接路线；需要细分某处室内布局时，可用 board_map_canvas(action=\"layer_add\") 新增图层。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "map",
+        "version": 2,
+        "editable": true,
+        "iconPack": "core-map-v1",
+        "layers": [
+          {
+            "id": "${params.layerId}",
+            "label": "${params.layerLabel}",
+            "cols": 16,
+            "rows": 10,
+            "grid": {
+              "type": "square",
+              "cellSize": 28,
+              "cellGap": 0,
+              "visible": false,
+              "coordLabels": false,
+              "color": "var(--rk-hairline)",
+              "width": 1,
+              "dash": "solid",
+              "opacity": 0.25
+            },
+            "scale": {
+              "perCell": "${params.scalePerCell}",
+              "unit": "${params.scaleUnit}"
+            },
+            "rules": [
+              {
+                "op": "rect_fill",
+                "from": [1, 1],
+                "to": [6, 8],
+                "fill": "surface-2",
+                "pattern": "solid"
+              },
+              {
+                "op": "rect_border",
+                "from": [1, 1],
+                "to": [6, 8],
+                "preset": "dotted"
+              },
+              {
+                "op": "rect_fill",
+                "from": [9, 1],
+                "to": [14, 8],
+                "fill": "accent-soft",
+                "pattern": "solid"
+              },
+              {
+                "op": "rect_border",
+                "from": [9, 1],
+                "to": [14, 8],
+                "preset": "dotted"
+              }
+            ],
+            "cells": {},
+            "edges": {},
+            "zones": [
+              {
+                "id": "z_west",
+                "label": "${t.zoneWest}",
+                "from": [1, 1],
+                "to": [6, 8]
+              },
+              {
+                "id": "z_east",
+                "label": "${t.zoneEast}",
+                "from": [9, 1],
+                "to": [14, 8]
+              }
+            ]
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "开放节点路线图",
+          "description": "16×10 无网格干扰视图，重点呈现地点节点、连通路径与区域色块。",
+          "tags": [
+            "地图",
+            "节点",
+            "路线"
+          ],
+          "strings": {
+            "layerLabel": "总览图",
+            "scaleUnit": "分钟步行",
+            "zoneWest": "西区",
+            "zoneEast": "东区"
+          }
+        },
+        "en": {
+          "name": "Open Node Route Map",
+          "description": "16×10 grid-free overview emphasizing place markers, routes, and tinted district zones.",
+          "tags": [
+            "map",
+            "nodes",
+            "routes"
+          ],
+          "strings": {
+            "layerLabel": "Overview",
+            "scaleUnit": "min walk",
+            "zoneWest": "West District",
+            "zoneEast": "East District"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -41,6 +41,7 @@ enum class UsageSource {
     QUBAGU,
     CLI,
     BOOK,
+    BOARD,
 }
 
 /** 记录用量时附带的归属信息 */
@@ -102,13 +103,16 @@ class UsageRecorder(
         modelName: String?,
         conversationId: Uuid,
         usage: TokenUsage,
+        source: UsageSource = UsageSource.CLI,
+        assistantId: Uuid? = null,
     ) {
         val now = clock()
         val record = UsageRecordEntity(
             createdAt = now,
             startedAt = now,
             usageComplete = true,
-            source = UsageSource.CLI.name,
+            source = source.name,
+            assistantId = assistantId?.toString(),
             providerId = "cli:$agentId",
             modelId = null,
             modelName = modelName?.takeIf { it.isNotBlank() } ?: agentName,

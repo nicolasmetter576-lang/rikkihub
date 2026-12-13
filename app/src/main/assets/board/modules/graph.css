@@ -1,0 +1,264 @@
+/* Phase 4A Module C: graph - 4-mode theme compatible, offline-only. */
+
+.rk-mod-graph,
+.rk-graph {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rk-graph-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.rk-graph-title {
+  font-family: var(--rk-font-display);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--rk-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rk-graph-meta {
+  font-size: 11px;
+  color: var(--rk-muted);
+  flex-shrink: 0;
+}
+
+.rk-graph-canvas {
+  position: relative;
+  width: 100%;
+  border-radius: var(--rk-card-radius);
+  background: var(--rk-surface-low);
+  border: var(--rk-border-width, 1px) solid var(--rk-hairline);
+  overflow: hidden;
+}
+
+.rk-graph-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.rk-graph-group-arc {
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+  opacity: 0.42;
+}
+
+.rk-graph-group-label {
+  font-size: 9.5px;
+  font-weight: 600;
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.rk-graph-edge {
+  cursor: pointer;
+  transition: opacity 0.16s ease;
+}
+
+.rk-graph-edge-line {
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  opacity: 0.84;
+  transition: stroke-width 0.14s ease, opacity 0.16s ease;
+}
+
+.rk-graph-edge.is-highlight .rk-graph-edge-line,
+.rk-graph-edge.is-selected .rk-graph-edge-line {
+  stroke-width: 2.6;
+  opacity: 1;
+}
+
+.rk-graph-edge.is-dim {
+  opacity: 0.22;
+}
+
+.rk-graph-edge-pill rect {
+  fill: var(--rk-surface);
+  stroke-width: 1;
+  opacity: 0.94;
+}
+
+.rk-graph-edge-pill text {
+  fill: var(--rk-fg);
+  font-size: 9px;
+  font-weight: 500;
+  pointer-events: none;
+}
+
+.rk-graph-edge.is-selected .rk-graph-edge-pill rect {
+  fill: var(--rk-surface-2);
+  stroke-width: 1.5;
+}
+
+.rk-graph-node {
+  cursor: pointer;
+  transition: opacity 0.16s ease;
+}
+
+.rk-graph-node.is-dim {
+  opacity: 0.34;
+}
+
+.rk-graph-node-bg {
+  fill: var(--rk-surface-2);
+  stroke-width: 2;
+}
+
+.rk-graph-node.is-selected .rk-graph-node-bg {
+  stroke-width: 2.6;
+}
+
+.rk-graph-node-halo {
+  stroke-width: 1.5;
+  opacity: 0.48;
+  stroke-dasharray: 3 2;
+}
+
+.rk-graph-node-mono {
+  font-size: 11px;
+  font-weight: 700;
+  pointer-events: none;
+}
+
+.rk-graph-node-glyph {
+  font-size: 13px;
+  pointer-events: none;
+}
+
+.rk-graph-node-label {
+  fill: var(--rk-fg);
+  font-size: 10.5px;
+  font-weight: 600;
+  stroke: var(--rk-surface-low);
+  stroke-width: 3px;
+  paint-order: stroke;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.rk-graph-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: var(--rk-card-radius);
+  background: var(--rk-surface-2);
+  border: var(--rk-border-width, 1px) solid var(--rk-border);
+}
+
+.rk-graph-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rk-graph-bar-title-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rk-graph-bar-title {
+  font-family: var(--rk-font-display);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--rk-fg);
+  word-break: break-word;
+}
+
+.rk-graph-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--rk-chip-radius, 999px);
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--rk-surface-low);
+  color: var(--rk-fg);
+  border: 1px solid var(--rk-hairline);
+}
+
+.rk-graph-pill.muted {
+  color: var(--rk-muted);
+}
+
+.rk-graph-close {
+  border: none;
+  background: transparent;
+  color: var(--rk-muted);
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rk-graph-close:active {
+  background: var(--rk-surface-highest);
+  color: var(--rk-fg);
+}
+
+.rk-graph-bar-meta {
+  font-size: 11.5px;
+  color: var(--rk-muted);
+}
+
+.rk-graph-bar-sub {
+  font-size: 12px;
+  color: var(--rk-muted);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.rk-graph-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.rk-graph-act-btn {
+  padding: 5px 11px;
+  font-size: 12px;
+  min-height: 30px;
+}
+
+.rk-graph-bar-secret {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px dashed var(--rk-warn);
+  background: color-mix(in srgb, var(--rk-warn) 8%, var(--rk-surface-low));
+  font-size: 11.5px;
+  color: var(--rk-fg);
+}
+
+.rk-graph-secret-tag {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--rk-warn);
+  flex-shrink: 0;
+}

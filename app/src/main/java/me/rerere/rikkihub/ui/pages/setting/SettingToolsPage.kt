@@ -35,6 +35,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCategory
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolSpec
 import me.rerere.rikkihub.data.ai.tools.MAX_PARALLEL_TOOL_CALLS
 import me.rerere.rikkihub.data.ai.tools.ToolConcurrencyDefaults
@@ -129,6 +130,7 @@ fun SettingToolsPage(vm: SettingVM = koinViewModel()) {
                         specs.forEach { spec ->
                             item(
                                 onClick = { navController.navigate(Screen.SettingToolDetail(spec.id)) },
+                                searchKey = collaborationLabel(spec.id),
                                 headlineContent = {
                                     Text(
                                         toolTitle(spec, settings.toolOverrides)
@@ -136,7 +138,9 @@ fun SettingToolsPage(vm: SettingVM = koinViewModel()) {
                                 },
                                 supportingContent = {
                                     Text(
-                                        text = spec.resolvedDescription(settings.toolOverrides, texts),
+                                        text = if (category == BuiltinToolCategory.COLLABORATION && !spec.isTool) {
+                                            spec.resolvedSystemPrompt(settings.toolOverrides, texts)
+                                        } else spec.resolvedDescription(settings.toolOverrides, texts),
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -239,22 +243,29 @@ fun SettingToolDetailPage(id: String, vm: SettingVM = koinViewModel()) {
                     singleLine = true,
                 )
             }
-            OutlinedTextField(
-                value = description,
-                onValueChange = {
-                    save(
-                        (override ?: ToolOverride()).copy(
-                            name = override?.name,
-                            description = it,
-                            systemPrompt = override?.systemPrompt,
-                        )
-                    )
-                },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text(stringResource(R.string.setting_page_tools_definition)) },
-                minLines = 4,
-                maxLines = 12,
-            )
+            if (spec.category == BuiltinToolCategory.COLLABORATION && !spec.isTool) {
+                Text(
+                    stringResource(if (spec.id == BuiltinToolIds.FUSION_ASSISTANT_SYSTEM)
+                        R.string.setting_page_tools_fusion_assistant_help else R.string.setting_page_tools_trine_steward_help),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            } else {
+                OutlinedTextField(
+                    value = description,
+                    onValueChange = { save((override ?: ToolOverride()).copy(description = it)) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.setting_page_tools_definition)) },
+                    minLines = 4,
+                    maxLines = 12,
+                )
+            }
+            if (spec.id == BuiltinToolIds.INVOKE_SPECIALIST || spec.id == BuiltinToolIds.DISPATCH_SPECIALIST) {
+                Text(
+                    text = stringResource(R.string.setting_page_tools_specialist_directory_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (spec.defaultSystemPrompt != null) {
                 OutlinedTextField(
                     value = systemPrompt,
@@ -339,11 +350,26 @@ private fun ToolParallelSwitch(
     }
 }
 
-/** 作品模式的说明变体显示它所属工具的名字；系统提示没有名字。 */
+private fun collaborationLabel(id: String): Int? = when (id) {
+    BuiltinToolIds.COMPANION_REQUEST -> R.string.setting_page_tools_companion_request
+    BuiltinToolIds.INVOKE_SPECIALIST -> R.string.setting_page_tools_invoke_specialist
+    BuiltinToolIds.DISPATCH_SPECIALIST -> R.string.setting_page_tools_dispatch_specialist
+    BuiltinToolIds.PUBLISH_REPORT -> R.string.setting_page_tools_publish_report
+    BuiltinToolIds.FUSION_ASSISTANT_SYSTEM -> R.string.setting_page_tools_fusion_assistant_system
+    BuiltinToolIds.TRINE_STEWARD_SYSTEM -> R.string.setting_page_tools_trine_steward_system
+    else -> null
+}
+
+/** 作品模式的说明变体显示它所属工具的名字；系统提示没有名字，按条目显示。 */
 @Composable
 private fun toolTitle(spec: BuiltinToolSpec, overrides: Map<String, ToolOverride>): String {
+    collaborationLabel(spec.id)?.let { return stringResource(it) }
     val tool = if (spec.isTool) spec else spec.variantOf?.let { BuiltinToolCatalog[it] }?.takeIf { it.isTool }
-    return tool?.resolvedName(overrides) ?: stringResource(R.string.setting_page_tools_workspace_reminder)
+    return tool?.resolvedName(overrides) ?: when (spec.id) {
+        BuiltinToolIds.BOARD_STEWARD_SYSTEM -> stringResource(R.string.setting_page_tools_board_steward_system)
+        BuiltinToolIds.BOARD_WORKER_SYSTEM -> stringResource(R.string.setting_page_tools_board_worker_system)
+        else -> stringResource(R.string.setting_page_tools_workspace_reminder)
+    }
 }
 
 @Composable
@@ -357,4 +383,6 @@ private fun categoryTitle(category: BuiltinToolCategory): String = when (categor
     BuiltinToolCategory.CONVERSATION -> stringResource(R.string.setting_page_tools_category_conversation)
     BuiltinToolCategory.SKILLS -> stringResource(R.string.setting_page_tools_category_skills)
     BuiltinToolCategory.CREATOR -> stringResource(R.string.setting_page_tools_category_creator)
+    BuiltinToolCategory.BOARD -> stringResource(R.string.setting_page_tools_category_board)
+    BuiltinToolCategory.COLLABORATION -> stringResource(R.string.setting_page_tools_category_collaboration)
 }

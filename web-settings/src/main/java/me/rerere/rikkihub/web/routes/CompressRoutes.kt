@@ -49,6 +49,8 @@ import me.rerere.rikkihub.service.canClearContext
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.CodedApiException
 import me.rerere.rikkihub.web.NotFoundException
+import me.rerere.rikkihub.web.WebAuthConfig
+import me.rerere.rikkihub.web.requireCliControlAllowed
 import kotlin.uuid.Uuid
 
 /** Wire form of [CompressState]; also the payload of the conversation SSE `compress_state` event. */
@@ -75,6 +77,8 @@ data class CompressStateDto(
     val createNewConversation: Boolean = false,
     val targetConversationId: String? = null,
     val totalUsage: TokenUsage? = null,
+    val cliOperationId: String? = null,
+    val cliNative: Boolean = false,
 )
 
 @Serializable
@@ -127,7 +131,7 @@ data class CarriedOriginalPreviewDto(
 
 /** 「先看再采用」的决定：summary 为 null 时丢弃，否则用它（可改过）插入检查点。 */
 @Serializable
-data class CompressReviewRequest(val summary: String? = null)
+data class CompressReviewRequest(val summary: String? = null, val operationId: String? = null)
 
 /** 压缩前的本地预估（不调模型）；会话未加载或没有可压缩的消息时 estimate 为 null。 */
 @Serializable
@@ -508,6 +512,8 @@ fun CompressState.toDto(conversationId: Uuid) = CompressStateDto(
     createNewConversation = createNewConversation,
     targetConversationId = targetConversationId?.toString(),
     totalUsage = totalUsage,
+    cliOperationId = cliOperationId,
+    cliNative = cliNative,
 )
 
 private fun buildCompressRequest(
@@ -632,7 +638,29 @@ internal fun CompressEstimateRequest.toCompressRequest(): CompressRequest = buil
  * SSE 的 `compress_state` 事件推送。DELETE 取消；GET 取当前状态（会话未加载时为 null）。
  * 拒绝：没有新消息 400 `NOTHING_TO_COMPRESS`；扣掉要保留的最近消息后没有可压缩的 400 `NOT_ENOUGH_MESSAGES`；有未执行完的工具调用 409 `PENDING_TOOLS`；忙 / 已在压缩 409。
  */
-fun Route.compressRoutes(chatService: ChatService, conversationRepo: ConversationRepository, settingsStore: SettingsStore) {
+fun Route.compressRoutes(
+    chatService: ChatService,
+    conversationRepo: ConversationRepository,
+    settingsStore: SettingsStore,
+    authConfigProvider: (() -> WebAuthConfig)? = null,
+) {
+    suspend fun requireCompressionControl(id: Uuid) {
+        val conversation = chatService.getConversationIfLoaded(id) ?: conversationRepo.managedRow(id)
+        if (conversation?.cliSession != null || chatService.currentCompressState(id)?.cliOperationId != null) {
+            val settings = settingsStore.settingsFlow.value
+            requireCliControlAllowed(authConfigProvider?.invoke() ?: WebAuthConfig(
+                settings.webServerJwtEnabled, settings.webServerAccessPassword, settings.webServerHttpsEnabled,
+            ))
+        }
+    }
+
+    fun checkOperation(id: Uuid, expected: String?) {
+        val current = chatService.currentCompressState(id)?.cliOperationId
+        if (current != expected) {
+            throw CodedApiException(HttpStatusCode.Conflict, CompressErrorCodes.CONVERSATION_CHANGED, "Compression operation changed")
+        }
+    }
+
     route("/compression/config") {
         get {
             call.respond(projectCompressionConfig(settingsStore.settingsFlow.value))
@@ -678,6 +706,7 @@ fun Route.compressRoutes(chatService: ChatService, conversationRepo: Conversatio
 
         post {
             val id = parseConversationId(call.parameters["id"])
+            requireCompressionControl(id)
             val request = call.receive<CompressStartRequest>().toCompressRequest()
             if (!conversationRepo.existsConversationById(id)) throw NotFoundException("Conversation not found")
             try {
@@ -694,6 +723,8 @@ fun Route.compressRoutes(chatService: ChatService, conversationRepo: Conversatio
 
         delete {
             val id = parseConversationId(call.parameters["id"])
+            requireCompressionControl(id)
+            checkOperation(id, call.request.queryParameters["operationId"])
             if (!chatService.cancelCompression(id)) throw NotFoundException("No compression is running")
             call.respond(HttpStatusCode.NoContent)
         }
@@ -701,6 +732,7 @@ fun Route.compressRoutes(chatService: ChatService, conversationRepo: Conversatio
         /** 本地预估（GET 兼容旧查询；POST 传原话移除/编辑后的完整选项）。 */
         get("/estimate") {
             val id = parseConversationId(call.parameters["id"])
+            requireCompressionControl(id)
             val keepRecent = call.request.queryParameters["keepRecent"]?.let {
                 it.toIntOrNull()?.takeIf { value -> value in 0..CompressRequest.MAX_KEEP_RECENT }
                     ?: throw BadRequestException("Invalid 'keepRecent'")
@@ -740,6 +772,7 @@ fun Route.compressRoutes(chatService: ChatService, conversationRepo: Conversatio
 
         post("/estimate") {
             val id = parseConversationId(call.parameters["id"])
+            requireCompressionControl(id)
             val parsed = call.receive<CompressEstimateRequest>().toCompressRequest()
             call.respond(
                 CompressEstimateResponse(
@@ -762,7 +795,10 @@ fun Route.compressRoutes(chatService: ChatService, conversationRepo: Conversatio
         /** 「先看再采用」：采用（可改过的）摘要或丢弃。没有待确认的压缩时 404。 */
         post("/review") {
             val id = parseConversationId(call.parameters["id"])
-            val summary = call.receive<CompressReviewRequest>().summary
+            requireCompressionControl(id)
+            val request = call.receive<CompressReviewRequest>()
+            checkOperation(id, request.operationId)
+            val summary = request.summary
             if (summary != null && summary.isBlank()) throw BadRequestException("'summary' must not be blank")
             if (!chatService.resolveCompressionReview(id, summary)) throw NotFoundException("No summary is waiting for review")
             call.respond(HttpStatusCode.NoContent)
@@ -771,6 +807,7 @@ fun Route.compressRoutes(chatService: ChatService, conversationRepo: Conversatio
         /** 回复超限失败后「压缩后重试」：拒绝时的状态码与 POST 相同。 */
         post("/retry") {
             val id = parseConversationId(call.parameters["id"])
+            requireCompressionControl(id)
             if (!conversationRepo.existsConversationById(id)) throw NotFoundException("Conversation not found")
             try {
                 chatService.compressAndRetry(id, CompressOrigin.WEB)
@@ -808,6 +845,7 @@ fun Route.compressRoutes(chatService: ChatService, conversationRepo: Conversatio
 
         post("/clear") {
             val id = parseConversationId(call.parameters["id"])
+            requireCompressionControl(id)
             if (!conversationRepo.existsConversationById(id)) throw NotFoundException("Conversation not found")
             val record = try {
                 chatService.clearContext(id)
@@ -830,6 +868,7 @@ fun Route.compressRoutes(chatService: ChatService, conversationRepo: Conversatio
 
         delete("/{nodeId}") {
             val id = parseConversationId(call.parameters["id"])
+            requireCompressionControl(id)
             val nodeId = runCatching { Uuid.parse(call.parameters["nodeId"].orEmpty()) }.getOrNull()
                 ?: throw BadRequestException("Invalid checkpoint node id")
             val cascade = when (call.request.queryParameters["cascade"]) {

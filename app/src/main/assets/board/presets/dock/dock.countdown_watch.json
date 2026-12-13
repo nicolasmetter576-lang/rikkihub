@@ -1,0 +1,197 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.dock.countdown_watch",
+  "kind": "preset",
+  "name": "进度时钟与阈值警戒条",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "左侧分瓣进度时钟 + 中部追踪项与剩余说明 + 右侧随进度自动变色的阈值状态标签。",
+  "tags": [
+    "状态栏",
+    "时钟",
+    "倒计时",
+    "预警",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "dock.countdown_watch",
+      "aliases": [
+        "dock.clock_alert"
+      ],
+      "category": "dock",
+      "name": "进度时钟与阈值警戒条",
+      "description": "使用纯 SVG 分瓣扇形时钟呈现离散阶段进度，并随阈值自动在安全/注意/警戒色间切换。",
+      "tags": [
+        "状态栏",
+        "时钟",
+        "阈值"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "themeDefaults": {
+        "dockStyle": "pill",
+        "dockHeight": 44,
+        "dockInteractive": true
+      },
+      "params": {
+        "titleBind": {
+          "type": "string",
+          "default": "watch.title"
+        },
+        "titleFallback": {
+          "type": "string",
+          "default": "${t.tracker}"
+        },
+        "detailBind": {
+          "type": "string",
+          "default": "watch.detail"
+        },
+        "valueBind": {
+          "type": "string",
+          "default": "watch.value"
+        },
+        "maxBind": {
+          "type": "string",
+          "default": "watch.max"
+        },
+        "segments": {
+          "type": "integer",
+          "default": 6,
+          "enum": [
+            4,
+            6,
+            8,
+            12
+          ]
+        },
+        "warnAt": {
+          "type": "number",
+          "default": 0.5
+        },
+        "dangerAt": {
+          "type": "number",
+          "default": 0.8
+        },
+        "badgeBind": {
+          "type": "string",
+          "default": "watch.status"
+        }
+      },
+      "agentGuide": "适合追踪有明确上限与紧迫感的离散进度（截止期、风险阈值、仪式/任务倒数）。日常只需更新 watch.value 与 watch.status。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": true,
+        "dockOnly": true,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "row",
+        "gap": 8,
+        "align": "center",
+        "justify": "between",
+        "wrap": false,
+        "compact": true,
+        "children": [
+          {
+            "type": "clock",
+            "compact": true,
+            "size": 24,
+            "segments": "${params.segments}",
+            "bind": "${params.valueBind}",
+            "maxBind": "${params.maxBind}",
+            "thresholds": {
+              "warn": "${params.warnAt}",
+              "danger": "${params.dangerAt}"
+            }
+          },
+          {
+            "type": "column",
+            "gap": 1,
+            "grow": 1,
+            "children": [
+              {
+                "type": "text",
+                "bind": "${params.titleBind}",
+                "fallback": "${params.titleFallback}",
+                "style": "small",
+                "ellipsis": true
+              },
+              {
+                "type": "text",
+                "if": "${params.detailBind}",
+                "bind": "${params.detailBind}",
+                "style": "muted small",
+                "ellipsis": true
+              }
+            ]
+          },
+          {
+            "type": "row",
+            "gap": 5,
+            "align": "center",
+            "wrap": false,
+            "children": [
+              {
+                "type": "text",
+                "text": "{{${params.valueBind}}}/{{${params.maxBind}}}",
+                "fallback": "0/${params.segments}",
+                "style": "mono small"
+              },
+              {
+                "type": "chip",
+                "if": "${params.badgeBind}",
+                "bind": "${params.badgeBind}",
+                "thresholdBind": "${params.valueBind}",
+                "thresholdMaxBind": "${params.maxBind}",
+                "thresholds": {
+                  "warn": "${params.warnAt}",
+                  "danger": "${params.dangerAt}"
+                },
+                "ellipsis": true,
+                "action": {
+                  "nav": "openTray"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "进度时钟与阈值警戒条",
+          "description": "使用纯 SVG 分瓣扇形时钟呈现离散阶段进度，并随阈值自动在安全/注意/警戒色间切换。",
+          "tags": [
+            "状态栏",
+            "时钟",
+            "阈值"
+          ],
+          "strings": {
+            "tracker": "进度追踪"
+          }
+        },
+        "en": {
+          "name": "Countdown Clock Bar",
+          "description": "Segmented SVG clock with threshold-colored status badge.",
+          "tags": [
+            "dock",
+            "general"
+          ],
+          "strings": {
+            "tracker": "Progress"
+          }
+        }
+      }
+    }
+  ]
+}

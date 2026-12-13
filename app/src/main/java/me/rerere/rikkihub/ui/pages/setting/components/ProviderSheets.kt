@@ -28,6 +28,8 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
+import me.rerere.rikkihub.ui.theme.formLabel
 
 // 新建服务商时先选类型的面板
 @Composable
@@ -48,13 +50,13 @@ internal fun <T> ProviderTypeSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = 12.dp)
                 .padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.titleLarge,
+                style = MaterialTheme.typography.compactSheetTitle,
                 modifier = Modifier.padding(bottom = 4.dp)
             )
             Column(
@@ -72,17 +74,17 @@ internal fun <T> ProviderTypeSheet(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             AutoAIIcon(
                                 name = name,
-                                modifier = Modifier.size(40.dp)
+                                modifier = Modifier.size(32.dp)
                             )
                             Text(
                                 text = name,
-                                style = MaterialTheme.typography.titleMediumEmphasized,
+                                style = MaterialTheme.typography.formLabel,
                                 modifier = Modifier.weight(1f),
                             )
                             Icon(HugeIcons.ArrowRight01, contentDescription = null)

@@ -1,0 +1,570 @@
+/*
+ * Messenger module styles (Phase 4A Module D).
+ * Every selector is scoped to .rk-mod-messenger / .rk-msg.
+ * Pure solid/mixed surfaces, offline-only; adapts to Light, Dark, AMOLED, and AMOLED Strong via --rk-* tokens.
+ */
+
+.rk-mod-messenger {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* ---------- channel tabs strip ---------- */
+.rk-msg-tabs {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  max-width: 100%;
+  padding: 1px 0 2px;
+}
+.rk-msg-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.rk-msg-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  min-height: 30px;
+  max-width: 148px;
+  padding: 4px 10px;
+  border-radius: var(--rk-chip-radius, 999px);
+  border: var(--rk-border-width, 1px) solid var(--rk-hairline);
+  background: var(--rk-surface-low);
+  color: var(--rk-muted);
+  font-family: var(--rk-font);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background .14s ease, color .14s ease, border-color .14s ease, transform .1s ease;
+}
+.rk-msg-tab:active {
+  transform: scale(0.96);
+}
+.rk-msg-tab.on {
+  color: var(--rk-accent);
+  border-color: color-mix(in srgb, var(--rk-accent) 48%, transparent);
+  background: color-mix(in srgb, var(--rk-accent) 14%, var(--rk-surface-low));
+  font-weight: 600;
+}
+.rk-msg-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rk-msg-unread {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--rk-danger);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+/* ---------- shared frame & message scroller ---------- */
+.rk-msg-frame {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: var(--rk-card-radius, 11px);
+  border: var(--rk-border-width, 1px) solid var(--rk-hairline);
+  background: var(--rk-surface-low);
+  overflow: hidden;
+}
+
+.rk-msg-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  max-height: 290px;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  min-width: 0;
+}
+.rk-msg-tray .rk-msg-list,
+.rk-msg-compact .rk-msg-list {
+  max-height: 200px;
+  padding: 8px;
+  gap: 6px;
+}
+
+.rk-msg-empty {
+  padding: 16px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--rk-muted);
+}
+
+.rk-msg-hidden-item {
+  border-style: dashed !important;
+  opacity: 0.92;
+}
+
+/* ---------- style 1: chat ---------- */
+.rk-msg-chat .rk-msg-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 7px;
+  min-width: 0;
+}
+.rk-msg-chat .rk-msg-row.out {
+  justify-content: flex-end;
+}
+.rk-msg-chat .rk-msg-row.in {
+  justify-content: flex-start;
+}
+
+.rk-msg-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  overflow: hidden;
+  background: var(--rk-surface-highest);
+  border: 1.5px solid var(--rk-border);
+  color: var(--rk-fg);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+.rk-msg-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.rk-msg-avatar.clickable,
+.rk-msg-sender.clickable {
+  cursor: pointer;
+}
+
+.rk-msg-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 82%;
+}
+.rk-msg-chat .rk-msg-row.out .rk-msg-col {
+  align-items: flex-end;
+}
+.rk-msg-chat .rk-msg-row.in .rk-msg-col {
+  align-items: flex-start;
+}
+
+.rk-msg-sender {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--rk-muted);
+  padding: 0 4px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rk-msg-bubble {
+  padding: 7px 10px;
+  border-radius: 12px 12px 12px 4px;
+  background: var(--rk-surface-2);
+  border: var(--rk-border-width, 1px) solid var(--rk-hairline);
+  color: var(--rk-fg);
+  font-size: 12.5px;
+  line-height: 1.45;
+  word-break: break-word;
+  white-space: pre-wrap;
+  max-width: 100%;
+}
+.rk-msg-chat .rk-msg-row.out .rk-msg-bubble {
+  border-radius: 12px 12px 4px 12px;
+  background: color-mix(in srgb, var(--rk-accent) 18%, var(--rk-surface-2));
+  border-color: color-mix(in srgb, var(--rk-accent) 42%, transparent);
+}
+
+.rk-msg-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.rk-msg-meta {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 3px;
+  font-size: 10px;
+  line-height: 1.1;
+  color: var(--rk-muted);
+}
+.rk-msg-ticks {
+  font-weight: 700;
+  letter-spacing: -1px;
+}
+.rk-msg-ticks.read {
+  color: var(--rk-accent);
+}
+.rk-msg-ticks.sent {
+  color: var(--rk-muted);
+}
+
+.rk-msg-sys {
+  align-self: center;
+  max-width: 92%;
+  padding: 2px 9px;
+  border-radius: var(--rk-chip-radius, 999px);
+  background: var(--rk-surface-2);
+  border: var(--rk-border-width, 1px) solid var(--rk-hairline);
+  color: var(--rk-muted);
+  font-size: 11px;
+  text-align: center;
+}
+
+/* ---------- style 2: terminal ---------- */
+.rk-msg-terminal .rk-msg-frame {
+  border-color: var(--rk-border);
+  background: var(--rk-surface-low);
+  font-family: var(--rk-mono);
+}
+.rk-msg-term-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  background: var(--rk-surface-2);
+  border-bottom: var(--rk-border-width, 1px) solid var(--rk-border);
+  font-family: var(--rk-mono);
+  font-size: 11px;
+  min-width: 0;
+}
+.rk-msg-term-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.rk-msg-term-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--rk-muted);
+}
+.rk-msg-term-dot.red {
+  background: var(--rk-danger);
+}
+.rk-msg-term-dot.amber {
+  background: var(--rk-warn);
+}
+.rk-msg-term-dot.green {
+  background: var(--rk-ok);
+}
+.rk-msg-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--rk-ok);
+}
+.rk-msg-status-dot.warn {
+  background: var(--rk-warn);
+}
+.rk-msg-status-dot.error {
+  background: var(--rk-danger);
+}
+.rk-msg-term-title {
+  flex: 1 1 0%;
+  min-width: 0;
+  font-weight: 700;
+  color: var(--rk-fg);
+}
+.rk-msg-term-meta {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--rk-ok) 14%, transparent);
+  color: var(--rk-ok);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.rk-msg-terminal .rk-msg-list {
+  gap: 4px;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  line-height: 1.48;
+}
+.rk-msg-term-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px;
+  padding: 2px 4px;
+  border-left: 2px solid transparent;
+  border-radius: 3px;
+  word-break: break-word;
+}
+.rk-msg-term-line.rk-msg-lvl-info {
+  border-left-color: color-mix(in srgb, var(--rk-info) 45%, transparent);
+}
+.rk-msg-term-line.rk-msg-lvl-ok {
+  border-left-color: var(--rk-ok);
+}
+.rk-msg-term-line.rk-msg-lvl-warn {
+  border-left-color: var(--rk-warn);
+  background: color-mix(in srgb, var(--rk-warn) 9%, transparent);
+}
+.rk-msg-term-line.rk-msg-lvl-error {
+  border-left-color: var(--rk-danger);
+  background: color-mix(in srgb, var(--rk-danger) 10%, transparent);
+}
+
+.rk-msg-prompt {
+  font-weight: 700;
+  color: var(--rk-info);
+  flex-shrink: 0;
+}
+.rk-msg-term-line.out .rk-msg-prompt {
+  color: var(--rk-accent);
+}
+.rk-msg-term-line.rk-msg-lvl-ok .rk-msg-prompt,
+.rk-msg-term-line.rk-msg-lvl-ok .rk-msg-term-lvl {
+  color: var(--rk-ok);
+}
+.rk-msg-term-line.rk-msg-lvl-warn .rk-msg-prompt,
+.rk-msg-term-line.rk-msg-lvl-warn .rk-msg-term-lvl {
+  color: var(--rk-warn);
+}
+.rk-msg-term-line.rk-msg-lvl-error .rk-msg-prompt,
+.rk-msg-term-line.rk-msg-lvl-error .rk-msg-term-lvl {
+  color: var(--rk-danger);
+}
+
+.rk-msg-term-time {
+  color: var(--rk-muted);
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+.rk-msg-term-lvl {
+  font-weight: 700;
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+.rk-msg-term-from {
+  font-weight: 700;
+  color: var(--rk-accent);
+  flex-shrink: 0;
+}
+.rk-msg-term-text {
+  color: var(--rk-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+  flex: 1 1 120px;
+  min-width: 0;
+}
+
+/* ---------- style 3: radio ---------- */
+.rk-msg-radio .rk-msg-frame {
+  border-color: var(--rk-border);
+  background: var(--rk-surface-low);
+}
+.rk-msg-radio-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  background: var(--rk-surface-2);
+  border-bottom: var(--rk-border-width, 1px) solid var(--rk-border);
+  min-width: 0;
+}
+.rk-msg-radio-ident {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 0%;
+}
+.rk-msg-radio-freq {
+  font-family: var(--rk-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--rk-fg);
+  letter-spacing: 0.02em;
+}
+.rk-msg-radio-status {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--rk-accent) 40%, transparent);
+  background: color-mix(in srgb, var(--rk-accent) 12%, transparent);
+  color: var(--rk-accent);
+  font-family: var(--rk-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+.rk-msg-signal {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.rk-msg-signal-svg {
+  display: block;
+}
+
+.rk-msg-radio .rk-msg-list {
+  gap: 6px;
+  padding: 8px 10px;
+}
+.rk-msg-radio-line {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border-left: 2.5px solid var(--rk-border);
+  background: color-mix(in srgb, var(--rk-surface-2) 65%, transparent);
+}
+.rk-msg-radio-line.out {
+  border-left-color: var(--rk-accent);
+  background: color-mix(in srgb, var(--rk-accent) 10%, var(--rk-surface-low));
+}
+.rk-msg-radio-line.rk-msg-lvl-warn {
+  border-left-color: var(--rk-warn);
+}
+.rk-msg-radio-line.rk-msg-lvl-error {
+  border-left-color: var(--rk-danger);
+}
+.rk-msg-radio-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--rk-mono);
+  font-size: 11px;
+}
+.rk-msg-callsign {
+  font-weight: 700;
+  color: var(--rk-accent);
+  letter-spacing: 0.02em;
+}
+.rk-msg-radio-time {
+  color: var(--rk-muted);
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+.rk-msg-radio-text {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--rk-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ---------- quick replies & reply input bar ---------- */
+.rk-msg-qrs {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  max-width: 100%;
+}
+.rk-msg-qrs::-webkit-scrollbar {
+  display: none;
+}
+
+.rk-msg-qr {
+  flex-shrink: 0;
+  min-height: 30px;
+  max-width: 220px;
+  padding: 4px 11px;
+  border-radius: var(--rk-chip-radius, 999px);
+  border: var(--rk-border-width, 1px) solid color-mix(in srgb, var(--rk-accent) 36%, transparent);
+  background: color-mix(in srgb, var(--rk-accent) 10%, var(--rk-surface-2));
+  color: var(--rk-accent);
+  font-family: var(--rk-font);
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .14s ease, transform .1s ease;
+}
+.rk-msg-qr:active {
+  transform: scale(0.96);
+  background: color-mix(in srgb, var(--rk-accent) 20%, var(--rk-surface-2));
+}
+
+.rk-msg-input-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rk-msg-input {
+  flex: 1 1 0%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--rk-btn-radius, 10px);
+  border: var(--rk-border-width, 1px) solid var(--rk-border);
+  background: var(--rk-surface-low);
+  color: var(--rk-fg);
+  font-family: var(--rk-font);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color .14s ease;
+}
+.rk-msg-terminal .rk-msg-input,
+.rk-msg-radio .rk-msg-input {
+  font-family: var(--rk-mono);
+  font-size: 12px;
+}
+.rk-msg-input::placeholder {
+  color: var(--rk-muted);
+}
+.rk-msg-input:focus {
+  border-color: var(--rk-accent);
+}
+
+.rk-msg-send {
+  flex-shrink: 0;
+  height: 34px;
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--rk-btn-radius, 10px);
+  background: var(--rk-accent);
+  color: var(--rk-on-accent, #ffffff);
+  font-family: var(--rk-font);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity .14s ease, transform .1s ease;
+}
+.rk-msg-send:active {
+  transform: scale(0.96);
+  opacity: 0.9;
+}

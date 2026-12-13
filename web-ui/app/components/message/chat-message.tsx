@@ -35,6 +35,8 @@ import { convertMessageToMarkdown, downloadMarkdown } from "~/lib/export-markdow
 import { cn } from "~/lib/utils";
 import { messageUsageStats, reportedTokenCount, type UsageMessage } from "~/lib/message-usage";
 import { Button } from "~/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
+import api from "~/services/api";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -70,7 +72,7 @@ interface ChatMessageProps {
   onDelete?: (messageId: string) => void | Promise<void>;
   skipDeleteConfirm?: boolean;
   onFork?: (messageId: string) => void | Promise<void>;
-  onOpenContextUsage?: () => void;
+  onOpenContextUsage?: (messageId: string) => void;
   onToggleFavorite?: (nodeId: string) => void | Promise<void>;
   onTranslate?: (messageId: string, language: string) => void | Promise<void>;
   onClearTranslation?: (messageId: string) => void | Promise<void>;
@@ -305,6 +307,7 @@ function buildCitationUrlMap(parts: UIMessagePart[]): Map<string, string> {
 
 const ChatMessageActionsRow = React.memo(
   ({
+    conversationId,
     node,
     message,
     loading,
@@ -319,7 +322,9 @@ const ChatMessageActionsRow = React.memo(
     onToggleFavorite,
     onTranslate,
     onClearTranslation,
+    onOpenContextUsage,
   }: {
+    conversationId?: string;
     node: MessageNodeDto;
     message: MessageDto;
     loading: boolean;
@@ -334,11 +339,13 @@ const ChatMessageActionsRow = React.memo(
     onToggleFavorite?: (nodeId: string) => void | Promise<void>;
     onTranslate?: (language: string) => void | Promise<void>;
     onClearTranslation?: () => void | Promise<void>;
+    onOpenContextUsage?: (messageId: string) => void;
   }) => {
     const { t } = useTranslation("message");
     const [regenerating, setRegenerating] = React.useState(false);
     const [switchingBranch, setSwitchingBranch] = React.useState(false);
     const [deleting, setDeleting] = React.useState(false);
+    const [confirmRelated, setConfirmRelated] = React.useState(false);
     const [forking, setForking] = React.useState(false);
     const [favoriting, setFavoriting] = React.useState(false);
 
@@ -385,21 +392,26 @@ const ChatMessageActionsRow = React.memo(
       [node.id, node.messages.length, node.selectIndex, onSelectBranch],
     );
 
-    const handleDelete = React.useCallback(async () => {
+    const handleDelete = React.useCallback(async (confirmed = false) => {
       if (!onDelete) return;
-
-      if (!skipDeleteConfirm) {
-        const confirmed = window.confirm(t("chat_message.delete_confirm"));
-        if (!confirmed) return;
-      }
-
       setDeleting(true);
       try {
+        if (!confirmed && conversationId && onOpenContextUsage) {
+          const result = await api.get<{ related: boolean }>(
+            `conversations/${conversationId}/context/related/${message.id}`,
+            { cache: "no-store", retry: 0 },
+          ).catch(() => null);
+          if (result?.related) {
+            setConfirmRelated(true);
+            return;
+          }
+        }
+        if (!confirmed && !skipDeleteConfirm && !window.confirm(t("chat_message.delete_confirm"))) return;
         await onDelete(message.id);
       } finally {
         setDeleting(false);
       }
-    }, [message.id, onDelete, skipDeleteConfirm, t]);
+    }, [conversationId, message.id, onDelete, onOpenContextUsage, skipDeleteConfirm, t]);
 
     const handleFork = React.useCallback(async () => {
       if (!onFork) return;
@@ -579,6 +591,10 @@ const ChatMessageActionsRow = React.memo(
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align={alignRight ? "end" : "start"}>
+            {onOpenContextUsage && <DropdownMenuItem onSelect={() => onOpenContextUsage(message.id)}>
+              <Layers className="size-3.5" />
+              {t("chat_message.usage_open_breakdown")}
+            </DropdownMenuItem>}
             <DropdownMenuItem
               onSelect={() => {
                 const content = convertMessageToMarkdown(message, false);
@@ -622,6 +638,25 @@ const ChatMessageActionsRow = React.memo(
             )}
           </DropdownMenuContent>
         </DropdownMenu>
+        {confirmRelated && onOpenContextUsage && (
+          <Dialog open onOpenChange={setConfirmRelated}>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>{t("chat_message.delete_confirm")}</DialogTitle>
+                <DialogDescription>{t("page:context.deleteNotice")}</DialogDescription>
+              </DialogHeader>
+              <DialogFooter>
+                <Button variant="ghost" onClick={() => setConfirmRelated(false)}>{t("page:context.cancel")}</Button>
+                <Button variant="outline" onClick={() => { setConfirmRelated(false); onOpenContextUsage(message.id); }}>
+                  {t("page:context.manageRelated")}
+                </Button>
+                <Button variant="destructive" onClick={() => { setConfirmRelated(false); void handleDelete(true); }}>
+                  {t("chat_message.delete")}
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+        )}
       </div>
     );
   },
@@ -637,7 +672,7 @@ const ChatMessageNerdLineRow = React.memo(
     message: MessageDto;
     alignRight: boolean;
     contextLength?: number | null;
-    onOpenContextUsage?: () => void;
+    onOpenContextUsage?: (messageId: string) => void;
   }) => {
     const { t } = useTranslation("message");
     const displaySetting = useSettingsStore((state) => state.settings?.displaySetting);
@@ -666,7 +701,7 @@ const ChatMessageNerdLineRow = React.memo(
         {onOpenContextUsage ? (
           <button
             type="button"
-            onClick={onOpenContextUsage}
+            onClick={() => onOpenContextUsage(message.id)}
             data-testid="nerd-line-open-context-breakdown"
             className="inline-flex items-center gap-1 underline-offset-2 hover:text-foreground hover:underline"
           >
@@ -794,6 +829,7 @@ export const ChatMessage = React.memo(
           // Offset half the difference between the 24px button and its 14px icon.
           <div data-message-actions className={isUser ? "-mr-1.25" : "-ml-1.25"}>
             <ChatMessageActionsRow
+              conversationId={conversationId}
               node={node}
               message={message}
               loading={loading}
@@ -806,6 +842,7 @@ export const ChatMessage = React.memo(
               skipDeleteConfirm={skipDeleteConfirm}
               onFork={onFork}
               onToggleFavorite={onToggleFavorite}
+              onOpenContextUsage={onOpenContextUsage}
               onTranslate={
                 onTranslate ? (language) => onTranslate(message.id, language) : undefined
               }

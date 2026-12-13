@@ -30,6 +30,7 @@ import me.rerere.rikkihub.data.ai.GenerationLoop
 import me.rerere.rikkihub.data.ai.ScriptedProvider
 import me.rerere.rikkihub.data.ai.StatusStringResolver
 import me.rerere.rikkihub.data.ai.echoTool
+import me.rerere.rikkihub.data.ai.testWorkspaceIdentity
 import me.rerere.rikkihub.data.ai.testChatModel
 import me.rerere.rikkihub.data.ai.testGenerationLoop
 import me.rerere.rikkihub.data.ai.testSettings
@@ -304,11 +305,12 @@ class WorkspaceSubagentPresetRuntimeTest {
         val metadata = mutableListOf<SubagentMetadata>()
         val parts = runner.run(Assistant(temperature = 1.9f, contextMessageLimit = 1), model, null,
             false, true, null, json("""{"prompt":"task","agent":"reviewer","description":"Task title"}"""),
-            listOf(echoTool()), ToolExecutionContext("parent") {
+            listOf(echoTool().copy(workspaceIdentity = testWorkspaceIdentity())), ToolExecutionContext("parent") {
                 metadata += JsonInstant.decodeFromJsonElement<SubagentMetadata>(it)
             }, preset = preset)
         assertEquals(2, seen.size)
         assertTrue(seen.all { it.model == model && it.temperature == 0.2f && it.topP == 0.6f && it.maxTokens == 321 })
+        assertTrue(seen.all { params -> params.tools.any { it.name == "echo_tool" } })
         assertTrue(seen.all { params -> params.tools.none { it.workspaceIdentity?.stableId == BuiltinToolIds.SUBAGENT } })
         assertTrue(metadata.isNotEmpty())
         assertTrue(metadata.all { it.presetId == preset.id && it.presetRevision == 7L && it.title == "Task title" })
@@ -347,7 +349,7 @@ class WorkspaceSubagentPresetRuntimeTest {
         val runner = WorkspaceSubagentRunner(testGenerationLoop(provider, context), { testSettings(model) }, reminder,
             context, maxSteps = 24)
         val parts = runner.run(Assistant(), model, null, false, true, null,
-            json("""{"prompt":"task","agent":"reviewer"}"""), listOf(echoTool()), preset = role().copy(maxSteps = 1))
+            json("""{"prompt":"task","agent":"reviewer"}"""), listOf(echoTool().copy(workspaceIdentity = testWorkspaceIdentity())), preset = role().copy(maxSteps = 1))
         assertEquals("step_limit", result(parts)["status"]!!.jsonPrimitive.content)
         assertEquals("1", result(parts)["step_count"]!!.jsonPrimitive.content)
         assertEquals(1, provider.streamAttempts.size)
@@ -362,7 +364,7 @@ class WorkspaceSubagentPresetRuntimeTest {
         val runner = WorkspaceSubagentRunner(testGenerationLoop(provider, context), { testSettings(model) }, reminder,
             context, progressFlushIntervalMs = 0)
         val parts = runner.run(Assistant(), model, null, false, true, null,
-            json("""{"prompt":"task","agent":"reviewer"}"""), listOf(echoTool()), preset = role().copy(maxSteps = 120))
+            json("""{"prompt":"task","agent":"reviewer"}"""), listOf(echoTool().copy(workspaceIdentity = testWorkspaceIdentity())), preset = role().copy(maxSteps = 120))
         assertEquals("step_limit", result(parts)["status"]!!.jsonPrimitive.content)
         assertEquals("120", result(parts)["step_count"]!!.jsonPrimitive.content)
         assertEquals(120, provider.streamAttempts.size)

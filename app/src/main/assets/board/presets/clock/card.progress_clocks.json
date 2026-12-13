@@ -1,0 +1,217 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.progress_clocks",
+  "kind": "preset",
+  "name": "交互进度时钟网格",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "以 2 列响应式网格并排展示多个交互式分瓣进度时钟，支持点击扇瓣或 -/+ 按钮原子微调进度并按比例自动切换张力配色。",
+  "tags": [
+    "卡片",
+    "时钟",
+    "进度",
+    "倒计时",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 4,
+    "modules": [
+      "clock"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.progress_clocks",
+      "aliases": [
+        "card.clocks_grid",
+        "card.countdown_clocks"
+      ],
+      "category": "card",
+      "name": "交互进度时钟网格",
+      "description": "并排展示 2–6 个交互分瓣进度时钟，可轻点扇瓣或使用 -/+ 按钮微调阶段值，随进度比例自动切换主题色/注意色/警戒色。",
+      "tags": [
+        "卡片",
+        "时钟",
+        "进度",
+        "倒计时"
+      ],
+      "requires": {
+        "minRuntimeVersion": 4,
+        "modules": [
+          "clock"
+        ]
+      },
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "clocksBind": {
+          "type": "string",
+          "default": "clocks"
+        },
+        "columns": {
+          "type": "integer",
+          "default": 2,
+          "min": 1,
+          "max": 3
+        },
+        "defaultSegments": {
+          "type": "integer",
+          "default": 6,
+          "enum": [
+            4,
+            6,
+            8,
+            12
+          ]
+        },
+        "interactive": {
+          "type": "boolean",
+          "default": true
+        },
+        "showControls": {
+          "type": "boolean",
+          "default": true
+        },
+        "maxVisible": {
+          "type": "integer",
+          "default": 6,
+          "min": 1,
+          "max": 12
+        },
+        "emptyText": {
+          "type": "string",
+          "default": "${t.empty}"
+        }
+      },
+      "agentGuide": "在 state.clocks 中维护时钟数组，每项包含稳定唯一 id、label、value、max（默认等于 segments）、segments（4/6/8/12）与可选 detail。用户轻点扇瓣或 -/+ 按钮会按 id 原子写回对应条目的 value。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "list",
+        "bind": "${params.clocksBind}",
+        "layout": "grid",
+        "columns": {
+          "narrow": 2,
+          "wide": "${params.columns}"
+        },
+        "gap": 8,
+        "limit": "${params.maxVisible}",
+        "emptyText": "${params.emptyText}",
+        "item": {
+          "type": "card",
+          "compact": true,
+          "children": [
+            {
+              "type": "column",
+              "gap": 6,
+              "align": "center",
+              "children": [
+                {
+                  "type": "text",
+                  "bind": "item.label",
+                  "fallback": "${t.unnamedClock}",
+                  "style": "small",
+                  "ellipsis": true
+                },
+                {
+                  "type": "clock",
+                  "bind": "item.value",
+                  "maxBind": "item.max",
+                  "segments": "{{item.segments}}",
+                  "defaultSegments": "${params.defaultSegments}",
+                  "size": 52,
+                  "interactive": "${params.interactive}",
+                  "showControls": "${params.showControls}"
+                },
+                {
+                  "type": "text",
+                  "if": "item.detail",
+                  "bind": "item.detail",
+                  "style": "muted small",
+                  "maxLines": 2
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "dockFallback": {
+        "type": "list",
+        "bind": "${params.clocksBind}",
+        "direction": "row",
+        "gap": 8,
+        "limit": 2,
+        "item": {
+          "type": "row",
+          "gap": 5,
+          "align": "center",
+          "wrap": false,
+          "compact": true,
+          "children": [
+            {
+              "type": "clock",
+              "compact": true,
+              "size": 18,
+              "segments": "{{item.segments}}",
+              "defaultSegments": "${params.defaultSegments}",
+              "bind": "item.value",
+              "maxBind": "item.max"
+            },
+            {
+              "type": "text",
+              "bind": "item.label",
+              "fallback": "${t.unnamedClock}",
+              "style": "small",
+              "ellipsis": true
+            },
+            {
+              "type": "text",
+              "text": "{{item.value}}/{{item.max}}",
+              "style": "mono small muted"
+            }
+          ]
+        }
+      },
+      "i18n": {
+        "zh": {
+          "name": "交互进度时钟网格",
+          "description": "并排展示 2–6 个交互分瓣进度时钟，可轻点扇瓣或使用 -/+ 按钮微调阶段值，随进度比例自动切换主题色/注意色/警戒色。",
+          "tags": [
+            "卡片",
+            "时钟",
+            "进度",
+            "倒计时"
+          ],
+          "strings": {
+            "empty": "尚无追踪中的进度时钟。",
+            "unnamedClock": "进度时钟"
+          }
+        },
+        "en": {
+          "name": "Progress Clocks Grid",
+          "description": "Responsive grid of interactive segmented clocks with tension coloring and step controls.",
+          "tags": [
+            "card",
+            "clock",
+            "progress",
+            "general"
+          ],
+          "strings": {
+            "empty": "No active progress clocks yet.",
+            "unnamedClock": "Clock"
+          }
+        }
+      }
+    }
+  ]
+}

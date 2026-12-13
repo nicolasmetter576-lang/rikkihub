@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -33,7 +34,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
@@ -42,7 +42,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,7 +70,6 @@ import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.CheckmarkCircle02
 import me.rerere.hugeicons.stroke.GlobalSearch
-import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
@@ -80,6 +78,7 @@ import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.pages.setting.SearchAbilityTagLine
+import me.rerere.rikkihub.ui.theme.AppSpacing
 
 enum class SearchMode {
     OFF,
@@ -126,12 +125,13 @@ fun SearchPickerButton(
     model: Model?,
 ) {
     var showSearchPicker by remember { mutableStateOf(false) }
+    val mode = currentSearchMode(enableSearch, model)
     val currentService = settings.searchServices.getOrNull(settings.searchServiceSelected)
-    val checked = enableSearch || model?.tools?.contains(BuiltInTools.Search) == true
-
-    Box(
+    val tint = MaterialTheme.colorScheme.primary
+    Row(
         modifier = modifier
             .clip(CircleShape)
+            .background(tint.copy(alpha = 0.1f))
             .testTag("chat_toolbar_search")
             .combinedClickable(
                 onClick = onToggle,
@@ -139,35 +139,25 @@ fun SearchPickerButton(
                 onLongClickLabel = stringResource(R.string.search_picker_title),
                 role = Role.Switch,
             )
-            .semantics { selected = checked }
-            .padding(vertical = 8.dp, horizontal = 8.dp),
-        contentAlignment = Alignment.Center,
+            .semantics { selected = mode != SearchMode.OFF }
+            .heightIn(min = 26.dp)
+            .padding(horizontal = AppSpacing.xs, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xxs),
     ) {
-        CompositionLocalProvider(
-            LocalContentColor provides if (checked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-        ) {
-            Box(
-                modifier = Modifier.size(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                if (model?.tools?.contains(BuiltInTools.Search) == true) {
-                    Icon(
-                        imageVector = HugeIcons.AiSearch02,
-                        contentDescription = stringResource(R.string.use_web_search),
-                    )
-                } else if (enableSearch && currentService != null) {
-                    AutoAIIcon(
-                        name = currentService.displayName,
-                        color = Color.Transparent
-                    )
-                } else {
-                    Icon(
-                        imageVector = HugeIcons.Search01,
-                        contentDescription = stringResource(R.string.use_web_search),
-                    )
-                }
-            }
-        }
+        Icon(
+            imageVector = if (mode == SearchMode.BUILT_IN) HugeIcons.AiSearch02 else HugeIcons.GlobalSearch,
+            contentDescription = if (mode == SearchMode.LOCAL) currentService?.displayName else null,
+            tint = tint,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text = stringResource(R.string.search_ability_search),
+            style = MaterialTheme.typography.labelMedium,
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 
     if (showSearchPicker) {

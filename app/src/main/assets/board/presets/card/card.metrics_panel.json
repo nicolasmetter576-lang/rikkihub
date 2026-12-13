@@ -1,0 +1,259 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.metrics_panel",
+  "kind": "preset",
+  "name": "指标 / 数值面板卡",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "组合呈现核心大数字统计网格、环形仪表、进度条、关键参数表与近期数值记录。",
+  "tags": [
+    "卡片",
+    "指标",
+    "数据",
+    "统计",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.metrics_panel",
+      "aliases": [
+        "card.radar_stats"
+      ],
+      "category": "card",
+      "name": "指标 / 数值面板卡",
+      "description": "通用量化指标展示卡，按需呈现统计数字、环形仪表、进度条与近期数值记录。",
+      "tags": [
+        "卡片",
+        "数值",
+        "统计"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "metricsBind": {
+          "type": "string",
+          "default": "metrics"
+        },
+        "entityId": {
+          "type": "string",
+          "required": false
+        },
+        "statColumns": {
+          "type": "integer",
+          "default": 3,
+          "min": 2,
+          "max": 4
+        },
+        "gaugeColumns": {
+          "type": "integer",
+          "default": 3,
+          "min": 2,
+          "max": 4
+        },
+        "showLogs": {
+          "type": "boolean",
+          "default": true
+        },
+        "maxLogs": {
+          "type": "integer",
+          "default": 4,
+          "min": 1,
+          "max": 6
+        }
+      },
+      "agentGuide": "只需填充需要展示的子区块（stats/gauges/bars/details/logs），空区块自动隐藏，保持视觉清爽克制。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "column",
+        "gap": 10,
+        "children": [
+          {
+            "type": "list",
+            "if": "${params.metricsBind}.stats.0",
+            "bind": "${params.metricsBind}.stats",
+            "layout": "grid",
+            "columns": {
+              "narrow": "${params.statColumns}",
+              "wide": 4
+            },
+            "gap": 7,
+            "limit": 8,
+            "item": {
+              "type": "stat",
+              "label": "{{item.label}}",
+              "bind": "item.value",
+              "unit": "{{item.unit}}",
+              "deltaBind": "item.delta",
+              "tone": "{{item.tone}}"
+            }
+          },
+          {
+            "type": "list",
+            "if": "${params.metricsBind}.gauges.0",
+            "bind": "${params.metricsBind}.gauges",
+            "layout": "grid",
+            "columns": {
+              "narrow": "${params.gaugeColumns}",
+              "wide": 4
+            },
+            "gap": 8,
+            "limit": 6,
+            "item": {
+              "type": "gauge",
+              "label": "{{item.label}}",
+              "bind": "item.value",
+              "maxBind": "item.max",
+              "format": "{{item.format}}",
+              "color": "{{item.color}}"
+            }
+          },
+          {
+            "type": "list",
+            "if": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.meters.0",
+              "else": "${params.metricsBind}.bars.0"
+            },
+            "bind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.meters",
+              "else": "${params.metricsBind}.bars"
+            },
+            "direction": "column",
+            "gap": 7,
+            "limit": 6,
+            "item": {
+              "type": "bar",
+              "label": "{{item.label}}",
+              "bind": "item.value",
+              "maxBind": "item.max",
+              "format": "{value} / {max}",
+              "color": "{{item.color}}"
+            }
+          },
+          {
+            "type": "kv",
+            "if": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.fields.0",
+              "else": "${params.metricsBind}.details.0"
+            },
+            "bind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.fields",
+              "else": "${params.metricsBind}.details"
+            }
+          },
+          {
+            "type": "collapse",
+            "if": "${params.metricsBind}.logs.0",
+            "title": "${t.recent}",
+            "defaultOpen": false,
+            "children": [
+              {
+                "type": "timeline",
+                "bind": "${params.metricsBind}.logs",
+                "limit": "${params.maxLogs}"
+              }
+            ]
+          },
+          {
+            "type": "secret_box",
+            "if": "${params.metricsBind}.hidden",
+            "label": "${t.hiddenNote}",
+            "bind": "${params.metricsBind}.hidden"
+          }
+        ]
+      },
+      "dockFallback": {
+        "type": "row",
+        "gap": 8,
+        "align": "center",
+        "wrap": true,
+        "compact": true,
+        "children": [
+          {
+            "type": "list",
+            "if": "${params.metricsBind}.stats.0",
+            "bind": "${params.metricsBind}.stats",
+            "direction": "row",
+            "gap": 8,
+            "limit": 3,
+            "item": {
+              "type": "chip",
+              "text": "{{item.label}} {{item.value}}{{item.unit}}",
+              "dot": false
+            }
+          },
+          {
+            "type": "list",
+            "if": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.meters.0",
+              "else": "${params.metricsBind}.bars.0"
+            },
+            "bind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.meters",
+              "else": "${params.metricsBind}.bars"
+            },
+            "direction": "row",
+            "gap": 8,
+            "limit": 2,
+            "grow": 1,
+            "item": {
+              "type": "bar",
+              "compact": true,
+              "label": "{{item.label}}",
+              "bind": "item.value",
+              "maxBind": "item.max",
+              "format": "{value}/{max}",
+              "color": "{{item.color}}"
+            }
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "指标 / 数值面板卡",
+          "description": "通用量化指标展示卡，按需呈现统计数字、环形仪表、进度条与近期数值记录。",
+          "tags": [
+            "卡片",
+            "数值",
+            "统计"
+          ],
+          "strings": {
+            "hiddenNote": "内部校准说明",
+            "recent": "近期记录"
+          }
+        },
+        "en": {
+          "name": "Metrics Panel Card",
+          "description": "KPI stat grid, gauges, progress bars, key-value details, and recent log.",
+          "tags": [
+            "card",
+            "general"
+          ],
+          "strings": {
+            "hiddenNote": "Internal notes",
+            "recent": "Recent records"
+          }
+        }
+      }
+    }
+  ]
+}

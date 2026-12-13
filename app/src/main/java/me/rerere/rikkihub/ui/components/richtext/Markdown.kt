@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -278,6 +279,47 @@ internal fun resolveMarkdownSnapshot(
     if (cached.source == content) return cached
     if (isStreaming && cached.source.isNotEmpty() && content.startsWith(cached.source)) return cached
     return null
+}
+
+internal val LocalParagraphSpacingRatio = compositionLocalOf { 1f }
+
+@Composable
+internal fun ChatMessageBody(
+    content: String,
+    modifier: Modifier = Modifier,
+    style: TextStyle = LocalTextStyle.current,
+    onClickCitation: (String) -> Unit = {},
+    isStreaming: Boolean = false,
+) {
+    val display = LocalSettings.current.displaySetting
+    val bodyStyle = style.copy(
+        fontWeight = FontWeight(display.chatFontWeight),
+        lineHeight = style.lineHeight * display.chatLineHeightRatio,
+        letterSpacing = if (display.chatLetterSpacingSp == 0f) {
+            style.letterSpacing
+        } else {
+            val base = if (style.letterSpacing.isSp) style.letterSpacing.value else 0f
+            (base + display.chatLetterSpacingSp).sp
+        },
+    )
+    if (display.renderChatMarkdown) {
+        CompositionLocalProvider(LocalParagraphSpacingRatio provides display.chatParagraphSpacingRatio) {
+            MarkdownBlock(
+                content = content,
+                modifier = modifier,
+                style = bodyStyle,
+                onClickCitation = onClickCitation,
+                isStreaming = isStreaming,
+            )
+        }
+    } else {
+        val quoteStyle = rememberQuotedTextStyle()
+        val findStyle = rememberFindHighlightStyle()
+        val text = remember(content, quoteStyle, findStyle) {
+            AnnotatedString(content).withQuotedTextHighlight(quoteStyle).withFindHighlight(findStyle)
+        }
+        Text(text = text, style = bodyStyle, modifier = modifier.padding(horizontal = 4.dp))
+    }
 }
 
 @Composable
@@ -910,7 +952,7 @@ private fun Paragraph(
     val latexColorArgb = LocalContentColor.current.toArgb()
     FlowRow(
         modifier = modifier.then(
-            if (node.nextSibling() != null) Modifier.padding(bottom = LocalTextStyle.current.fontSize.toDp())
+            if (node.nextSibling() != null) Modifier.padding(bottom = LocalTextStyle.current.fontSize.toDp() * LocalParagraphSpacingRatio.current)
             else Modifier
         )
     ) {

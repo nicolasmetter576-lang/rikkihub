@@ -6,7 +6,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.PowerManager
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -83,7 +82,6 @@ internal class ScreenCaptureManager(
         val requestId = Uuid.random().toString()
         val session = MediaProjectionHub.tryRegister(requestId, ProjectionMode.SINGLE_SHOT)
             ?: return ScreenCaptureResult.Busy
-        var handle: ProjectionServiceHandle? = null
         try {
             val launchIntent = MediaProjectionConsentActivity.createLaunchIntent(context, requestId)
             val started = runCatching { context.startActivity(launchIntent) }.isSuccess
@@ -108,7 +106,7 @@ internal class ScreenCaptureManager(
             }
 
             // Past this point user consent was granted: every error is terminal Failed (never Unavailable).
-            handle = withTimeoutOrNull(SERVICE_READY_TIMEOUT_MS) {
+            val handle = withTimeoutOrNull(SERVICE_READY_TIMEOUT_MS) {
                 session.serviceReady.await()
             } ?: return ScreenCaptureResult.Failed("projection_service_timeout")
 
@@ -116,30 +114,21 @@ internal class ScreenCaptureManager(
                 session.activityExited.await()
             }
             if (exited == null) {
-                handle.abort()
                 return ScreenCaptureResult.Failed("consent_activity_exit_timeout")
             }
 
             if (isScreenLockedOrOff()) {
-                handle.abort()
                 return ScreenCaptureResult.ScreenLocked
             }
 
             return withOverlaysHidden {
                 if (isScreenLockedOrOff()) {
-                    handle.abort()
                     ScreenCaptureResult.ScreenLocked
                 } else {
                     handle.captureOneFrame(FRAME_CAPTURE_TIMEOUT_MS)
                 }
             }
-        } catch (e: CancellationException) {
-            handle?.abort()
-            throw e
         } finally {
-            if (handle == null && session.serviceReady.isCompleted && !session.serviceReady.isCancelled) {
-                runCatching { session.serviceReady.getCompleted()?.abort() }
-            }
             MediaProjectionHub.release(requestId)
         }
     }
@@ -168,7 +157,6 @@ internal class ScreenCaptureManager(
             onSystemStop = onSystemStop,
             onNotificationStop = onNotificationStop,
         ) ?: return ContinuousOpenResult.Busy
-        var handle: ContinuousProjectionHandle? = null
         var transferred = false
         try {
             val launchIntent = MediaProjectionConsentActivity.createLaunchIntent(context, requestId)
@@ -187,7 +175,7 @@ internal class ScreenCaptureManager(
                 MediaProjectionHub.ConsentOutcome.Granted -> Unit
             }
 
-            handle = withTimeoutOrNull(SERVICE_READY_TIMEOUT_MS) {
+            val handle = withTimeoutOrNull(SERVICE_READY_TIMEOUT_MS) {
                 session.continuousReady.await()
             } ?: return ContinuousOpenResult.Failed("projection_service_timeout")
 
@@ -195,26 +183,16 @@ internal class ScreenCaptureManager(
                 session.activityExited.await()
             }
             if (exited == null) {
-                handle.stop()
                 return ContinuousOpenResult.Failed("consent_activity_exit_timeout")
             }
 
             if (isScreenLockedOrOff() || session.stopRequested) {
-                handle.stop()
                 return ContinuousOpenResult.Failed("screen_locked_or_stopped")
             }
             transferred = true
             return ContinuousOpenResult.Opened(handle)
-        } catch (e: CancellationException) {
-            handle?.stop()
-            throw e
         } finally {
-            if (!transferred) {
-                if (handle == null && session.continuousReady.isCompleted && !session.continuousReady.isCancelled) {
-                    runCatching { session.continuousReady.getCompleted()?.stop() }
-                }
-                MediaProjectionHub.release(requestId)
-            }
+            if (!transferred) MediaProjectionHub.release(requestId)
         }
     }
 

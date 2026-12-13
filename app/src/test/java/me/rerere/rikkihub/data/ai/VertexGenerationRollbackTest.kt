@@ -66,7 +66,10 @@ class VertexGenerationRollbackTest(
             val loop = GenerationLoop(context, manager, JsonInstant).apply {
                 statusStrings = StatusStringResolver { _, _ -> "status" }
             }
-            val tool = echoTool().copy(execute = { effects.incrementAndGet(); listOf(UIMessagePart.Text("ok")) })
+            val tool = echoTool().copy(
+                workspaceIdentity = if (subagent) testWorkspaceIdentity() else null,
+                execute = { effects.incrementAndGet(); listOf(UIMessagePart.Text("ok")) },
+            )
             withTimeout(20_000) {
                 if (kind in RETRIED && subagent) {
                     // A subagent's step survives a cut stream the same way.

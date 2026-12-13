@@ -414,14 +414,21 @@ class CreatorToolsIntegrationTest {
 
     @Test fun legacyDefaultPromptIsUpgradedButEditedOnesAreKept() {
         val legacy = CreatorAssistantDefinition.LEGACY_SYSTEM_PROMPTS
-        assertEquals(5, legacy.distinct().size)
+        assertEquals(6, legacy.size)
+        assertEquals(legacy.size, legacy.distinct().size)
         assertFalse(CreatorAssistantDefinition.SYSTEM_PROMPT in legacy)
         // 2.9.0 – 2.21.x still listed the COMPRESS slot; 2.22.0 – 2.27.0 had read-only providers; 2.28.0 – 2.32.0 folded the SillyTavern objects.
         assertTrue(legacy[1].contains("OCR, COMPRESS)"))
         assertTrue(legacy[2].contains("Read-only references for looking up ids: providers [PROVIDER]"))
         assertTrue(legacy[3].contains("Mode injections [MODE_INJECTION] (模式注入)"))
+        assertFalse(legacy[4].contains("Dice [DICE]"))
+        assertTrue(legacy[5].contains("Dice [DICE]"))
+        assertTrue(legacy[5].contains("Sub-agent presets [SUBAGENT_PRESET]"))
+        assertTrue(CreatorAssistantDefinition.SYSTEM_PROMPT.contains("SetCollaboration"))
         assertTrue(CreatorAssistantDefinition.SYSTEM_PROMPT.contains("PRESET_ENTRY") && CreatorAssistantDefinition.SYSTEM_PROMPT.contains("LOREBOOK_ENTRY"))
         legacy.forEach { assertEquals(CreatorAssistantDefinition.SYSTEM_PROMPT, CreatorAssistantDefinition.upgradedSystemPrompt(it)) }
+        val edited = legacy.last() + "\nUse short answers."
+        assertEquals(edited, CreatorAssistantDefinition.upgradedSystemPrompt(edited))
         assertEquals("my own", CreatorAssistantDefinition.upgradedSystemPrompt("my own"))
     }
 

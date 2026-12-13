@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="collab_preview_legacy">目前沿用原看板總管，只指派看板維護。要啟用其他專家，請選擇 Trine 或儲存協作設定。</string>
+    <string name="collab_preview_solo_off">主對話已關閉專家呼叫和看板請求。可在下方重新開啟。</string>
+    <string name="collab_preview_board_off">看板維護專家已停用。請在專家庫重新啟用。</string>
+    <string name="collab_preview_board_only">看板維護專家僅用於看板，請另選專屬助理。</string>
+    <string name="collab_preview_activate">啟用 Trine 協作</string>
+    <string name="collab_preview_scope">選擇專家範圍</string>
+    <string name="collab_preview_manual">自選 · 庫中啟用 %1$d 位</string>
+    <string name="collab_preview_failed">暫時無法預覽，僅顯示專家庫範圍。</string>
+    <string name="collab_preview_tools">目前可用工具 · %1$d 項</string>
+    <string name="collab_preview_count">目前可呼叫 %1$d 位專家</string>
+    <string name="collab_preview_no_tools">目前沒有額外工具，仍可對話和審閱。</string>
+    <string name="collab_preview_empty">未選擇專家。可調整範圍以允許呼叫。</string>
+    <string name="dispatch_title">允許派發專家</string>
+    <string name="dispatch_default">助手預設</string>
+    <string name="dispatch_following">跟隨助手</string>
+    <string name="dispatch_restore">恢復跟隨</string>
+    <string name="dispatch_hint">僅控制臨時委託。開啟不會授予檔案權限。</string>
+    <string name="dispatch_paused">已暫停派發專家。</string>
+    <string name="dispatch_generic">通用子代理</string>
+    <string name="dispatch_repair">一鍵修復</string>
+    <string name="dispatch_missing">尚未選擇工作區，無法讀取目錄</string>
+    <string name="dispatch_approval">檔案讀取需要逐次審批，背景工作無法代批。</string>
+    <string name="dispatch_disabled">工作區未啟用可用的檔案讀取工具。</string>
+    <string name="dispatch_denied">專家權限不含檔案讀取</string>
+    <string name="dispatch_workspace">檢視工作區設定</string>
+    <string name="dispatch_moved">請到助手的「通用子代理」設定工具。具名專家在協作模式中選擇。</string>
+    <string name="dispatch_advanced">進階 · 舊工作區關聯</string>
+    <string name="dispatch_advanced_hint">僅用於舊工作區的子代理工具。協作模式可直接呼叫專家庫中的角色。</string>
+    <string name="dispatch_legacy_tool">原工作區子代理工具</string>
+    <string name="dispatch_no_approval">關閉後，所有使用「%1$s」且擁有 %2$s 權限的助手都可免確認呼叫該工具。繼續關閉審批？</string>
+    <string name="dispatch_follow_model">跟隨上層對話模型</string>
+    <string name="dispatch_context">允許傳入摘錄</string>
+    <string name="dispatch_ask">啟動前需要確認</string>
+    <string name="dispatch_generic_limit">只影響此助手的通用任務。使用原工作區工具時，仍受工作區摘錄限制和啟動審批約束。</string>
+    <string name="dispatch_confirm_model">確認派發給 %1$s？</string>
+    <string name="dispatch_task">任務內容</string>
+    <string name="dispatch_steward">允許總管派發專家</string>
+    <string name="generic_web_search">網路搜尋</string>
+    <string name="generic_web_read">讀取網頁</string>
+    <string name="generic_external_read">免審批的唯讀外部工具</string>
+    <string name="generic_inherit">僅使用主助手已開啟的工具。純文字模型只接收文字任務。此設定適用於所有協作模式。</string>
+</resources>

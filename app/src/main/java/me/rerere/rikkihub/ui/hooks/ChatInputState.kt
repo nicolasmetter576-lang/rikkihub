@@ -12,7 +12,29 @@ import kotlin.uuid.Uuid
 
 class ChatInputState {
     val textContent = TextFieldState()
-    var messageContent by mutableStateOf(listOf<UIMessagePart>())
+    internal var importedArguments: Pair<List<Uri>, String?>? = null
+    internal var savingSketch by mutableStateOf(false)
+    private var attachments by mutableStateOf(listOf<UIMessagePart>())
+    private var materialTargets by mutableStateOf(emptyMap<String, String>())
+    var messageContent: List<UIMessagePart>
+        get() = attachments
+        set(value) {
+            attachments = value
+            if (materialTargets.isNotEmpty()) {
+                val kept = value.mapNotNull { it.attachmentUrlOrNull() }.toSet()
+                materialTargets = materialTargets.filterKeys { it in kept }
+            }
+        }
+
+    // Keep the recipient on the draft, outside message metadata and the main model's context.
+    fun materialTarget(part: UIMessagePart): String? = part.attachmentUrlOrNull()?.let(materialTargets::get)
+
+    fun targetMaterial(part: UIMessagePart, recipient: String?) {
+        val url = part.attachmentUrlOrNull() ?: return
+        materialTargets = if (recipient == null) materialTargets - url else materialTargets + (url to recipient)
+    }
+
+    val directAttachments: List<UIMessagePart> get() = messageContent.filter { materialTarget(it) != null }
     var editingMessage by mutableStateOf<Uuid?>(null)
 
     /** 编辑中的消息允许改思考内容时不为 null，见 [setContents] */
@@ -56,6 +78,7 @@ class ChatInputState {
     }
 
     fun setContents(contents: List<UIMessagePart>) {
+        materialTargets = emptyMap()
         val lastTextIndex = contents.indexOfLast { it is UIMessagePart.Text }
         val text = if (lastTextIndex >= 0) {
             (contents[lastTextIndex] as UIMessagePart.Text).text
@@ -74,11 +97,12 @@ class ChatInputState {
 
     fun getContents(): List<UIMessagePart> {
         val text = textContent.text.toString()
+        val main = if (materialTargets.isEmpty()) messageContent else messageContent.filter { materialTarget(it) == null }
         if (isEditing()) {
             val originalParts = editingParts
             if (originalParts != null) {
                 val editedTextIndex = originalParts.indexOfLast { it is UIMessagePart.Text }
-                val remainingAttachments = messageContent.toMutableList()
+                val remainingAttachments = main.toMutableList()
                 val merged = mutableListOf<UIMessagePart>()
 
                 originalParts.forEachIndexed { index, part ->
@@ -117,9 +141,8 @@ class ChatInputState {
                 merged.addAll(remainingAttachments)
                 return merged
             }
-            return if (text.isBlank()) messageContent else listOf(UIMessagePart.Text(text)) + messageContent
         }
-        return if (text.isBlank()) messageContent else listOf(UIMessagePart.Text(text)) + messageContent
+        return if (text.isBlank()) main else listOf(UIMessagePart.Text(text)) + main
     }
 
     fun isEmpty(): Boolean {

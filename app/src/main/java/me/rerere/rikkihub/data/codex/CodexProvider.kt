@@ -43,6 +43,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody.Companion.asResponseBody
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 class CodexProvider(
@@ -251,8 +252,11 @@ class CodexProvider(
                 }
             }
             .build()
-        return ResponseAPI(accountAwareClient)
+        return ResponseAPI(accountAwareClient, interruptedFinalAnswer = ::FinalAnswerInterruptedException)
     }
+
+    internal class FinalAnswerInterruptedException(cause: IOException) :
+        IllegalStateException("Codex stream interrupted after the final answer", cause)
 
     private companion object {
         const val CODEX_API_BASE = "${CodexAccountRepository.CODEX_BASE_URL}/codex"

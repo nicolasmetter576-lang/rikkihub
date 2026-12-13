@@ -1,0 +1,148 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "skin.soft_pastel",
+  "kind": "skin",
+  "name": "柔和轻盈卡片",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "大圆角与低饱和柔彩层次的轻盈卡片风格，亲切舒缓且严格保障亮暗与 AMOLED 文本可读性。",
+  "tags": [
+    "皮肤",
+    "柔和",
+    "轻盈",
+    "圆角",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "skins": [
+    {
+      "id": "skin.soft_pastel",
+      "aliases": [
+        "skin.pastel_vn"
+      ],
+      "name": "柔和轻盈卡片",
+      "description": "适合日常对话、灵感记录、生活规划与轻松叙事的圆润轻盈视觉皮肤。",
+      "inheritHostColors": false,
+      "recommendedDockStyle": "pill",
+      "shared": {
+        "--rk-radius": "18px",
+        "--rk-card-radius": "14px",
+        "--rk-chip-radius": "999px",
+        "--rk-btn-radius": "999px",
+        "--rk-border-width": "1px",
+        "--rk-panel-alpha": "94%",
+        "--rk-font": "system-ui, -apple-system, Segoe UI, Roboto, Noto Sans SC, PingFang SC, sans-serif",
+        "--rk-font-display": "system-ui, -apple-system, Segoe UI, Roboto, Noto Sans SC, PingFang SC, sans-serif",
+        "--rk-mono": "ui-monospace, JetBrains Mono, Roboto Mono, monospace",
+        "--rk-surface-pattern": "none",
+        "--rk-surface-pattern-size": "auto"
+      },
+      "modes": {
+        "light": {
+          "--rk-bg": "#F8F7FB",
+          "--rk-surface-low": "#F3F1F8",
+          "--rk-surface": "#FFFFFF",
+          "--rk-surface-2": "#EFEBF6",
+          "--rk-surface-highest": "#E5DFEF",
+          "--rk-fg": "#252230",
+          "--rk-muted": "#5F5A70",
+          "--rk-border": "#DDD7EA",
+          "--rk-hairline": "#E5E0F0",
+          "--rk-accent": "#6355A4",
+          "--rk-accent-2": "#4A7C7E",
+          "--rk-accent-3": "#B25C7A",
+          "--rk-accent-soft": "#E9E4F7",
+          "--rk-on-accent": "#FFFFFF",
+          "--rk-ok": "#227355",
+          "--rk-warn": "#A15E12",
+          "--rk-info": "#3462A8",
+          "--rk-danger": "#BF3E52"
+        },
+        "dark": {
+          "--rk-bg": "#15141B",
+          "--rk-surface-low": "#1B1923",
+          "--rk-surface": "#211F2B",
+          "--rk-surface-2": "#2A2736",
+          "--rk-surface-highest": "#363245",
+          "--rk-fg": "#ECE9F5",
+          "--rk-muted": "#ABA5BE",
+          "--rk-border": "#3D384F",
+          "--rk-hairline": "#343044",
+          "--rk-accent": "#B4A7F5",
+          "--rk-accent-2": "#8AC9C7",
+          "--rk-accent-3": "#E8A2BA",
+          "--rk-accent-soft": "#312B4A",
+          "--rk-on-accent": "#1A1530",
+          "--rk-ok": "#6BD4A6",
+          "--rk-warn": "#ECC06C",
+          "--rk-info": "#8FB8F8",
+          "--rk-danger": "#F08A98"
+        },
+        "amoled": {
+          "--rk-bg": "#000000",
+          "--rk-surface-low": "#0A090F",
+          "--rk-surface": "#100F17",
+          "--rk-surface-2": "#181622",
+          "--rk-surface-highest": "#232030",
+          "--rk-fg": "#DFDCEB",
+          "--rk-muted": "#B2ACC6",
+          "--rk-border": "#4E4866",
+          "--rk-hairline": "#3D3852",
+          "--rk-accent": "#BEB2FA",
+          "--rk-accent-2": "#95D2D0",
+          "--rk-accent-3": "#EDAAC1",
+          "--rk-accent-soft": "#241F38",
+          "--rk-on-accent": "#151126",
+          "--rk-ok": "#76DBAE",
+          "--rk-warn": "#F0C778",
+          "--rk-info": "#9AC0FA",
+          "--rk-danger": "#F495A2"
+        }
+      },
+      "amoledStrongOverrides": {
+        "--rk-bg": "#000000",
+        "--rk-surface-low": "#000000",
+        "--rk-surface": "#000000",
+        "--rk-surface-2": "#000000",
+        "--rk-surface-highest": "#15131E",
+        "--rk-panel-alpha": "100%",
+        "--rk-hairline": "#4E4866",
+        "--rk-surface-pattern": "none"
+      },
+      "i18n": {
+        "zh": {
+          "name": "柔和轻盈卡片",
+          "description": "适合日常对话、灵感记录、生活规划与轻松叙事的圆润轻盈视觉皮肤。",
+          "tags": [
+            "皮肤",
+            "柔和",
+            "轻盈",
+            "圆角",
+            "通用"
+          ]
+        },
+        "en": {
+          "name": "Soft Pastel",
+          "description": "Generous 18px rounded cards with low-saturation pastel tones and comfortable contrast.",
+          "tags": [
+            "skin",
+            "pastel",
+            "rounded"
+          ]
+        }
+      },
+      "tags": [
+        "skin",
+        "pastel",
+        "rounded"
+      ]
+    }
+  ]
+}

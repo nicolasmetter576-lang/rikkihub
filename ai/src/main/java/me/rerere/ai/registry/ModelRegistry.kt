@@ -734,6 +734,11 @@ object ModelRegistry {
         catalogSource = lazy { runCatching(loader).getOrNull() }
     }
 
+    val catalogSize: Int get() = catalogSource.value?.size ?: 0
+
+    fun recognizes(modelId: String): Boolean =
+        resolveModels(modelId).isNotEmpty() || catalogInfo(modelId) != null
+
     private fun catalogInfo(modelId: String): ModelInfo? = catalogSource.value?.find(modelId)
 
     /** models.dev 的参考价（美元 / 百万 token），没有时为 null */

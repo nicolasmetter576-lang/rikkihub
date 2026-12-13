@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="review_automatic">자동 수정 %1$d/%2$d · 원본 유지</string>
+    <string name="review_manual">제안에 따라 수정 · 원본 유지</string>
+    <string name="review_info">검토 완료</string>
+    <string name="review_suggestion">제안</string>
+    <string name="review_critical">심각한 문제</string>
+    <string name="review_expand">검토 펼치기</string>
+    <string name="review_collapse">검토 접기</string>
+    <string name="review_revise">답변 수정</string>
+    <string name="review_next">다음 답변에서 참고</string>
+    <string name="review_log">실행 로그</string>
+    <string name="review_open">협업 대화 열기</string>
+    <string name="review_ignore">무시</string>
+    <string name="review_queued">선택한 의견을 다음 메시지와 함께 보냅니다.</string>
+    <string name="review_keep_draft">수정본은 새 분기로 저장됩니다. 원본으로 돌아갈 수 있습니다.</string>
+    <string name="review_history">이전 버전의 검토입니다. 최신 답변만 수정할 수 있습니다.</string>
+    <string name="review_private">기본 대화에 공유하지 않습니다.</string>
+    <string name="review_busy">기본 답변이 끝날 때까지 기다려 주세요.</string>
+    <string name="review_unavailable">최신 답변, 수신자와 대기 중인 작업을 확인하세요.</string>
+    <string name="review_running">%1$s 검토 중</string>
+    <string name="review_waiting">%1$d개 대기 중</string>
+    <string name="review_stop">중지</string>
+    <string name="review_stopping">중지 중…</string>
+    <string name="review_role_change">%1$s에서 %2$s(으)로 변경했습니다. 현재 역할과 도구로 계속하세요.</string>
+    <string name="review_switch">역할 변경</string>
+    <string name="review_cli_unsupported">전문가 호출은 내장 Antigravity 또는 도구를 지원하는 채팅 모델에서 가능합니다.</string>
+    <string name="review_api_limit">새 내용만 약 %1$d토큰이 필요합니다. 약 %2$d토큰을 쓸 수 있습니다. 자료를 나누거나 모델을 바꾸세요.</string>
+    <string name="review_continue_request">이전 작업에서 저장된 변경 사항을 먼저 확인하고 남은 부분을 이어서 처리하세요. 완료된 작업은 반복하지 말고 여기에 답하세요.</string>
+    <string name="review_incomplete">미완료</string>
+    <string name="review_incomplete_hint">완료되지 않은 작업은 수정이나 본 대화 전달 대상에서 제외됩니다. 자세한 내용은 실행 로그에서 확인하세요.</string>
+    <string name="review_wrong_target">역할, 보드 또는 대화 분기가 바뀌어 이 보고서는 열람만 가능합니다.</string>
+    <string name="review_auto_summaries">보고서를 만들 때 대기열에 모든 제안과 심각한 문제의 요약만 추가했습니다.</string>
+    <string name="review_auto_full">보고서를 만들 때 대기열에 여유 공간이 없어 의견을 추가하지 못했습니다.</string>
+    <string name="review_reference_full">대기열에 공간이 부족합니다. 이전 선택은 유지됩니다. 선택 항목을 줄이거나 다른 메시지를 보낸 뒤 다시 시도하세요.</string>
+    <string name="review_reference_too_long">선택한 의견 중 4,000자가 넘는 항목이 있습니다. 해당 항목을 제외하고 다시 시도하세요. 이전 선택은 유지됩니다.</string>
+</resources>

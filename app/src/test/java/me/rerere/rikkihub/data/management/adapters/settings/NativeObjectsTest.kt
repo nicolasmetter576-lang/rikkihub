@@ -108,7 +108,7 @@ class NativeObjectsTest {
         val bookFields = Lorebook::class.java.declaredFields.map { it.name }.filter { it != "Companion" && !it.startsWith("$") }.toSet()
         assertEquals("entries are LOREBOOK_ENTRY objects", bookFields - "entries" - "id", NativeViews.BOOK_FIELDS.map { it.name }.toSet())
 
-        // Every serialised Assistant key is either writable, view-mapped, or deliberately kept out (secrets and media the creator cannot set).
+        // Every serialised Assistant key must be covered or explicitly excluded from generic patches.
         val keys = Json { encodeDefaults = true }.encodeToJsonElement(Assistant.serializer(), Assistant()).jsonObject.keys
         val covered = SettingsCollectionInterpreter.assistantFields + setOf("id", "promptPreset", "libraryEntryIds")
         val deliberately = setOf(
@@ -117,7 +117,10 @@ class NativeObjectsTest {
             "defaultCliAgentId", "defaultCliPermissionMode", // CLI command approval stays the user's choice (CLI panel)
             "cardNote", "cardWide", // assistant card note and width preference stay the user's choice
             "promptTemplateId", // which model-facing wording is used stays the user's choice (settings page)
+            "collaboration", // requires the dedicated SetCollaboration action
+            "subagents", // dispatch tool permissions are controlled by the user
         )
+        assertTrue("Restricted fields must stay out of assistant patches", deliberately.intersect(SettingsCollectionInterpreter.assistantFields).isEmpty())
         val missing = keys - covered - deliberately
         assertTrue("Assistant fields neither exposed nor excluded on purpose: $missing", missing.isEmpty())
     }

@@ -184,9 +184,6 @@ export default function WorkspaceDetailPage() {
   // 损坏配置 fail-closed：服务端视为全部禁用，UI 显式受限 + 显式重置入口
   const enablementCorrupt =
     workspace.toolEnablementCorrupt === true || workspace.toolEnablement == null;
-  // 子代理设置与预设只在子代理工具开着时显示（关着时模型拿不到子代理工具，这些设置不起作用）
-  const subagentEnabled = !enablementCorrupt && workspace.toolEnablement?.subagent !== false;
-
   const sshBadge = remoteHostBadgeText(workspace);
   const exposedMountRows = remoteEnabled
     ? EXPOSED_MOUNT_ROWS.filter((row) => row.target === "/tool_outputs")
@@ -539,13 +536,31 @@ export default function WorkspaceDetailPage() {
         </div>
       )}
 
-      {subagentEnabled ? (
-        <>
+      <details className="space-y-3 rounded-xl border p-3">
+        <summary className="cursor-pointer text-sm font-medium">{t("detail.subagent")}</summary>
+        <p className="text-xs text-muted-foreground">{t("detail.subagent_desc")}</p>
+        <Button asChild variant="outline" size="sm">
+          <Link to="/settings/assistants">{t("dispatch.manage")}</Link>
+        </Button>
+        <div className="space-y-3">
           <div className="space-y-3 rounded-xl border p-3">
-            <div>
-              <h2 className="text-sm font-medium">{t("detail.subagent")}</h2>
-              <p className="text-xs text-muted-foreground">{t("detail.subagent_desc")}</p>
-            </div>
+            {WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED && !enablementCorrupt ?
+              <SettingsSwitchRow label={t("detail.tool_names.subagent")}
+                checked={workspace.toolEnablement?.subagent !== false}
+                onCheckedChange={(checked) => {
+                  if (!checked || window.confirm(t("dispatch.shared_resource_confirm"))) {
+                    applyPatch({ toolEnablement: { subagent: checked } });
+                  }
+                }}
+              /> : null}
+            <SettingsSwitchRow label={t("dispatch.resource_approval")}
+              checked={workspaceToolNeedsApproval("subagent", workspace.toolApprovals, remoteEnabled)}
+              onCheckedChange={(checked) => {
+                if (checked || window.confirm(t("dispatch.approval_confirm"))) {
+                  applyPatch({ toolApprovals: { subagent: checked } });
+                }
+              }}
+            />
             <SettingsSelectField
               label={t("detail.subagent_model")}
               value={workspace.subagentModelId ?? "parent"}
@@ -577,8 +592,8 @@ export default function WorkspaceDetailPage() {
             workspaceAllowsContext={workspace.subagentAllowContext === true}
             workspaceModelId={workspace.subagentModelId}
           />
-        </>
-      ) : null}
+        </div>
+      </details>
 
       <div className="space-y-3 rounded-xl border p-3">
         <div>
@@ -628,7 +643,7 @@ export default function WorkspaceDetailPage() {
             </div>
           ) : (
             <div className="divide-y overflow-hidden rounded-xl border">
-              {workspaceToolEnablementIds(workspaceMode(workspace)).map((toolId) => {
+              {workspaceToolEnablementIds(workspaceMode(workspace)).filter((id) => id !== "subagent").map((toolId) => {
                 const enabled = workspace.toolEnablement?.[toolId] ?? true;
                 // 显示 Override 后的当前 wire 名（未 Override 时 = 稳定 ID 本身）
                 const wireName = resolveWorkspaceToolWireName(toolId, toolOverrides);
@@ -681,7 +696,7 @@ export default function WorkspaceDetailPage() {
           </button>
         ) : null}
         <div className="divide-y overflow-hidden rounded-xl border">
-          {workspaceToolEnablementIds(currentMode).map((toolName) => {
+          {workspaceToolEnablementIds(currentMode).filter((id) => id !== "subagent").map((toolName) => {
             const checked = workspaceToolNeedsApproval(toolName, workspace.toolApprovals, remoteEnabled);
             return (
               <div

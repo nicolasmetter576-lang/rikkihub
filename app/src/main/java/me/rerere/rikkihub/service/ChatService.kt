@@ -43,6 +43,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -62,9 +63,19 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.delay
+import me.rerere.ai.core.InputSchema
+import me.rerere.rikkihub.data.ai.tavern.ProcessedInput
+import me.rerere.rikkihub.data.ai.tools.isBuiltinParallel
+import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.cli.AcpException
 import me.rerere.rikkihub.data.cli.AcpLocalBridge
+import me.rerere.rikkihub.data.cli.AgySpecialistCalls
+import me.rerere.rikkihub.data.cli.BridgeTool
 import me.rerere.rikkihub.data.cli.AcpOpenResult
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.cli.AcpPermissionOutcome
@@ -80,6 +91,8 @@ import me.rerere.rikkihub.data.cli.AgyGuardEvalContext
 import me.rerere.rikkihub.data.cli.AgyGuardEvaluator
 import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.AgyProfileStore
+import me.rerere.rikkihub.data.cli.AgyReconstruction
+import me.rerere.rikkihub.data.cli.AgyTurnRecord
 import me.rerere.rikkihub.data.cli.AgyRuntimeAlignment
 import me.rerere.rikkihub.data.cli.AgySelfTestItem
 import me.rerere.rikkihub.data.cli.AgySelfTestReport
@@ -90,6 +103,7 @@ import me.rerere.rikkihub.data.cli.CliApprovalDecision
 import me.rerere.rikkihub.data.cli.CliBusyException
 import me.rerere.rikkihub.data.cli.CliHistory
 import me.rerere.rikkihub.data.cli.CliHistoryPrompt
+import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.data.cli.CliHookDependencyMissingException
 import me.rerere.rikkihub.data.cli.CliLaunch
 import me.rerere.rikkihub.data.cli.CliNotInstalledException
@@ -104,6 +118,7 @@ import me.rerere.ai.ui.displayTextOf
 import me.rerere.ai.core.TokenUsage
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -141,9 +156,22 @@ import me.rerere.ai.claudelife.cacheWarmPrefixIntact
 import me.rerere.rikkihub.claudelife.ClaudeLifeManager
 import me.rerere.rikkihub.claudelife.cacheWarmGoogleProtocolChange
 import me.rerere.rikkihub.data.ai.ProviderRequestObserver
+import me.rerere.rikkihub.data.board.BoardRecord
+import me.rerere.rikkihub.data.board.CompanionEngine
+import me.rerere.rikkihub.data.board.CollaborationStatus
+import me.rerere.rikkihub.data.board.CompanionRevision
+import me.rerere.rikkihub.data.board.RevisionRequest
+import me.rerere.rikkihub.data.board.completedApiTurn
+import me.rerere.rikkihub.data.board.completedAgyTurn
+import me.rerere.rikkihub.data.board.BoardTransformer
+import me.rerere.rikkihub.data.board.BoardAgyHost
+import me.rerere.rikkihub.data.board.StewardRecord
+import me.rerere.rikkihub.data.repository.BoardAwarenessSnapshot
 import me.rerere.rikkihub.data.ai.GenerationAttemptProtocolException
 import me.rerere.rikkihub.data.ai.GenerationChunk
 import me.rerere.rikkihub.data.ai.GenerationLoop
+import me.rerere.rikkihub.data.ai.COLLABORATION_GRANT
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkihub.data.ai.TranslationHandler
 import me.rerere.rikkihub.data.ai.mcp.McpManager
@@ -157,6 +185,7 @@ import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.ai.util.encodeLocalImageBase64
 import me.rerere.rikkihub.data.ai.transformers.Base64ImageToLocalFileTransformer
 import me.rerere.rikkihub.data.ai.transformers.DocumentAsPromptTransformer
+import me.rerere.rikkihub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkihub.data.ai.transformers.TransformerContext
 import me.rerere.rikkihub.data.ai.transformers.VisualPass
 import me.rerere.rikkihub.data.ai.transformers.readBoundedDocumentText
@@ -211,6 +240,15 @@ import me.rerere.rikkihub.data.files.FileManagerService
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.files.extractUploadRelativePath
+import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
+import me.rerere.rikkihub.data.model.SubagentEdit
+import me.rerere.rikkihub.data.model.SubagentState
+import me.rerere.rikkihub.data.board.CompanionRoute
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.model.SubagentPolicy
+import me.rerere.rikkihub.data.model.specialistDispatch
+import me.rerere.rikkihub.data.model.allowsGenericSubagent
+import me.rerere.rikkihub.data.model.companionVisible
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.promptLibraryIds
 import me.rerere.rikkihub.data.model.Assistant
@@ -231,6 +269,9 @@ import me.rerere.rikkihub.data.mutation.ConversationHostIds
 import me.rerere.rikkihub.data.mutation.ConversationMutationCommand
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.CharacterRepository
+import me.rerere.rikkihub.data.repository.BoardRepository
+import me.rerere.rikkihub.data.repository.decodeSettings
+import me.rerere.rikkihub.data.repository.toSnapshot
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.FolderRepository
 import me.rerere.rikkihub.data.repository.MemoryRepository
@@ -252,6 +293,7 @@ import me.rerere.rikkihub.data.ai.CompressionToolCallException
 import me.rerere.rikkihub.data.ai.CompressionSummaryTruncatedException
 import me.rerere.rikkihub.data.ai.prompts.IN_TURN_CONTINUATION_FOCUS
 import me.rerere.rikkihub.data.ai.parallelToolCallsPrompt
+import me.rerere.rikkihub.data.ai.requestPromptSection
 import me.rerere.rikkihub.data.ai.prompts.buildChunkFinalPrompt
 import me.rerere.rikkihub.data.ai.prompts.buildChunkStagePrompt
 import me.rerere.rikkihub.data.ai.prompts.buildCompressPrompt
@@ -343,6 +385,7 @@ internal fun createForkConversation(
     workspaceCwd = source.workspaceCwd,
     workspaceCwdScoped = source.workspaceCwdScoped,
     folderId = source.folderId,
+    collaborationOverride = source.collaborationOverride,
     // 同一个 CLI、权限和模型设置，但另开 CLI 会话（带上复制过来的前文），两个分叉互不干扰；远程工作区直接落普通对话
     cliSession = if (remoteWorkspace) null else source.cliSession?.reset(),
 )
@@ -366,6 +409,7 @@ internal fun createCompressedConversation(
     tavernMetadata = source.tavernMetadata,
     characterId = source.characterId,
     compression = source.compression,
+    collaborationOverride = source.collaborationOverride,
     cliSession = null,
 )
 
@@ -436,15 +480,6 @@ internal class ConversationWorkspaceReboundException(
 internal fun shouldPauseQueueOnGenerationFinished(cause: Throwable?): Boolean =
     cause != null && !cause.isWorkspacePolicyCancellation()
 
-private val inputTransformers by lazy {
-    listOf(
-        TimeReminderTransformer,
-        DocumentAsPromptTransformer,
-        WorkspaceFileSnapshotTransformer,
-        OcrTransformer,
-    )
-}
-
 internal data class AssistiveChatActivity(
     val generating: Set<Uuid> = emptySet(),
     val awaitingApproval: Set<Uuid> = emptySet(),
@@ -500,11 +535,16 @@ class ChatService(
     /** 作品的版本史：一轮生成结束后收尾逐处审阅的记录（null：测试里不开作品）。 */
     private val bookHistory: BookHistory? = null,
     private val noteRepository: NoteRepository,
+    internal val boardRepository: BoardRepository,
+    /** The board steward of each conversation with a board; null in tests that never use a board. */
+    internal val boardSteward: CompanionEngine? = null,
     private val agyGuardConfigStore: AgyGuardConfigStore = AgyGuardConfigStore(),
     private val agyProfileStore: AgyProfileStore? = null,
 ) {
     // workspace 系统提示注入 (依赖 workspaceRepository, 故在类内构造)
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
+    private val collaborationStatus = CollaborationStatus(context)
+    internal val specialistApprovals get() = chatToolFactory.approvals
 
     // 统一会话管理
     private val sessions = ConcurrentHashMap<Uuid, ConversationSession>()
@@ -518,6 +558,7 @@ class ChatService(
     private val workspaceDeviceUsageUnregister: () -> Unit
 
     private val turnPreparation = TurnPreparation(tavernRuntime)
+    private val specialistRevision = java.util.concurrent.atomic.AtomicLong()
     private val tavernInput = TavernInputProcessor(tavernRuntime)
     private val qubagu = Qubagu(tavernRuntime.regexFactory)
     private val qubaguRefiner = QubaguRefiner(qubagu, providerManager, usageRecorder)
@@ -536,6 +577,7 @@ class ChatService(
             conversationRepo.deletedConversationIds.collect { id ->
                 stopCacheWarm(id, "conversation deleted")
                 clearConversationErrors(id)
+                runCatching { boardSteward?.stop(id) }
                 runCatching { acpSessionManager?.closeConversation(id) }
                 runCatching { agyProfileStore?.delete(id.toString()) }
             }
@@ -587,6 +629,23 @@ class ChatService(
                 val old = previous
                 previous = settings
                 if (old != null) onSettingsPossiblyChanged(old, settings)
+            }
+        }
+        // 看板归属或「主会话知道看板」开关变化时复核保活任务。
+        appScope.launch {
+            boardRepository.awarenessUpdates.collect {
+                sessions.values.forEach { session ->
+                    session.cacheWarmer?.revalidate()
+                }
+            }
+        }
+        appScope.launch {
+            boardSteward?.specialistUpdates?.catch { failure ->
+                Log.w(TAG, "Specialist directory updates unavailable", failure)
+                emit(Unit)
+            }?.collect {
+                specialistRevision.incrementAndGet()
+                sessions.values.forEach { it.cacheWarmer?.revalidate() }
             }
         }
     }
@@ -646,8 +705,15 @@ class ChatService(
             val newWs = newAssistant?.workspaceId
             val assistantMcpChanged = oldAssistant?.mcpServers != newAssistant?.mcpServers
             // 提示词模板影响所有请求（不只绑定了工作区的）：复核保活，模板指纹变了才会停。
-            if (globalPromptChanged || oldAssistant?.promptTemplateId != newAssistant?.promptTemplateId) {
+            if (globalPromptChanged || oldAssistant?.promptTemplateId != newAssistant?.promptTemplateId ||
+                oldAssistant?.collaboration != newAssistant?.collaboration ||
+                oldAssistant?.subagents != newAssistant?.subagents || overridesChanged ||
+                oldAssistant?.customBodies != newAssistant?.customBodies || old.providers != new.providers
+            ) {
                 session.cacheWarmer?.revalidate()
+            }
+            if (oldAssistant?.subagents != newAssistant?.subagents) {
+                scheduleWorkspacePendingRepair(session.id, "subagent settings changed")
             }
             val bound = newWs != null || oldWs != null
             if (!bound) return@forEach
@@ -770,6 +836,14 @@ class ChatService(
         requestToolOverrides: Map<String, ToolOverride>,
         // 本次请求用到的提示词模板指纹（助手作用域加全局作用域）；模板或用到的昵称变了，旧请求不再适用。
         requestPromptFingerprint: String,
+        // 本次请求构造工具与历史变换前捕获的看板归属及「主会话知道看板」快照。
+        requestBoardAwareness: BoardAwarenessSnapshot,
+        requestCollaboration: CollaborationConfig?,
+        assistantCollaboration: CollaborationConfig?,
+        requestSubagents: SubagentPolicy,
+        assistantSubagents: SubagentPolicy,
+        requestSpecialistRevision: Long,
+        requestCustomBodies: List<me.rerere.ai.provider.CustomBody>,
     ): () -> String? = check@{
         val session = sessions[conversationId] ?: return@check "session released"
         val conversation = session.state.value
@@ -778,6 +852,13 @@ class ChatService(
         val settings = settingsStore.settingsFlow.value
         val assistant = settings.getAssistantById(conversation.assistantId)
             ?: return@check "assistant removed"
+        if (conversation.collaborationOverride != requestCollaboration || assistant.collaboration != assistantCollaboration ||
+            conversation.subagents != requestSubagents || assistant.subagents != assistantSubagents ||
+            specialistRevision.get() != requestSpecialistRevision
+        ) return@check "collaboration settings changed"
+        if (assistant.customBodies + settings.findModelById(modelId)?.customBodies.orEmpty() != requestCustomBodies) {
+            return@check "custom request body changed"
+        }
         if (assistant.promptPreset != assistantPromptPreset) return@check "assistant system prompt changed"
         if (assistant.tavernMode != assistantTavernMode) return@check "assistant tavern mode changed"
         val currentModelId = session.generationModelOverrideId() ?: assistant.chatModelId ?: settings.chatModelId
@@ -807,6 +888,10 @@ class ChatService(
         }
         if (promptFingerprint(settings, assistant) != requestPromptFingerprint) {
             return@check "prompt template changed"
+        }
+        val currentBoardAwareness = boardRepository.cachedAwareness(conversationId.toString(), assistantId.toString())
+        if (currentBoardAwareness != null && currentBoardAwareness != requestBoardAwareness) {
+            return@check "board mainAware changed"
         }
         // 捕获 policyEpoch 与当前 epoch 等值比对（warmer/observer 只比
         // policyEpoch）。无捕获（无工作区请求）→ 跳过；策略已换代 → 停任务并封轮次。
@@ -931,6 +1016,49 @@ class ChatService(
         // Notify only AFTER the registry has installed the session, never inside its factory.
         if (created) _sessionsVersion.update { it + 1 }
         return session
+    }
+
+    private fun settleBoardTurn(session: ConversationSession, replyId: Uuid?, complete: Boolean, parent: ContextRun?) {
+        val steward = boardSteward ?: return
+        val state = session.state.value
+        // Only an existing implicit board may follow a partial, user-stopped reply.
+        if (!complete && (state.collaborationOverride != null ||
+                settingsStore.settingsFlow.value.getAssistantById(state.assistantId)?.collaboration != null)
+        ) return
+        if (state.pendingToolCalls.isNotEmpty()) return
+        val reply = state.currentMessages.lastOrNull { it.id == replyId }?.takeIf { it.role == MessageRole.ASSISTANT } ?: return
+        if (reply.parts.all { it is UIMessagePart.Reasoning }) return
+        val job = session.getJob()
+        if (job == null) {
+            steward.onMainTurnSettled(session.id, reply.id, parent)
+        } else job.invokeOnCompletion { cause ->
+            if (cause == null || !complete && cause is CancellationException) steward.onMainTurnSettled(session.id, reply.id, parent)
+        }
+    }
+
+    /**
+     * Where [conversation]'s `agy` runs, for the board process: the same host and agent, with the
+     * chat's model choices. Null when it is not an `agy` CLI chat; an error when the chat's CLI cannot run now.
+     */
+    internal suspend fun boardAgyTarget(conversation: Conversation): BoardAgyHost.Target? {
+        val cli = conversation.cliSession?.takeIf { it.agentId == CliAgent.AGY } ?: return null
+        val settings = settingsStore.settingsFlow.value
+        val agent = CliAgent.find(settings, cli.agentId) ?: throw IllegalStateException(context.getString(R.string.cli_error_agent_missing))
+        val (workspaceId, _) = resolveCliWorkspace(settings.getAssistantById(conversation.assistantId), settings)
+        if (workspaceRepository.getById(workspaceId)?.remoteEnabled == true) {
+            throw CliRemoteWorkspaceUnsupportedException(context.getString(R.string.cli_error_remote_workspace))
+        }
+        return BoardAgyHost.Target(workspaceId, workspaceRepository.cliHostGeneration(workspaceId), agent, cli)
+    }
+
+    /** The conversation as its board steward reads it: without a reply still being generated; null when it is gone. */
+    internal suspend fun boardStewardView(conversationId: Uuid): Conversation? {
+        val session = sessions[conversationId]
+        val conversation = session?.state?.value?.takeIf { it.messageNodes.isNotEmpty() }
+            ?: conversationRepo.getConversationById(conversationId)
+            ?: return null
+        val streaming = session?.isGenerating == true && conversation.currentMessages.lastOrNull()?.role == MessageRole.ASSISTANT
+        return if (streaming) conversation.copy(messageNodes = conversation.messageNodes.dropLast(1)) else conversation
     }
 
     private fun removeSession(conversationId: Uuid) {
@@ -1335,22 +1463,68 @@ class ChatService(
         dispatchNextQueuedMessage(conversationId)
     }
 
+    private data class PreviewTicket(
+        val conversation: Conversation,
+        val settings: Settings,
+        val policy: ContextPolicy,
+        val parts: List<UIMessagePart>,
+        val sent: ProcessedInput,
+        val turn: PreparedTurn,
+        val message: UIMessage,
+        val overrideId: Uuid?,
+        val specialistRevision: Long,
+    )
+
+    private val previews = LinkedHashMap<String, PreviewTicket>()
+
+    internal suspend fun sendPreview(conversationId: Uuid, content: List<UIMessagePart>, token: String) =
+        withConversationSession(conversationId) { session ->
+            // initializeConversation also publishes an assistant selection, changing the settings revision.
+            initializeSession(session)
+            val preview = synchronized(previews) { previews.remove(token) }
+            val stale = context.getString(R.string.context_preview_stale)
+            require(preview != null && preview.parts == content && preview.conversation.id == conversationId) { stale }
+            val current = session.state.value
+            val settings = settingsStore.settingsFlow.value
+            require(current.assistantId == preview.conversation.assistantId &&
+                activeCharacterOf(current, settings)?.record?.revision == preview.turn.characterRevision &&
+                boardSteward?.lettersFor(current, dryRun = true) == StewardRecord.of(preview.message)) { stale }
+            synchronized(session) {
+                val override = session.modelOverrideId.takeIf { current.cliSession == null }
+                val ready = preview.conversation == session.state.value &&
+                    preview.settings == settingsStore.settingsFlow.value && preview.overrideId == override &&
+                    preview.policy == ContextJournal.policy(conversationId) &&
+                    preview.specialistRevision == specialistRevision.get() && session.getJob() == null &&
+                    session.messageQueue.state.value.messages.isEmpty() && !session.isCompressing &&
+                    current.pendingToolCalls.isEmpty()
+                require(ready) { stale }
+                enqueueMessage(session, content, true, preview)
+            }
+        }
+
     fun sendMessage(conversationId: Uuid, content: List<UIMessagePart>, answer: Boolean = true) {
         if (content.isEmptyInputMessage()) return
         val session = getOrCreateSession(conversationId)
-        synchronized(session) {
-            val override = session.modelOverrideId.takeIf { session.state.value.cliSession == null }
-            try {
-                override?.let { requireOverrideModel(settingsStore.settingsFlow.value, it) }
-            } catch (e: AssistiveBindingException) {
-                pauseForModelError(session, e)
-                throw e
-            }
-            val parts = collectAttachments(content)
-            if (session.messageQueue.state.value.messages.isEmpty()) session.messageQueue.resume()
-            session.messageQueue.enqueue(QueuedMessage(parts = parts, answer = answer, modelOverrideId = override))
-            dispatchNextQueuedMessage(conversationId)
+        synchronized(session) { enqueueMessage(session, content, answer, null) }
+    }
+
+    private fun enqueueMessage(
+        session: ConversationSession,
+        content: List<UIMessagePart>,
+        answer: Boolean,
+        preview: PreviewTicket?,
+    ) {
+        val override = session.modelOverrideId.takeIf { session.state.value.cliSession == null }
+        try {
+            override?.let { requireOverrideModel(settingsStore.settingsFlow.value, it) }
+        } catch (e: AssistiveBindingException) {
+            pauseForModelError(session, e)
+            throw e
         }
+        val parts = collectAttachments(content)
+        if (session.messageQueue.state.value.messages.isEmpty()) session.messageQueue.resume()
+        session.messageQueue.enqueue(QueuedMessage(parts = parts, answer = answer, modelOverrideId = override))
+        dispatchNextQueuedMessage(session.id, preview)
     }
 
     private fun requireOverrideModel(settings: Settings, id: Uuid): Model =
@@ -1400,7 +1574,7 @@ class ChatService(
         return reply
     }
 
-    private fun dispatchNextQueuedMessage(conversationId: Uuid): Job? {
+    private fun dispatchNextQueuedMessage(conversationId: Uuid, preview: PreviewTicket? = null): Job? {
         val session = sessions[conversationId] ?: return null
         synchronized(session) {
             // A pending tool approval is still part of the current turn.
@@ -1423,14 +1597,14 @@ class ChatService(
             invalidateOverflowRetryLocked(session, resetQuota = true)
             session.submittingMessage = next
             session.beginMessageRun(next)
-            return sendQueuedMessage(session, next)
+            return sendQueuedMessage(session, next, preview)
         }
     }
 
     // 调用约定: 在 synchronized(session) 内 (见 dispatchNextQueuedMessage),
     // 因此下面的 getJob() 与派发检查处于同一 monitor 段, 满足排序不变量
     // 的前任快照语义。
-    private fun sendQueuedMessage(session: ConversationSession, queued: QueuedMessage): Job {
+    private fun sendQueuedMessage(session: ConversationSession, queued: QueuedMessage, preview: PreviewTicket?): Job {
         val conversationId = session.id
         val content = queued.parts
         val answer = queued.answer
@@ -1458,6 +1632,9 @@ class ChatService(
 
                 val currentConversation = session.state.value
                 val settings = settingsStore.settingsFlow.first()
+                val policy = if (currentConversation.cliSession?.agentId?.let { it != CliAgent.AGY } == true) ContextPolicy()
+                    else ContextJournal.policy(conversationId)
+                val projected = policy.project(currentConversation)
                 val assistant = if (queued.literalInput) {
                     settings.assistiveAssistant(currentConversation.assistantId.toString())
                         ?: throw AssistiveBindingException(context.getString(R.string.assistive_instruction_assistant_missing))
@@ -1466,6 +1643,16 @@ class ChatService(
                 }
                 val overrideModel = queued.modelOverrideId?.let { requireOverrideModel(settings, it) }
                 val cli = currentConversation.cliSession != null && !queued.literalInput
+                // 快捷指令原样发送，不带总管的信
+                val letters = if (queued.literalInput) null else boardSteward?.lettersFor(currentConversation)
+                if (preview != null) {
+                    require(preview.settings == settings && preview.policy == policy &&
+                        preview.conversation.currentMessages == currentConversation.currentMessages &&
+                        StewardRecord.of(preview.message) == letters &&
+                        activeCharacterOf(currentConversation, settings)?.record?.revision == preview.turn.characterRevision
+                    ) { context.getString(R.string.context_preview_stale) }
+                }
+                val userMessageId = preview?.message?.id ?: Uuid.random()
                 val newConversation = if (cli) {
                     if (answer) {
                         val (wsId, _) = resolveCliWorkspace(assistant, settings)
@@ -1475,8 +1662,8 @@ class ChatService(
                             )
                         }
                     }
-                    val cliModel = cliVirtualModel(currentConversation.cliSession!!)
-                    val sent = queued.processInput {
+                    val cliModel = cliVirtualModel(currentConversation.cliSession)
+                    val sent = preview?.sent ?: queued.processInput {
                         tavernInput.processSend(
                             parts = content,
                             assistant = assistant,
@@ -1484,7 +1671,8 @@ class ChatService(
                             model = cliModel,
                             conversationId = conversationId,
                             metadata = currentConversation.tavernMetadata,
-                            history = currentConversation.currentMessages,
+                            variableOverrides = policy.variables,
+                            history = projected.currentMessages.afterContextClear(),
                             ownMacros = RikkihubMacros.resolvers(context, settings, cliModel, assistant),
                             character = activeCharacterOf(currentConversation, settings),
                             dice = DiceRecord.selected(assistant, settings, currentConversation.diceIds),
@@ -1495,14 +1683,24 @@ class ChatService(
                     }
                     currentConversation.copy(
                         messageNodes = currentConversation.messageNodes + UIMessage(
+                            id = userMessageId,
+                            createdAt = preview?.message?.createdAt ?: Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
                             role = MessageRole.USER,
-                            parts = importAttachmentsIntoScope(sent.parts, currentConversation, assistant),
+                            parts = StewardRecord.attach(
+                                importAttachmentsIntoScope(
+                                    if (answer && currentConversation.cliSession.agentId == CliAgent.AGY) {
+                                        CliInput.markAgyCommand(content, sent.parts)
+                                    } else sent.parts,
+                                    currentConversation, assistant,
+                                ),
+                                letters,
+                            ),
                         ).toMessageNode(),
                         tavernMetadata = sent.metadata ?: currentConversation.tavernMetadata,
                     )
                 } else {
                     // 用户输入先过 USER_INPUT 正则再求宏，结果存进消息（宏求值有副作用：变量写进会话/设置）
-                    val sent = queued.processInput {
+                    val sent = preview?.sent ?: queued.processInput {
                         val model = overrideModel
                             ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
                             ?: Model()
@@ -1513,7 +1711,8 @@ class ChatService(
                             model = model,
                             conversationId = conversationId,
                             metadata = currentConversation.tavernMetadata,
-                            history = currentConversation.currentMessages,
+                            variableOverrides = policy.variables,
+                            history = projected.currentMessages.afterContextClear(),
                             ownMacros = RikkihubMacros.resolvers(context, settings, model, assistant),
                             character = activeCharacterOf(currentConversation, settings),
                             // 快捷指令原样发送，不掷骰
@@ -1524,12 +1723,17 @@ class ChatService(
                     sent.globalVariables?.let { updated ->
                         settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updated)) }
                     }
-                    val processedContent = attachFirstMessageFileSnapshot(
-                        importAttachmentsIntoScope(sent.parts, currentConversation, assistant),
-                        currentConversation, assistant,
+                    val processedContent = StewardRecord.attach(
+                        attachFirstMessageFileSnapshot(
+                            importAttachmentsIntoScope(sent.parts, currentConversation, assistant),
+                            currentConversation, assistant,
+                        ),
+                        letters,
                     )
                     currentConversation.copy(
                         messageNodes = currentConversation.messageNodes + UIMessage(
+                            id = userMessageId,
+                            createdAt = preview?.message?.createdAt ?: Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
                             role = MessageRole.USER,
                             parts = processedContent,
                             literalInput = queued.literalInput,
@@ -1539,11 +1743,14 @@ class ChatService(
                     )
                 }
                 saveConversation(conversationId, newConversation)
+                // Only a saved message has delivered its letters; if saving failed, the next message takes them.
+                letters?.let { boardSteward?.markDelivered(it, userMessageId) }
                 session.submittingMessage = null
 
                 // 开始补全
                 if (answer) {
-                    if (cli) handleCliMessageComplete(conversationId) else handleMessageComplete(conversationId)
+                    if (cli) handleCliMessageComplete(conversationId, previewTurn = preview?.turn, draft = content)
+                    else handleMessageComplete(conversationId, reusePreparedTurn = preview?.turn, draft = content)
                 }
                 if (!answer || cli) session.discardMessageRun(queued.runId)
 
@@ -1566,7 +1773,7 @@ class ChatService(
                 e.printStackTrace()
                 if (e is CancellationException) throw e
                 synchronized(session) {
-                    if ((e is AssistiveBindingException || e is CliRemoteWorkspaceUnsupportedException) &&
+                    if ((preview != null || e is AssistiveBindingException || e is CliRemoteWorkspaceUnsupportedException) &&
                         session.submittingMessage?.id == queued.id
                     ) {
                         session.messageQueue.returnToFront(queued)
@@ -1641,6 +1848,65 @@ class ChatService(
 
     // ---- 重新生成消息 ----
 
+    suspend fun reviseFromReport(
+        conversationId: Uuid,
+        reportId: String,
+        selected: Set<Int>? = null,
+    ): Boolean = withConversationSession(conversationId) { session ->
+        val engine = boardSteward ?: return@withConversationSession false
+        initializeSession(session)
+        val report = engine.findReport(conversationId, reportId) ?: return@withConversationSession false
+        val current = session.state.value
+        val route = engine.route(current) ?: return@withConversationSession false
+        val config = route.config
+        if (!config.mainAware || !route.acceptsDestination(report.target) || !report.isCurrent(current) ||
+            report.summary(selected).isBlank()
+        ) return@withConversationSession false
+        val messages = current.currentMessages
+        val projected = ContextJournal.policy(conversationId).project(current)
+        if (projected.currentMessages.takeLast(2).map { it.id } != messages.takeLast(2).map { it.id }) {
+            return@withConversationSession false
+        }
+        val draft = messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT && it.toText().isNotBlank() }
+            ?: return@withConversationSession false
+        if (messages.getOrNull(messages.size - 2)?.role != MessageRole.USER) return@withConversationSession false
+        val revision = CompanionRevision(
+            report.id, automatic = false, round = 0, limit = 0, originalId = report.anchor, complete = false,
+        )
+        val request = RevisionRequest(report, revision, draft.toText(), selected)
+        currentCoroutineContext().ensureActive()
+        synchronized(session) {
+            if (session.getJob() != null || managementBusyReason(conversationId) != null ||
+                specialistApprovals.pending.value.any { it.conversationId == conversationId.toString() } ||
+                session.state.value !== current
+            ) return@synchronized false
+            val job = launchGenerationJob(conversationId) {
+                try {
+                    val latest = session.state.value
+                    if (!report.isCurrent(latest) || engine.route(latest)?.identity != route.identity) return@launchGenerationJob
+                    session.discardMessageRun()
+                    session.replyMessageId.value = null
+                    clearConversationErrors(conversationId)
+                    if (current.cliSession != null) {
+                        handleCliMessageComplete(conversationId, request)
+                    } else {
+                        handleMessageComplete(
+                            conversationId, messageRange = 0..<current.messageNodes.lastIndex,
+                            generationType = GenerationType.REGENERATE, dryRunTurnPreparation = true, revision = request,
+                        )
+                    }
+                    _generationDoneFlow.emit(conversationId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    addError(error, conversationId, title = context.getString(R.string.error_title_regenerate_message))
+                }
+            }
+            session.setJob(job)
+            true
+        }
+    }
+
     fun regenerateAtMessage(
         conversationId: Uuid,
         message: UIMessage,
@@ -1673,6 +1939,16 @@ class ChatService(
                 session.replyMessageId.value = null
                 val conversation = session.state.value
 
+                if (message.role == MessageRole.USER || regenerateAssistantMsg) {
+                    val index = conversation.messageNodes.indexOf(conversation.getMessageNodeByMessage(message))
+                    val target = if (message.role == MessageRole.USER) index else index - 1
+                    val original = conversation.messageNodes.getOrNull(target)?.currentMessage
+                    val policy = ContextJournal.policy(conversation.id)
+                    if (original != null && (original.id.toString() in policy.excluded ||
+                            original.id.toString() in policy.invalidated || original.projectTools(policy) == null)) {
+                        error(context.getString(R.string.ctx_excluded_retry))
+                    }
+                }
                 if (conversation.cliSession != null && (message.role == MessageRole.USER || regenerateAssistantMsg)) {
                     // 截断历史落库前先校验本地工作区/全局共享环境：避免远程工作区截断历史后再报错，同时修复纯聊 CLI 重生成
                     val settings = settingsStore.settingsFlow.first()
@@ -1682,7 +1958,7 @@ class ChatService(
                     val nodeIndex = conversation.messageNodes.indexOf(conversation.getMessageNodeByMessage(message))
                     val keep = if (message.role == MessageRole.USER) nodeIndex + 1 else nodeIndex
                     saveConversation(conversationId, conversation.copy(messageNodes = conversation.messageNodes.subList(0, keep)))
-                    handleCliMessageComplete(conversationId)
+                    handleCliMessageComplete(conversationId, retry = keep < conversation.messageNodes.size)
                 } else if (message.role == MessageRole.USER) {
                     regenerateAfterUserMessage(conversationId, conversation, message, reusePreparedTurn, dryRunTurnPreparation)
                 } else {
@@ -2079,14 +2355,36 @@ class ChatService(
     private suspend fun memoriesFor(assistant: Assistant) =
         if (assistant.enableMemory) memoryRepository.getFiles(assistant.memoryId) else emptyList()
 
-    private fun generationInputTransformers(assistant: Assistant, conversationId: Uuid) = buildList {
-        addAll(inputTransformers)
+    private fun reportUnavailableDocument(conversationId: Uuid, fileName: String) {
+        addError(
+            IllegalStateException(context.getString(R.string.chat_document_original_only, fileName)),
+            conversationId,
+            affectsReply = false,
+        )
+    }
+
+    private fun generationInputTransformers(
+        assistant: Assistant,
+        conversationId: Uuid,
+        userMessageId: Uuid? = null,
+    ) = buildList<InputMessageTransformer> {
+        add(TimeReminderTransformer)
+        add(userMessageId?.let { id ->
+            DocumentAsPromptTransformer.forMessage(id) { reportUnavailableDocument(conversationId, it) }
+        } ?: DocumentAsPromptTransformer)
+        add(WorkspaceFileSnapshotTransformer)
+        add(OcrTransformer)
         add(templateTransformer)
         add(workspaceReminderTransformer)
         addAll(chatToolFactory.creatorInputTransformers(assistant, conversationId))
         add(MessageTitleConventionTransformer)
         // 骰子最后插：用户位置不被消息模板包进去，系统位置排在每轮不变的约定文字之后
         add(DiceTransformer)
+        add(BoardTransformer {
+            val current = getConversationFlow(conversationId).value
+            val owner = settingsStore.settingsFlow.value.getAssistantById(assistant.id)
+            current.assistantId == assistant.id && owner != null && companionVisible(current, owner)
+        })
     }
 
     /**
@@ -2113,10 +2411,13 @@ class ChatService(
         /** 本次生成入口取的提示词模板快照；整次生成共用，不随设置热变。 */
         texts: PromptTexts,
         globalTexts: PromptTexts,
-    ): suspend () -> ChatToolSnapshot = {
+        requestAssistant: Assistant,
+        requestEnd: Int? = null,
+        preview: Conversation? = null,
+    ): suspend () -> ChatToolSnapshot = lambda@{
         val freshSettings = settingsStore.settingsFlow.value
         modelOverrideId?.let { requireOverrideModel(freshSettings, it) }
-        val freshConversation = getConversationFlow(conversationId).value
+        val freshConversation = preview ?: getConversationFlow(conversationId).value
         check(freshConversation.assistantId == assistantId) {
             "conversation assistant changed mid-run " +
                 "($assistantId -> ${freshConversation.assistantId})"
@@ -2134,7 +2435,9 @@ class ChatService(
                 snapshotAssistant.workspaceId,
             )
         }
-        chatToolFactory.createSnapshot(
+        val policy = ContextJournal.policy(conversationId)
+        val snapshot = chatToolFactory.createSnapshot(
+            disabledTools = policy.disabledTools,
             settings = freshSettings,
             assistant = snapshotAssistant,
             model = model,
@@ -2142,9 +2445,11 @@ class ChatService(
             workspace = null,
             conversationId = conversationId,
             workspaceCwdScoped = freshConversation.workspaceCwdScoped,
+            conversation = freshConversation,
+            dispatchCurrent = { isDispatchCurrent(freshConversation, snapshotAssistant) },
             texts = texts,
             globalTexts = globalTexts,
-            readActiveMessages = { getConversationFlow(conversationId).value.currentMessages },
+            readActiveMessages = { policy.project(getConversationFlow(conversationId).value).activeHistory() },
             readCurrentToolPart = { msgId, pIdx ->
                 if (msgId == null || pIdx < 0) null
                 else getConversationFlow(conversationId).value.currentMessages
@@ -2152,7 +2457,99 @@ class ChatService(
                     ?.parts?.getOrNull(pIdx) as? UIMessagePart.Tool
             },
         )
+        val engine = boardSteward ?: return@lambda policy.filter(snapshot)
+        val revision = specialistRevision.get()
+        val awareness = boardRepository.snapshotAwareness(conversationId.toString(), assistantId.toString())
+        val conflict = collaborationModelProblem(requestAssistant, model)
+        if (preview == null) engine.reportMainToolProblem(conversationId, conflict?.reason)
+        val requestChat = if (requestEnd == null) freshConversation else {
+            freshConversation.copy(messageNodes = freshConversation.messageNodes.take(requestEnd + 1))
+        }
+        val candidates = if (conflict == null) mainToolsFor(requestChat, model) else emptyList()
+        val occupied = (snapshot.bindings.keys + snapshot.forbiddenWorkspaceToolNames.orEmpty() +
+            freshSettings.toolOverrides.filterKeys { it != BuiltinToolIds.BOARD_REQUEST }
+                .values.mapNotNull { it.name }).toMutableSet()
+        val collisions = mutableListOf<String>()
+        val additions = candidates.filter { entry ->
+            occupied.add(entry.tool.name).also { free -> if (!free) collisions += entry.tool.name }
+        }
+        if (preview == null && collisions.isNotEmpty()) {
+            engine.reportMainToolProblem(conversationId, "${collaborationStatus.toolNames} ${collisions.joinToString()}")
+        }
+        policy.filter(snapshot.copy(
+            tools = snapshot.tools + additions.map { it.tool },
+            bindings = snapshot.bindings + additions.associate { it.tool.name to it.tool },
+            toolCategories = snapshot.toolCategories + additions.associate { it.tool.name to ToolCategory.LOCAL },
+            collaborationIdentities = snapshot.collaborationIdentities + additions.associate { it.tool.name to it::identity },
+            isCurrent = {
+                snapshot.isCurrent() && specialistRevision.get() == revision &&
+                    isDispatchCurrent(freshConversation, snapshotAssistant) &&
+                    getConversationFlow(conversationId).value.collaborationOverride == freshConversation.collaborationOverride &&
+                    settingsStore.settingsFlow.value.getAssistantById(assistantId)?.collaboration == snapshotAssistant.collaboration &&
+                    boardRepository.cachedAwareness(conversationId.toString(), assistantId.toString()) == awareness
+            },
+        ))
     }
+
+    private fun isDispatchCurrent(conversation: Conversation, assistant: Assistant): Boolean {
+        val current = sessions[conversation.id]?.state?.value ?: return false
+        val actor = settingsStore.settingsFlow.value.getAssistantById(current.assistantId) ?: return false
+        return actor.id == assistant.id && actor.workspaceId == assistant.workspaceId &&
+            actor.subagents == assistant.subagents && current.subagents == conversation.subagents &&
+            current.specialistDispatch(actor) == conversation.specialistDispatch(assistant) &&
+            current.allowsGenericSubagent(actor) == conversation.allowsGenericSubagent(assistant)
+    }
+
+    private fun collaborationModelProblem(assistant: Assistant, model: Model): CompanionEngine.StewardBackend.Unavailable? =
+        when {
+            ModelAbility.TOOL !in model.abilities ->
+                CompanionEngine.StewardBackend.Unavailable(collaborationStatus.modelTools(model.displayName), "tools")
+            (assistant.customBodies + model.customBodies).any { overridesToolBody(it.key, it.value) } ->
+                CompanionEngine.StewardBackend.Unavailable(collaborationStatus.toolConflict, "toolConflict")
+            else -> null
+        }
+
+    internal suspend fun collaborationMainProblem(
+        conversation: Conversation,
+        assistant: Assistant,
+        model: Model?,
+    ): CompanionEngine.StewardBackend.Unavailable? {
+        val cli = conversation.cliSession
+        if (cli == null) return if (model == null) {
+            CompanionEngine.StewardBackend.Unavailable(collaborationStatus.chooseModel, "model")
+        } else collaborationModelProblem(assistant, model)
+        if (cli.agentId != CliAgent.AGY) return CompanionEngine.StewardBackend.Unavailable(collaborationStatus.cliUnsupported, "cli")
+        val (id, shared) = resolveCliWorkspace(assistant, settingsStore.settingsFlow.value)
+        val store = agyProfileStore ?: return CompanionEngine.StewardBackend.Unavailable(collaborationStatus.agyUnavailable, "agy")
+        val config = if (shared) AgyGuardConfig() else withContext(Dispatchers.IO) {
+            workspaceRepository.localWorkspaceDir(id, createIfMissing = false)?.let { agyGuardConfigStore.load(it) } ?: AgyGuardConfig()
+        }
+        return if (store.resolveEffectiveMode(cli, config, shared) == AgyProfileMode.RAW_AGY) {
+            CompanionEngine.StewardBackend.Unavailable(collaborationStatus.raw, "raw")
+        } else null
+    }
+
+    private fun overridesToolBody(key: String, value: JsonElement): Boolean {
+        if (key.split('.', '/', '[', ']').any { it.lowercase().replace("_", "") in setOf(
+                "tools", "functions", "toolchoice", "functioncall", "toolconfig", "functioncallingconfig", "allowedfunctionnames",
+            ) }) return true
+        return when (value) {
+            is JsonObject -> value.any { (child, content) -> overridesToolBody(child, content) }
+            is JsonArray -> value.any { overridesToolBody("", it) }
+            is JsonPrimitive -> false
+        }
+    }
+
+    private suspend fun mainToolsFor(conversation: Conversation, model: Model? = null): List<CompanionEngine.MainTool> =
+        try {
+            boardSteward?.mainTools(conversation, model, cli = model == null).orEmpty()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            Log.w(TAG, "Unable to load collaboration tools", failure)
+            boardSteward?.reportMainToolProblem(conversation.id, collaborationStatus.directoryUnavailable)
+            emptyList()
+        }
 
     private suspend fun handleMessageComplete(
         conversationId: Uuid,
@@ -2160,6 +2557,8 @@ class ChatService(
         generationType: GenerationType = GenerationType.NORMAL,
         reusePreparedTurn: PreparedTurn? = null,
         dryRunTurnPreparation: Boolean = false,
+        revision: RevisionRequest? = null,
+        draft: List<UIMessagePart>? = null,
     ) {
         val session = getOrCreateSession(conversationId)
         val previousOverflow = synchronized(session) { session.lastOverflowFailure }
@@ -2172,6 +2571,8 @@ class ChatService(
         var historicalTail: Pair<Uuid, Uuid>? = null
         var requestEndMessageId: Uuid? = null
         var lastGeneratedReplyId: Uuid? = null
+        var lastStep: GenerationChunk.StepFinished? = null
+        var completeReply = false
         var midTurnAfterToolExecution = false
         var frozenTurn: PreparedTurn? = null
         var canReuseFrozenTurn: ((Conversation, Settings) -> Boolean)? = null
@@ -2183,8 +2584,8 @@ class ChatService(
         // 属于本会话的工作区提示。assistant 变量沿用旧回落仅用于 system
         // prompt/记忆/展示名（workspaceId 剥掉）。
         val conversationAssistant = settings.getAssistantById(initialConversation.assistantId)
-        val assistant = conversationAssistant
-            ?: settings.getCurrentAssistant().copy(workspaceId = null)
+        val policy = ContextJournal.policy(conversationId)
+        val assistant = policy.assistant(conversationAssistant ?: settings.getCurrentAssistant().copy(workspaceId = null))
         // 模型在 run 开始固定：快照刷新绝不暗换模型。
         val model = modelOverrideId?.let { requireOverrideModel(settings, it) }
             ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
@@ -2216,7 +2617,7 @@ class ChatService(
             )
 
             // memory tool
-            if (!model.abilities.contains(ModelAbility.TOOL)) {
+            if (revision == null && !model.abilities.contains(ModelAbility.TOOL)) {
                 if (useExternalWebSearch || mcpManager.getAllAvailableTools(assistant).isNotEmpty() ||
                     me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.isCreator(assistant.id)
                 ) {
@@ -2261,6 +2662,11 @@ class ChatService(
             // 重新发送即以新归属开新 run。settings/model：model 恒为 run 开始
             // 固定实例；settings 取最新（toolOverrides 热生效是有意的设计）。
             val initialWorkspaceId = conversationAssistant?.workspaceId
+            val capturedBoardAwareness = boardRepository.snapshotAwareness(
+                conversationId.toString(),
+                initialConversation.assistantId.toString(),
+            )
+            val capturedSpecialistRevision = specialistRevision.get()
             val toolSnapshotProvider = toolSnapshotProviderFor(
                 conversationId = conversationId,
                 assistantId = initialConversation.assistantId,
@@ -2269,10 +2675,14 @@ class ChatService(
                 modelOverrideId = modelOverrideId,
                 texts = runTexts,
                 globalTexts = runGlobalTexts,
+                requestAssistant = assistant,
+                requestEnd = messageRange?.endInclusive,
             )
 
             val initialSnapshot = try {
-                toolSnapshotProvider()
+                if (revision != null) ChatToolSnapshot(
+                    tools = emptyList(), bindings = emptyMap(), texts = runTexts, globalTexts = runGlobalTexts,
+                ) else toolSnapshotProvider()
             } catch (error: InvalidMcpServerNamesException) {
                 sessions[conversationId]?.messageQueue?.pause()
                 addError(
@@ -2296,7 +2706,19 @@ class ChatService(
             // 不会取消整个 turn。生成 job 派发到 admission 的缝由
             // isWorkspaceBusy 探针补上。无工作区会话不登记（设备面不涉及）。
             suspend fun runGenerationTurn() {
-            val chatForTurn = requestNodes.map { it.currentMessage }
+            val projected = policy.project(conversation.copy(messageNodes = requestNodes))
+            val chatForTurn = projected.currentMessages
+            val originals = requestNodes.map { it.currentMessage }
+            // Projection controls model input only. Stream updates must retain the complete editable branch.
+            fun toDisplay(messages: List<UIMessage>): List<UIMessage> {
+                if (projected.messageNodes === requestNodes) return messages
+                val activeReply = chatForTurn.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT && it === originals.lastOrNull() }?.id
+                val rows = messages.associateBy { it.id }
+                val oldIds = originals.mapTo(HashSet()) { it.id }
+                return originals.map { old ->
+                    if (old.id == activeReply && old.id.toString() !in policy.corrections) rows[old.id] ?: old else old
+                } + messages.filterNot { it.id in oldIds }
+            }
             // 审批后继续时接着上一条助手消息写，本轮回复就是它；否则等第一次输出
             session.replyMessageId.value = chatForTurn.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.id
             val turn = reusePreparedTurn ?: prepareTurn(
@@ -2308,6 +2730,7 @@ class ChatService(
                 dryRun = dryRunTurnPreparation,
             )
             frozenTurn = turn
+            if (reusePreparedTurn != null && !dryRunTurnPreparation) commitTurn(conversation, turn)
             val preparedSettings = settingsStore.settingsFlow.value
             val assistantId = conversation.assistantId
             val systemPrompt = conversation.customSystemPrompt
@@ -2331,9 +2754,18 @@ class ChatService(
             val cacheWarmGeneration = session.cacheWarmer?.newGeneration() ?: 0L
             nativeTitleBaselineTitle = session.state.value.title
             nativeTitleBaselineGeneration = session.state.value.generation
-            val requestNativeTitle = settings.enableAutoTitle && nativeTitleBaselineTitle.isBlank()
+            val requestNativeTitle = revision == null && settings.enableAutoTitle && nativeTitleBaselineTitle.isBlank()
             nativeTitleActuallyRequested = false
             nativeConversationTitle = null
+            val journal = ContextJournal.begin(conversationId,
+                anchor = chatForTurn.lastOrNull()?.id?.toString().orEmpty(),
+                dependencies = chatForTurn.map { it.id.toString() })
+            if (journal != null) {
+                chatForTurn.lastOrNull { it.role == MessageRole.USER && !it.isContextCheckpoint }?.let {
+                    journal.recordInput(it, draft)
+                }
+                journal.recordTurn(turn)
+            }
             // Hand off tool results before a following provider failure can cancel the stream.
             generationLoop.generateTextObserved(
                 promptTexts = runTexts,
@@ -2349,15 +2781,19 @@ class ChatService(
                 harnessMinimalWorkspace = workspace?.harnessMinimal == true,
                 exposeUpload = workspace?.exposeUpload != false,
                 memories = memoriesFor(assistant),
-                inputTransformers = generationInputTransformers(assistant, conversationId),
+                inputTransformers = generationInputTransformers(
+                    assistant,
+                    conversationId,
+                    userMessageId = chatForTurn.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic }?.id,
+                ) + listOfNotNull(revision),
                 outputTransformers = outputTransformers,
                 tools = initialSnapshot.tools,
-                toolSnapshotProvider = toolSnapshotProvider,
+                toolSnapshotProvider = toolSnapshotProvider.takeIf { revision == null },
                 requestConversationTitle = requestNativeTitle,
-                persistToolCheckpoint = { checkpointMessages ->
+                persistToolCheckpoint = if (revision != null) null else { checkpointMessages ->
                     val tagged = ActivationRecord.attach(checkpointMessages, knownMessageIds, activationRecord)
                     val current = getConversationFlow(conversationId).value
-                    val merged = preserveMonotonicToolCheckpoints(current.currentMessages, tagged)
+                    val merged = preserveMonotonicToolCheckpoints(current.currentMessages, toDisplay(tagged))
                     val updatedConv = current.updateCurrentMessages(merged)
                     updateConversation(conversationId, updatedConv, checkFileRefs = false)
                     session.withPersistence { persistConversationSnapshot(session.state.value) }
@@ -2365,6 +2801,7 @@ class ChatService(
                 // claudelife：每次真实 provider 请求开始侧（含重试 attempt）
                 // 以本次完整构建输入建立/替换本会话的保活任务，旧任务与在途重放同时取消。
                 requestObserver = ProviderRequestObserver { providerSetting, requestMessages, params, contextMessages ->
+                    if (revision != null) return@ProviderRequestObserver
                     if (willInjectDeepSeekNativeTitle(providerSetting, params)) {
                         nativeTitleActuallyRequested = true
                     }
@@ -2397,11 +2834,23 @@ class ChatService(
                             requestPolicy = params.workspaceToolPolicy,
                             requestToolOverrides = settingsStore.settingsFlow.value.toolOverrides,
                             requestPromptFingerprint = runPromptFingerprint,
+                            requestBoardAwareness = capturedBoardAwareness,
+                            requestCollaboration = initialConversation.collaborationOverride,
+                            assistantCollaboration = assistant.collaboration,
+                            requestSubagents = initialConversation.subagents,
+                            assistantSubagents = assistant.subagents,
+                            requestSpecialistRevision = capturedSpecialistRevision,
+                            requestCustomBodies = assistant.customBodies + model.customBodies,
                         ),
                     )
                 },
-            ).buffer(0).onCompletion { cause ->
+            ).let { if (journal != null) it.flowOn(journal) else it }.buffer(0).onCompletion { cause ->
+                if (cause != null) journal?.add("error", "API", cause.javaClass.simpleName, failed = true)
+                journal?.finish()
                 try {
+                    if (revision != null) {
+                        session.updateState { revision.settle(it, lastGeneratedReplyId, cause == null && completeReply) }
+                    }
                     session.finishGenerationAfterStream(
                         cause = cause,
                         save = ::persistConversationSnapshot,
@@ -2410,6 +2859,10 @@ class ChatService(
                             addError(saveError, conversationId)
                         },
                     )
+                    // A finished reply, or one the user stopped after it said something, wakes the board steward.
+                    if (cause == null || cause is CancellationException) {
+                        settleBoardTurn(session, lastGeneratedReplyId, cause == null && completeReply, journal)
+                    }
                 } finally {
                     appEventBus.tryEmit(
                         AppEvent.ChatGenerationEnded(
@@ -2427,17 +2880,24 @@ class ChatService(
                     // 回合中途落库：每一步结束、每多一个工具结果就存一次，进程被杀最多丢正在进行的这一步。
                     // 留下的未执行调用由下次发送/加载时的清理写成 unavailable，与中途停止一样。
                     var executedTools: Int? = null
-                    var lastStepFinishReason: String? = null
                     generationFlow.collect { chunk ->
                         when (chunk) {
                             is GenerationChunk.Messages -> {
-                                val chunkMessages = ActivationRecord.attach(chunk.messages, knownMessageIds, activationRecord)
+                                val tagged = ActivationRecord.attach(chunk.messages, knownMessageIds, activationRecord)
+                                val chunkMessages = if (revision == null) tagged else tagged.map { message ->
+                                    if (message.role == MessageRole.ASSISTANT && message.id !in knownMessageIds) revision.revision.attach(message) else message
+                                }
                                 val currentConv = getConversationFlow(conversationId).value
-                                val monotonicMessages = preserveMonotonicToolCheckpoints(currentConv.currentMessages, chunkMessages)
-                                val updatedConversation = currentConv.updateCurrentMessages(monotonicMessages)
-                                updateConversation(conversationId, updatedConversation, checkFileRefs = false)
+                                val monotonicMessages = preserveMonotonicToolCheckpoints(currentConv.currentMessages, toDisplay(chunkMessages))
                                 val reply = monotonicMessages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
+                                if (revision == null) {
+                                    val updatedConversation = currentConv.updateCurrentMessages(monotonicMessages)
+                                    updateConversation(conversationId, updatedConversation, checkFileRefs = false)
+                                } else if (reply != null && reply.id !in knownMessageIds) {
+                                    session.updateState { revision.publish(it, reply) }
+                                }
                                 reply?.let {
+                                    if (lastGeneratedReplyId != it.id) journal?.bind(it.id.toString())
                                     lastGeneratedReplyId = it.id
                                     session.replyMessageId.value = it.id
                                 }
@@ -2457,7 +2917,7 @@ class ChatService(
 
                             // 主聊天 UI 以消息列表为准；步结束记录最后一步 finishReason 并落库。
                             is GenerationChunk.StepFinished -> {
-                                lastStepFinishReason = chunk.finishReason
+                                lastStep = chunk
                                 chunk.conversationTitle?.takeIf { it.isNotBlank() }?.let { title ->
                                     nativeConversationTitle = title
                                 }
@@ -2465,7 +2925,10 @@ class ChatService(
                             }
                             is GenerationChunk.GenerationEnd -> {
                                 generationEnd = chunk.reason
-                                val stopReason = classifyGenerationStopReason(chunk.reason, lastStepFinishReason)
+                                val stopReason = classifyGenerationStopReason(chunk.reason, lastStep?.finishReason)
+                                completeReply = session.state.value.currentMessages.lastOrNull()
+                                    ?.takeIf { it.id == lastGeneratedReplyId }
+                                    ?.let { completedApiTurn(chunk, lastStep, it) && (revision == null || it.toText().isNotBlank()) } == true
                                 if (stopReason != null) {
                                     session.replyMessageId.value?.let { replyId ->
                                         updateConversationNodeMessage(conversationId, replyId) { it.copy(stopReason = stopReason) }
@@ -2540,7 +3003,7 @@ class ChatService(
                         if (message.isContextCheckpoint) message.checkpointMeta.inTurnAnchor() ?: message.id
                         else message.id
                     }
-                val record = if (overflow && end != null && anchor != null) {
+                val record = if (revision == null && overflow && end != null && anchor != null) {
                     val generatedTail = latest.lastOrNull()?.takeIf { historicalRegenerate &&
                         it.currentMessage.id == lastGeneratedReplyId
                     }
@@ -2576,6 +3039,14 @@ class ChatService(
             Logging.log(TAG, "handleMessageComplete: $it")
             Logging.log(TAG, it.stackTraceToString())
         }.onSuccess {
+            if (revision != null) {
+                // A replacement draft is part of the same turn. Do not repeat title, suggestions or memory jobs.
+                if (!completeReply) addError(
+                    IllegalStateException(collaborationStatus.incomplete),
+                    conversationId, title = context.getString(R.string.error_title_regenerate_message),
+                )
+                return@onSuccess
+            }
             val finalConversation = getConversationFlow(conversationId).value
             if (runId != null && generationEnd != GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL) {
                 currentCoroutineContext().ensureActive()
@@ -2731,6 +3202,22 @@ class ChatService(
         return sharedWs to true
     }
 
+    suspend fun resolveCliProfileMode(conversationId: Uuid): AgyProfileMode? {
+        val conversation = getConversationIfLoaded(conversationId) ?: conversationRepo.getConversationById(conversationId)
+        return conversation?.let { resolveCliProfileMode(it) }
+    }
+
+    suspend fun resolveCliProfileMode(conversation: Conversation): AgyProfileMode? {
+        val cli = conversation.cliSession?.takeIf { it.agentId == CliAgent.AGY } ?: return null
+        val settings = settingsStore.settingsFlow.value
+        val assistant = settings.getAssistantById(conversation.assistantId) ?: return null
+        val id = assistant.workspaceId?.toString() ?: return AgyProfileMode.NATIVE_ALIGNED
+        val config = withContext(Dispatchers.IO) {
+            workspaceRepository.localWorkspaceDir(id, createIfMissing = false)?.let { agyGuardConfigStore.load(it) }
+        }
+        return agyProfileStore?.resolveEffectiveMode(cli, config ?: AgyGuardConfig(), usesSharedWorkspace = false)
+    }
+
     private suspend fun requireLocalWorkspaceForCli(conversation: Conversation): String {
         val settings = settingsStore.settingsFlow.first()
         val assistant = settings.getAssistantById(conversation.assistantId)
@@ -2750,7 +3237,8 @@ class ChatService(
         val current = currentConversation.cliSession
         if (current?.agentId == agentId && current?.usesSharedWorkspace == usesShared) return@withConversationSession
         acpSessionManager?.closeConversation(conversationId)
-        session.updateMetadata(
+        updateSessionMetadata(
+            session,
             update = { conversation ->
                 conversation.copy(cliSession = agentId?.let {
                     CliAgent.initialSession(
@@ -2803,7 +3291,8 @@ class ChatService(
                 )
             }
             acpSessionManager?.closeConversation(conversationId)
-            session.updateMetadata(
+            updateSessionMetadata(
+                session,
                 update = { it.copy(cliSession = null) },
                 persist = { conversationRepo.updateCliSession(conversationId, null) },
             )
@@ -2865,7 +3354,8 @@ class ChatService(
                 }
             }
         }
-        session.updateMetadata(
+        updateSessionMetadata(
+            session,
             update = { conv ->
                 val base = when {
                     hasAgentId && agentId != null && conv.cliSession?.agentId != agentId ->
@@ -2927,7 +3417,8 @@ class ChatService(
             nextReplace != current.replaceWorkspaceAgentBody
         if (!changed) return@withConversationSession
         acpSessionManager?.closeConversation(conversationId)
-        session.updateMetadata(
+        updateSessionMetadata(
+            session,
             update = { conv ->
                 conv.cliSession?.let { cli ->
                     conv.copy(
@@ -2944,16 +3435,131 @@ class ChatService(
         )
     }
 
+    private suspend fun companionVisible(conversation: Conversation, assistant: Assistant) =
+        conversation.companionVisible(
+            assistant,
+            boardRepository.effectiveBoardId(conversation.id.toString(), assistant.id.toString())
+                ?.let { boardRepository.getBoard(it)?.decodeSettings() },
+        )
+
+    private fun cliUserBlocks(message: UIMessage, visible: Boolean): UIMessage {
+        val diced = DiceRecord.withUserBlocks(message)
+        return if (visible) StewardRecord.withUserBlock(BoardRecord.withUserBlock(diced)) else diced
+    }
+
+    private data class CliTools(
+        val exposed: Map<String, BridgeTool>,
+        val collaborationIdentity: String?,
+        val specialistWireName: String?,
+        val preview: List<me.rerere.rikkihub.data.cli.AgySpecialistPreview> = emptyList(),
+        val canRequest: Boolean = false,
+    ) {
+        fun promptHash(prompt: String) =
+            CliPrompts.hash(if (collaborationIdentity == null) prompt else "$prompt\u0000$collaborationIdentity")
+    }
+
+    private suspend fun cliToolsFor(
+        conversation: Conversation,
+        assistant: Assistant,
+        settings: Settings,
+        profileMode: AgyProfileMode?,
+        visible: Boolean,
+        bridgeSkills: Boolean,
+        historyRead: List<CliPrompts.TranscriptEntry>?,
+    ): CliTools {
+        val native = AcpLocalBridge.nativeToolsToBridge(
+            chatToolFactory.buildCliNativeTools(settings, assistant, bridgeSkills = bridgeSkills),
+        ).toMutableList()
+        if (historyRead != null) native += AcpLocalBridge.buildHistoryReadTool(historyRead)
+        val exposed = AcpLocalBridge.buildExposedTools(
+            nativeTools = native,
+            externalTools = AcpLocalBridge.externalToolsForAssistant(mcpManager, assistant),
+        ).toMutableMap()
+        val explicit = conversation.collaborationOverride != null || assistant.collaboration != null
+        val boardId = boardRepository.effectiveBoardId(conversation.id.toString(), assistant.id.toString())
+        val managedAgy = profileMode != null && profileMode != AgyProfileMode.RAW_AGY
+        val cli = conversation.cliSession
+        // After opening, a null profile with a saved session ID means legacy RAW. Freeze the
+        // inherited managed choice now so the first directory and its later admission agree.
+        val projected = if (managedAgy && cli != null && cli.profileMode == null) {
+            conversation.copy(cliSession = cli.copy(profileMode = profileMode))
+        } else conversation
+        // RAW and non-agy agents retain their original board_request only.
+        val legacyBoard = !explicit && visible && boardId != null
+        val unsupported = if (explicit && profileMode == AgyProfileMode.RAW_AGY) collaborationStatus.raw else null
+        boardSteward?.reportMainToolProblem(conversation.id, unsupported)
+        val additions = if (managedAgy || legacyBoard) mainToolsFor(projected) else emptyList()
+        val identities = mutableListOf<String>()
+        var specialistWireName: String? = null
+        var canRequest = false
+        var preview = emptyList<me.rerere.rikkihub.data.cli.AgySpecialistPreview>()
+        for (issued in additions) {
+            val bridged = AcpLocalBridge.nativeToolsToBridge(listOf(issued.tool)).single()
+            val name = AcpLocalBridge.buildExposedTools(listOf(bridged)).keys.single()
+            if (name in exposed) {
+                boardSteward?.reportMainToolProblem(conversation.id, "${collaborationStatus.toolNames} $name")
+                continue
+            }
+            identities += "$name:${issued.catalogueIdentity}:${CliPrompts.hash("${bridged.description}\n${bridged.inputSchema}")}"
+            val permits = if (issued.tool.name == BuiltinToolIds.INVOKE_SPECIALIST) {
+                specialistWireName = name
+                preview = issued.preview
+                val execution = settings.toolExecution
+                Semaphore(if (execution.isBuiltinParallel(issued.tool.name)) execution.effectiveLimit() else 1)
+            } else null
+            if (issued.tool.name == BuiltinToolIds.COMPANION_REQUEST) canRequest = true
+            exposed[name] = bridged.copy(execute = { args ->
+                // MCP calls bypass GenerationLoop. Admit only this prompt's specialist calls here.
+                suspend fun executeCurrent(): List<UIMessagePart> {
+                    currentCoroutineContext().ensureActive()
+                    val original = issued.identity(args)
+                    val current = getConversationFlow(conversation.id).value
+                    val latest = mainToolsFor(current).singleOrNull {
+                        it.tool.name == issued.tool.name && it.catalogueIdentity == issued.catalogueIdentity
+                    }
+                    if (original == null || latest?.identity(args) != original) {
+                        val reason = collaborationStatus.accessChanged
+                        boardSteward?.reportMainToolProblem(conversation.id, reason)
+                        error(reason)
+                    }
+                    return bridged.execute(args)
+                }
+                withTimeoutOrNull(150_000L) {
+                    if (permits == null) executeCurrent() else permits.withPermit { executeCurrent() }
+                } ?: run {
+                    val reason = collaborationStatus.syncTimeout
+                    boardSteward?.reportMainToolProblem(conversation.id, reason)
+                    error(reason)
+                }
+            })
+        }
+        // An unchanged implicit board exposes the same board_request as before collaboration modes.
+        val identity = if (legacyBoard && identities.size == 1) null else if (explicit || !visible || boardId != null || identities.isNotEmpty()) {
+            val audience = listOf(visible, assistant.id, boardId, conversation.generation,
+                conversation.collaborationOverride ?: assistant.collaboration, identities)
+            val policy = if (managedAgy) listOf(conversation.subagents, assistant.subagents) else emptyList()
+            CliPrompts.hash((audience + policy).joinToString("\u0000"))
+        } else null
+        val disabled = if (cli?.agentId == CliAgent.AGY) ContextJournal.policy(conversation.id).disabledTools else emptySet()
+        exposed.keys.removeAll(disabled)
+        return CliTools(exposed, identity, specialistWireName?.takeIf(exposed::containsKey), preview, canRequest)
+    }
+
     /** Strictly read-only pre-send composition preview + parsed host `transcript.jsonl` trace for `AgyGuardSheet` & Web API. */
-    suspend fun buildAgyContextPreview(conversationId: Uuid): Pair<AgyContextPreview, AgyTranscriptTrace>? {
+    suspend fun buildAgyContextPreview(conversationId: Uuid): Pair<AgyContextPreview, AgyTranscriptTrace>? =
+        previewAgy(conversationId, null)
+
+    private suspend fun previewAgy(conversationId: Uuid, preparedTurn: PreparedTurn?): Pair<AgyContextPreview, AgyTranscriptTrace>? {
         val profileStore = agyProfileStore ?: return null
-        val conversation = sessions[conversationId]?.state?.value
+        val policy = ContextJournal.policy(conversationId)
+        val stored = sessions[conversationId]?.state?.value
             ?: conversationRepo.getConversationById(conversationId)
             ?: return null
+        val conversation = policy.project(stored)
         val cli = conversation.cliSession ?: return null
         if (cli.agentId != CliAgent.AGY) return null
         val settings = settingsStore.settingsFlow.first()
-        val assistant = settings.getAssistantById(conversation.assistantId) ?: return null
+        val assistant = settings.getAssistantById(conversation.assistantId)?.let(policy::assistant) ?: return null
         val (workspaceId, usesShared) = runCatching { resolveCliWorkspace(assistant, settings) }.getOrNull() ?: return null
         val isStandaloneShared = workspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID
         val workspace = if (isStandaloneShared) null else (workspaceRepository.getById(workspaceId) ?: return null)
@@ -2961,7 +3567,7 @@ class ChatService(
         val filesScope = if (!usesShared && conversation.workspaceCwdScoped) {
             me.rerere.workspace.WorkspaceFilesScope.normalize(conversation.workspaceCwd)
         } else null
-        val messages = conversation.currentMessages
+        val messages = conversation.activeHistory()
         val hasUploadAttachments = messages.any { msg ->
             msg.parts.any { it is UIMessagePart.Image || it is UIMessagePart.Document || it is UIMessagePart.Audio || it is UIMessagePart.Video }
         }
@@ -2976,19 +3582,27 @@ class ChatService(
         val localFilesDir = if (usesShared) null else workspaceRepository.localFilesDir(workspaceId)
         val guardConfig = localWsDir?.let { withContext(Dispatchers.IO) { agyGuardConfigStore.load(it) } } ?: AgyGuardConfig()
 
-        val baseBuiltin = profileStore.resolveAllowedBuiltinTools(workspace, assistant, guardConfig, usesShared)
-        val projectedSubagents = if (usesShared) emptyList() else AgyProfileStore.projectWorkspaceSubagentPresets(workspace, baseBuiltin)
+        val allowNativeSubagents = conversation.specialistDispatch(assistant) &&
+            assistant.subagents.legacyWorkspaceId == workspaceId
         val effectiveMode = profileStore.resolveEffectiveMode(cli, guardConfig, usesShared)
+        val disabledNative = policy.disabledNativeTools(effectiveMode, cli.replaceWorkspaceAgentBody)
+        val baseBuiltin = profileStore.resolveAllowedBuiltinTools(
+            workspace, assistant, guardConfig, usesShared, allowNativeSubagents,
+        ).filterNot { it in disabledNative }
+        val projectedSubagents = if (usesShared) emptyList() else AgyProfileStore.projectWorkspaceSubagentPresets(workspace, baseBuiltin)
         val hasReadFileTool = effectiveMode == AgyProfileMode.RAW_AGY || "read_file" in baseBuiltin
+        val boardAware = companionVisible(conversation, assistant)
         val transcript = if (messages.isNotEmpty()) {
-            CliPrompts.transcript(messages.map(DiceRecord::withUserBlocks), filesScope = filesScope, exposeUpload = exposeUpload)
+            CliPrompts.transcript(messages.map { cliUserBlocks(it, boardAware) }, filesScope = filesScope, exposeUpload = exposeUpload)
         } else {
             emptyList()
         }
-        val userNotes = if (messages.isNotEmpty()) {
+        val isolated = policy.excluded.isNotEmpty() || policy.corrections.isNotEmpty() || policy.invalidated.isNotEmpty() ||
+            conversation.currentMessages.any { it.isClearContextCheckpoint }
+        val userNotes = if (!isolated && messages.isNotEmpty()) {
             withContext(Dispatchers.IO) { acpSessionManager?.history?.readUserNotes(conversationId) }
         } else null
-        val inlineHistory = if (settings.cliHistoryPrompt.enabled && !hasReadFileTool && transcript.isNotEmpty()) {
+        val inlineHistory = if (settings.cliHistoryPrompt.enabled && (isolated || !hasReadFileTool || messages.firstOrNull()?.isContextCheckpoint == true) && transcript.isNotEmpty()) {
             CliHistory.buildInlineHistory(transcript, userNotes = userNotes)
         } else null
         val skillDelivery = CliPrompts.skillDelivery(
@@ -3000,27 +3614,16 @@ class ChatService(
             filesScope = filesScope,
         )
 
-        val nativeTools = buildList {
-            addAll(
-                AcpLocalBridge.nativeToolsToBridge(
-                    chatToolFactory.buildCliNativeTools(
-                        settings, assistant,
-                        bridgeSkills = skillDelivery?.via == CliPrompts.SkillDelivery.Via.TOOL,
-                    ),
-                ),
-            )
-            if (inlineHistory?.truncated == true) {
-                add(AcpLocalBridge.buildHistoryReadTool(transcript))
-            }
-        }
-        val exposedTools = AcpLocalBridge.buildExposedTools(
-            nativeTools = nativeTools,
-            externalTools = AcpLocalBridge.externalToolsForAssistant(mcpManager, assistant),
+        val cliTools = cliToolsFor(
+            stored, assistant, settings, profileMode = effectiveMode, visible = boardAware,
+            bridgeSkills = skillDelivery?.via == CliPrompts.SkillDelivery.Via.TOOL,
+            historyRead = transcript.takeIf { inlineHistory?.truncated == true },
         )
+        val exposedTools = cliTools.exposed
         val memoryFiles = if (assistant.enableMemory) memoryRepository.getFiles(assistant.memoryId) else emptyList()
         val cheatSheet = AcpLocalBridge.buildToolCheatSheet(exposedTools).takeIf { it.isNotBlank() }
         val cliModel = cliVirtualModel(cli)
-        val previewTurn = prepareTurn(
+        val previewTurn = preparedTurn ?: prepareTurn(
             conversation = conversation,
             assistant = assistant,
             model = cliModel,
@@ -3041,7 +3644,7 @@ class ChatService(
             skillDelivery = skillDelivery,
         )
         val (prompt, stablePromptSections) = CliTavernAdapter.buildStablePromptDetailed(previewTurn, appendix, appendixSections)
-        val promptHash = CliPrompts.hash(prompt)
+        val promptHash = cliTools.promptHash(prompt)
         val prepared = withContext(Dispatchers.IO) {
             profileStore.prepareProfile(
                 conversationId = conversationId,
@@ -3057,6 +3660,8 @@ class ChatService(
                 usesSharedWorkspace = usesShared,
                 writeToDisk = false,
                 stablePromptSections = stablePromptSections,
+                allowNativeSubagents = allowNativeSubagents,
+                disabledNativeTools = disabledNative,
             )
         }
 
@@ -3121,7 +3726,21 @@ class ChatService(
             worldInfoDedupCandidateCount = dynamicTavern.candidateWorldInfoCount,
             worldInfoDedupSkippedCount = dynamicTavern.skippedByDedupCount,
         )
+        val companion = boardSteward?.route(conversation, settings)
+        val unavailable = if (isManagedAgy) {
+            boardSteward?.directoryProblems?.value?.get(conversationId.toString()).orEmpty().toMutableMap().apply {
+                if (companion != null && companion.mode != CollaborationMode.SOLO) {
+                    val backend = boardSteward.resolveBackend(conversation, companion.board, settings, companion.presets)
+                    if (backend is CompanionEngine.StewardBackend.Unavailable) put("companion", backend.reason)
+                }
+            }
+        } else mapOf("agy" to collaborationStatus.raw)
         val enrichedPreview = prepared.preview.copy(
+            controlledSpecialists = cliTools.preview,
+            specialistUnavailable = unavailable,
+            canRequest = cliTools.canRequest,
+            companionMode = companion?.mode,
+            companionName = companion?.specialist?.name,
             dynamicSections = dynamicSections,
             runtimeAlignment = alignment,
         )
@@ -3430,7 +4049,8 @@ class ChatService(
     suspend fun exitCliToOrdinaryChat(conversationId: Uuid) = withConversationSession(conversationId) { session ->
         initializeSession(session)
         acpSessionManager?.closeConversation(conversationId)
-        session.updateMetadata(
+        updateSessionMetadata(
+            session,
             update = { it.copy(cliSession = null) },
             persist = { conversationRepo.updateCliSession(conversationId, null) },
         )
@@ -3508,7 +4128,8 @@ class ChatService(
                 context.getString(R.string.cli_error_remote_workspace),
             )
         }
-        session.updateMetadata(
+        updateSessionMetadata(
+            session,
             update = { conv -> conv.cliSession?.let { conv.copy(cliSession = it.reset()) } ?: conv },
             persist = { conversationRepo.updateCliSession(conversationId, it.cliSession) },
         )
@@ -3517,7 +4138,7 @@ class ChatService(
     fun cliStderrTail(conversationId: Uuid): String? =
         acpSessionManager?.liveSession(conversationId)?.stderrTail()
 
-    private fun liveCliSession(conversationId: Uuid): AcpSession? = acpSessionManager?.liveSession(conversationId)
+    private fun liveCliSession(conversationId: Uuid): AcpSession.Channel? = acpSessionManager?.liveChannel(conversationId)
 
     /**
      * `!command` in a CLI chat: runs once in the conversation's working directory and records the
@@ -3560,7 +4181,8 @@ class ChatService(
             startedAt = started,
             finishedAt = Clock.System.now(),
         )
-        val before = conversation.currentMessages
+        val policy = if (cli.agentId == CliAgent.AGY) ContextJournal.policy(conversationId) else ContextPolicy()
+        val before = policy.project(conversation).cliHistoryMessages()
         val updated = conversation.copy(
             messageNodes = conversation.messageNodes +
                 UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("!$command"))).toMessageNode() +
@@ -3568,7 +4190,7 @@ class ChatService(
         )
         saveConversation(conversationId, updated)
         if (cli.historyFingerprint == CliPrompts.fingerprint(before)) {
-            updateCliSession(conversationId) { it.copy(historyFingerprint = CliPrompts.fingerprint(session.state.value.currentMessages)) }
+            updateCliSession(conversationId) { it.copy(historyFingerprint = CliPrompts.fingerprint(policy.project(session.state.value).cliHistoryMessages())) }
         }
     }
 
@@ -3580,14 +4202,22 @@ class ChatService(
      * prompt, and the streamed reply folded into a new assistant message. Permission requests
      * become Pending tool cards (or are allowed at once in AUTO); see [handleToolApproval].
      */
-    private suspend fun handleCliMessageComplete(conversationId: Uuid) {
+    private suspend fun handleCliMessageComplete(
+        conversationId: Uuid,
+        revision: RevisionRequest? = null,
+        retry: Boolean = false,
+        previewTurn: PreparedTurn? = null,
+        draft: List<UIMessagePart>? = null,
+    ) {
         val session = sessions[conversationId] ?: return
         val manager = checkNotNull(acpSessionManager) { "CLI sessions are not available" }
         finishStaleCliTools(conversationId)
         val settings = settingsStore.settingsFlow.first()
-        val conversation = session.state.value
+        val snapshot = session.state.value
+        val policy = if (snapshot.cliSession?.agentId == CliAgent.AGY) ContextJournal.policy(conversationId) else ContextPolicy()
+        val conversation = policy.project(snapshot)
         val cli = conversation.cliSession ?: return
-        val assistant = settings.getAssistantById(conversation.assistantId)
+        val assistant = settings.getAssistantById(conversation.assistantId)?.let(policy::assistant)
             ?: throw IllegalStateException(context.getString(R.string.cli_error_no_workspace))
         val (workspaceId, usesSharedWorkspace) = resolveCliWorkspace(assistant, settings)
         val workspace = workspaceRepository.getById(workspaceId)
@@ -3598,8 +4228,19 @@ class ChatService(
         }
         val agent = CliAgent.find(settings, cli.agentId)
             ?: throw IllegalStateException(context.getString(R.string.cli_error_agent_missing))
-        val messages = conversation.currentMessages
-        val userMessage = messages.lastOrNull()?.takeIf { it.role == MessageRole.USER } ?: return
+        val allMessages = snapshot.currentMessages
+        val checkpoint = conversation.messageNodes.lastOrNull { it.currentMessage.isContextCheckpoint }
+            ?.takeIf { agent.id == CliAgent.AGY }
+        val isolatedHistory = policy.excluded.isNotEmpty() || policy.corrections.isNotEmpty() || policy.invalidated.isNotEmpty() ||
+            (agent.id == CliAgent.AGY && conversation.currentMessages.any { it.isClearContextCheckpoint })
+        val historyView = checkpoint?.id ?: conversationId.takeIf { isolatedHistory }
+        val active = conversation.cliHistoryMessages()
+        val messages = if (revision == null) active else active.dropLast(1)
+        val original = messages.lastOrNull()?.takeIf { it.role == MessageRole.USER } ?: return
+        val isolatedRevision = revision != null && cli.agentId == CliAgent.AGY
+        // Reserve the exact insertion point before wrapping the user text with any dice and board blocks.
+        val draftSlot = if (isolatedRevision) Uuid.random().toString() else null
+        val userMessage = if (revision == null) original else revision.apply(original, draftSlot ?: revision.draft)
         val history = messages.dropLast(1)
 
         val filesScope = if (!usesSharedWorkspace && conversation.workspaceCwdScoped) {
@@ -3626,32 +4267,40 @@ class ChatService(
         val localWorkspaceDir = workspaceRepository.localWorkspaceDir(workspaceId)
         val localFilesDir = if (usesSharedWorkspace) null else workspaceRepository.localFilesDir(workspaceId)
         val guardConfig = localWorkspaceDir?.let { agyGuardConfigStore.load(it) } ?: AgyGuardConfig()
-        val baseBuiltinTools = agyProfileStore?.resolveAllowedBuiltinTools(workspace, assistant, guardConfig, usesSharedWorkspace).orEmpty()
+        val allowNativeSubagents = conversation.specialistDispatch(assistant) &&
+            assistant.subagents.legacyWorkspaceId == workspaceId
+        val effectiveMode = agyProfileStore?.takeIf { agent.id == CliAgent.AGY }
+            ?.resolveEffectiveMode(cli, guardConfig, usesSharedWorkspace)
+        val disabledNative = policy.disabledNativeTools(effectiveMode, cli.replaceWorkspaceAgentBody)
+        val baseBuiltinTools = agyProfileStore?.resolveAllowedBuiltinTools(
+            workspace, assistant, guardConfig, usesSharedWorkspace, allowNativeSubagents,
+        ).orEmpty().filterNot { it in disabledNative }
         val projectedSubagents = if (usesSharedWorkspace) {
             emptyList()
         } else {
             AgyProfileStore.projectWorkspaceSubagentPresets(workspace, baseBuiltinTools)
         }
-        val hasReadFileTool = if (agent.id == CliAgent.AGY && agyProfileStore != null) {
-            val effectiveMode = agyProfileStore.resolveEffectiveMode(cli, guardConfig, usesSharedWorkspace)
+        val hasReadFileTool = if (effectiveMode != null) {
             effectiveMode == AgyProfileMode.RAW_AGY || "read_file" in baseBuiltinTools
         } else {
             !usesSharedWorkspace
         }
 
-        val transcript = if (history.isNotEmpty()) {
+        val boardAware = companionVisible(conversation, assistant)
+        val revisionHistory = isolatedRevision && settings.cliHistoryPrompt.enabled
+        val transcript = if (history.isNotEmpty() && (!isolatedRevision || revisionHistory)) {
             // 骰子的顶部 / 尾部块随消息冻结，重建会话时也和普通聊天一样带上
-            CliPrompts.transcript(history.map(DiceRecord::withUserBlocks), filesScope = filesScope, exposeUpload = exposeUpload)
+            CliPrompts.transcript(history.map { cliUserBlocks(it, boardAware) }, filesScope = filesScope, exposeUpload = exposeUpload)
         } else {
             emptyList()
         }
-        val userNotes = if (history.isNotEmpty()) {
+        val userNotes = if (!isolatedHistory && (revisionHistory || !isolatedRevision && history.isNotEmpty())) {
             withContext(Dispatchers.IO) { manager.history.readUserNotes(conversationId) }
         } else null
-        val inlineHistory = if (settings.cliHistoryPrompt.enabled && !hasReadFileTool && transcript.isNotEmpty()) {
+        val inlineHistory = if (!isolatedRevision && settings.cliHistoryPrompt.enabled && (!hasReadFileTool || historyView != null) && transcript.isNotEmpty()) {
             CliHistory.buildInlineHistory(transcript, userNotes = userNotes)
         } else null
-        val skillDelivery = CliPrompts.skillDelivery(
+        val skillDelivery = if (isolatedRevision) null else CliPrompts.skillDelivery(
             assistant = assistant,
             allSkills = skillManager?.listSkills().orEmpty(),
             usesSharedWorkspace = usesSharedWorkspace,
@@ -3661,7 +4310,7 @@ class ChatService(
         )
         // Copies of the enabled skills at /.rkskills; emptied when this turn delivers skills another way.
         // A failed copy leaves the turn running: only the skill files are missing.
-        skillManager?.let { skills ->
+        if (!isolatedRevision) skillManager?.let { skills ->
             val folder = skillDelivery?.takeIf { it.via == CliPrompts.SkillDelivery.Via.FOLDER }?.entries.orEmpty()
             withContext(Dispatchers.IO) {
                 runCatching {
@@ -3673,47 +4322,35 @@ class ChatService(
             }
         }
 
-        val nativeTools = buildList {
-            addAll(
-                AcpLocalBridge.nativeToolsToBridge(
-                    chatToolFactory.buildCliNativeTools(
-                        settings, assistant,
-                        bridgeSkills = skillDelivery?.via == CliPrompts.SkillDelivery.Via.TOOL,
-                    ),
-                ),
-            )
-            if (inlineHistory?.truncated == true) {
-                add(AcpLocalBridge.buildHistoryReadTool(transcript))
-            }
-        }
-        val exposedTools = AcpLocalBridge.buildExposedTools(
-            nativeTools = nativeTools,
-            externalTools = AcpLocalBridge.externalToolsForAssistant(mcpManager, assistant),
+        val cliTools = if (isolatedRevision) CliTools(emptyMap(), null, null) else cliToolsFor(
+            snapshot, assistant, settings, profileMode = effectiveMode,
+            visible = boardAware,
+            bridgeSkills = skillDelivery?.via == CliPrompts.SkillDelivery.Via.TOOL,
+            historyRead = transcript.takeIf { inlineHistory?.truncated == true },
         )
+        val exposedTools = cliTools.exposed
         val cheatSheet = AcpLocalBridge.buildToolCheatSheet(exposedTools).takeIf { it.isNotBlank() }
         val memoryFiles = if (assistant.enableMemory) memoryRepository.getFiles(assistant.memoryId) else emptyList()
         val cliModel = cliVirtualModel(cli)
-        val character = activeCharacterOf(conversation, settings)
-        val preparedTurn = turnPreparation.prepare(
-            TurnRequest(
-                assistant = assistant,
-                settings = settings,
-                model = cliModel,
-                conversationId = conversation.id,
-                metadata = conversation.tavernMetadata,
-                conversationLibraryEntryIds = conversation.modeInjectionIds,
-                conversationLorebookIds = conversation.lorebookIds,
-                customSystemPrompt = conversation.customSystemPrompt,
-                messages = messages,
-                generationType = GenerationType.NORMAL,
-                dryRun = false,
-                userName = RikkihubMacros.userName(settings),
-                charName = RikkihubMacros.charName(assistant, character),
-                character = character,
-                ownMacros = RikkihubMacros.resolvers(context, settings, cliModel, assistant),
-            ),
+        val preparedTurn = previewTurn ?: prepareTurn(
+            conversation = conversation,
+            assistant = assistant,
+            model = cliModel,
+            messages = messages,
+            generationType = if (revision == null) GenerationType.NORMAL else GenerationType.REGENERATE,
+            dryRun = isolatedRevision,
+            commit = false,
         )
-        val appendix = CliPrompts.rikkihubAppendix(
+        val appendix = if (isolatedRevision) buildString {
+            memoryFiles.filter { it.path == me.rerere.rikkihub.data.model.MemoryFile.PROFILE_PATH ||
+                it.path == me.rerere.rikkihub.data.model.MemoryFile.PREFERENCES_PATH
+            }.forEach { file ->
+                appendLine("<memory path=\"${file.path}\">")
+                appendLine(file.content)
+                appendLine("</memory>")
+            }
+            if (assistant.enableMessageTitle) append(settings.messageTitlePrompt)
+        } else CliPrompts.rikkihubAppendix(
             assistant = assistant,
             settings = settings,
             exposedTargets = exposedTargets,
@@ -3726,9 +4363,9 @@ class ChatService(
             skillDelivery = skillDelivery,
         )
         val prompt = CliTavernAdapter.buildStablePrompt(preparedTurn, appendix)
-        val promptHash = CliPrompts.hash(prompt)
+        val promptHash = cliTools.promptHash(prompt)
 
-        val preparedAgy = if (agent.id == CliAgent.AGY && agyProfileStore != null) {
+        val preparedAgy = if (!isolatedRevision && agent.id == CliAgent.AGY && agyProfileStore != null) {
             withContext(Dispatchers.IO) {
                 agyProfileStore.prepareProfile(
                     conversationId = conversationId,
@@ -3743,11 +4380,34 @@ class ChatService(
                     projectedSubagents = projectedSubagents,
                     usesSharedWorkspace = usesSharedWorkspace,
                     writeToDisk = true,
+                    workspaceRepository = workspaceRepository,
+                    guardConfigStore = agyGuardConfigStore,
+                    allowNativeSubagents = allowNativeSubagents,
+                    disabledNativeTools = disabledNative,
                 )
             }
         } else null
         val isManagedAgy = preparedAgy != null && preparedAgy.effectiveMode != AgyProfileMode.RAW_AGY
         val effectiveProfileHash = preparedAgy?.agentProfileHash ?: promptHash
+
+        // Replace stale projections before a different session can see the mount.
+        val historyIds = if (historyView == null) emptyList() else history.map { it.id }
+        suspend fun writeHistory(): Boolean = withContext(Dispatchers.IO) {
+            if (isolatedHistory) {
+                manager.history.project(conversationId, checkNotNull(historyView), transcript)
+                transcript.isNotEmpty()
+            } else if (transcript.isEmpty()) {
+                manager.history.clearGenerated(conversationId, historyView)
+                false
+            } else {
+                manager.history.write(conversationId, transcript, historyView, historyIds)
+            }
+        }
+        val replacedHistory = !isolatedRevision && (
+            !boardAware && cli.systemPromptHash != promptHash ||
+                historyView != null && (cli.needsHistorySeed || cli.historyFingerprint != CliPrompts.fingerprint(history))
+            )
+        if (replacedHistory) writeHistory()
 
         val launch = CliLaunch(
             conversationId = conversationId,
@@ -3758,6 +4418,9 @@ class ChatService(
             promptFileText = prompt.takeIf { agent.usesPromptFile },
             agyProfileMountSource = preparedAgy?.profileMountSource,
             agyAgentName = preparedAgy?.resolvedAgentName,
+            agyProfileHash = preparedAgy?.agentProfileHash?.takeIf { isManagedAgy },
+            collaborationIdentity = cliTools.collaborationIdentity,
+            historyCheckpointId = historyView,
             useLocalBridge = isManagedAgy || exposedTools.isNotEmpty(),
             usesSharedWorkspace = usesSharedWorkspace,
             exposedTargetsOverride = exposedTargets,
@@ -3766,10 +4429,16 @@ class ChatService(
         val lock = Any()
         var reply = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
         val executedTools = MutableStateFlow(0)
+        val links = cliTools.specialistWireName?.let { AgySpecialistCalls(AcpLocalBridge.SERVER_NAME, it, reply.id.toString()) }
         fun publish(transform: (UIMessage) -> UIMessage) = synchronized(lock) {
-            reply = transform(reply)
+            reply = transform(reply).let { links?.apply(it) ?: it }
+            if (revision != null) reply = revision.revision.attach(reply)
             session.replyMessageId.value = reply.id
-            updateConversation(conversationId, session.state.value.updateCurrentMessages(messages + reply), checkFileRefs = false)
+            if (revision == null) {
+                updateConversation(conversationId, session.state.value.updateCurrentMessages(allMessages + reply), checkFileRefs = false)
+            } else {
+                session.updateState { revision.publish(it, reply) }
+            }
             // 真实输出覆盖 [completed]/[failed] 占位符时单调递增，触发中途落盘
             executedTools.value = reply.parts.sumOf { part ->
                 if (part is UIMessagePart.Tool && part.isExecuted) {
@@ -3785,10 +4454,99 @@ class ChatService(
         var started = false
         var prompted = false
         var cliShouldRunDeepSeekTitle = false
+        var cliBoardEligible = false
+        var completeCliReply = false
         val activeBookHistory = bookHistory ?: runCatching {
             org.koin.java.KoinJavaComponent.getKoin().get<BookHistory>()
         }.getOrNull()
+        val contextRun = if (agent.id == CliAgent.AGY) ContextJournal.begin(
+            conversationId, anchor = reply.id.toString(), source = "agy", dependencies = messages.map { it.id.toString() },
+        ) else null
+        val record = AgyTurnRecord(contextRun)
         try {
+            contextRun?.recordInput(original, draft)
+            if (isolatedRevision) {
+                val dynamic = CliTavernAdapter.buildDynamicLayer(
+                    turn = preparedTurn,
+                    alreadyInjectedHashes = emptyMap(),
+                    userMessageCount = messages.count { it.role == MessageRole.USER && !it.isSynthetic },
+                )
+                val request = cliUserBlocks(userMessage, boardAware)
+                val uploads = listOf(filesManager.uploadDir())
+                val attachmentError = context.getString(R.string.revision_agy_attachment)
+                // The isolated session has no /workspace or /upload. Only the original local attachments are eligible.
+                val documents = withContext(Dispatchers.IO) {
+                    request.parts.filterIsInstance<UIMessagePart.Document>().associate { part ->
+                        val file = checkNotNull(resolveSafeLocalFile(part.url, uploads)) { attachmentError }
+                        val content = readBoundedDocumentText(
+                            part.copy(url = android.net.Uri.fromFile(file).toString()),
+                            maxChars = agent.maxMessageBytes ?: Int.MAX_VALUE,
+                        )
+                        check(!content.startsWith("[ERROR,")) { attachmentError }
+                        part.url to content
+                    }
+                }
+                val blocks = buildList {
+                    dynamic.blockText?.let { add(cliContextBlock(it)) }
+                    DiceRecord.systemBlocks(messages).forEach { add(cliContextBlock(it)) }
+                    addAll(cliPromptBlocks(
+                        message = request.copy(parts = request.parts.map { part ->
+                            when (part) {
+                                is UIMessagePart.Document -> part.copy(metadata = null)
+                                is UIMessagePart.Image -> part.copy(metadata = null)
+                                else -> part
+                            }
+                        }),
+                        images = true,
+                        allowedImageDirs = uploads,
+                        readDocumentText = { documents.getValue(it.url) },
+                    ))
+                }
+                check(blocks.count { it["type"] == JsonPrimitive("image") } ==
+                    request.parts.count { it is UIMessagePart.Image }
+                ) { attachmentError }
+                val input = withContext(Dispatchers.Default) {
+                    CliHistory.revisionInput(
+                        agent, prompt, blocks, checkNotNull(draftSlot), checkNotNull(revision).draft,
+                        transcript, userNotes, context.getString(R.string.revision_agy_limit),
+                    )
+                }
+                var reads = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
+                val startTime = System.currentTimeMillis()
+                contextRun?.recordTurn(preparedTurn)
+                val (result, snapshot) = withContext(contextRun ?: kotlin.coroutines.EmptyCoroutineContext) {
+                    checkNotNull(boardSteward).reviseWithAgy(conversation, input) { update ->
+                        started = true
+                        val event = (update["sessionUpdate"] as? JsonPrimitive)?.content
+                        if (input.tools.isNotEmpty() && (event == "tool_call" || event == "tool_call_update")) {
+                            // Validate retrieval calls before accepting the turn, without saving another copy of the draft.
+                            synchronized(lock) { reads = AcpParts.fold(reads, update) }
+                        } else publish { AcpParts.fold(it, update) }
+                    }
+                }
+                val usage = result.tokenUsage()
+                if (usage != null) usageRecorder?.recordCliUsage(
+                    agentId = agent.id, agentName = agent.name, modelName = snapshot.modelId,
+                    conversationId = conversationId, usage = usage,
+                )
+                check(input.receivedRequiredPages()) { context.getString(R.string.revision_agy_unread) }
+                check(synchronized(lock) {
+                    (reads.getTools().isEmpty() || completedAgyTurn(result, reads)) &&
+                        completedAgyTurn(result, reply) && reply.toText().isNotBlank()
+                }) {
+                    collaborationStatus.revisionStopped
+                }
+                started = true
+                publish {
+                    it.copy(
+                        usage = usage, lastUsage = usage, modelSnapshot = snapshot,
+                        generationTimeMs = (System.currentTimeMillis() - startTime).coerceAtLeast(0L),
+                    )
+                }
+                cliBoardEligible = true
+                completeCliReply = true
+                return
+            }
             val turnHistorySource = HistorySource.Ai(conversationId.toString(), reply.id.toString())
             // 作品版本史：这一回合 CLI 改的文件算在这条回复上
             withContext(BookHistory.sourceElement(turnHistorySource)) { manager.withAgent(launch) { live ->
@@ -3831,6 +4589,13 @@ class ChatService(
                         allowedBuiltinTools = preparedAgy.allowedBuiltinTools,
                         allowedMcpToolNames = exposedTools.keys,
                         allowedSubagents = preparedAgy.allowedSubagents,
+                        isProjectionCurrent = preparedAgy.isProjectionCurrent,
+                        nativeDispatchAllowed = {
+                            allowNativeSubagents && "invoke_subagent" in baseBuiltinTools &&
+                                isDispatchCurrent(conversation, assistant)
+                        },
+                        namedSubagentsOnly = !conversation.allowsGenericSubagent(assistant) ||
+                            !assistant.subagents.followWorkspaceDefaults,
                         exposedTargets = exposedTargets,
                         sessionStartMessage = preparedAgy.sessionStartMessage,
                         lockedBookPaths = if (usesSharedWorkspace) emptySet() else activeBookHistory?.activeLockedPaths(workspaceId).orEmpty(),
@@ -3840,18 +4605,27 @@ class ChatService(
                     )
                 } else null
 
-                live.bridge?.updateTurnContext(
+                var activeBridge = live.bridge
+                activeBridge?.updateTurnContext(
                     ActiveTurnContext(
                         exposedTools = exposedTools,
                         guardContext = guardContext,
                         historySource = turnHistorySource,
+                        owner = currentCoroutineContext()[Job],
+                        onPreToolUse = links?.let { it::onHook },
+                        nativeCall = { name, args -> links?.bind(name, args) { publish { it } } },
+                        onMcpResponse = record.onMcpResponse,
+                        recordContext = contextRun ?: kotlin.coroutines.EmptyCoroutineContext,
                     ),
                 )
                 try {
                     val openedViaRpc: Boolean
-                    val opened = if (saved != null && acp.sessionId == saved) {
+                    val channel: AcpSession.Channel
+                    val current = live.mainChannel?.takeIf { saved != null && it.sessionId == saved && it.isOpen }
+                    val opened = if (current != null) {
                         openedViaRpc = false
-                        AcpOpenResult.Resumed(saved)
+                        channel = current
+                        AcpOpenResult.Resumed(current.sessionId)
                     } else {
                         openedViaRpc = true
                         val mcpServers = if (
@@ -3866,20 +4640,21 @@ class ChatService(
                         // Empirically verified on agy 1.5.24 (P1-2 gate): on a freshly started process with
                         // HTTP MCP servers, `session/resume` drops `call_mcp_tool` from tool validation even
                         // after re-syncing `tools/list`. Open a fresh session and restore prior chat via history.
-                        val reopenId = saved.takeUnless {
-                            isManagedAgy && mcpServers.isNotEmpty() && acp.sessionId != saved
-                        }
-                        acp.open(reopenId, cwd, meta, mcpServers)
+                        val reopenId = saved.takeUnless { isManagedAgy && mcpServers.isNotEmpty() }
+                        val reopened = acp.open(reopenId, cwd, meta, mcpServers)
+                        channel = reopened.channel
+                        live.useMainChannel(channel)
+                        reopened.result
                     }
                     activeAcpSessionRef.set(opened.sessionId)
                     val fresh = opened is AcpOpenResult.Created
                     if (openedViaRpc) {
-                        manager.recordRuntimeCatalog(agent.id, workspaceId, acp.runtime.value)
+                        manager.recordRuntimeCatalog(agent.id, workspaceId, channel.runtime.value)
                     }
                     // Dual-track adaptive history: always keep CliHistory folder synced for FileManager/notes.md;
                     // Track 2 (no read_file) or short 1-message Track 1 inlines `<earlier_conversation>` directly.
                     val historyGuide = if (fresh && transcript.isNotEmpty()) {
-                        val written = withContext(Dispatchers.IO) { manager.history.write(conversationId, transcript) }
+                        val written = replacedHistory || writeHistory()
                         if (written) fileManager?.changed(me.rerere.rikkihub.data.files.FileManagerRoot.Library)
                         val isShortSingle = transcript.size == 1 &&
                             (transcript.first().body.toByteArray(Charsets.UTF_8).size +
@@ -3895,6 +4670,7 @@ class ChatService(
                     updateCliSession(conversationId) {
                         it.copy(
                             acpSessionId = opened.sessionId,
+                            profileMode = it.profileMode ?: effectiveMode?.takeIf { isManagedAgy },
                             systemPromptHash = promptHash,
                             agentProfileHash = effectiveProfileHash,
                             usesSharedWorkspace = usesSharedWorkspace,
@@ -3903,7 +4679,7 @@ class ChatService(
                             needsHistorySeed = false,
                         )
                     }
-                    if (openedViaRpc) applyCliChoices(acp, cli)
+                    if (openedViaRpc) applyCliChoices(channel, cli)
                     if (opened is AcpOpenResult.Created && opened.previousLost && !diverged) {
                         addError(
                             IllegalStateException(context.getString(R.string.cli_session_rebuilt)),
@@ -3945,7 +4721,9 @@ class ChatService(
                         alreadyInjectedHashes = live.worldInfoInjectedSnapshot(opened.sessionId),
                         userMessageCount = messages.count { it.role == MessageRole.USER && !it.isSynthetic },
                     )
-                    val blocks = buildList {
+                    val unavailableDocuments = linkedSetOf<String>()
+                    var directCommand = false
+                    val assembled = buildList {
                         if (fresh) {
                             if (!isManagedAgy && meta == null && !agent.usesPromptFile && prompt.isNotBlank()) {
                                 add(cliContextBlock("<assistant_instructions>\n$prompt\n</assistant_instructions>"))
@@ -3958,15 +4736,38 @@ class ChatService(
                         dynamicTavern.blockText?.let { add(cliContextBlock(it)) }
                         // 系统位置的骰子每轮不同，进稳定系统提示词会让会话每轮重建，所以作本轮前置块
                         DiceRecord.systemBlocks(messages).forEach { add(cliContextBlock(it)) }
+                        val routed = if (agent.id == CliAgent.AGY) {
+                            val input = if (retry && effectiveMode == AgyProfileMode.RAW_AGY) {
+                                CliInput.onlyContinuationOnRetry(userMessage)
+                            } else userMessage
+                            CliInput.routeAgyCommand(input, channel, hasPrefix = isNotEmpty())
+                        } else null
+                        val body = cliUserBlocks(routed?.message ?: userMessage, boardAware)
+                        if (routed != null) {
+                            directCommand = routed.head != null || (isEmpty() && CliInput.isDirectCommand(routed.message) &&
+                                CliInput.sameLeadingCommand(routed.message, body))
+                            routed.head?.let { add(0, cliContextBlock(it)) }
+                        }
                         addAll(
                             cliPromptBlocks(
-                                message = DiceRecord.withUserBlocks(userMessage),
+                                message = body,
                                 images = acp.agent.imagePrompts,
                                 filesScope = filesScope,
                                 exposeUpload = exposeUpload,
                                 allowedImageDirs = allowedImageDirs,
+                                readDocumentText = { part ->
+                                    readBoundedDocumentText(part) { unavailableDocuments.add(it) }
+                                },
                             )
                         )
+                    }
+                    val blocks = when {
+                        agent.id != CliAgent.AGY -> assembled
+                        directCommand -> CliInput.isolateAgyCommand(assembled)
+                        else -> CliInput.neutralizeAgyContext(assembled)
+                    }
+                    check(unavailableDocuments.isEmpty()) {
+                        context.getString(R.string.chat_document_text_unavailable, unavailableDocuments.joinToString())
                     }
                     val systemTextForCap = if (isManagedAgy) {
                         buildString {
@@ -3999,6 +4800,32 @@ class ChatService(
                     }
                     started = true
                     publish { it }
+                    val traceDir = contextRun?.let { run ->
+                        run.recordTurn(preparedTurn)
+                        val state = when {
+                            !openedViaRpc -> "复用当前通道"
+                            !fresh -> "恢复已有会话"
+                            cli.acpSessionId != null -> "重建会话"
+                            else -> "新建会话"
+                        }
+                        run.add("status", state, opened.sessionId, preparedAgy?.effectiveMode?.name.orEmpty())
+                        if (isManagedAgy) {
+                            val workspaceBody = preparedAgy.usesWorkspaceAgentOwnBody
+                            val title = if (workspaceBody) "工作区代理文件快照" else "托管代理正文"
+                            run.add("prompt", title, preparedAgy.agentBody.orEmpty(), preparedAgy.resolvedAgentName.orEmpty(),
+                                failed = preparedAgy.agentBody == null)
+                        }
+                        channel.systemAppend?.let { text ->
+                            run.add("prompt", "通道建立时的附加提示", text, "_meta.antigravity.systemPrompt.append")
+                        }
+                        if (cheatSheet != null && preparedAgy?.usesWorkspaceAgentOwnBody != true &&
+                            (isManagedAgy || channel.systemAppend != null || fresh && meta == null)
+                        ) run.add("tool", "工具速查表", cheatSheet, "RikkiHub")
+                        if (historyGuide != null) run.add("history", "历史引导或内联历史", historyGuide, "RikkiHub")
+                        dynamicTavern.blockText?.let { run.add("prompt", "本轮动态注入", it, "RikkiHub") }
+                        runCatching { workspaceRepository.localLinuxDir(workspaceId)?.let { AgyProfileStore.cliDataDir(it) } }
+                            .onFailure { if (it is CancellationException) throw it }.getOrNull()
+                    }
                     prompted = true
                     var permissionWaitMs = 0L
                     val startTime = System.currentTimeMillis()
@@ -4007,39 +4834,51 @@ class ChatService(
                         // 主线程忙时工具可能先于这里的订阅完成，所以按 0 过滤，不能跳过第一个值
                         val midTurnSaves = launch { executedTools.filter { it > 0 }.collect { saveMidTurn(session) } }
                         try {
-                            acp.prompt(
-                                blocks = blocks,
-                                onUpdate = { update -> publish { AcpParts.fold(it, update) } },
-                                onPermission = { request ->
-                                    val waitStart = System.currentTimeMillis()
-                                    try {
-                                        askCliPermission(conversationId, request, ::publish)
-                                    } finally {
-                                        permissionWaitMs += (System.currentTimeMillis() - waitStart).coerceAtLeast(0L)
-                                    }
-                                },
-                            )
+                            record.withTranscript(traceDir, channel, profile = {
+                                AgyReconstruction.Profile.main(preparedAgy, exposedTools.keys.toList())
+                            }) {
+                                channel.prompt(
+                                    blocks = blocks,
+                                    onUpdate = { update ->
+                                        links?.onCard(update)
+                                        publish { AcpParts.fold(it, update) }
+                                    },
+                                    onPermission = { request ->
+                                        val waitStart = System.currentTimeMillis()
+                                        try {
+                                            askCliPermission(conversationId, request, ::publish).also { outcome ->
+                                                if (outcome is AcpPermissionOutcome.Selected && request.options.any {
+                                                        it.optionId == outcome.optionId && it.kind.startsWith("allow")
+                                                    }) links?.onCard(request.toolCall)
+                                            }
+                                        } finally {
+                                            permissionWaitMs += (System.currentTimeMillis() - waitStart).coerceAtLeast(0L)
+                                        }
+                                    },
+                                )
+                            }
                         } finally {
                             midTurnSaves.cancel()
+                            activeBridge?.clearActiveTurnAndJoin()
+                            activeBridge = null
                         }
                     }
                     live.recordInjectedWorldInfo(opened.sessionId, dynamicTavern.newlyInjectedWorldInfoHashes)
                     val generationTimeMs = (System.currentTimeMillis() - startTime - permissionWaitMs).coerceAtLeast(0L)
-                    val runtime = acp.runtime.value
+                    val runtime = channel.runtime.value
                     val modelSnapshot = ModelSnapshot(
                         modelId = runtime.currentModelId ?: cli.modelId ?: agent.id,
                         displayName = runtime.currentModelName ?: runtime.currentModeName ?: agent.name,
                     )
-                    val contextLength = runtime.contextTokens?.takeIf { it in 1..Int.MAX_VALUE }?.toInt()
-                    val contextUsed = runtime.usedTokens?.takeIf { it in 0..Int.MAX_VALUE }?.toInt()
-                    val tokenUsage = result.usage?.let { usage ->
-                        TokenUsage(
-                            promptTokens = usage.cliInt("inputTokens"),
-                            completionTokens = usage.cliInt("outputTokens"),
-                            cachedTokens = usage.cliInt("cachedReadTokens"),
-                            totalTokens = usage.cliInt("totalTokens"),
-                        )
+                    if (agent.id == CliAgent.AGY && (contextRun == null || channel.lastPromptUsed == null)) {
+                        val model = runtime.configOptions.firstOrNull { it.category == "model" }?.currentValue
+                            ?: modelSnapshot.modelId
+                        ContextJournal.usage(conversationId, "main", channel.lastPromptUsed, runtime.contextTokens, model)
                     }
+                    val contextLength = runtime.contextTokens?.takeIf { it in 1..Int.MAX_VALUE }?.toInt()
+                    val used = if (agent.id == CliAgent.AGY) channel.lastPromptUsed else runtime.usedTokens
+                    val contextUsed = used?.takeIf { it in 0..Int.MAX_VALUE }?.toInt()
+                    val tokenUsage = result.tokenUsage()
                     val stopReason = classifyCliStopReason(result.stopReason)
                     if (tokenUsage != null || contextUsed != null) {
                         // The agent reports the whole turn at once; its context occupancy comes from usage_update.
@@ -4081,6 +4920,8 @@ class ChatService(
                             ?: context.getString(R.string.cli_error_empty_turn, agent.name)
                         addError(IllegalStateException(message), conversationId, title = agent.name)
                     }
+                    cliBoardEligible = !failedInside && !silentReply
+                    completeCliReply = cliBoardEligible && synchronized(lock) { completedAgyTurn(result, reply) }
                     if (tokenUsage != null) {
                         usageRecorder?.recordCliUsage(
                             agentId = agent.id,
@@ -4097,19 +4938,21 @@ class ChatService(
                         !failedInside &&
                         !silentReply
                     if (!preferDeepSeekTitle) {
-                        acp.runtime.value.title?.takeIf { session.state.value.title.isBlank() }?.let { title ->
+                        channel.runtime.value.title?.takeIf { session.state.value.title.isBlank() }?.let { title ->
                             updateConversationState(conversationId) { it.copy(title = title) }
                         }
                     }
                     cliShouldRunDeepSeekTitle = preferDeepSeekTitle
                 } finally {
-                    live.bridge?.clearActiveTurn()
+                    activeBridge?.clearActiveTurnAndJoin()
                 }
             } }
         } catch (error: Throwable) {
             cause = error
+            contextRun?.add("error", "CLI 回合未完成", error.javaClass.simpleName, "ACP", failed = true)
             throw cliError(error, agent, workspaceId)
         } finally {
+            contextRun?.finish()
             if (started) withContext(NonCancellable) {
                 val finishedBase = synchronized(lock) {
                     AcpParts.finishTools(reply, context.getString(R.string.cli_tool_cancelled))
@@ -4136,25 +4979,33 @@ class ChatService(
                 } else {
                     titled
                 }
-                val postMeta = preparedTurn.newConversationState().toMetadata()
-                if (postMeta != session.state.value.tavernMetadata) {
-                    updateConversationState(conversationId) { it.copy(tavernMetadata = postMeta) }
-                }
-                if (preparedTurn.globalVariablesChanged) {
-                    val updatedGlobals = preparedTurn.newGlobalVariables()
-                    settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updatedGlobals)) }
+                if (!isolatedRevision) {
+                    val postMeta = preparedTurn.newConversationState().toMetadata()
+                    if (postMeta != session.state.value.tavernMetadata) {
+                        updateConversationState(conversationId) { it.copy(tavernMetadata = postMeta) }
+                    }
+                    if (preparedTurn.globalVariablesChanged) {
+                        val updatedGlobals = preparedTurn.newGlobalVariables()
+                        settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updatedGlobals)) }
+                    }
                 }
                 publish { finalReply }
+                if (revision != null) {
+                    session.updateState { revision.settle(it, finalReply.id, cause == null && completeCliReply) }
+                }
                 session.finishGenerationAfterStream(
                     cause = cause,
                     save = ::persistConversationSnapshot,
                     onSaveFailure = { saveError -> addError(saveError, conversationId) },
                 )
+                if (cause == null && cliBoardEligible || cause is CancellationException) {
+                    settleBoardTurn(session, finalReply.id, cause == null && completeCliReply, contextRun)
+                }
                 // Only a prompt the agent received makes its session match this chat.
                 if (prompted) runCatching {
                     updateCliSession(conversationId) {
                         it.copy(
-                            historyFingerprint = CliPrompts.fingerprint(session.state.value.currentMessages),
+                            historyFingerprint = CliPrompts.fingerprint(policy.project(session.state.value).cliHistoryMessages()),
                             lastActiveAtMillis = System.currentTimeMillis(),
                         )
                     }
@@ -4221,8 +5072,6 @@ class ChatService(
             manager.dropApproval(conversationId, request.toolCallId)
         }
     }
-
-    private fun JsonObject.cliInt(key: String): Int = (this[key] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
 
     /**
      * Authoritative approval check for `call_mcp_tool` calls targeting `rikkihub-mcp`:
@@ -4468,13 +5317,15 @@ class ChatService(
         val session = sessions[conversationId] ?: return
         val judge = try {
             val settings = settingsStore.settingsFlow.value
-            val sessionWorkspace = settings
-                .getAssistantById(session.state.value.assistantId)
-                ?.workspaceId?.toString()
+            val conversation = session.state.value
+            val assistant = settings.getAssistantById(conversation.assistantId)
+            val sessionWorkspace = assistant?.workspaceId?.toString()
                 ?.let { workspaceRepository.getById(it) }
             buildWorkspacePendingToolJudge(
                 sessionWorkspace = sessionWorkspace,
                 toolOverrides = settings.toolOverrides,
+                conversation = conversation,
+                assistant = assistant,
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -4542,11 +5393,16 @@ class ChatService(
             if (exists) conversationRepo.updateConversation(conversation)
             else conversationRepo.insertConversation(conversation)
         } catch (conflict: MutationConflictException) {
-            val durable = conversationRepo.currentVersion(conversation.id) ?: throw conflict
-            if (conversationRepo.isSoftDeleted(conversation.id)) throw conflict
+            val durable = conversationRepo.managedRow(conversation.id) ?: throw conflict
+            if (durable.deletedAt != null || durable.generation != conversation.generation) throw conflict
+            val policy = durable.subagents
             conversationRepo.updateConversation(
-                conversation.copy(revision = durable.revision, generation = durable.generation)
-            )
+                conversation.copy(revision = durable.revision, collaborationOverride = durable.collaborationOverride, subagents = policy)
+            ).also {
+                sessions[conversation.id]?.updateState { current ->
+                    current.copy(collaborationOverride = durable.collaborationOverride, subagents = policy)
+                }
+            }
         }
         adoptDurableVersion(conversation.id, written)
     }
@@ -4891,6 +5747,105 @@ class ChatService(
         }
     }
 
+    /** Only an explicit control request may start a billable CLI summary. Ordinary text remains a prompt. */
+    suspend fun startCliCompact(
+        conversationId: Uuid,
+        origin: CompressOrigin,
+        operationId: String = Uuid.random().toString(),
+        expectedRevision: Long? = null,
+        useAppSummary: Boolean = false,
+        followUp: List<UIMessagePart> = emptyList(),
+        review: Boolean = false,
+        confirmMultiple: Boolean = false,
+    ): CompressState = withConversationSession(conversationId) { session ->
+        require(operationId.isNotBlank() && operationId.length <= 128)
+        require(followUp.isEmpty() || useAppSummary && !followUp.isEmptyInputMessage())
+        initializeSession(session)
+        val original = synchronized(session) {
+            session.cliReceipt(operationId)?.let { return@withConversationSession it }
+            requireIdle(session, conversationId)
+            session.state.value
+        }
+        if (expectedRevision != null && expectedRevision != original.revision) cliConversationChanged()
+        val cli = original.cliSession
+        if (cli == null || cli.agentId != CliAgent.AGY) {
+            throw CompressRejectedException(CompressErrorCodes.CLI_CONVERSATION, context.getString(R.string.cli_compress_unsupported))
+        }
+        val settings = settingsStore.settingsFlow.value
+        val config = settings.compression.resolvedFor(original.compression)
+        val projected = ContextJournal.policy(conversationId).project(original)
+        val range = projected.cliSummaryRange()
+        if (range.isEmpty()) {
+            throw CompressRejectedException(CompressErrorCodes.NOTHING_TO_COMPRESS, context.getString(R.string.chat_page_compress_nothing_to_compress))
+        }
+        if (original.messageNodes.hasUnfinishedToolCalls()) {
+            throw CompressRejectedException(CompressErrorCodes.PENDING_TOOLS, context.getString(R.string.chat_page_compress_handle_pending_tools))
+        }
+        val target = boardAgyTarget(original) ?: cliConversationChanged()
+        val channel = liveCliSession(conversationId)?.takeIf {
+            it.isOpen && it.sessionId == cli.acpSessionId && cli.hostKey == target.workspaceId &&
+                cli.runtimeGeneration == target.generation && !cli.needsHistorySeed
+        }
+        val runtime = channel?.awaitCommands()
+        val native = !useAppSummary && runtime?.commands?.any { it.name == "compact" } == true &&
+            cli.historyFingerprint == CliPrompts.fingerprint(projected.activeHistory()) &&
+            buildAgyContextPreview(conversationId)?.first?.runtimeAlignment?.let {
+                it.activeSessionId == cli.acpSessionId && it.rebuildReasons.isEmpty() && !it.workspaceAgentBodyUnverified
+            } == true
+        if (!native && !useAppSummary && (resolveCliProfileMode(original) == AgyProfileMode.RAW_AGY ||
+                runtime?.commands?.any { it.name == "compact" } == true)) {
+            throw CompressRejectedException(CompressErrorCodes.CLI_APP_SUMMARY_REQUIRED, context.getString(R.string.cli_compact_fallback))
+        }
+        val keepRecent = if (native) 0 else projected.messageNodes.size - range.size -
+            (projected.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint } + 1)
+        val plan = CliCompaction(
+            original, target.copy(cli = cli.withLiveChoices(runtime)), config, range,
+            native, operationId, confirmMultiple, followUp.isNotEmpty(), projected,
+        )
+        if (!native) {
+            if (!settings.cliHistoryPrompt.enabled) {
+                throw CompressRejectedException(CompressErrorCodes.CLI_CONVERSATION, context.getString(R.string.cli_compact_history_off))
+            }
+            if (keepRecent == 0 && !useAppSummary) {
+                throw CompressRejectedException(CompressErrorCodes.CLI_APP_SUMMARY_REQUIRED, context.getString(R.string.cli_compact_all))
+            }
+            val count = try {
+                checkNotNull(boardSteward).estimateAgySummary(plan.input, range, plan.priorSummary, config, config.templateId, "")
+            } catch (limit: CompressionRequestLimitException) {
+                throw CompressRejectedException(CompressErrorCodes.REQUEST_LIMIT_EXCEEDED,
+                    context.getString(R.string.chat_page_compress_error_request_limit, limit.maxRequests))
+            }
+            if (count > 1 && !confirmMultiple) {
+                throw CompressRejectedException(CompressErrorCodes.CLI_MULTIPLE_REQUESTS, context.getString(R.string.cli_compact_multiple, count))
+            }
+        }
+        val request = CompressRequest(keepRecent = keepRecent, review = !native && (review || config.reviewBeforeApply))
+        val (job, started) = synchronized(session) {
+            session.cliReceipt(operationId)?.let { return@withConversationSession it }
+            requireIdle(session, conversationId)
+            if (!plan.matches(session.state.value)) cliConversationChanged()
+            val job = beginCompressionLocked(session, request, origin, cliPlan = plan)
+            if (followUp.isNotEmpty()) {
+                session.messageQueue.resume()
+                session.messageQueue.enqueue(QueuedMessage(parts = followUp))
+            }
+            job to checkNotNull(session.compressState.value)
+        }
+        job.start()
+        started
+    }
+
+    private fun cliConversationChanged(): Nothing = throw CompressRejectedException(
+        CompressErrorCodes.CONVERSATION_CHANGED, context.getString(R.string.chat_page_compress_conversation_changed),
+    )
+
+    private suspend fun checkCliPlan(session: ConversationSession, plan: CliCompaction) {
+        val current = session.state.value
+        if (!plan.matches(current) || boardAgyTarget(plan.input) != plan.target ||
+            (!plan.native && !settingsStore.settingsFlow.value.cliHistoryPrompt.enabled)
+        ) cliConversationChanged()
+    }
+
     /** 回复超限后优先压旧历史，必要时收束已有工具结果的当前回合。 */
     suspend fun compressAndRetry(conversationId: Uuid, origin: CompressOrigin) {
         withConversationSession(conversationId) { session ->
@@ -4951,7 +5906,7 @@ class ChatService(
         templateId: String? = null,
         additionalPrompt: String = "",
     ): CompressionEstimate? {
-        val conversation = sessions[conversationId]?.state?.value ?: return null
+        val conversation = ContextJournal.policy(conversationId).project(sessions[conversationId]?.state?.value ?: return null)
         val settings = settingsStore.settingsFlow.value
         val config = settings.compression.resolvedFor(conversation.compression)
         val assistant = settings.getAssistantById(conversation.assistantId) ?: settings.getCurrentAssistant()
@@ -5011,9 +5966,10 @@ class ChatService(
         origin: CompressOrigin,
         overflowFailure: OverflowFailureContext? = null,
         modelOverrideId: Uuid? = session.generationModelOverrideId(),
+        cliPlan: CliCompaction? = null,
     ): Job {
-        val current = session.state.value
-        if (current.cliSession != null) {
+        val current = ContextJournal.policy(session.id).project(session.state.value)
+        if (current.cliSession != null && cliPlan == null) {
             throw CompressRejectedException(
                 CompressErrorCodes.CLI_CONVERSATION,
                 context.getString(R.string.cli_compress_unsupported),
@@ -5049,6 +6005,8 @@ class ChatService(
             startedAt = startedAt,
             fromOriginal = request.fromOriginal,
             createNewConversation = request.createNewConversation,
+            cliOperationId = cliPlan?.operationId,
+            cliNative = cliPlan?.native == true,
         )
         session.compressSuggestion.value = null
         clearConversationErrors(session.id) { it.solution == ChatErrorSolution.CompressAndRetry }
@@ -5056,12 +6014,22 @@ class ChatService(
         session.acquire()
         val outcome = java.util.concurrent.atomic.AtomicReference<CompressionOutcome?>(null)
         return appScope.launch(start = CoroutineStart.LAZY) {
-            outcome.set(runCompression(session, snapshot, current, request, origin, startedAt, overflowFailure, modelOverrideId))
+            val journal = if (cliPlan == null) ContextJournal.begin(session.id, role = "compression",
+                dependencies = snapshot.currentMessages.map { it.id.toString() }) else null
+            try {
+                withContext(journal ?: kotlin.coroutines.EmptyCoroutineContext) {
+                    val result = runCompression(session, snapshot, current, request, origin, startedAt, overflowFailure, modelOverrideId, cliPlan)
+                    result.checkpointMessageId?.let { journal?.bind(it.toString()) }
+                    outcome.set(result)
+                }
+            } finally {
+                journal?.finish()
+            }
         }.also { job ->
             session.compressJob = job
             // Runs even when cancelled before the body started, so state and reference never leak.
             job.invokeOnCompletion { cause ->
-                finishCompression(session, job, request, origin, startedAt, outcome.get(), cause, overflowFailure)
+                finishCompression(session, job, request, origin, startedAt, outcome.get(), cause, overflowFailure, cliPlan)
             }
         }
     }
@@ -5071,8 +6039,8 @@ class ChatService(
      * 压缩结束后照常派发。返回 true 表示已经开始压缩，这次不派发。
      */
     private fun autoCompressLocked(session: ConversationSession, next: QueuedMessage): Boolean {
-        val conversation = session.state.value
-        if (conversation.cliSession != null) return false
+        if (session.state.value.cliSession != null) return false
+        val conversation = ContextJournal.policy(session.id).project(session.state.value)
         val settings = settingsStore.settingsFlow.value
         val config = settings.compression.resolvedFor(conversation.compression)
         if (config.mode == AutoCompressMode.OFF) {
@@ -5187,6 +6155,203 @@ class ChatService(
 
     private data class CompressionOutcome(val state: CompressState, val checkpointMessageId: Uuid? = null)
 
+    /** Bare /compact has no user turn: no dice, title, letters, tools, or dummy assistant bubble. */
+    private suspend fun compactNativeSession(
+        session: ConversationSession,
+        plan: CliCompaction,
+    ): CompressionOutcome {
+        val id = session.id
+        val manager = checkNotNull(acpSessionManager)
+        val sid = plan.target.cli.acpSessionId ?: cliConversationChanged()
+        val host = plan.target.workspaceId
+        val started = checkNotNull(session.compressState.value)
+        checkCliPlan(session, plan)
+        return manager.withCurrentChannel(id, sid) { channel ->
+            if (channel.runtime.value.commands.none { it.name == "compact" }) cliConversationChanged()
+            val linuxDir = workspaceRepository.localLinuxDir(host)
+            val cursor = withContext(Dispatchers.IO) {
+                linuxDir?.let { AgyProfileStore.compactCursor(it, sid) }
+            }
+            val contextRun = ContextJournal.begin(
+                id, role = "compression", source = "agy",
+                dependencies = plan.projected.cliHistoryMessages().map { it.id.toString() },
+            )
+            try {
+                val dataDir = linuxDir?.let { AgyProfileStore.cliDataDir(it) }
+                AgyTurnRecord(contextRun).withTranscript(dataDir, channel) {
+                    val attemptedTool = java.util.concurrent.atomic.AtomicBoolean()
+                    val reply = StringBuilder()
+                    var compactionId: String? = null
+                    var eventStatus: String? = null
+                    val timeout = plan.config.chunkTimeoutSeconds ?: me.rerere.rikkihub.data.ai.CompressionConfig.MAX_CHUNK_TIMEOUT_SECONDS
+                    val result = withTimeoutOrNull(timeout * 1000L) {
+                        channel.prompt(
+                            blocks = listOf(cliTextBlock("/compact")),
+                            onUpdate = { update ->
+                                when ((update["sessionUpdate"] as? JsonPrimitive)?.content) {
+                                    "tool_call", "tool_call_update" -> attemptedTool.set(true)
+                                    "agent_message_chunk" -> {
+                                        val text = ((update["content"] as? JsonObject)?.get("text") as? JsonPrimitive)?.content
+                                        if (text != null && reply.length < 512) reply.append(text.take(512))
+                                    }
+                                    "compaction_update" -> {
+                                        val eventId = (update["compactionId"] as? JsonPrimitive)?.content
+                                        val status = (update["status"] as? JsonPrimitive)?.content
+                                        if (eventId != null && status == "in_progress") compactionId = eventId
+                                        if (eventId != null && compactionId == eventId && status != null) eventStatus = status
+                                    }
+                                }
+                            },
+                            onPermission = {
+                                attemptedTool.set(true)
+                                AcpPermissionOutcome.Cancelled
+                            },
+                        )
+                    } ?: throw CompressionTimeoutException(timeout)
+                    val usage = result.tokenUsage()
+                    if (usage != null) withContext(NonCancellable) {
+                        usageRecorder?.recordCliUsage(
+                            agentId = plan.target.agent.id,
+                            agentName = plan.target.agent.name,
+                            modelName = channel.runtime.value.currentModelId ?: plan.target.cli.modelId,
+                            conversationId = id,
+                            usage = usage,
+                            source = UsageSource.COMPRESSION,
+                            assistantId = plan.original.assistantId,
+                        )
+                    }
+                    if (attemptedTool.get()) throw CompressionToolCallException()
+                    if (!result.hasExplicitStopReason || result.stopReason != "end_turn" ||
+                        plan.target.agent.internalErrorMarker?.let { it in reply } == true || eventStatus in setOf("failed", "cancelled")
+                    ) {
+                        throw CompressRejectedException(CompressErrorCodes.SUMMARY_INCOMPLETE, context.getString(R.string.cli_compact_incomplete))
+                    }
+                    // Older agy emits no compaction updates. Only new, matching steps in this session count.
+                    val confirmed = eventStatus == "completed" || (cursor != null && linuxDir != null &&
+                        withContext(Dispatchers.IO) {
+                            withTimeoutOrNull(1_000L) {
+                                while (!AgyProfileStore.compactConfirmed(linuxDir, cursor)) kotlinx.coroutines.delay(80)
+                                true
+                            } == true
+                        })
+                    checkCliPlan(session, plan)
+                    if (confirmed) {
+                        val info = channel.runtime.value
+                        val model = info.configOptions.firstOrNull { it.category == "model" }?.currentValue ?: info.currentModelId
+                        ContextJournal.usage(id, "main", channel.lastPromptUsed, info.contextTokens, model)
+                    }
+                    CompressionOutcome(started.copy(
+                        status = if (confirmed) CompressStatus.SUCCEEDED else CompressStatus.FAILED,
+                        errorCode = if (confirmed) null else CompressErrorCodes.CLI_UNCONFIRMED,
+                        errorMessage = if (confirmed) null else context.getString(R.string.cli_compact_unconfirmed),
+                        requestCount = 1,
+                        totalUsage = usage,
+                        finishedAt = System.currentTimeMillis(),
+                    ))
+                }
+            } finally {
+                contextRun?.finish()
+            }
+        }
+    }
+
+    private suspend fun summarizeCli(
+        session: ConversationSession,
+        plan: CliCompaction,
+        request: CompressRequest,
+    ): CompressionGenerationOutcome {
+        checkCliPlan(session, plan)
+        val config = plan.config
+        val contextRun = ContextJournal.begin(
+            session.id, role = "compression", source = "agy",
+            dependencies = (listOfNotNull(plan.previous) + plan.range).map { it.currentMessage.id.toString() },
+        )
+        val generated = try {
+            withContext(contextRun ?: kotlin.coroutines.EmptyCoroutineContext) {
+                checkNotNull(boardSteward).summarizeWithAgy(
+                    plan.input, plan.range, plan.priorSummary, config, config.templateId, "",
+                    allowMultiple = plan.allowMultiple,
+                ) { calls, completed, total, usage ->
+                    session.compressState.update {
+                        it?.copy(requestCount = calls, completedChunks = completed, totalChunks = total,
+                            chunked = total > 1, cacheBypassed = true, totalUsage = usage)
+                    }
+                }.also { contextRun?.add("history", "生成的摘要", it.summary, "RikkiHub") }
+            }
+        } finally {
+            contextRun?.finish()
+        }
+        val carry = planCarriedOriginals(
+            conversation = plan.original,
+            keepRecent = request.keepRecent,
+            fromOriginal = false,
+            mode = config.carryOriginalsMode,
+            count = config.carryOriginalsCount,
+            includeReplies = config.carryIncludeReplies,
+            summaryTokens = config.summaryTokens,
+            targetPercent = config.targetPercent,
+            precomputedRange = plan.range.withoutLocalCommands(),
+        )
+        return CompressionGenerationOutcome(
+            summary = appendCarriedOriginals(generated.summary, carry.items),
+            templateId = config.templateId,
+            requestCount = generated.requestCount,
+            completedChunks = generated.completedChunks,
+            totalChunks = generated.totalChunks,
+            chunked = generated.chunked,
+            cacheBypassed = true,
+            carriedCount = carry.items.size,
+            rangeStartNodeId = plan.range.first().id,
+            rangeEndNodeId = plan.range.last().id,
+            summarizedCount = plan.range.size,
+            supersededCheckpointNodeId = plan.previous?.id,
+            totalUsage = generated.totalUsage,
+        )
+    }
+
+    private suspend fun commitCliSummary(
+        session: ConversationSession,
+        plan: CliCompaction,
+        summary: String,
+        meta: ContextCheckpointMetadata,
+    ): Uuid {
+        val originalTokens = plan.range.withoutLocalCommands().sumOf { it.currentMessage.historyBodyEstimatedTokens() } +
+            TokenCounter.count(plan.priorSummary.orEmpty())
+        if (summary.isBlank() || TokenCounter.count(summary) >= originalTokens ||
+            cliPromptOverCap(plan.target.agent, "", listOf(cliTextBlock(summary))) != null
+        ) throw CompressRejectedException(CompressErrorCodes.SUMMARY_INCOMPLETE,
+            context.getString(R.string.cli_compact_not_smaller))
+        val checkpoint = session.withPersistence {
+            checkCliPlan(session, plan)
+            val current = session.state.value
+            val updated = current.insertContextCheckpoint(
+                afterNodeId = plan.range.last().id,
+                summary = summary,
+                meta = meta,
+            ) ?: cliConversationChanged()
+            persistCliCheckpoint(session, updated)
+            updated.messageNodes[current.messageNodes.indexOfFirst { it.id == plan.range.last().id } + 1].currentMessage.id
+        }
+        acpSessionManager?.closeConversation(session.id)
+        revalidateCacheWarm(session.id)
+        return checkpoint
+    }
+
+    /** Write nodes and the invalidated ACP identity in one CAS, then publish. Never retry on a newer branch. */
+    private suspend fun persistCliCheckpoint(session: ConversationSession, updated: Conversation) {
+        val candidate = updated.copy(cliSession = updated.cliSession?.reset(), chatSuggestions = emptyList())
+        val version = conversationRepo.updateConversation(candidate)
+        session.updateState { current ->
+            current.copy(
+                messageNodes = candidate.messageNodes,
+                cliSession = candidate.cliSession,
+                chatSuggestions = emptyList(),
+                revision = version.revision,
+                generation = version.generation,
+            )
+        }
+    }
+
     /** Body of the task; returns the terminal state, or throws [CancellationException] when cancelled. */
     private suspend fun runCompression(
         session: ConversationSession,
@@ -5197,6 +6362,7 @@ class ChatService(
         startedAt: Long,
         overflowFailure: OverflowFailureContext?,
         modelOverrideId: Uuid?,
+        cliPlan: CliCompaction?,
     ): CompressionOutcome {
         fun finished(
             status: CompressStatus,
@@ -5212,19 +6378,22 @@ class ChatService(
             finishedAt = System.currentTimeMillis(),
             errorCode = code,
             errorMessage = message,
-            requestCount = generated?.requestCount ?: 0,
-            completedChunks = generated?.completedChunks ?: 0,
-            totalChunks = generated?.totalChunks ?: 0,
+            requestCount = generated?.requestCount ?: session.compressState.value?.requestCount ?: 0,
+            completedChunks = generated?.completedChunks ?: session.compressState.value?.completedChunks ?: 0,
+            totalChunks = generated?.totalChunks ?: session.compressState.value?.totalChunks ?: 0,
             chunked = generated?.chunked ?: false,
             fromOriginal = request.fromOriginal,
             cacheBypassed = generated?.cacheBypassed ?: false,
             carriedCount = generated?.carriedCount ?: 0,
             createNewConversation = request.createNewConversation,
             targetConversationId = targetConversationId,
-            totalUsage = generated?.totalUsage,
+            totalUsage = generated?.totalUsage ?: session.compressState.value?.totalUsage,
+            cliOperationId = cliPlan?.operationId,
+            cliNative = cliPlan?.native == true,
         ), checkpointMessageId)
         return try {
-            val generated = summarizeForCompression(
+            if (cliPlan?.native == true) return compactNativeSession(session, cliPlan)
+            val generated = if (cliPlan != null) summarizeCli(session, cliPlan, request) else summarizeForCompression(
                 session = session,
                 snapshot = snapshot,
                 originalConversation = originalConversation,
@@ -5242,6 +6411,7 @@ class ChatService(
                     origin = origin,
                     startedAt = startedAt,
                     reviewSummary = generated.summary,
+                    cliOperationId = cliPlan?.operationId,
                     requestCount = generated.requestCount,
                     completedChunks = generated.completedChunks,
                     totalChunks = generated.totalChunks,
@@ -5280,8 +6450,11 @@ class ChatService(
                 inTurnContinuation = request.inTurnContinuation,
                 anchorUserMessageId = request.anchorUserMessageId?.toString(),
             )
+            currentCoroutineContext().ensureActive()
             val (targetId, checkpointId) = withContext(NonCancellable) {
-                if (request.createNewConversation) {
+                if (cliPlan != null) {
+                    null to commitCliSummary(session, cliPlan, summary, checkpointMeta)
+                } else if (request.createNewConversation) {
                     commitCompressionToNewConversation(session, snapshot, summary, checkpointMeta).id to null
                 } else {
                     null to commitCompression(
@@ -5341,6 +6514,7 @@ class ChatService(
         outcome: CompressionOutcome?,
         cause: Throwable?,
         overflowFailure: OverflowFailureContext?,
+        cliPlan: CliCompaction?,
     ) {
         val final = outcome?.state ?: CompressState(
             status = if (cause is CancellationException) CompressStatus.CANCELLED else CompressStatus.FAILED,
@@ -5351,9 +6525,13 @@ class ChatService(
             errorMessage = cause?.takeUnless { it is CancellationException }?.message,
             fromOriginal = request.fromOriginal,
             createNewConversation = request.createNewConversation,
+            cliOperationId = cliPlan?.operationId,
+            cliNative = cliPlan?.native == true,
         )
         synchronized(session) {
             check(session.compressJob === job)
+            session.rememberCliResult(final)
+            if (cliPlan?.hasFollowUp == true && final.status != CompressStatus.SUCCEEDED) session.messageQueue.pause()
             session.compressJob = null
             session.compressState.value = final
             val current = session.state.value
@@ -5442,8 +6620,10 @@ class ChatService(
         messages: List<UIMessage>,
         generationType: GenerationType,
         dryRun: Boolean = false,
+        commit: Boolean = !dryRun,
+        preparedSettings: Settings? = null,
     ): PreparedTurn {
-        val settings = settingsStore.settingsFlow.first()
+        val settings = preparedSettings ?: settingsStore.settingsFlow.first()
         val character = activeCharacterOf(conversation, settings)
         val turn = turnPreparation.prepare(
             TurnRequest(
@@ -5452,10 +6632,14 @@ class ChatService(
                 model = model,
                 conversationId = conversation.id,
                 metadata = conversation.tavernMetadata,
+                collectSources = preparedSettings != null || ContextJournal.enabled(conversation.id),
+                variableOverrides = ContextJournal.policy(conversation.id).variables.takeUnless {
+                    conversation.cliSession?.agentId?.let { it != CliAgent.AGY } == true
+                },
                 conversationLibraryEntryIds = conversation.modeInjectionIds,
                 conversationLorebookIds = conversation.lorebookIds,
                 customSystemPrompt = conversation.customSystemPrompt,
-                messages = messages,
+                messages = messages.afterContextClear(),
                 generationType = generationType,
                 dryRun = dryRun,
                 userName = RikkihubMacros.userName(settings),
@@ -5464,17 +6648,19 @@ class ChatService(
                 ownMacros = RikkihubMacros.resolvers(context, settings, model, assistant),
             )
         )
-        if (!dryRun) {
-            val newMetadata = turn.newConversationState().toMetadata()
-            if (newMetadata != conversation.tavernMetadata) {
-                updateConversationState(conversation.id) { it.copy(tavernMetadata = newMetadata) }
-            }
-            if (turn.globalVariablesChanged) {
-                val updated = turn.newGlobalVariables()
-                settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updated)) }
-            }
-        }
+        if (commit) commitTurn(conversation, turn)
         return turn
+    }
+
+    private suspend fun commitTurn(conversation: Conversation, turn: PreparedTurn) {
+        val newMetadata = turn.newConversationState().toMetadata()
+        if (newMetadata != conversation.tavernMetadata) {
+            updateConversationState(conversation.id) { it.copy(tavernMetadata = newMetadata) }
+        }
+        if (turn.globalVariablesChanged) {
+            val updated = turn.newGlobalVariables()
+            settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updated)) }
+        }
     }
 
     /**
@@ -5492,7 +6678,7 @@ class ChatService(
     ): CompressionGenerationOutcome {
         val settings = settingsStore.settingsFlow.first()
         val conversationAssistant = settings.getAssistantById(snapshot.assistantId)
-        val assistant = conversationAssistant ?: settings.getCurrentAssistant().copy(workspaceId = null)
+        val assistant = ContextJournal.policy(snapshot.id).assistant(conversationAssistant ?: settings.getCurrentAssistant().copy(workspaceId = null))
         val config = settings.compression.resolvedFor(snapshot.compression)
         val chatModel = modelOverrideId?.let { requireOverrideModel(settings, it) }
             ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
@@ -5635,6 +6821,7 @@ class ChatService(
                         memories = memoriesFor(assistant),
                         toolSnapshotProvider = toolSnapshotProviderFor(
                             conversationId = snapshot.id,
+                            requestAssistant = assistant,
                             assistantId = snapshot.assistantId,
                             workspaceId = conversationAssistant?.workspaceId,
                             model = model,
@@ -5725,7 +6912,7 @@ class ChatService(
                 (session.lastOverflowFailure !== overflowFailure || !overflowFailure.matches(current.messageNodes))
             ) {
                 CompressErrorCodes.CONVERSATION_CHANGED
-            } else compressionCommitError(snapshot, current, busy, requireTailAnchor)
+            } else compressionCommitError(snapshot, ContextJournal.policy(session.id).project(current), busy, requireTailAnchor)
             when (code) {
                 null -> Unit
                 CompressErrorCodes.CONVERSATION_BUSY -> throw CompressRejectedException(
@@ -5741,7 +6928,7 @@ class ChatService(
                 summary = summary,
                 meta = meta,
             ))
-            val checkpointId = compressed.messageNodes[snapshot.messageNodes.size].currentMessage.id
+            val checkpointId = compressed.messageNodes[current.messageNodes.indexOfFirst { it.id == snapshot.messageNodes.last().id } + 1].currentMessage.id
             session.replaceConversation(compressed.copy(chatSuggestions = emptyList())) to checkpointId
         }
         persistConversationSnapshot(updated)
@@ -5765,7 +6952,7 @@ class ChatService(
                     else -> null
                 }
             }
-            val latest = session.state.value
+            val latest = ContextJournal.policy(session.id).project(session.state.value)
             when (compressionCommitError(snapshot, latest, busy)) {
                 null -> Unit
                 CompressErrorCodes.CONVERSATION_BUSY -> throw CompressRejectedException(
@@ -5839,7 +7026,7 @@ class ChatService(
         withConversationSession(conversationId) { session ->
             initializeSession(session)
             val current = session.state.value
-            if (current.cliSession != null) {
+            if (current.cliSession != null && current.cliSession.agentId != CliAgent.AGY) {
                 throw CompressRejectedException(
                     CompressErrorCodes.CLI_CONVERSATION,
                     context.getString(R.string.cli_compress_unsupported),
@@ -5880,11 +7067,15 @@ class ChatService(
                     invalidateOverflowRetryLocked(session, resetQuota = true)
                     session.compressSuggestion.value = null
                     session.autoCompressHistoryKey = null
-                    session.replaceConversation(
-                        latest.appendClearContextCheckpoint(meta).copy(chatSuggestions = emptyList())
-                    )
+                    val next = latest.appendClearContextCheckpoint(meta).copy(chatSuggestions = emptyList())
+                    if (latest.cliSession?.agentId == CliAgent.AGY) next else session.replaceConversation(next)
                 }
-                persistConversationSnapshot(updated)
+                if (updated.cliSession?.agentId == CliAgent.AGY) {
+                    withContext(NonCancellable) {
+                        persistCliCheckpoint(session, updated)
+                        acpSessionManager?.closeConversation(conversationId)
+                    }
+                } else persistConversationSnapshot(updated)
                 revalidateCacheWarm(conversationId)
                 listContextRecords(updated.messageNodes).last()
             }
@@ -5912,14 +7103,251 @@ class ChatService(
                     cascadeLater = cascadeLater,
                 ) ?: throw NotFoundException("Context checkpoint not found")
                 invalidateOverflowRetryLocked(session)
-                session.replaceConversation(
-                    latest.copy(messageNodes = nextNodes, chatSuggestions = emptyList())
-                ) to removedIds
+                val candidate = latest.copy(messageNodes = nextNodes, chatSuggestions = emptyList())
+                (if (latest.cliSession?.agentId == CliAgent.AGY) candidate else session.replaceConversation(candidate)) to removedIds
             }
-            persistConversationSnapshot(updated)
+            if (updated.cliSession?.agentId == CliAgent.AGY) {
+                withContext(NonCancellable) {
+                    persistCliCheckpoint(session, updated)
+                    acpSessionManager?.closeConversation(conversationId)
+                }
+            } else persistConversationSnapshot(updated)
             revalidateCacheWarm(conversationId)
             removedIds
         }
+    }
+
+    internal suspend fun inspectContext(
+        conversationId: Uuid,
+        role: String = "main",
+        draftParts: List<UIMessagePart> = emptyList(),
+    ): ContextPreview = withContext(Dispatchers.Default) {
+        if (role == "companion") return@withContext requireNotNull(boardSteward).inspectContext(conversationId, draftParts)
+        if (role.startsWith("expert:")) return@withContext requireNotNull(boardSteward).inspectExpert(conversationId, role)
+        require(role == "main")
+        val base = loadConversationReadOnly(conversationId) ?: throw NotFoundException("Conversation not found")
+        val settings = settingsStore.settingsFlow.first()
+        val policy = ContextJournal.policy(conversationId)
+        val assistant = policy.assistant(requireNotNull(settings.getAssistantById(base.assistantId)))
+        val conversation = policy.project(base)
+        val cli = base.cliSession
+        require(cli == null || cli.agentId == CliAgent.AGY)
+        val override = sessions[conversationId]?.modelOverrideId.takeIf { cli == null }
+        val model = cli?.let { cliVirtualModel(it) } ?: requireNotNull(settings.findModelById(override ?: assistant.chatModelId ?: settings.chatModelId))
+        val before = if (cli != null) conversation.activeHistory() else conversation.currentMessages
+        val draft = draftParts.takeUnless { it.isEmptyInputMessage() }
+        val character = activeCharacterOf(base, settings)
+        val sent = draft?.let {
+            tavernInput.processSend(
+                parts = it, assistant = assistant, settings = settings, model = model,
+                conversationId = conversationId, metadata = base.tavernMetadata,
+                variableOverrides = policy.variables,
+                history = conversation.currentMessages.afterContextClear(), ownMacros = RikkihubMacros.resolvers(context, settings, model, assistant),
+                character = character, dice = DiceRecord.selected(assistant, settings, base.diceIds),
+            )
+        }
+        val message = sent?.let {
+            val letters = boardSteward?.lettersFor(base, dryRun = true)
+            val parts = if (cli == null) attachFirstMessageFileSnapshot(it.parts, base, assistant) else it.parts
+            UIMessage(role = MessageRole.USER, parts = StewardRecord.attach(parts, letters))
+        }
+        val all = if (message == null) before else before + message
+        val preparedSettings = sent?.globalVariables?.let { settings.copy(tavern = settings.tavern.copy(globalVariables = it)) } ?: settings
+        val turn = prepareTurn(
+            conversation.copy(tavernMetadata = sent?.metadata ?: conversation.tavernMetadata), assistant, model, all,
+            GenerationType.NORMAL, commit = false, preparedSettings = preparedSettings,
+        )
+        val sections = mutableListOf<ContextSection>()
+        val tools = linkedSetOf<String>()
+        var rebuild = false
+        val contributing = hashSetOf<String>()
+        fun addMessage(msg: UIMessage, source: String) {
+            val id = msg.id.toString().takeIf { !msg.isSynthetic && msg.id != message?.id }
+            if (id != null) contributing.add(id)
+            val text = msg.inspectionText()
+            val kind = when {
+                msg.id == message?.id -> "draft"
+                msg.isContextCheckpoint -> "checkpoint"
+                msg.isSynthetic -> "prompt"
+                else -> "history"
+            }
+            sections += ContextSection(kind, msg.role.name, text, source, id, msg.estimatedTokens())
+        }
+        if (cli != null) {
+            val preview = previewAgy(conversationId, turn)?.first
+            if (preview != null) {
+                rebuild = preview.runtimeAlignment.configSyncStatus in setOf("REBUILD_REQUIRED", "NO_SESSION")
+                for (block in preview.stableSections) {
+                    sections += ContextSection("prompt", block.label, block.content, block.key, tokens = TokenCounter.count(block.content), delivery = block.delivery)
+                }
+                if (preview.postOverrideText.isNotBlank()) sections += ContextSection("prompt", "systemPrompt.append", preview.postOverrideText, "ACP", tokens = TokenCounter.count(preview.postOverrideText), delivery = "SYSTEM_PROMPT_APPEND")
+                if (preview.sessionStartText.isNotBlank()) sections += ContextSection("prompt", "SessionStart", preview.sessionStartText, "AGY", tokens = TokenCounter.count(preview.sessionStartText), delivery = "SESSION_START")
+                tools.addAll(preview.bridgedMcpTools)
+                if (preview.effectiveMode == AgyProfileMode.NATIVE_ALIGNED ||
+                    preview.effectiveMode == AgyProfileMode.WORKSPACE_AGENT && cli.replaceWorkspaceAgentBody
+                ) tools.addAll(preview.allowedBuiltinTools.map { "agy:$it" })
+                if (preview.allowedBuiltinTools.isNotEmpty()) {
+                    sections += ContextSection("tools", "AGY", preview.allowedBuiltinTools.joinToString("\n"), "CLI")
+                }
+                for (block in preview.dynamicSections) {
+                    sections += ContextSection("prompt", block.label, block.content, block.key, tokens = TokenCounter.count(block.content), delivery = block.delivery)
+                }
+                val skipped = preview.runtimeAlignment.worldInfoDedupSkippedCount
+                if (skipped > 0) sections += ContextSection("world_info", "World Info", skipped.toString(), "AGY", omitted = "duplicate")
+            } else {
+                sections += ContextSection("error", "Antigravity CLI", "", omitted = "unavailable")
+            }
+            val visible = companionVisible(conversation, assistant)
+            // A live CLI owns the retained history. A file mounted for a rebuild does not prove it was read.
+            val history = conversation.messageNodes.withoutLocalCommands().mapTo(hashSetOf()) { it.currentMessage.id }
+            before.filter { it.id in history }.forEach { prior ->
+                val id = prior.id.toString()
+                contributing += id
+                sections += ContextSection("history", prior.role.name, prior.inspectionText(), "AGY", id, omitted = "retained")
+            }
+            DiceRecord.systemBlocks(all).forEach { sections += ContextSection("dice", "Dice", it, "RikkiHub") }
+            if (message != null) addMessage(cliUserBlocks(message, visible), "ACP")
+        } else {
+            val snapshot = toolSnapshotProviderFor(
+                conversationId, assistant.id, assistant.workspaceId, model, override,
+                settings.promptTexts(assistant), settings.promptTexts(null), assistant, preview = base,
+            )()
+            val ctx = TransformerContext(
+                context = context, model = model, assistant = assistant, settings = settings,
+                workspaceCwd = conversation.workspaceCwd, workspaceCwdScoped = conversation.workspaceCwdScoped,
+                workspaceCapabilities = snapshot.workspaceCapabilities, turn = turn,
+            )
+            val own = requestPromptSection(assistant, memoriesFor(assistant), settings, snapshot, model, all).removePrefix("\n")
+            val limited = all.limitContext(assistant.contextMessageLimit)
+            val history = TimeReminderTransformer.transform(ctx, limited)
+            val assembled = turn.build(history, own)
+            val visible = companionVisible(conversation, assistant)
+            val transformers = listOf(DocumentAsPromptTransformer, WorkspaceFileSnapshotTransformer,
+                templateTransformer, workspaceReminderTransformer, MessageTitleConventionTransformer, DiceTransformer,
+                BoardTransformer { visible })
+            val upload = listOf(filesManager.uploadDir())
+            var transformed = withContext(Dispatchers.IO) {
+                assembled.map { msg ->
+                    if (msg.parts.none { it is UIMessagePart.Document }) msg else msg.copy(parts = msg.parts.map { part ->
+                        if (part is UIMessagePart.Document && resolveSafeLocalFile(part.url, upload) == null) {
+                            UIMessagePart.Text("[File: ${part.fileName}]")
+                        } else part
+                    })
+                }
+            }
+            for (transformer in transformers) transformed = transformer.transform(ctx, transformed)
+            for (msg in transformed) addMessage(msg, if (msg.isSynthetic) "RikkiHub" else msg.role.name)
+            for (tool in snapshot.tools) {
+                tools += tool.name
+                val schema = tool.parameters()?.let { kotlinx.serialization.json.Json.encodeToString(InputSchema.serializer(), it) }
+                val text = listOfNotNull(tool.description, schema).joinToString("\n")
+                sections += ContextSection("tools", tool.name, text, snapshot.toolCategories[tool.name]?.name ?: "API",
+                    tokens = TokenCounter.count(text))
+            }
+        }
+        tools += policy.disabledTools
+        for (node in base.messageNodes) {
+            val msg = node.currentMessage
+            val id = msg.id.toString()
+            if (id in contributing || msg.isClearContextCheckpoint) continue
+            val reason = when (id) {
+                in policy.excluded -> "excluded"
+                in policy.invalidated -> "invalidated"
+                else -> "history"
+            }
+            sections += ContextSection("history", msg.role.name, msg.inspectionText(), msg.role.name, id, omitted = reason)
+        }
+        val omissions = sections.associate { it.messageId to it.omitted }
+        for (msg in base.currentMessages) sections += msg.toolSections(policy, omissions[msg.id.toString()])
+        for (id in policy.excluded) {
+            val old = base.currentMessages.firstOrNull { it.id.toString() == id } ?: continue
+            val text = old.toRawText().trim()
+            if (text.length < 6) continue
+            val quote = text.take(64)
+            for (later in base.currentMessages.dropWhile { it.id != old.id }.drop(1)) {
+                if (later.id.toString() in contributing && quote in later.toRawText()) {
+                    sections += ContextSection("history", later.role.name, quote, id, later.id.toString(), omitted = "reference")
+                }
+            }
+        }
+        for (item in turn.contextSources()) sections += item
+        DiceRecord.of(message?.parts.orEmpty()).orEmpty().forEach { die ->
+            sections += ContextSection("variables", die.name, "${die.roll} → ${die.value}\n${die.text}", "Dice")
+        }
+        val meter = contextMeter(base, settings, assistant, model)
+        val local = cli != null && draft?.filterIsInstance<UIMessagePart.Text>()?.firstOrNull()?.text?.let {
+            CliInput.parse(it) != CliInput.Prompt || CliInput.slashName(it) == "compact"
+        } == true
+        val config = settings.compression.resolvedFor(base.compression)
+        val willCompress = cli == null && config.mode == AutoCompressMode.AUTO &&
+            (usagePercent(conversation.contextUsage(draftParts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }).tokens,
+                compressionInputBudget(model, assistant.maxTokens)) ?: 0) >= config.triggerPercent
+        val token = if (sent != null && message != null && !local && !willCompress &&
+            sessions[conversationId]?.isGenerating != true && !base.hasPendingApproval
+        ) {
+            val key = Uuid.random().toString()
+            val ticket = PreviewTicket(base, settings, policy, draftParts, sent, turn, message, override, specialistRevision.get())
+            synchronized(previews) {
+                if (previews.size >= 4) previews.remove(previews.keys.first())
+                previews[key] = ticket
+            }
+            appScope.launch {
+                delay(300_000)
+                synchronized(previews) { previews.remove(key) }
+            }
+            key
+        } else null
+        val linked = sections.map { section ->
+            val origin = when {
+                section.origin != null || section.messageId != null || section.kind == "draft" -> null
+                section.source == "memory" -> "memory/${assistant.id}"
+                section.source == "skills" -> "skills"
+                section.source == "bridged_tools" || section.kind == "tools" -> "tools"
+                section.source.startsWith("character") && base.characterId != null -> "character/${base.characterId}"
+                section.kind == "dice" || section.source == "Dice" -> "dice"
+                section.source.removePrefix("preset:") in turn.libraryIdentifiers -> "library"
+                section.delivery in setOf("SYSTEM_PROMPT_APPEND", "SESSION_START", "WORKSPACE_AGENT_FILE") -> "cli"
+                section.kind in setOf("prompt", "template", "variables") -> "assistant/${assistant.id}"
+                else -> null
+            }
+            if (origin != null) section.copy(origin = origin) else section
+        }
+        ContextPreview(role, meter, policy, linked, tools.toList(), token, cli != null, rebuild)
+    }
+
+    internal suspend fun editContext(conversationId: Uuid, edit: ContextEdit) = withConversationSession(conversationId) { session ->
+        initializeSession(session)
+        val roles = edit.alsoApplyTo + edit.role
+        require(roles.all { it == "main" || it == "companion" || it.startsWith("expert:") && Uuid.parseOrNull(it.substringAfter(':')) != null })
+        require(edit.policy.compressionHint?.let { it > 0 } != false)
+        val base = session.state.value
+        val engine = boardSteward
+        suspend fun applyEdit() {
+            require(ContextJournal.policy(conversationId, edit.role) == edit.previous)
+            val companion = if ("companion" in roles && engine != null) {
+                engine.virtualConversation(conversationId, base.assistantId, engine.observeMessages(conversationId).first())
+            } else null
+            session.withPersistence {
+                synchronized(session) {
+                    requireIdle(session, conversationId)
+                    requireNotAlreadyCompressing(session)
+                    require(base == session.state.value)
+                }
+                val changed = edit.previous.copy(compressionHint = edit.policy.compressionHint) != edit.policy
+                if (changed && "main" in roles) {
+                    stopCacheWarm(conversationId, "Context changed")
+                    invalidateOverflowRetryLocked(session, resetQuota = true)
+                    if (base.cliSession?.agentId == CliAgent.AGY) {
+                        acpSessionManager?.closeConversation(conversationId)
+                        if (!base.newConversation) persistCliCheckpoint(session, base)
+                        else session.updateState { it.copy(cliSession = it.cliSession?.reset()) }
+                    }
+                }
+                ContextJournal.updatePolicies(conversationId, edit, base, companion)
+            }
+        }
+        if (engine != null && roles.any { it != "main" }) engine.changeContext(conversationId, ::applyEdit)
+        else applyEdit()
     }
 
     /** 计算当前会话（及可选草稿输入）的上下文分项构成。预演酒馆回合时严格只读（`dryRun = true`）。 */
@@ -5927,11 +7355,12 @@ class ChatService(
         conversationId: Uuid,
         draftParts: List<UIMessagePart> = emptyList(),
     ): ContextUsageBreakdown = withContext(Dispatchers.Default) {
-        val conversation = loadConversationReadOnly(conversationId)
-            ?: throw NotFoundException("Conversation not found")
+        val policy = ContextJournal.policy(conversationId)
+        val conversation = policy.project(loadConversationReadOnly(conversationId)
+            ?: throw NotFoundException("Conversation not found"))
         val settings = settingsStore.settingsFlow.first()
         val conversationAssistant = settings.getAssistantById(conversation.assistantId)
-        val assistant = conversationAssistant ?: settings.getCurrentAssistant().copy(workspaceId = null)
+        val assistant = policy.assistant(conversationAssistant ?: settings.getCurrentAssistant().copy(workspaceId = null))
         val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
         val activeMessages = conversation.currentMessages.limitContext(assistant.contextMessageLimit)
         val memories = memoriesFor(assistant)
@@ -5960,6 +7389,7 @@ class ChatService(
             val workspace = conversationAssistant?.workspaceId?.toString()?.let { workspaceRepository.getById(it) }
             val snapshot = runCatching {
                 chatToolFactory.createSnapshot(
+                    disabledTools = policy.disabledTools,
                     settings = settings,
                     assistant = assistant,
                     model = model,
@@ -5967,8 +7397,9 @@ class ChatService(
                     workspace = workspace,
                     conversationId = conversation.id,
                     workspaceCwdScoped = conversation.workspaceCwdScoped,
+                    conversation = conversation,
                 )
-            }.getOrNull()
+            }.getOrNull()?.let(policy::filter)
 
             if (snapshot != null) {
                 codemodeManagedToolCount = snapshot.workspaceCapabilities?.codemodeManagedToolCount ?: 0
@@ -6075,7 +7506,7 @@ class ChatService(
         var attachmentCount = 0
         val draftTokens: Int
         withContext(Dispatchers.IO) {
-            val docReader: (UIMessagePart.Document) -> String = DocumentAsPromptTransformer::readDocumentContent
+            val docReader: (UIMessagePart.Document) -> String = { DocumentAsPromptTransformer.readDocumentContent(it) }
             activeMessages.forEach { message ->
                 message.parts.forEach { part ->
                     val partTokens = estimateAttachmentPartTokens(part, docReader)
@@ -6184,7 +7615,12 @@ class ChatService(
 
     fun updateConversationState(conversationId: Uuid, update: (Conversation) -> Conversation) {
         getOrCreateSession(conversationId).updateState { old ->
-            update(old).also { checkFilesDelete(it, old) }
+            update(old).copy(
+                collaborationOverride = old.collaborationOverride,
+                subagents = old.subagents,
+                revision = old.revision,
+                generation = old.generation,
+            ).also { checkFilesDelete(it, old) }
         }
         revalidateCacheWarm(conversationId)
     }
@@ -6196,12 +7632,18 @@ class ChatService(
     ) = withConversationSession(conversationId) { session ->
         // A history metadata edit must NOT switch the currently selected assistant.
         initializeSession(session)
-        session.updateMetadata(update) { updated ->
-            revalidateCacheWarm(conversationId)
-            persist(updated)
-            // Single-column writes advance the durable revision too.
-            adoptDurableVersion(conversationId)
-        }
+        updateSessionMetadata(session, update, persist)
+    }
+
+    private suspend fun updateSessionMetadata(
+        session: ConversationSession,
+        update: (Conversation) -> Conversation,
+        persist: suspend (Conversation) -> Unit,
+    ) = session.updateMetadata(update) { updated ->
+        revalidateCacheWarm(session.id)
+        persist(updated)
+        // Single-column writes advance the durable revision too.
+        adoptDurableVersion(session.id)
     }
 
     /** 会话自己的压缩设置（档位、模板）；null 或全空 = 全部跟随全局。单列写，不受生成 / 压缩占用影响。 */
@@ -6213,6 +7655,82 @@ class ChatService(
         update = { it.copy(compression = override?.takeUnless { value -> value.isEmpty }) },
         persist = { conversationRepo.updateCompression(conversationId, it.compression) },
     )
+
+    private suspend fun subagentRoute(assistantId: Uuid, conversationId: Uuid?): CompanionRoute {
+        val source = if (conversationId == null) {
+            // A fixed key gives the assistant editor a stable revision without creating a chat.
+            Conversation(id = assistantId, assistantId = assistantId, messageNodes = emptyList())
+        } else {
+            sessions[conversationId]?.takeIf { it.isInitialized }?.state?.value
+                ?: conversationRepo.getConversationById(conversationId)
+                ?: throw MutationConflictException("Conversation no longer exists")
+        }
+        if (source.assistantId != assistantId) throw MutationConflictException("Conversation owner changed")
+        return requireNotNull(boardSteward?.route(source)) { "Collaboration is unavailable" }
+    }
+
+    internal suspend fun subagentState(assistantId: Uuid, conversationId: Uuid?): SubagentState =
+        chatToolFactory.specialists.subagentState(
+            subagentRoute(assistantId, conversationId), defaults = conversationId == null,
+        ).first
+
+    internal suspend fun editSubagents(
+        assistantId: Uuid,
+        conversationId: Uuid?,
+        edit: SubagentEdit,
+    ): SubagentState {
+        val route = subagentRoute(assistantId, conversationId)
+        val (_, next) = chatToolFactory.specialists.subagentState(route, conversationId == null, edit)
+        if (conversationId == null) {
+            if (next != route.assistant.subagents) settingsStore.mutate { latest ->
+                if (latest.getAssistantById(assistantId) != route.assistant) {
+                    throw MutationConflictException("Assistant permissions changed")
+                }
+                latest.copy(assistants = latest.assistants.map {
+                    if (it.id == assistantId) it.copy(subagents = next) else it
+                })
+            }
+        } else if (next != route.conversation.subagents) {
+            withConversationSession(conversationId) { session ->
+                initializeSession(session)
+                if (session.isGenerating || session.isCompressing) {
+                    throw MutationConflictException("Conversation is busy")
+                }
+                materializeConversation(conversationId)
+                val expected = route.conversation
+                checkNotNull(boardSteward).changeSubagents(conversationId) {
+                    val latest = subagentRoute(assistantId, conversationId)
+                    if (latest.identity != route.identity || session.isGenerating) {
+                        throw MutationConflictException("Conversation permissions changed")
+                    }
+                    session.updateCollaboration(
+                        expected, expected.collaborationOverride, conversationRepo::updateCollaboration, next,
+                    )
+                }
+                revalidateCacheWarm(conversationId)
+                scheduleWorkspacePendingRepair(conversationId, "subagent settings changed")
+            }
+        }
+        return subagentState(assistantId, conversationId)
+    }
+
+    suspend fun updateConversationCollaboration(
+        conversationId: Uuid,
+        config: CollaborationConfig?,
+        expectedSource: Conversation? = null,
+    ) = withConversationSession(conversationId) { session ->
+        initializeSession(session)
+        val expected = session.state.value
+        if (expectedSource != null && (expectedSource.id != expected.id ||
+                expectedSource.generation != expected.generation || expectedSource.assistantId != expected.assistantId ||
+                expectedSource.collaborationOverride != expected.collaborationOverride)
+        ) throw MutationConflictException("Collaboration settings changed. Refresh and try again.")
+        require(!CreatorAssistantDefinition.isCreator(expected.assistantId)) { "Collaboration unavailable for creator" }
+        materializeConversation(conversationId)
+        val save: suspend () -> Unit = { session.updateCollaboration(expected, config, conversationRepo::updateCollaboration) }
+        if (boardSteward == null) save() else boardSteward.changeConfiguration(conversationId, save)
+        revalidateCacheWarm(conversationId)
+    }
 
     suspend fun toggleConversationPin(conversationId: Uuid) = updateSessionMetadata(
         conversationId,
@@ -6276,6 +7794,21 @@ class ChatService(
                     val target = folder?.takeIf { it.assistantId == latest.assistantId }?.id
                     if (latest.folderId == target) latest else latest.copy(folderId = target)
                 }
+            }
+        }
+    }
+
+    /**
+     * 把还没落库的空会话写进数据库：看板等表用外键引用会话，第一次写入前会话行必须存在。
+     * 普通保存会跳过没有标题和消息的新会话（见 [persistConversationSnapshot]），这里是显式要求落库。
+     */
+    suspend fun materializeConversation(conversationId: Uuid) {
+        withConversationSession(conversationId) { session ->
+            initializeSession(session)
+            session.withPersistence {
+                if (conversationRepo.existsConversationById(conversationId)) return@withPersistence
+                val conversation = session.state.value.fillModelSnapshots(settingsStore.settingsFlow.value)
+                adoptDurableVersion(conversationId, conversationRepo.insertConversation(conversation))
             }
         }
     }
@@ -6381,7 +7914,7 @@ class ChatService(
                     session.withPersistence {
                         val revision = conversationRepo.persistConversationCas(created, operationId)
                         val version = ConversationVersion(0, created.generation, revision)
-                        session.replaceConversation(created.copy(revision = revision))
+                        session.updateState { created.copy(revision = revision) }
                         version
                     }
                 }
@@ -6409,7 +7942,7 @@ class ChatService(
                     throw MutationConflictException("conversation $conversationId restore baseline changed")
                 val restored = conversationRepo.restoreConversation(conversationId, durable.generation, operationId)
                 sessions[conversationId]?.let { session ->
-                    session.withPersistence { session.replaceConversation(restored) }
+                    session.withPersistence { session.updateState { restored } }
                 }
                 ConversationVersion(0, restored.generation, restored.revision)
             }
@@ -6418,7 +7951,7 @@ class ChatService(
                 if (conversationRepo.isDirtyConversation(conversationId))
                     throw me.rerere.rikkihub.data.mutation.ConversationDirtyException(conversationId.toString())
                 requireIdle(session, conversationId)
-                session.withPersistence {
+                suspend fun commit() = session.withPersistence {
                     val current = session.state.value
                     requireExpected(current, expected)
                     registry.requireOrdinaryAssistantId(current.assistantId)
@@ -6434,6 +7967,14 @@ class ChatService(
                     revalidateCacheWarm(conversationId)
                     ConversationVersion(0, committed.generation, revision)
                 }
+                if (command is ConversationMutationCommand.SetCollaboration && boardSteward != null) {
+                    lateinit var version: ConversationVersion
+                    boardSteward.changeConfiguration(conversationId) {
+                        requireIdle(session, conversationId)
+                        version = commit()
+                    }
+                    version
+                } else commit()
             }
         }
     }
@@ -6647,8 +8188,9 @@ class ChatService(
         val assistant = settings.getAssistantById(currentConversation.assistantId)
             ?: settings.getCurrentAssistant()
         val isCli = currentConversation.cliSession != null
+        val edited = tavernInput.processEdit(parts, assistant, settings, activeCharacterOf(currentConversation, settings))
         val processedParts = importAttachmentsIntoScope(
-            tavernInput.processEdit(parts, assistant, settings, activeCharacterOf(currentConversation, settings)),
+            if (currentConversation.cliSession?.agentId == CliAgent.AGY) CliInput.markAgyCommand(parts, edited) else edited,
             currentConversation, assistant,
         )
         persistConversationUpdate(conversationId, invalidateOverflow = true) { latest ->
@@ -6691,6 +8233,7 @@ class ChatService(
                     val model = cli?.let(::cliVirtualModel)
                         ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId) ?: Model()
                     val rolled = tavernInput.processReroll(
+                        variableOverrides = ContextJournal.policy(conversationId).variables,
                         parts = message.parts,
                         dice = dice,
                         assistant = assistant,
@@ -6698,7 +8241,9 @@ class ChatService(
                         model = model,
                         conversationId = conversationId,
                         metadata = conversation.tavernMetadata,
-                        history = messages.subList(0, index),
+                        history = ContextJournal.policy(conversationId).project(conversation.copy(
+                            messageNodes = conversation.messageNodes.take(index),
+                        )).currentMessages.afterContextClear(),
                         ownMacros = RikkihubMacros.resolvers(context, settings, model, assistant),
                         character = activeCharacterOf(conversation, settings),
                     )
@@ -6773,6 +8318,12 @@ class ChatService(
         )
 
         saveConversation(forkConversation.id, forkConversation)
+        boardRepository.copyForFork(
+            sourceConversationId = conversationId.toString(),
+            forkConversationId = forkConversation.id.toString(),
+            assistantId = currentConversation.assistantId.toString(),
+            pathMessageIds = forkConversation.currentMessages.map { it.id.toString() },
+        )
         // 复制过来的轮次由原对话负责整理
         memoryConsolidationScheduler.onConversationForked(forkConversation)
         return forkConversation
@@ -6781,12 +8332,23 @@ class ChatService(
     suspend fun selectMessageNode(
         conversationId: Uuid,
         nodeId: Uuid,
-        selectIndex: Int
+        selectIndex: Int,
+        expectedCurrentId: Uuid? = null,
+        expectedTargetId: Uuid? = null,
     ) {
         val session = getOrCreateSession(conversationId)
         val switched = session.withPersistence {
             val targetNode = session.state.value.messageNodes.firstOrNull { it.id == nodeId }
                 ?: throw NotFoundException("Message node not found")
+            if (expectedCurrentId != null || expectedTargetId != null) {
+                requireIdle(session, conversationId)
+                if (specialistApprovals.pending.value.any { it.conversationId == conversationId.toString() }) {
+                    throw ConversationBusyException(conversationId.toString(), listOf("PENDING_APPROVAL"))
+                }
+                if (expectedCurrentId != targetNode.currentMessage.id || targetNode.messages.getOrNull(selectIndex)?.id != expectedTargetId) {
+                    throw MutationConflictException("Reply versions changed. Refresh and try again.")
+                }
+            }
             if (selectIndex !in targetNode.messages.indices) throw BadRequestException("Invalid selectIndex")
             if (targetNode.selectIndex == selectIndex) return@withPersistence false
             // 先使恢复目标失效，避免分支写入期间安装续写。
@@ -7023,9 +8585,10 @@ class ChatService(
     }
 
     // 停止当前会话生成任务（不清理会话缓存）
-    suspend fun stopGeneration(conversationId: Uuid) {
+    suspend fun stopGeneration(conversationId: Uuid, expectedReply: Uuid? = null) {
         val session = sessions[conversationId] ?: return
         val jobs = synchronized(session) {
+            if (expectedReply != null && (session.replyMessageId.value != expectedReply || session.getJob()?.isActive != true)) return
             session.messageQueue.pause()
             session.discardMessageRun()
             session.cancelJobs()
@@ -7075,7 +8638,7 @@ internal fun preserveMonotonicToolCheckpoints(
                 if (prevMeta != null) {
                     val curMeta = next.metadata.orEmpty()
                     val preservedKeys = buildMap {
-                        listOf("codemode_run_id", "codemode_approval_grant").forEach { key ->
+                        listOf("codemode_run_id", "codemode_approval_grant", COLLABORATION_GRANT).forEach { key ->
                             if (key !in curMeta && key in prevMeta) {
                                 put(key, prevMeta[key]!!)
                             }
@@ -7117,72 +8680,118 @@ internal fun cliVirtualModel(cli: ConversationCliSession, contextTokens: Int = 2
         contextLength = contextTokens.coerceAtLeast(1),
     )
 
-internal suspend fun applyCliChoices(acp: AcpSession, cli: ConversationCliSession) {
-    if (acp.runtime.value.configOptions.isNotEmpty()) {
-        val explicitModelId = cli.modelId?.takeIf { it.isNotBlank() }
-        val explicitModeId = cli.modeId?.takeIf { it.isNotBlank() }
+/**
+ * Applies [cli]'s saved config/model/mode choices to [acp], falling back from `set_config_option` to legacy
+ * `setModel`/`setMode` when needed. Returns the list of unmet choice labels (empty when all applied).
+ */
+internal suspend fun applyCliChoices(acp: AcpSession.Channel, cli: ConversationCliSession): List<String> {
+    val failed = mutableListOf<String>()
+    val explicitModelId = cli.modelId?.takeIf { it.isNotBlank() }
+    val explicitModeId = cli.modeId?.takeIf { it.isNotBlank() }
+    val hasConfigOptions = acp.runtime.value.configOptions.isNotEmpty()
+    var modelHandledByConfig = false
+    var modeHandledByConfig = false
+    if (hasConfigOptions) {
         for ((id, value) in cli.configValues) {
             val runtime = acp.runtime.value
-            val option = runtime.configOptions.firstOrNull { it.id == id } ?: continue
+            val option = runtime.configOptions.firstOrNull { it.id == id }
+            if (option == null) {
+                failed += "$id=$value"
+                continue
+            }
             if (explicitModelId != null && option.category == "model") continue
             if (explicitModeId != null && option.category == "mode") continue
-            if (option.currentValue != value && option.options.any { it.id == value }) {
-                try {
-                    acp.setConfigOption(id, value)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Throwable) {
-                }
+            if (option.currentValue == value) continue
+            if (option.options.none { it.id == value }) {
+                failed += "${option.name.ifBlank { id }}=$value"
+                continue
+            }
+            try {
+                acp.setConfigOption(id, value)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                failed += "${option.name.ifBlank { id }}=$value"
             }
         }
         if (explicitModelId != null) {
             val runtime = acp.runtime.value
             val modelOpt = runtime.configOptions.firstOrNull { it.category == "model" }
-            if (modelOpt != null && modelOpt.currentValue != explicitModelId && modelOpt.options.any { it.id == explicitModelId }) {
-                try {
-                    acp.setConfigOption(modelOpt.id, explicitModelId)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Throwable) {
+            if (modelOpt != null) {
+                modelHandledByConfig = true
+                if (modelOpt.currentValue != explicitModelId) {
+                    if (modelOpt.options.any { it.id == explicitModelId }) {
+                        try {
+                            acp.setConfigOption(modelOpt.id, explicitModelId)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            modelHandledByConfig = false
+                        }
+                    } else if (runtime.models.any { it.id == explicitModelId }) {
+                        modelHandledByConfig = false
+                    } else {
+                        failed += explicitModelId
+                    }
                 }
             }
         }
         if (explicitModeId != null) {
             val runtime = acp.runtime.value
             val modeOpt = runtime.configOptions.firstOrNull { it.category == "mode" }
-            if (modeOpt != null && modeOpt.currentValue != explicitModeId && modeOpt.options.any { it.id == explicitModeId }) {
-                try {
-                    acp.setConfigOption(modeOpt.id, explicitModeId)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Throwable) {
+            if (modeOpt != null) {
+                modeHandledByConfig = true
+                if (modeOpt.currentValue != explicitModeId) {
+                    if (modeOpt.options.any { it.id == explicitModeId }) {
+                        try {
+                            acp.setConfigOption(modeOpt.id, explicitModeId)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            modeHandledByConfig = false
+                        }
+                    } else if (runtime.modes.any { it.id == explicitModeId }) {
+                        modeHandledByConfig = false
+                    } else {
+                        failed += explicitModeId
+                    }
                 }
             }
         }
-        return
     }
-    cli.modelId?.takeIf { it.isNotBlank() }?.let { desired ->
+    if (explicitModelId != null && !modelHandledByConfig) {
         val runtime = acp.runtime.value
-        if (desired != runtime.currentModelId && runtime.models.any { it.id == desired }) {
-            try {
-                acp.setModel(desired)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
+        if (explicitModelId != runtime.currentModelId) {
+            if (runtime.models.any { it.id == explicitModelId }) {
+                try {
+                    acp.setModel(explicitModelId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    failed += explicitModelId
+                }
+            } else {
+                failed += explicitModelId
             }
         }
     }
-    cli.modeId?.takeIf { it.isNotBlank() }?.let { desired ->
+    if (explicitModeId != null && !modeHandledByConfig) {
         val runtime = acp.runtime.value
-        if (desired != runtime.currentModeId && runtime.modes.any { it.id == desired }) {
-            try {
-                acp.setMode(desired)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
+        if (explicitModeId != runtime.currentModeId) {
+            if (runtime.modes.any { it.id == explicitModeId }) {
+                try {
+                    acp.setMode(explicitModeId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    failed += explicitModeId
+                }
+            } else {
+                failed += explicitModeId
             }
         }
     }
+    return failed
 }
 
 internal fun resolveInitialCliSession(
@@ -7244,7 +8853,9 @@ internal fun applyEditedMessageNodes(
         val safeParts = sanitizeEditedCodemodeParts(original.parts, processedParts).let { parts ->
             // 掷骰结果只由服务端写：编辑保留发送时的结果，客户端带来的一律丢掉
             val record = dice ?: DiceRecord.of(original)
-            if (record == null) DiceRecord.strip(parts) else DiceRecord.attach(parts, record)
+            val diced = if (record == null) DiceRecord.strip(parts) else DiceRecord.attach(parts, record)
+            // 看板记录和总管信件同理：只认发送时冻结的那份
+            StewardRecord.attach(BoardRecord.attach(diced, BoardRecord.of(original)), StewardRecord.of(original))
         }
         if (original.isContextCheckpoint) {
             // 摘要原地改写：新建分支会丢掉检查点标记，删除摘要时还会露出旧版本
@@ -7314,8 +8925,9 @@ private fun sanitizeEditedCodemodeParts(
             origTool.approvalState == safeApprovalState
         val origStoreWrites = origMeta?.get("codemode_store_writes")
         val origGrant = if (unchangedTool) origMeta?.get("codemode_approval_grant") else null
+        val collaboration = origMeta?.get(COLLABORATION_GRANT)
         val origPendingSnap = if (unchangedTool) origMeta?.get("codemode_pending_snapshot") else null
-        if (meta == null && origStoreWrites == null && origGrant == null && origPendingSnap == null &&
+        if (meta == null && origStoreWrites == null && origGrant == null && origPendingSnap == null && collaboration == null &&
             safeApprovalState == part.approvalState
         ) {
             return@mapIndexed part
@@ -7324,6 +8936,8 @@ private fun sanitizeEditedCodemodeParts(
             remove("codemode_approval_grant")
             remove("codemode_store_writes")
             remove("codemode_pending_snapshot")
+            remove(COLLABORATION_GRANT)
+            if (collaboration != null) put(COLLABORATION_GRANT, JsonPrimitive(""))
             if (origStoreWrites != null) put("codemode_store_writes", origStoreWrites)
             if (origGrant != null) put("codemode_approval_grant", origGrant)
             if (origPendingSnap != null) put("codemode_pending_snapshot", origPendingSnap)
@@ -7388,7 +9002,7 @@ internal suspend fun cliPromptBlocks(
     filesScope: String? = null,
     exposeUpload: Boolean = false,
     allowedImageDirs: List<File> = emptyList(),
-    readDocumentText: suspend (UIMessagePart.Document) -> String = ::readBoundedDocumentText,
+    readDocumentText: suspend (UIMessagePart.Document) -> String = { readBoundedDocumentText(it) },
 ): List<JsonObject> = message.parts.flatMap { part ->
     when (part) {
         is UIMessagePart.Text -> listOfNotNull(part.text.takeIf { it.isNotBlank() }?.let(::cliTextBlock))

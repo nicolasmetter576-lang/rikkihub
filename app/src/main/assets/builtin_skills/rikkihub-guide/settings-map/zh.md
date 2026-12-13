@@ -12,6 +12,21 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - AMOLED 暗色模式
   - 强劲模式
 - 界面
+  - 工作区 Markdown 字号效果 [switch]
+  - 代码块自动换行 [switch]
+  - 代码块自动折叠 [switch]
+  - 显示行号 [switch]
+- 消息显示
+  - 聊天字体
+  - 自定义字体
+  - 聊天字号
+  - 字重
+  - 行间距
+  - 段间距
+  - 字间距
+  - Markdown 渲染 [switch]
+  - 启用 LaTeX 渲染 [switch]
+  - 引号内文字高亮 [switch]
   - 显示用户头像 [switch]
   - 显示助手消息气泡 [switch]
   - 气泡不透明度
@@ -23,15 +38,6 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 自动折叠思考 [switch]
   - 折叠长的用户消息 [switch]
   - 超过多少字折叠
-  - 启用 LaTeX 渲染 [switch]
-  - 引号内文字高亮 [switch]
-  - 工作区 Markdown 字号效果 [switch]
-  - 聊天字体
-  - 自定义字体
-  - 聊天字体大小
-  - 代码块自动换行 [switch]
-  - 代码块自动折叠 [switch]
-  - 显示行号 [switch]
 - 常规
   - 启动时新建对话
   - 切换助手时新建对话
@@ -143,11 +149,12 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 ## 对话与助手
 
 - 助手
-- 子代理预设
+- 专家库
 - 快捷消息
 - 提示词库
 - 世界书
 - 骰子
+- 看板库
 - 润色
   - 带上对话上下文 [switch]
   - 带上的消息条数
@@ -181,6 +188,12 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 - Agent Skills
 - 工具
   - 并行执行工具调用
+  - 向专属助手或总管求助
+  - 调用专家
+  - 向专家分派任务
+  - 提交审阅报告
+  - Fusion 专属助手系统提示词
+  - Trine 总管系统提示词
 - 提示词模板
 
 ## 写作

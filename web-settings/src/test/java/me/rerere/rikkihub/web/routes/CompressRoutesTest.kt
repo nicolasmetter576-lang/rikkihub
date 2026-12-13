@@ -70,11 +70,14 @@ class CompressRoutesTest {
         val dto = CompressState(
             CompressStatus.FAILED, CompressOrigin.WEB, startedAt = 1, finishedAt = 2,
             errorCode = CompressErrorCodes.CONVERSATION_CHANGED, errorMessage = "changed",
+            cliOperationId = "op", cliNative = true,
         ).toDto(id)
         assertEquals(id.toString(), dto.conversationId)
         assertEquals("failed", dto.status)
         assertEquals("web", dto.origin)
         assertEquals(CompressErrorCodes.CONVERSATION_CHANGED, dto.errorCode)
+        assertEquals("op", dto.cliOperationId)
+        assertTrue(dto.cliNative)
     }
 
     @Test

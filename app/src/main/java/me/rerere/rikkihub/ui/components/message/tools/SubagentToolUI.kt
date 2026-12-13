@@ -17,8 +17,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -39,7 +41,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import me.rerere.ai.ui.SubagentMetadata
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.hugeicons.HugeIcons
@@ -55,8 +60,12 @@ import me.rerere.rikkihub.ui.components.richtext.DiffRemovedColor
 import me.rerere.rikkihub.ui.components.richtext.HighlightCodeBlock
 import me.rerere.rikkihub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkihub.ui.components.richtext.ZoomableAsyncImage
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.pages.extensions.workspace.specialistCapabilitiesText
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.utils.JsonInstantPretty
+import me.rerere.rikkihub.utils.writeClipboardText
+import kotlin.uuid.Uuid
 
 /** 详情页打开期间, 运行中日志的轮询间隔 */
 private const val SUBAGENT_LOG_POLL_MS = 500L
@@ -86,7 +95,7 @@ object SubagentToolUI : ToolUIRenderer {
         val taskName = subagentTaskName(
             metadata = metadata,
             description = context.arguments.getStringContent("description"),
-            prompt = context.arguments.getStringContent("prompt"),
+            prompt = subagentPromptArg(context.arguments),
         )
         return subagentHeaderLine(
             taskName = taskName,
@@ -99,7 +108,7 @@ object SubagentToolUI : ToolUIRenderer {
     }
 
     override fun hasSummary(context: ToolUIContext): Boolean =
-        context.tool.isExecuted || context.arguments.getStringContent("prompt") != null
+        context.tool.isExecuted || subagentPromptArg(context.arguments) != null
 
     @Composable
     override fun Summary(context: ToolUIContext) {
@@ -114,7 +123,7 @@ object SubagentToolUI : ToolUIRenderer {
                     color = subagentStatusColor(status),
                 )
             }
-            val summary = metadata?.summary ?: context.arguments.getStringContent("prompt").orEmpty()
+            val summary = metadata?.summary?.takeIf { it.isNotBlank() } ?: subagentPromptArg(context.arguments).orEmpty()
             if (summary.isNotBlank()) {
                 Text(
                     text = summary,
@@ -140,8 +149,22 @@ object SubagentToolUI : ToolUIRenderer {
             DefaultToolPreview(context = context)
             return
         }
-        SubagentRunPreview(context)
+        SubagentRunPreview(metadata, context)
     }
+}
+
+internal fun subagentPromptArg(arguments: JsonElement?): String? {
+    arguments.getStringContent("prompt")?.takeIf { it.isNotBlank() }?.let { return it }
+    arguments.getStringContent("task")?.takeIf { it.isNotBlank() }?.let { return it }
+    val obj = arguments?.jsonObjectOrNull ?: return null
+    val rawNested = obj["Arguments"] ?: obj["arguments"] ?: return null
+    val nested = when (rawNested) {
+        is JsonObject -> rawNested
+        is JsonPrimitive -> rawNested.contentOrNull?.let { runCatching { JsonInstant.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+        else -> null
+    } ?: return null
+    return nested.getStringContent("task")?.takeIf { it.isNotBlank() }
+        ?: nested.getStringContent("prompt")?.takeIf { it.isNotBlank() }
 }
 
 internal fun shouldFallbackSubagentPreview(
@@ -219,7 +242,7 @@ private fun rememberSubagentElapsedSeconds(metadata: SubagentMetadata?, running:
 
 /** 原始 status 字符串到本地化标签 */
 @Composable
-private fun subagentStatusLabel(status: String): String = stringResource(
+internal fun subagentStatusLabel(status: String): String = stringResource(
     when (status) {
         "running" -> R.string.tool_ui_subagent_state_running
         "ok" -> R.string.tool_ui_subagent_state_ok
@@ -227,6 +250,8 @@ private fun subagentStatusLabel(status: String): String = stringResource(
         "error" -> R.string.tool_ui_subagent_state_error
         "cancelled" -> R.string.tool_ui_subagent_state_cancelled
         "interrupted" -> R.string.tool_ui_subagent_state_interrupted
+        "timeout" -> R.string.specialist_timeout
+        "config_invalid", "unavailable" -> R.string.specialist_unavailable
         "model_unavailable" -> R.string.tool_ui_subagent_state_model_unavailable
         "prompt_too_long" -> R.string.tool_ui_subagent_state_prompt_too_long
         "context_too_long" -> R.string.tool_ui_subagent_state_context_too_long
@@ -235,34 +260,61 @@ private fun subagentStatusLabel(status: String): String = stringResource(
 )
 
 @Composable
-private fun subagentStatusColor(status: String): Color = when (status) {
+internal fun subagentStatusColor(status: String): Color = when (status) {
     "running" -> MaterialTheme.colorScheme.primary
     "ok" -> DiffAddedColor
     "step_limit", "prompt_too_long", "context_too_long" -> MaterialTheme.colorScheme.tertiary
     "cancelled", "interrupted" -> MaterialTheme.colorScheme.onSurfaceVariant
-    "error", "model_unavailable" -> DiffRemovedColor
+    "error", "model_unavailable", "timeout", "unavailable", "config_invalid" -> DiffRemovedColor
     else -> LocalContentColor.current
 }
 
-/** BottomSheet 详情: 头部统计 + 报告/提示词 + 时间线 (日志文件驱动) */
 @Composable
-private fun SubagentRunPreview(context: ToolUIContext) {
+internal fun SpecialistRunSheet(logPath: String, onDismiss: () -> Unit) {
+    ModalBottomSheet(
+        sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        ),
+        onDismissRequest = onDismiss,
+    ) {
+        SubagentRunPreview(SubagentMetadata(logPath = logPath), null)
+    }
+}
+
+@Composable
+private fun SpecialistRunNumber(label: String, value: String) {
+    val context = LocalContext.current
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.labelMedium)
+            SelectionContainer { Text(value, style = MaterialTheme.typography.bodySmall) }
+        }
+        TextButton(onClick = { context.writeClipboardText(value) }) {
+            Text(stringResource(R.string.specialist_copy_id))
+        }
+    }
+}
+
+@Composable
+private fun SubagentRunPreview(metadata: SubagentMetadata?, context: ToolUIContext?) {
     val appContext = LocalContext.current
-    val metadata = rememberSubagentMetadata(context)
-    val running = subagentIsRunning(context.loading, context.tool.isExecuted, metadata)
-    val taskName = subagentTaskName(
-        metadata = metadata,
-        description = context.arguments.getStringContent("description"),
-        prompt = context.arguments.getStringContent("prompt"),
-        maxChars = Int.MAX_VALUE,
-    )
-    val prompt = context.arguments.getStringContent("prompt")
-    val extraContext = context.arguments.getStringContent("context")
 
     // 仅在详情打开且仍在运行时轮询日志; 终态只读一次, 避免闪烁地保留已有内容
     var logState by remember(metadata?.logPath) {
         mutableStateOf<SubagentLogState>(SubagentLogState.Loading)
     }
+    val log = (logState as? SubagentLogState.Parsed)?.log
+    val running = if (context == null) log?.status == "running"
+        else subagentIsRunning(context.loading, context.tool.isExecuted, metadata)
+    val prompt = log?.prompt ?: subagentPromptArg(context?.arguments)
+    val extraContext = log?.context ?: context?.arguments.getStringContent("context")
+    val taskName = subagentTaskName(
+        metadata = metadata,
+        description = log?.description ?: context?.arguments.getStringContent("description"),
+        prompt = prompt,
+        maxChars = Int.MAX_VALUE,
+    )
     LaunchedEffect(running, metadata?.logPath) {
         while (true) {
             val next = withContext(Dispatchers.IO) {
@@ -277,7 +329,8 @@ private fun SubagentRunPreview(context: ToolUIContext) {
         }
     }
 
-    val log = (logState as? SubagentLogState.Parsed)?.log
+    val runId = log?.runId ?: context?.content.getStringContent("run_id")
+    val resumedFrom = log?.resumedFromRunId ?: context?.content.getStringContent("resumed_from_run_id")
     val timeline = remember(log) { log?.let(::subagentTimelineItems).orEmpty() }
     val rawStatus = log?.status ?: metadata?.status
     val status = if (rawStatus == "running" && !running) "interrupted" else rawStatus
@@ -311,6 +364,16 @@ private fun SubagentRunPreview(context: ToolUIContext) {
                     style = MaterialTheme.typography.titleMedium,
                 )
                 WorkspaceSubagentPresetRunLabel(detailMetadata)
+                log?.capabilities?.let {
+                    Text(specialistCapabilitiesText(it), style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary)
+                }
+                runId?.takeIf { runCatching { Uuid.parse(it).toString() }.getOrNull() == it }?.let {
+                    SpecialistRunNumber(stringResource(R.string.specialist_run_id), it)
+                }
+                resumedFrom?.takeIf { runCatching { Uuid.parse(it).toString() }.getOrNull() == it }?.let {
+                    SpecialistRunNumber(stringResource(R.string.specialist_resumed_from), it)
+                }
                 status?.let {
                     Text(
                         text = stringResource(R.string.tool_ui_subagent_status, subagentStatusLabel(it)),

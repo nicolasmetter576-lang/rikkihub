@@ -58,7 +58,7 @@ class BuiltinSkillsCapabilitiesTest {
         fun source(path: String) = sequenceOf(File(path), File("../$path")).first { it.isFile }.readText()
         assertTrue(source("app/src/main/java/me/rerere/rikkihub/data/ai/tools/ChatToolFactory.kt")
             .contains("workspaceRepository.executionMountTargets(entity, filesScope)"))
-        assertTrue(source("app/src/main/java/me/rerere/rikkihub/data/ai/tools/WorkspaceTools.kt")
-            .contains("exposedTargets = repo.executionMountTargets(latest, filesScope)"))
+        assertTrue(source("app/src/main/java/me/rerere/rikkihub/data/ai/tools/ControlledWorkspaceSubagent.kt")
+            .contains("exposedTargets = repository.executionMountTargets(latest, filesScope)"))
     }
 }

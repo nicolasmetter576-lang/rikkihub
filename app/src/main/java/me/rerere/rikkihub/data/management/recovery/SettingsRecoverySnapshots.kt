@@ -4,6 +4,7 @@ import kotlinx.serialization.json.*
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.datastore.preservingAssistantCollaboration
 import me.rerere.rikkihub.data.model.*
 import kotlin.uuid.Uuid
 
@@ -22,6 +23,9 @@ internal object SettingsRecoverySnapshots {
         "settings.defaults.prompt.SUGGESTION" to "suggestionPrompt", "settings.defaults.prompt.OCR" to "ocrPrompt")
 
     private val providerList = kotlinx.serialization.builtins.ListSerializer(ProviderSetting.serializer())
+    private val collaboration = Regex("^settings\\.assistants\\.([0-9a-fA-F-]{36})\\.collaboration$")
+    fun collaborationOwner(target: String): Uuid? =
+        collaboration.matchEntire(target)?.groupValues?.get(1)?.let { Uuid.parse(it) }
 
     /** 嵌套集合（世界书条目、助手预设条目与正则、全局正则、全局酒馆设置）的镜像取父集合：条目在世界书里、预设条目在助手里、全局设置在 `tavern`。 */
     private val nested = Regex("^settings\\.(lorebooks|assistants)\\.[0-9a-fA-F-]{36}\\.(entries|presetEntries|regexScripts)$")
@@ -33,7 +37,11 @@ internal object SettingsRecoverySnapshots {
     fun capture(settings: Settings, targets: Set<String>): JsonObject {
         val raw = json.encodeToJsonElement(Settings.serializer(), settings).jsonObject
         return JsonObject(targets.associateWith { target ->
+            val owner = collaborationOwner(target)
             when {
+                owner != null -> settings.assistants.firstOrNull { it.id == owner }?.collaboration?.let {
+                    json.encodeToJsonElement(CollaborationConfig.serializer(), it)
+                } ?: JsonNull
                 target in collections -> raw.getValue(collections.getValue(target))
                 parentOf(target) != null -> raw.getValue(parentOf(target)!!)
                 target in scalars -> raw.getValue(scalars.getValue(target))
@@ -49,9 +57,18 @@ internal object SettingsRecoverySnapshots {
     }
 
     fun restore(current: Settings, snapshot: JsonObject): Settings {
+        val grants = mutableMapOf<Uuid, CollaborationConfig?>()
         val raw = json.encodeToJsonElement(Settings.serializer(), current).jsonObject.toMutableMap()
         var providers = snapshot[PROVIDERS]?.let { json.decodeFromJsonElement(providerList, it) } ?: current.providers
-        snapshot.forEach { (target, value) -> when {
+        snapshot.forEach { (target, value) ->
+            collaborationOwner(target)?.let { owner ->
+                me.rerere.rikkihub.data.creator.definition.AssistantRegistry().requireOrdinaryAssistantId(owner)
+                grants[owner] = if (value is JsonNull) null else {
+                    json.decodeFromJsonElement(CollaborationConfig.serializer(), value)
+                }
+                return@forEach
+            }
+            when {
             target in collections -> raw[collections.getValue(target)] = value
             parentOf(target) != null -> raw[parentOf(target)!!] = value
             target in scalars -> raw[scalars.getValue(target)] = value
@@ -63,8 +80,13 @@ internal object SettingsRecoverySnapshots {
                 providers = providers.map { if (it.id == id) it.copyProvider(models = models) else it }
             }
         } }
-        return json.decodeFromJsonElement(Settings.serializer(), JsonObject(raw)).copy(providers = providers,
-            readEpoch = current.readEpoch, readRevision = current.readRevision)
+        val restored = json.decodeFromJsonElement(Settings.serializer(), JsonObject(raw))
+            .preservingAssistantCollaboration(current)
+            .copy(providers = providers, readEpoch = current.readEpoch, readRevision = current.readRevision)
+        if (grants.isEmpty()) return restored
+        return restored.copy(assistants = restored.assistants.map {
+            if (it.id in grants) it.copy(collaboration = grants[it.id]) else it
+        })
     }
 
     private const val PROVIDERS = "settings.providers"

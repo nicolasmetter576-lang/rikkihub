@@ -9,6 +9,10 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkihub.data.ai.transformers.TransformerContext
 import me.rerere.rikkihub.data.ai.transformers.appendText
+import me.rerere.rikkihub.data.ai.transformers.messageRecord
+import me.rerere.rikkihub.data.ai.transformers.withMessageRecord
+import me.rerere.rikkihub.data.ai.transformers.withTextAround
+import me.rerere.rikkihub.data.ai.transformers.withoutMessageRecord
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Dice
@@ -82,30 +86,16 @@ object DiceRecord {
         return runCatching { JsonInstant.decodeFromJsonElement(DiceRecordJson.serializer(), element).results }.getOrNull()
     }
 
-    fun of(parts: List<UIMessagePart>): List<DiceResult>? = parts.firstNotNullOfOrNull { decode(it.metadata?.get(KEY)) }
+    fun of(parts: List<UIMessagePart>): List<DiceResult>? = decode(parts.messageRecord(KEY))
 
     fun of(message: UIMessage): List<DiceResult>? = if (message.role == MessageRole.USER) of(message.parts) else null
 
     /** 把结果挂到第一个能带 metadata 的 part 上（先去掉旧记录）；没有这类 part 时只去掉旧记录。 */
-    fun attach(parts: List<UIMessagePart>, results: List<DiceResult>): List<UIMessagePart> {
-        val stripped = strip(parts)
-        if (results.isEmpty()) return stripped
-        val index = stripped.indexOfFirst { it is UIMessagePart.Text || it is UIMessagePart.Image || it is UIMessagePart.Document }
-        if (index < 0) return stripped
-        val part = stripped[index]
-        val record = JsonInstant.encodeToJsonElement(DiceRecordJson.serializer(), DiceRecordJson(results = results))
-        val metadata = JsonObject((part.metadata ?: JsonObject(emptyMap())) + (KEY to record))
-        return stripped.toMutableList().apply { this[index] = part.withMetadata(metadata) }
-    }
+    fun attach(parts: List<UIMessagePart>, results: List<DiceResult>): List<UIMessagePart> =
+        if (results.isEmpty()) strip(parts)
+        else parts.withMessageRecord(KEY, JsonInstant.encodeToJsonElement(DiceRecordJson.serializer(), DiceRecordJson(results = results)))
 
-    fun strip(parts: List<UIMessagePart>): List<UIMessagePart> {
-        if (parts.none { it.metadata?.containsKey(KEY) == true }) return parts
-        return parts.map { part ->
-            val metadata = part.metadata ?: return@map part
-            if (!metadata.containsKey(KEY)) part
-            else part.withMetadata(JsonObject(metadata - KEY).takeIf { it.isNotEmpty() })
-        }
-    }
+    fun strip(parts: List<UIMessagePart>): List<UIMessagePart> = parts.withoutMessageRecord(KEY)
 
     /** 某个位置要插入的文字：结果按优先级，每个写成 `<tag>\n提示词\n</tag>`，之间空一行；没有可插的返回 null。 */
     fun block(results: List<DiceResult>, position: DicePosition): String? =
@@ -136,27 +126,6 @@ object DiceRecord {
     /** 两个系统位置的块，顶部在前（CLI 的本轮前置内容、Token 统计）。 */
     fun systemBlocks(messages: List<UIMessage>): List<String> =
         listOfNotNull(systemBlock(messages, DicePosition.SYSTEM_TOP), systemBlock(messages, DicePosition.SYSTEM_END))
-
-    private fun UIMessagePart.withMetadata(metadata: JsonObject?): UIMessagePart = when (this) {
-        is UIMessagePart.Text -> copy(metadata = metadata)
-        is UIMessagePart.Image -> copy(metadata = metadata)
-        is UIMessagePart.Document -> copy(metadata = metadata)
-        is UIMessagePart.Video -> copy(metadata = metadata)
-        is UIMessagePart.Audio -> copy(metadata = metadata)
-        else -> this
-    }
-}
-
-private fun List<UIMessagePart>.withTextAround(prefix: String?, suffix: String?): List<UIMessagePart> {
-    val first = indexOfFirst { it is UIMessagePart.Text }
-    if (first < 0) return listOfNotNull(prefix?.let { UIMessagePart.Text(it) }) + this + listOfNotNull(suffix?.let { UIMessagePart.Text(it) })
-    val last = indexOfLast { it is UIMessagePart.Text }
-    return mapIndexed { index, part ->
-        if (part !is UIMessagePart.Text || (index != first && index != last)) return@mapIndexed part
-        val before = if (index == first) prefix.orEmpty() else ""
-        val after = if (index == last) suffix.orEmpty() else ""
-        part.copy(text = before + part.text + after)
-    }
 }
 
 /**

@@ -56,6 +56,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.utils.fileSizeToString
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
@@ -878,6 +879,7 @@ private fun SharedRuntimeInstallDialog(
             ) {
                 Text(
                     text = stringResource(R.string.workspace_shared_mirror_label),
+                modifier = Modifier.padding(horizontal = 12.dp),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -959,11 +961,14 @@ private fun SharedRuntimeManageSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(stringResource(R.string.workspace_shared_runtime_title), style = MaterialTheme.typography.titleLarge)
+            Text(
+                text = stringResource(R.string.workspace_shared_runtime_title),
+                modifier = Modifier.padding(horizontal = 12.dp),
+                style = MaterialTheme.typography.compactSheetTitle,
+            )
             me.rerere.rikkihub.ui.components.ui.CompactListItem(
                 headlineContent = { Text(stringResource(R.string.workspace_shared_runtime_open_terminal)) },
                 supportingContent = { Text(stringResource(R.string.workspace_shared_runtime_open_terminal_desc)) },
@@ -986,11 +991,15 @@ private fun SharedRuntimeManageSheet(
             )
             Text(
                 text = stringResource(R.string.workspace_shared_mirror_label),
+                modifier = Modifier.padding(horizontal = 12.dp),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             @OptIn(ExperimentalLayoutApi::class)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 androidx.compose.material3.FilterChip(
                     selected = snapshot.mirror == WorkspaceEnvMirror.CHINA,
                     onClick = { onMirrorChange(WorkspaceEnvMirror.CHINA) },

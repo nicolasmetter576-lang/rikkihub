@@ -1,8 +1,9 @@
 import * as React from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { ProviderSpendLimit } from "@overlay/components/settings/provider-spend-limit";
 import { useLocation, useNavigate, useParams } from "react-router";
-import { Plus, Trash2 } from "lucide-react";
+import { Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
@@ -26,7 +27,6 @@ import {
   VertexServiceAccountsEditor,
 } from "@overlay/components/settings/provider-credentials-editor";
 import { ModelPricingFields } from "@overlay/components/settings/model-pricing-fields";
-import type { ModelPricing } from "@overlay/lib/model-pricing";
 import {
   type ApiKeyDraftItem,
   type VertexServiceAccountDraftItem,
@@ -63,12 +63,16 @@ import type {
   CredentialRotationStrategy,
   ModelAbility,
   ModelCapabilities,
+  ModelsDevStatus,
   ModelType,
   ProviderModel,
   ProviderProfile,
   RemoteModelsResponse,
   VertexServiceAccount,
 } from "@overlay/types/settings";
+
+const modelsDevKey = ["providers", "models-dev"] as const;
+const modelsDevPath = "providers/models-dev";
 
 type ProviderDraft = {
   providerHeadersJson: string;
@@ -147,7 +151,7 @@ export function connectionDraft(provider: ProviderProfile): ProviderDraft {
 }
 
 export default function SettingsProviderDetailPage() {
-  const { t } = useTranslation("settings");
+  const { t, i18n } = useTranslation("settings");
   const { id } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
@@ -162,31 +166,51 @@ export default function SettingsProviderDetailPage() {
   const [deleting, setDeleting] = React.useState(false);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [modelDraft, setModelDraft] = React.useState<ProviderModel | null>(null);
-  const [referencePrice, setReferencePrice] = React.useState<ModelPricing | null>(null);
+  const queryClient = useQueryClient();
+  const updateModelsDev = useMutation({
+    mutationFn: () => api.post<ModelsDevStatus>(modelsDevPath, {}, { timeout: 90_000, retry: 0 }),
+    onMutate: () => queryClient.cancelQueries({ queryKey: modelsDevKey }),
+    onSuccess: (status) => {
+      queryClient.setQueryData(modelsDevKey, status);
+    },
+    onError: () => toast.error(t("providers.models_dev.update_failed")),
+  });
+  const modelsDev = useQuery({
+    queryKey: modelsDevKey,
+    queryFn: ({ signal }) => api.get<ModelsDevStatus>(modelsDevPath, { signal, retry: 0 }),
+    enabled: !!provider && !updateModelsDev.isPending,
+    retry: false,
+    staleTime: 5_000,
+    refetchOnWindowFocus: "always",
+    refetchInterval: (query) => (query.state.data?.refreshing ? 3_000 : modelDraft ? 15_000 : 60_000),
+    refetchIntervalInBackground: false,
+  });
+  const updatedAt = modelsDev.data?.updatedAt ?? 0;
+  const refreshing = updateModelsDev.isPending || (modelsDev.data?.refreshing && !modelsDev.isError);
+  const [reference, setReference] = React.useState<{
+    modelId: string;
+    updatedAt: number;
+    capabilities: ModelCapabilities;
+  } | null>(null);
   const [modelPricingValid, setModelPricingValid] = React.useState(true);
   // 新建模型时按型号自动识别能力；用户手动改过模态、能力或上下文长度后就不再覆盖
   const [capabilitiesEdited, setCapabilitiesEdited] = React.useState(false);
   const [detectedVersion, setDetectedVersion] = React.useState(0);
-  const draftModelId = modelDraft?.modelId ?? "";
+  const draftModelId = modelDraft?.modelId.trim() ?? "";
   const draftIsNew = modelDraft !== null && !provider?.models.some((item) => item.id === modelDraft.id);
+  const capabilities =
+    reference?.modelId === draftModelId && reference.updatedAt === updatedAt ? reference.capabilities : null;
   React.useEffect(() => {
-    setReferencePrice(null);
-    if (!draftModelId.trim()) return;
-    const modelId = draftModelId.trim();
+    if (!draftModelId) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       api
-        .get<ModelCapabilities>(`providers/model-capabilities?modelId=${encodeURIComponent(modelId)}`, {
+        .get<ModelCapabilities>(`providers/model-capabilities?modelId=${encodeURIComponent(draftModelId)}`, {
           signal: controller.signal,
         })
         .then((capabilities) => {
           if (controller.signal.aborted) return;
-          setReferencePrice(capabilities.referencePrice ?? null);
-          if (!shouldDetectCapabilities(draftIsNew, draftModelId, capabilitiesEdited)) return;
-          setModelDraft((current) =>
-            current && current.modelId.trim() === modelId ? applyModelCapabilities(current, capabilities) : current,
-          );
-          setDetectedVersion((version) => version + 1);
+          setReference({ modelId: draftModelId, updatedAt, capabilities });
         })
         .catch(() => {
           // 识别只是帮忙预填；失败就保持手动填写
@@ -196,7 +220,14 @@ export default function SettingsProviderDetailPage() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [draftIsNew, draftModelId, capabilitiesEdited]);
+  }, [draftModelId, updatedAt]);
+  React.useEffect(() => {
+    if (!capabilities || !shouldDetectCapabilities(draftIsNew, draftModelId, capabilitiesEdited)) return;
+    setModelDraft((current) =>
+      current && current.modelId.trim() === draftModelId ? applyModelCapabilities(current, capabilities) : current,
+    );
+    setDetectedVersion((version) => version + 1);
+  }, [draftIsNew, draftModelId, capabilitiesEdited, capabilities]);
   const [modelHeadersJson, setModelHeadersJson] = React.useState("[]");
   const [modelBodiesJson, setModelBodiesJson] = React.useState("[]");
   const [modelSaving, setModelSaving] = React.useState(false);
@@ -228,6 +259,38 @@ export default function SettingsProviderDetailPage() {
 
   const type = draft.type;
   const builtinLocked = isBuiltInProvider(provider.id);
+  const modelsDevPanel = (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/50 px-3 py-2">
+      <div className="space-y-1 text-xs text-muted-foreground" role="status">
+        <p className="font-medium text-foreground">{t("providers.models_dev.title")}</p>
+        {modelsDev.data ? (
+          <p>
+            {updatedAt
+              ? t("providers.models_dev.updated", {
+                  time: new Date(updatedAt).toLocaleString(i18n.language),
+                  total: modelsDev.data.count.toLocaleString(i18n.language),
+                })
+              : t("providers.models_dev.builtin", { total: modelsDev.data.count.toLocaleString(i18n.language) })}
+          </p>
+        ) : null}
+        {!refreshing && (modelsDev.isError || modelsDev.data?.failed) ? (
+          <p className="text-destructive">
+            {t(modelsDev.isError ? "providers.models_dev.status_failed" : "providers.models_dev.update_failed")}
+          </p>
+        ) : null}
+      </div>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={refreshing}
+        onClick={() => updateModelsDev.mutate()}
+      >
+        <RefreshCw className={refreshing ? "size-4 animate-spin" : "size-4"} />
+        {t(refreshing ? "providers.models_dev.updating" : "providers.models_dev.check")}
+      </Button>
+    </div>
+  );
 
   const updateDraft = (patch: Partial<ProviderDraft>) => {
     setDraft((current) => (current ? { ...current, ...patch } : current));
@@ -628,6 +691,7 @@ export default function SettingsProviderDetailPage() {
           </div>
         </div>
 
+        {!modelDraft ? modelsDevPanel : null}
         {remoteError ? (
           <p className="text-sm text-destructive">{t("providers.remote_error", { error: remoteError })}</p>
         ) : null}
@@ -750,6 +814,33 @@ export default function SettingsProviderDetailPage() {
               options={MODEL_TYPES.map((item) => ({ value: item, label: item }))}
             />
           </div>
+          {modelsDevPanel}
+          {capabilities?.recognized && (!draftIsNew || capabilitiesEdited) ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span>
+                {t("providers.hints.detected_capabilities", {
+                  input: capabilities.inputModalities.join(", "),
+                  output: capabilities.outputModalities.join(", "),
+                  abilities: capabilities.abilities.join(", ") || "—",
+                })}
+                {capabilities.contextLength != null
+                  ? ` · ${t("providers.fields.context_length")} ${capabilities.contextLength.toLocaleString(i18n.language)}`
+                  : null}
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setCapabilitiesEdited(true);
+                  setModelDraft(applyModelCapabilities(modelDraft, capabilities));
+                  if (capabilities.contextLength != null) setDetectedVersion((version) => version + 1);
+                }}
+              >
+                {t("providers.actions.fill_capabilities")}
+              </Button>
+            </div>
+          ) : null}
           <div className="grid gap-4 md:grid-cols-2">
             <div className="space-y-2">
               <p className="text-sm font-medium">{t("providers.fields.input_modalities")}</p>
@@ -819,9 +910,9 @@ export default function SettingsProviderDetailPage() {
                 max={MAX_MODEL_CONTEXT_LENGTH}
                 defaultValue={modelDraft.contextLength ?? DEFAULT_MODEL_CONTEXT_LENGTH}
                 onChange={(event) => {
+                  setCapabilitiesEdited(true);
                   const value = Math.trunc(Number(event.target.value));
                   if (Number.isFinite(value) && value >= 1 && value <= MAX_MODEL_CONTEXT_LENGTH) {
-                    setCapabilitiesEdited(true);
                     setModelDraft({ ...modelDraft, contextLength: value });
                   }
                 }}
@@ -833,7 +924,7 @@ export default function SettingsProviderDetailPage() {
               key={modelDraft.id}
               modelKey={modelDraft.id}
               pricing={modelDraft.pricing}
-              referencePrice={referencePrice}
+              referencePrice={capabilities?.referencePrice}
               onChange={(pricing) => setModelDraft((current) => current ? { ...current, pricing } : current)}
               onValidityChange={setModelPricingValid}
             />

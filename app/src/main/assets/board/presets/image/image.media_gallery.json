@@ -1,0 +1,159 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.image.media_gallery",
+  "kind": "preset",
+  "name": "多图画廊",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "支持响应式网格与横向滑动的多图画廊容器，轻点缩略图弹大图预览并关联实体资料卡。",
+  "tags": [
+    "图像",
+    "画廊",
+    "图集",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "image.media_gallery",
+      "aliases": [
+        "image.gallery_strip"
+      ],
+      "category": "image",
+      "name": "多图画廊",
+      "description": "集中展示多张本地图像素材，支持网格/横滑切换、图注角标与大图浮层浏览。",
+      "tags": [
+        "图像",
+        "画廊"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "itemsBind": {
+          "type": "string",
+          "default": "gallery"
+        },
+        "layout": {
+          "type": "string",
+          "default": "grid",
+          "enum": [
+            "grid",
+            "strip"
+          ]
+        },
+        "aspect": {
+          "type": "string",
+          "default": "4:3",
+          "enum": [
+            "1:1",
+            "4:3",
+            "16:9",
+            "3:4"
+          ]
+        },
+        "maxItems": {
+          "type": "integer",
+          "default": 9,
+          "min": 2,
+          "max": 12
+        },
+        "emptyText": {
+          "type": "string",
+          "default": "${t.empty}"
+        }
+      },
+      "agentGuide": "当有多张参考图、照片或实拍素材需要并列陈列时选用。维护 state.gallery 数组，每项引用真实存在的 asset:<name>。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "list",
+        "bind": "${params.itemsBind}",
+        "layout": {
+          "$ifParam": "layout",
+          "equals": "grid",
+          "then": "grid",
+          "else": "row"
+        },
+        "scroll": {
+          "$ifParam": "layout",
+          "equals": "strip",
+          "then": "x"
+        },
+        "columns": {
+          "narrow": 2,
+          "wide": 3
+        },
+        "gap": 7,
+        "limit": "${params.maxItems}",
+        "emptyText": "${params.emptyText}",
+        "item": {
+          "type": "media_frame",
+          "frameStyle": "plain",
+          "src": "{{item.src}}",
+          "aspect": "${params.aspect}",
+          "fit": "cover",
+          "focalPoint": "{{item.focalPoint}}",
+          "caption": "{{item.caption}}",
+          "meta": "{{item.tag}}",
+          "entityId": "{{item.entityId}}",
+          "minWidth": {
+            "$ifParam": "layout",
+            "equals": "strip",
+            "then": 128,
+            "else": 0
+          },
+          "lightbox": true
+        }
+      },
+      "dockFallback": {
+        "type": "list",
+        "bind": "${params.itemsBind}",
+        "scroll": "x",
+        "gap": 4,
+        "limit": 5,
+        "item": {
+          "type": "image",
+          "src": "{{item.src}}",
+          "alt": "{{item.caption}}",
+          "height": 18
+        }
+      },
+      "i18n": {
+        "zh": {
+          "name": "多图画廊",
+          "description": "集中展示多张本地图像素材，支持网格/横滑切换、图注角标与大图浮层浏览。",
+          "tags": [
+            "图像",
+            "画廊"
+          ],
+          "strings": {
+            "empty": "暂无图片素材。"
+          }
+        },
+        "en": {
+          "name": "Media Gallery",
+          "description": "Responsive grid or horizontal strip gallery with full-image lightbox.",
+          "tags": [
+            "image",
+            "general"
+          ],
+          "strings": {
+            "empty": "No images yet."
+          }
+        }
+      }
+    }
+  ]
+}

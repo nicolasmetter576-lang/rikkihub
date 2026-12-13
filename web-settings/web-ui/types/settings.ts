@@ -376,11 +376,19 @@ export interface SearchServiceOption {
 
 /** `GET /providers/model-capabilities`: what the app would fill in for a model id; no window = null. */
 export interface ModelCapabilities {
+  recognized?: boolean;
   inputModalities: ModelModality[];
   outputModalities: ModelModality[];
   abilities: ModelAbility[];
   contextLength: number | null;
   referencePrice?: ModelPricing | null;
+}
+
+export interface ModelsDevStatus {
+  updatedAt: number;
+  count: number;
+  refreshing: boolean;
+  failed: boolean;
 }
 
 export interface RemoteModelsResponse {

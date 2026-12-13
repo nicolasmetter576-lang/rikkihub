@@ -65,6 +65,7 @@ import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkihub.ui.theme.CustomColors
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.utils.plus
 import me.rerere.tavern.worldinfo.WorldInfoEntry
 import org.koin.androidx.compose.koinViewModel
@@ -300,14 +301,14 @@ private fun WorldInfoEntrySheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.92f)
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = 12.dp)
                 .padding(bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = stringResource(R.string.prompt_page_edit_entry),
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.compactSheetTitle,
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(onClick = { confirmDelete = true }) {

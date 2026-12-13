@@ -7,12 +7,12 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
-import me.rerere.rikkihub.data.model.Lorebook
 import me.rerere.rikkihub.data.model.AssistantPresets
 import me.rerere.rikkihub.data.model.libraryEnabled
 import me.rerere.rikkihub.data.model.plainLayout
 import me.rerere.rikkihub.data.model.regexScripts
 import me.rerere.rikkihub.data.model.withTextEntries
+import me.rerere.rikkihub.service.ContextSection
 import me.rerere.tavern.core.ChatLine
 import me.rerere.tavern.core.GenerationType
 import me.rerere.tavern.core.JsRegexFactory
@@ -21,7 +21,6 @@ import me.rerere.tavern.core.SystemTavernClock
 import me.rerere.tavern.core.SystemTavernRandom
 import me.rerere.tavern.core.TavernClock
 import me.rerere.tavern.core.TavernRandom
-import me.rerere.tavern.core.WorldInfoPromptResult
 import me.rerere.tavern.card.DepthPrompt
 import me.rerere.tavern.macro.MacroEnvCharacter
 import me.rerere.tavern.macro.MacroEnvNames
@@ -31,6 +30,7 @@ import me.rerere.tavern.prompt.AssemblyOptions
 import me.rerere.tavern.prompt.HistoryItem
 import me.rerere.tavern.prompt.PromptAssembler
 import me.rerere.tavern.prompt.PromptLayout
+import me.rerere.tavern.prompt.PromptMarkers
 import me.rerere.tavern.regex.RegexParams
 import me.rerere.tavern.regex.RegexPlacement
 import me.rerere.tavern.regex.RegexScript
@@ -72,6 +72,8 @@ class TurnRequest(
     val ownMacros: Map<String, () -> String> = emptyMap(),
     val clock: TavernClock = SystemTavernClock,
     val random: TavernRandom = SystemTavernRandom,
+    val variableOverrides: JsonObject? = null,
+    val collectSources: Boolean = false,
 )
 
 /** 本回合里世界书激活的一条，供消息详情里的「激活记录」使用。 */
@@ -98,7 +100,7 @@ class TurnPreparation(private val runtime: TavernRuntime) {
         val options = preset.options
         val maxContext = minOf(options.contextSize, request.model.contextLength).coerceAtLeast(1)
 
-        val local = VariableScope(state.variables)
+        val local = state.localScope(request.variableOverrides)
         val global = VariableScope(settings.tavern.globalVariables)
         val chat = chatLines(request.messages, request.userName, request.charName)
         fun session(card: MacroEnvCharacter) = MacroSession(
@@ -121,13 +123,36 @@ class TurnPreparation(private val runtime: TavernRuntime) {
         val fields = CardFields.compute(plain, character, settings)
         val card = character?.record?.card
         val macros = session(fields.macroEnv())
+        val sources = mutableListOf<ContextSection>()
+        fun field(name: String, raw: String?, output: String) {
+            val input = raw?.trim().orEmpty()
+            if (input.isBlank() || input == output) return
+            sources += ContextSection("template", name, input, "character")
+            sources += ContextSection("variables", name, output, "character")
+        }
+        if (request.collectSources && card != null) {
+            field("description", card.description, fields.description)
+            field("personality", card.personality, fields.personality)
+            field("scenario", card.scenario, fields.scenario)
+            field("mesExample", card.mesExample, fields.mesExamples)
+            field("creatorNotes", card.creatorNotes, fields.creatorNotes)
+            field("depthPrompt", card.depthPrompt?.prompt, fields.depthPrompt)
+            field("systemPrompt", card.systemPrompt, fields.system)
+            field("postHistoryInstructions", card.postHistoryInstructions, fields.jailbreak)
+        }
+        if (request.collectSources && tavern) field("persona", settings.tavern.personaDescription, fields.persona)
 
         // 正则不属于组装布局，酒馆模式关时照旧（和显示端的正则一致）
         val regexScripts = RegexScripts.of(settings, preset, request.character)
 
         // ---- 世界书 ----
-        val lorebooks = selectedLorebooks(assistant, settings, request.conversationLorebookIds)
+        val ids = if (assistant.allowConversationPromptInjection) request.conversationLorebookIds else assistant.lorebookIds
+        val (lorebooks, disabledBooks) = settings.lorebooks.filter { it.id in ids }.partition { it.enabled }
+        if (request.collectSources) for (book in disabledBooks) {
+            sources += ContextSection("world_info", book.name.take(96), "", book.id.toString(), omitted = "disabled", origin = "book/${book.id}")
+        }
         val characterBooks = character?.books ?: emptyList()
+        val bookNames = (lorebooks + characterBooks).associate { it.id.toString() to it.name }
         val books = WorldInfoBooks(
             global = lorebooks.map { WorldInfoBookRef(it.id.toString(), WorldInfoBook(entries = it.entries, name = it.name)) },
             character = characterBooks.map { WorldInfoBookRef(it.id.toString(), WorldInfoBook(entries = it.entries, name = it.name)) },
@@ -160,16 +185,41 @@ class TurnPreparation(private val runtime: TavernRuntime) {
                 creatorNotes = fields.creatorNotes,
             ),
             character = WorldInfoCharacterContext(fileName = card?.let { request.charName }, tagIds = card?.tags),
+            onDecision = if (!request.collectSources) null else { book, entry, omission, output ->
+                val name = bookNames[book].orEmpty().ifBlank { book }.take(80)
+                val source = "$name · #${entry.uid}"
+                val title = entry.comment.ifBlank { name }.take(96)
+                val origin = if (character != null && characterBooks.any { it.id.toString() == book })
+                    "character/${character.id}" else "book/$book"
+                val reason = omission?.name?.lowercase()
+                // 未入选的候选只留判定依据，尤其不要把整本未激活的正文保存在记录里。
+                val detail = output ?: when (omission) {
+                    WorldInfoEngine.Omission.KEYWORD -> entry.key.take(4).joinToString { it.take(64) }
+                    WorldInfoEngine.Omission.SECONDARY -> entry.keysecondary.take(4).joinToString { it.take(64) }
+                    WorldInfoEngine.Omission.GROUP, WorldInfoEngine.Omission.OVERRIDDEN -> entry.group.take(96)
+                    WorldInfoEngine.Omission.PROBABILITY -> "${entry.probability}%"
+                    WorldInfoEngine.Omission.TRIGGER -> entry.triggers.take(4).joinToString { it.take(48) }
+                    else -> ""
+                }
+                if (output != null && output != entry.content) {
+                    sources += ContextSection("template", title, entry.content, source, omitted = reason, origin = origin)
+                }
+                sources += ContextSection("world_info", title, detail, source, omitted = reason, origin = origin)
+            },
         )
         macros.outlets = worldInfo.prompt.outletEntries
-        val bookNames = (lorebooks + characterBooks).associate { it.id.toString() to it.name }
         val activations = worldInfo.activated.map { WorldInfoActivation(it.book, bookNames[it.book].orEmpty(), it) }
         val constantWorldInfoKeys = (lorebooks + characterBooks).flatMapTo(HashSet()) { book ->
             book.entries.filter { it.constant && !it.disable }.map { "${book.id}:${it.uid}" }
         }
 
         // ---- 布局：助手预设 + 本回合选用的库条目 ----
-        val library = selectedLibrary(assistant, settings, request.conversationLibraryEntryIds)
+        val libraryIds = (if (assistant.allowConversationPromptInjection) request.conversationLibraryEntryIds else assistant.libraryEntryIds)
+            .mapTo(HashSet()) { it.toString() }
+        val (library, disabledLibrary) = settings.promptLibrary.filter { it.identifier in libraryIds }.partition { it.libraryEnabled }
+        if (request.collectSources) for (entry in disabledLibrary) {
+            sources += ContextSection("template", entry.name.orEmpty().take(96), "", entry.identifier.take(96), omitted = "disabled")
+        }
         val layout = PromptLayout(LibraryLayout.dropBlankText(LibraryLayout.merge(preset.layout().entries, library)))
 
         val host = FrozenPromptHost(
@@ -198,6 +248,7 @@ class TurnPreparation(private val runtime: TavernRuntime) {
             authorsNote = if (tavern) state.authorsNote else null,
         )
         val turn = PreparedTurn(
+            characterRevision = request.character?.record?.revision,
             base = base,
             host = host,
             regexScripts = regexScripts,
@@ -208,6 +259,8 @@ class TurnPreparation(private val runtime: TavernRuntime) {
             budgetOverflowed = worldInfo.budgetOverflowed,
             libraryIdentifiers = library.mapTo(HashSet()) { it.identifier },
             local = local,
+            variableOverrides = request.variableOverrides,
+            sources = sources,
             global = global,
             timedEffects = worldInfo.timedEffects,
             state = state,
@@ -226,17 +279,6 @@ class TurnPreparation(private val runtime: TavernRuntime) {
         } else {
             assistant.promptPreset
         }
-
-    private fun selectedLorebooks(assistant: Assistant, settings: Settings, conversationIds: Set<Uuid>): List<Lorebook> {
-        val ids = if (assistant.allowConversationPromptInjection) conversationIds else assistant.lorebookIds
-        return settings.lorebooks.filter { it.enabled && it.id in ids }
-    }
-
-    private fun selectedLibrary(assistant: Assistant, settings: Settings, conversationIds: Set<Uuid>) = run {
-        val ids = (if (assistant.allowConversationPromptInjection) conversationIds else assistant.libraryEntryIds)
-            .mapTo(HashSet()) { it.toString() }
-        settings.promptLibrary.filter { it.libraryEnabled && it.identifier in ids }
-    }
 
     companion object {
         /** 预设的上下文长度不小于它就视为不设限（迁移出来的助手是 100 万）：历史不逐条分词。 */
@@ -264,6 +306,7 @@ class TurnPreparation(private val runtime: TavernRuntime) {
  * 冻结后的回合。[build] 可以反复调用（每个工具步骤、每次重试一次），输出只取决于传入的历史和 rikkihub 自有段。
  */
 class PreparedTurn internal constructor(
+    internal val characterRevision: Long? = null,
     internal val base: AssemblyInput,
     private val host: FrozenPromptHost,
     internal val regexScripts: List<RegexScript>,
@@ -276,15 +319,65 @@ class PreparedTurn internal constructor(
     val budgetOverflowed: Boolean,
     internal val libraryIdentifiers: Set<String> = emptySet(),
     private val local: VariableScope,
+    private val variableOverrides: JsonObject?,
+    private val sources: List<ContextSection>,
     private val global: VariableScope,
     private val timedEffects: me.rerere.tavern.worldinfo.TimedEffectsState,
     private val state: TavernConversationState,
 ) {
-    /** 使用冻结缓存做宏替换，避免对带副作用的宏（如变量修改/随机骰）二次求值。 */
+    /** 只读取已冻结的结果，不能再执行一次带随机或写变量副作用的宏。 */
+    internal fun contextSources(): List<ContextSection> = buildList {
+        add(ContextSection("variables", "user · char", "${macros.names.user} · ${macros.names.char}", "RikkiHub"))
+        val variables = local.toJson()
+        if (variables.isNotEmpty()) add(ContextSection("variables", "variables", variables.toString(), "tavern"))
+        val evaluated = host.evaluations()
+        val used = hashSetOf<String>()
+        for (entry in base.layout.entries) {
+            val raw = entry.content.orEmpty()
+            if (entry.marker == true || raw.isBlank()) continue
+            val id = entry.identifier
+            val title = entry.name.orEmpty().ifBlank { id }.take(96)
+            val source = id.take(96)
+            val override = when (id) {
+                PromptMarkers.MAIN -> base.systemPromptOverride
+                PromptMarkers.JAILBREAK -> base.jailbreakPromptOverride
+                else -> null
+            }?.takeIf { it.isNotEmpty() && entry.forbidOverrides != true && entry.enabled }
+            val triggers = entry.injectionTrigger.orEmpty()
+            val reason = when {
+                !entry.enabled -> "disabled"
+                triggers.isNotEmpty() && base.generationType.wire !in triggers -> "trigger"
+                override != null -> "overridden"
+                else -> null
+            }
+            val output = evaluated[raw].takeIf { reason == null || reason == "overridden" }
+            add(ContextSection("template", title, raw, source, omitted = reason))
+            if (output != null) {
+                used += raw
+                if (output != raw) add(ContextSection("variables", title, output, source, omitted = reason))
+            }
+            if (override != null) {
+                val substituted = override.replace("{{original}}", output.orEmpty())
+                used += substituted
+                add(ContextSection("template", title, override, "character · $source"))
+                evaluated[substituted]?.takeUnless { it == override }?.let {
+                    add(ContextSection("variables", title, it, "character · $source"))
+                }
+            }
+        }
+        addAll(sources)
+        for ((input, output) in evaluated) {
+            if (input == output || input in used) continue
+            add(ContextSection("template", "macro", input, "tavern"))
+            add(ContextSection("variables", "macro", output, "tavern"))
+        }
+    }
+
     internal fun substituteFrozen(text: String): String = host.substitute(text)
 
     /** 世界书与变量在本回合之后的会话状态；预演（dryRun）的结果不要保存。 */
-    fun newConversationState(): TavernConversationState = state.copy(variables = local.toJson(), timedEffects = timedEffects)
+    fun newConversationState(): TavernConversationState =
+        state.copy(variables = state.savedVariables(local, variableOverrides), timedEffects = timedEffects)
 
     /** 全局变量是否被本回合改过，以及改后的值（存回 `Settings.tavern.globalVariables`）。 */
     val globalVariablesChanged: Boolean get() = global.dirty

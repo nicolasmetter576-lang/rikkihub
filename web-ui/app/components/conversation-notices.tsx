@@ -210,9 +210,9 @@ export function ConversationNotices({
           icon={<AlertTriangle className="size-4" />}
           actions={
             <>
-              <Button type="button" size="sm" variant="ghost" onClick={onOpenCompress}>
+              {!isCliSession && <Button type="button" size="sm" variant="ghost" onClick={onOpenCompress}>
                 {t("conversations.compress.retry")}
-              </Button>
+              </Button>}
               <Button
                 type="button"
                 size="icon-sm"
@@ -227,8 +227,8 @@ export function ConversationNotices({
         >
           {t("conversations.compress.failed_title")}
           <span className="block text-xs text-muted-foreground">
-            {t(compressErrorKey(compressFailure.errorCode))}
-            {compressFailure.errorCode === "COMPRESS_FAILED" && compressFailure.errorMessage
+            {isCliSession && compressFailure.errorMessage ? compressFailure.errorMessage : t(compressErrorKey(compressFailure.errorCode))}
+            {!isCliSession && compressFailure.errorCode === "COMPRESS_FAILED" && compressFailure.errorMessage
               ? ` — ${compressFailure.errorMessage}`
               : ""}
           </span>

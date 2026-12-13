@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="revision_automatic">Automatic revision %1$d/%2$d</string>
+    <string name="revision_manual">Requested revision</string>
+    <string name="revision_preserved">Original kept</string>
+    <string name="revision_viewing_original">Viewing the original</string>
+    <string name="revision_compare">Compare versions</string>
+    <string name="revision_pending">Awaiting approval</string>
+    <string name="revision_running">Revising…</string>
+    <string name="revision_incomplete">Unfinished</string>
+    <string name="revision_before">Submitted draft</string>
+    <string name="revision_after">Revision</string>
+    <string name="revision_empty">No reply text yet.</string>
+    <string name="revision_current">Current version</string>
+    <string name="revision_preview">Preview only. The chat is unchanged.</string>
+    <string name="revision_use">Use this version</string>
+</resources>

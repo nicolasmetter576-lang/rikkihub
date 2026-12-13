@@ -125,6 +125,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -159,6 +161,8 @@ import me.rerere.rikkihub.service.autotranslate.AutoTranslatePrivacyChoice
 import me.rerere.rikkihub.service.autotranslate.AutoWatchPhase
 import me.rerere.rikkihub.service.autotranslate.HostDisplayInfo
 import me.rerere.rikkihub.service.autotranslate.RegionRect
+import me.rerere.rikkihub.service.capture.MediaProjectionHub
+import me.rerere.rikkihub.service.capture.ProjectionMode
 import me.rerere.rikkihub.service.capture.ScreenCaptureManager
 import me.rerere.rikkihub.service.capture.ScreenCaptureResult
 import me.rerere.rikkihub.ui.floating.ScreenshotGuidance
@@ -196,6 +200,9 @@ import me.rerere.rikkihub.service.AssistiveBindingException
 import me.rerere.rikkihub.service.AssistiveChatActivity
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.CompressStatus
+import me.rerere.rikkihub.service.CompressOrigin
+import me.rerere.rikkihub.service.CompressErrorCodes
+import me.rerere.rikkihub.service.CompressRejectedException
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.floating.ChatFloatingPanel
 import me.rerere.rikkihub.ui.floating.ChatFloatingStrip
@@ -208,7 +215,7 @@ import me.rerere.rikkihub.ui.floating.TranslateOrigin
 import me.rerere.rikkihub.ui.floating.buildFloatingChatUiState
 import me.rerere.rikkihub.ui.floating.resolveSendBlockedReason
 import me.rerere.rikkihub.ui.floating.turnError
-import me.rerere.rikkihub.ui.pages.chat.cli.CliInput
+import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.ui.theme.RikkihubTheme
 import me.rerere.rikkihub.ui.theme.amoledOutline
 import java.util.Locale
@@ -505,7 +512,7 @@ internal class AssistiveBallWindowController(
     private var strip: FxControl? = null
     private var overlayWindow: FxControl? = null
     private var autoTranslateBar: FxControl? = null
-    private var autoBarPos: BallPoint? = null
+    private var draggedAutoBarPos: BallPoint? = null
     private var autoBarAnchoredRegion: RegionRect? = null
     private var autoCaptureHiding = false
     private var rejectedSystemHost = false
@@ -605,6 +612,9 @@ internal class AssistiveBallWindowController(
     private val displayChatContent = MutableStateFlow(false)
     private val needChatMessages = MutableStateFlow(false)
     private val enabled = MutableStateFlow(false)
+
+    /** The switch as the ball has applied it (settings and the user's stop, combined). */
+    val enabledState: StateFlow<Boolean> = enabled.asStateFlow()
     private val generation = MutableStateFlow(AssistiveChatActivity())
     val chatActivity get() = generation.value
     // 面板上打开的助手 / 模型列表也算面板开着，目标会话不被别的会话的生成状态换掉
@@ -665,7 +675,6 @@ internal class AssistiveBallWindowController(
                 val changed = next != config
                 val panelModeChanged = next.panelLocked != config.panelLocked || next.panelOutsideScrim != config.panelOutsideScrim
                 config = next
-                enabled.value = next.enabled
                 if (panelModeChanged) {
                     outsideTaps.reset()
                     if (!overlay.passesOutsideTouches()) {
@@ -677,9 +686,19 @@ internal class AssistiveBallWindowController(
                 if (!next.enabled) {
                     backgroundMountAuthorized = false
                     tracker.clear()
-                    lazyAutoTranslate.value.stopAsync()
+                    AssistiveSelectionStore.shared.clear()
+                    // A request may still be waiting for the auto-watch handoff, before its overlay exists.
+                    activeScreenshotRequest?.job?.cancel()
+                    activeScreenshotRequest = null
                 }
                 render()
+                if (!next.enabled) {
+                    lazyAutoTranslate.value.stop()
+                    MediaProjectionHub.activeSessionState()?.let { (requestId, _) ->
+                        MediaProjectionHub.stopSessionAndAwaitClosed(requestId, ProjectionMode.SINGLE_SHOT)
+                    }
+                }
+                enabled.value = next.enabled
             }
         }
         scope.launch {
@@ -891,7 +910,7 @@ internal class AssistiveBallWindowController(
         } else {
             autoTranslateBar?.hide()
             if (!autoState.isWatching && !autoState.isPaused) {
-                autoBarPos = null
+                draggedAutoBarPos = null
                 autoBarAnchoredRegion = null
             }
         }
@@ -955,11 +974,11 @@ internal class AssistiveBallWindowController(
         strip = null
         ball = null
         autoTranslateBar = null
-        autoBarPos = null
+        draggedAutoBarPos = null
         autoBarAnchoredRegion = null
         lastBallPlacement = null
         lastStripPlacement = null
-        if (!config.enabled || !Settings.canDrawOverlays(app)) {
+        if (config.enabled && !Settings.canDrawOverlays(app)) {
             lazyAutoTranslate.value.stopAsync()
         }
         restingBounds = null
@@ -2365,6 +2384,11 @@ internal class AssistiveBallWindowController(
         }
     }
 
+    private fun openChatContext(id: Uuid, messageId: Uuid? = null) {
+        closeOverlay()
+        actions.open(AssistiveRouteRequest.Chat(id, AssistiveChatCommand.Context(messageId)), this)
+    }
+
     @Composable
     private fun ChatPanels(showing: Overlay.Chat, halfHeightDp: Float, fullHeightDp: Float) {
         val state by chatUi.collectAsStateWithLifecycle(minActiveState = Lifecycle.State.RESUMED)
@@ -2378,6 +2402,7 @@ internal class AssistiveBallWindowController(
                     render()
                 },
                 onNewChat = { startNewPanelChat(uiState.assistantId) },
+                onOpenContext = { messageId -> openChatContext(uiState.conversationId, messageId) },
                 onDismiss = ::closeOverlay,
                 onOpenConversation = {
                     closeOverlay()
@@ -2590,13 +2615,17 @@ internal class AssistiveBallWindowController(
     ) {
         val chatService = lazyChatService.value
         val id = state.conversationId
+        var pendingCommand by remember(id) { mutableStateOf<Job?>(null) }
         fun reportFailure(block: () -> Unit) {
             runCatching(block).onFailure { if (it !is AssistiveBindingException) chatService.addError(it, id) }
         }
-        fun sendPrompt(text: String) {
-            if (state.sendBlockedReason != null) {
-                Toast.makeText(app, state.sendBlockedReason, Toast.LENGTH_SHORT).show()
-            } else reportFailure { chatService.sendMessage(id, listOf(UIMessagePart.Text(text))) }
+        fun clearSent(text: String) {
+            if (drafts[id]?.trim() == text) drafts.remove(id)
+        }
+        fun openCli(text: String) {
+            closeOverlay()
+            val command = AssistiveChatCommand.Cli(text) { clearSent(text) }
+            actions.open(AssistiveRouteRequest.Chat(id, command), this)
         }
         ChatFloatingPanel(
             state = state,
@@ -2604,6 +2633,7 @@ internal class AssistiveBallWindowController(
             opacity = opacity,
             onDismiss = ::closeOverlay,
             onNewChat = { startNewPanelChat(state.assistantId) },
+            onOpenContext = { openChatContext(id) },
             onOpenConversation = {
                 closeOverlay()
                 actions.open(AssistiveRouteRequest.Chat(id), this)
@@ -2611,29 +2641,54 @@ internal class AssistiveBallWindowController(
             onOpenFullText = onOpenFullText,
             onToolApproval = { tool, approved -> reportFailure { chatService.handleToolApproval(id, tool, approved) } },
             onReviewCodemode = onReviewCodemode,
-            onStop = { scope.launch { chatService.stopGeneration(id) } },
-            onSend = { text ->
-                when (val input = if (state.isCliSession) CliInput.parse(text) else CliInput.Prompt) {
-                    CliInput.Prompt -> sendPrompt(text)
-                    is CliInput.Shell -> when {
-                        state.generating || state.compressing ->
-                            Toast.makeText(app, R.string.floating_chat_cli_cmd_busy, Toast.LENGTH_SHORT).show()
-                        state.sendBlockedReason != null ->
-                            Toast.makeText(app, state.sendBlockedReason, Toast.LENGTH_SHORT).show()
-                        else -> scope.launch {
-                            runCatching { chatService.runCliShellCommand(id, input.command) }
-                                .onFailure { if (it !is kotlinx.coroutines.CancellationException) chatService.addError(it, id) }
+            onStop = {
+                if (state.compressing && state.isCliSession) chatService.cancelCompression(id)
+                else scope.launch { chatService.stopGeneration(id) }
+            },
+            onSend = send@{ text ->
+                if (state.sendBlockedReason != null) {
+                    Toast.makeText(app, state.sendBlockedReason, Toast.LENGTH_SHORT).show()
+                    return@send false
+                }
+                val input = if (state.isCliSession) CliInput.parse(text) else CliInput.Prompt
+                val chat = chatService.getConversationFlow(id).value
+                val compact = state.isCliSession && chat.cliSession?.agentId == CliAgent.AGY && CliInput.slashName(text) == "compact"
+                if (input == CliInput.Prompt && !compact) {
+                    return@send runCatching { chatService.sendMessage(id, listOf(UIMessagePart.Text(text))) }
+                        .onFailure { if (it !is AssistiveBindingException) chatService.addError(it, id) }.isSuccess
+                }
+                if (input is CliInput.LocalCommand && input.local != CliInput.Local.RESTART ||
+                    compact && (!CliInput.isBareCompact(text) || settingsStore.settingsFlow.value.compression.resolvedFor(chat.compression).reviewBeforeApply)
+                ) {
+                    openCli(text)
+                    return@send false
+                }
+                if (state.generating || state.compressing || pendingCommand?.isActive == true) {
+                    Toast.makeText(app, R.string.floating_chat_cli_cmd_busy, Toast.LENGTH_SHORT).show()
+                    return@send false
+                }
+                pendingCommand = scope.launch {
+                    try {
+                        when (input) {
+                            is CliInput.Shell -> chatService.runCliShellCommand(id, input.command)
+                            is CliInput.LocalCommand -> chatService.restartCliSession(id)
+                            CliInput.Prompt -> chatService.startCliCompact(id, CompressOrigin.APP, expectedRevision = chat.revision)
+                        }
+                        clearSent(text)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        if (error is CompressRejectedException && (error.code == CompressErrorCodes.CLI_APP_SUMMARY_REQUIRED ||
+                                error.code == CompressErrorCodes.CLI_MULTIPLE_REQUESTS)
+                        ) {
+                            openCli(text)
+                        } else {
+                            chatService.addError(error, id)
                         }
                     }
-                    is CliInput.LocalCommand -> {
-                        if (state.sendBlockedReason != null) {
-                            Toast.makeText(app, state.sendBlockedReason, Toast.LENGTH_SHORT).show()
-                        } else if (input.local == CliInput.Local.RESTART) scope.launch {
-                            runCatching { chatService.restartCliSession(id) }
-                                .onFailure { if (it !is kotlinx.coroutines.CancellationException) chatService.addError(it, id) }
-                        } else Toast.makeText(app, R.string.floating_chat_cli_cmd_open_app, Toast.LENGTH_SHORT).show()
-                    }
                 }
+                // A command clears its own draft only after the operation or target screen accepts it.
+                false
             },
             onResumeQueue = {
                 if (state.sendBlockedReason != null) {
@@ -2977,9 +3032,15 @@ internal class AssistiveBallWindowController(
         val minY = safeBounds.top + margin
         val maxY = (safeBounds.bottom - barH - margin).coerceAtLeast(minY)
 
-        if (autoBarPos == null || autoBarAnchoredRegion != region) {
+        if (autoBarAnchoredRegion != region) {
             autoBarAnchoredRegion = region
-            val target = if (region != null) {
+            draggedAutoBarPos = null
+        }
+        // The pause message can make the bar taller. Recompute its anchor after layout.
+        val dragged = draggedAutoBarPos
+        val clamped = when {
+            dragged != null -> BallPoint(dragged.x.coerceIn(minX, maxX), dragged.y.coerceIn(minY, maxY))
+            region != null -> {
                 val aboveY = region.top - barH - margin
                 val belowY = region.bottom + margin
                 val chosenY = when {
@@ -2989,13 +3050,10 @@ internal class AssistiveBallWindowController(
                 }
                 val chosenX = (region.right - barW).coerceIn(minX, maxX)
                 BallPoint(chosenX, chosenY.coerceIn(minY, maxY))
-            } else {
-                BallPoint(maxX, minY)
             }
-            autoBarPos = target
+            else -> BallPoint(maxX, minY)
         }
-        val clamped = autoBarPos!!.let { BallPoint(it.x.coerceIn(minX, maxX), it.y.coerceIn(minY, maxY)) }
-        autoBarPos = clamped
+        if (dragged != null) draggedAutoBarPos = clamped
         val cur = control.position
         if (kotlin.math.abs(cur.x - clamped.x) > 1f || kotlin.math.abs(cur.y - clamped.y) > 1f) {
             control.moveTo(clamped.x, clamped.y, animate = false)
@@ -3011,9 +3069,9 @@ internal class AssistiveBallWindowController(
         val maxX = (safeBounds.right - barW - margin).coerceAtLeast(minX)
         val minY = safeBounds.top + margin
         val maxY = (safeBounds.bottom - barH - margin).coerceAtLeast(minY)
-        val cur = autoBarPos ?: BallPoint(control.position.x, control.position.y)
+        val cur = draggedAutoBarPos ?: BallPoint(control.position.x, control.position.y)
         val next = BallPoint((cur.x + dx).coerceIn(minX, maxX), (cur.y + dy).coerceIn(minY, maxY))
-        autoBarPos = next
+        draggedAutoBarPos = next
         control.moveTo(next.x, next.y, animate = false)
     }
 

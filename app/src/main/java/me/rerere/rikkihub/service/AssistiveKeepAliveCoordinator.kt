@@ -35,6 +35,7 @@ internal class AssistiveKeepAliveCoordinator(
     private val privilege: PrivilegeService,
     private val ball: AssistiveBallWindowController,
 ) {
+    val ballEnabled = ball.enabledState
     private val changes = Mutex()
     private var rootWork: Job? = null
     private var scheduledToken: String? = null
@@ -67,7 +68,14 @@ internal class AssistiveKeepAliveCoordinator(
                 stopBall(imported)
             }
         }
-        if (enabled) startForegroundIfWanted()
+        // Shown at once even with no activity open (the quick settings tile), as a background start is. The ball must
+        // have applied the switch first: catching up on the states in between drops the background mount.
+        if (enabled && Settings.canDrawOverlays(app)) {
+            withTimeoutOrNull(1_000) { ball.enabledState.first { it } }
+            mountAndStartForeground(readyConfig())
+        } else if (enabled) {
+            startForegroundIfWanted()
+        }
     }
 
     fun setForegroundKeepAlive(enabled: Boolean) = scope.launch {
@@ -178,6 +186,8 @@ internal class AssistiveKeepAliveCoordinator(
         syncRoot()
         AssistiveKeepAliveService.recheck(app)
         settings.update { it.copy(assistiveBall = (imported ?: it.assistiveBall).copy(enabled = false)) }
+        // Serialize a quick re-enable behind window removal and capture teardown.
+        ballEnabled.first { !it }
     }
 
     private suspend fun honorUserStop(): Boolean = changes.withLock {

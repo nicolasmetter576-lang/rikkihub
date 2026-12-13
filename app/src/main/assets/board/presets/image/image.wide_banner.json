@@ -1,0 +1,183 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.image.wide_banner",
+  "kind": "preset",
+  "name": "宽幅氛围横幅",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "宽画幅视觉横幅容器，支持焦点定位、左下字幕条与离线纯 CSS 轻量纹理叠加。",
+  "tags": [
+    "图像",
+    "横幅",
+    "封面",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "image.wide_banner",
+      "aliases": [
+        "image.scene_banner"
+      ],
+      "category": "image",
+      "name": "宽幅氛围横幅",
+      "description": "16:9 或 21:9 电影宽幅横幅，在宽屏自动跨两列通栏，适合专题封面或环境全景。",
+      "tags": [
+        "图像",
+        "横幅"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "src": {
+          "type": "string",
+          "required": false
+        },
+        "srcBind": {
+          "type": "string",
+          "required": false
+        },
+        "aspect": {
+          "type": "string",
+          "default": "16:9",
+          "enum": [
+            "16:9",
+            "21:9",
+            "3:1"
+          ]
+        },
+        "focalPoint": {
+          "type": "array",
+          "default": [
+            0.5,
+            0.5
+          ]
+        },
+        "titleBind": {
+          "type": "string",
+          "default": "context.title"
+        },
+        "title": {
+          "type": "string",
+          "default": ""
+        },
+        "metaBind": {
+          "type": "string",
+          "default": "context.subtitle"
+        },
+        "overlayPattern": {
+          "type": "string",
+          "default": "vignette",
+          "enum": [
+            "none",
+            "vignette",
+            "grid",
+            "scanline",
+            "grain"
+          ]
+        },
+        "toneFilter": {
+          "type": "string",
+          "default": "none",
+          "enum": [
+            "none",
+            "mono",
+            "muted",
+            "warm",
+            "cool"
+          ]
+        }
+      },
+      "agentGuide": "适合置于看板顶部作为主题封面或当前环境视觉横幅。未上传图片时仍会渲染柔和渐变与标题条，不会空白。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": true
+      },
+      "template": {
+        "type": "media_frame",
+        "frameStyle": "banner",
+        "wide": true,
+        "src": {
+          "$ifParam": "srcBind",
+          "then": "{{${params.srcBind}}}",
+          "else": "${params.src}"
+        },
+        "aspect": "${params.aspect}",
+        "fit": "cover",
+        "focalPoint": "${params.focalPoint}",
+        "overlayPattern": "${params.overlayPattern}",
+        "toneFilter": "${params.toneFilter}",
+        "caption": {
+          "$ifParam": "title",
+          "then": "${params.title}",
+          "else": "{{${params.titleBind}}}"
+        },
+        "meta": "{{${params.metaBind}}}",
+        "lightbox": true
+      },
+      "dockFallback": {
+        "type": "row",
+        "gap": 6,
+        "align": "center",
+        "wrap": false,
+        "compact": true,
+        "children": [
+          {
+            "type": "image",
+            "src": {
+              "$ifParam": "srcBind",
+              "then": "{{${params.srcBind}}}",
+              "else": "${params.src}"
+            },
+            "height": 18
+          },
+          {
+            "type": "text",
+            "text": {
+              "$ifParam": "title",
+              "then": "${params.title}",
+              "else": "{{${params.titleBind}}}"
+            },
+            "fallback": "${t.banner}",
+            "style": "small",
+            "ellipsis": true
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "宽幅氛围横幅",
+          "description": "16:9 或 21:9 电影宽幅横幅，在宽屏自动跨两列通栏，适合专题封面或环境全景。",
+          "tags": [
+            "图像",
+            "横幅"
+          ],
+          "strings": {
+            "banner": "横幅"
+          }
+        },
+        "en": {
+          "name": "Wide Banner",
+          "description": "Widescreen 16:9 / 21:9 visual banner with CSS pattern overlay and caption.",
+          "tags": [
+            "image",
+            "general"
+          ],
+          "strings": {
+            "banner": "Banner"
+          }
+        }
+      }
+    }
+  ]
+}

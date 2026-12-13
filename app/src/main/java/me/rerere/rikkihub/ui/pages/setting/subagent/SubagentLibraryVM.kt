@@ -153,6 +153,25 @@ class SubagentLibraryVM(
     }
 
     fun delete(preset: WorkspaceSubagentPreset) = mutate { repository.delete(preset.id, preset.version) }
+    fun setEnabled(preset: WorkspaceSubagentPreset, enabled: Boolean) = mutate {
+        repository.update(preset.copy(enabled = enabled), preset.version)
+    }
+
+    fun fillMissing(presets: List<WorkspaceSubagentPreset>) = mutate {
+        repository.fillMissingBuiltIns(presets.associate { it.id to it.version })
+    }
+
+    fun move(presets: List<WorkspaceSubagentPreset>, preset: WorkspaceSubagentPreset, offset: Int) {
+        val order = presets.sortedWith(compareBy({ it.sortOrder }, { it.key }))
+        val group = order.indices.filter { order[it].category == preset.category }
+        val index = order.indexOf(preset)
+        val target = group.getOrNull(group.indexOf(index) + offset) ?: return
+        val ids = order.map { it.id }.toMutableList()
+        ids[index] = order[target].id
+        ids[target] = preset.id
+        mutate { repository.reorder(ids, presets.associate { it.id to it.version }) }
+    }
+
     fun reset() = mutate { repository.reset() }
     fun dismissError() { _state.update { it.copy(error = null, errorDetail = null) } }
 

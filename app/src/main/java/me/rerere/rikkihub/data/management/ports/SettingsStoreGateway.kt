@@ -30,8 +30,9 @@ class SettingsStoreGateway(
             val targets = targets(op, captured)
             require(targets.isNotEmpty())
             for (target in targets) if (!target.startsWith("settings.defaults.")) {
-                require(expected.any { it is ReadSetEntry.Collection && it.collectionId == target ||
-                    it is ReadSetEntry.Object && it.ref.id == "collection:$target" }) { "Collection baseline required" }
+                val collection = if (SettingsRecoverySnapshots.collaborationOwner(target) != null) "settings.assistants" else target
+                require(expected.any { it is ReadSetEntry.Collection && it.collectionId == collection ||
+                    it is ReadSetEntry.Object && it.ref.id == "collection:$collection" }) { "Collection baseline required" }
             }
             val key = beforeKey(operationId)
             if (recycle.meta(key) == null) {
@@ -98,11 +99,12 @@ class SettingsStoreGateway(
 
     private fun targets(op: StoreOperation, captured: Map<String, JsonObject>): Set<String> = when (op) {
         is SettingsCollectionOp -> setOf(op.collectionId)
+        is SettingsCollaborationOp -> setOf("settings.assistants.${op.assistantId}.collaboration")
         is SettingsFieldOp -> setOf(op.fieldId)
         is SettingsTransactionOp -> {
             require(op.operations.size in 1..64)
             op.operations.map(StoreOperationCodec::decode).flatMap { child ->
-                require(child is SettingsCollectionOp || child is SettingsFieldOp)
+                require(child is SettingsCollectionOp || child is SettingsFieldOp || child is SettingsCollaborationOp)
                 targets(child, emptyMap())
             }.toSet()
         }

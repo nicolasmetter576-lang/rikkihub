@@ -780,7 +780,7 @@ function SubagentTranscriptEntryView({ entry }: { entry: SubagentTranscriptEntry
   );
 }
 
-function SubagentPreview({
+export function SubagentPreview({
   args,
   meta,
   open,

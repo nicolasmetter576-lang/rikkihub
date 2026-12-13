@@ -1,5 +1,5 @@
 import api from "~/services/api";
-import { subagentPresetDraft } from "./subagent-presets";
+import { subagentPresetPayload } from "./subagent-presets";
 import type { LibrarySubagentPreset, SubagentPresetDraft, SubagentPresetLibraryResponse, SubagentPresetsResponse, WorkspaceSubagentPreset } from "../types/subagent-preset";
 
 export const subagentPresetLibraryQueryKey = ["subagent-preset-library"] as const;
@@ -7,9 +7,15 @@ const path = (id: string) => `subagent-presets/${encodeURIComponent(id)}`;
 export const subagentPresetLibraryApi = {
   list: () => api.get<SubagentPresetLibraryResponse>("subagent-presets"),
   create: (draft: SubagentPresetDraft, workspaceIds: string[] = []) =>
-    api.post<WorkspaceSubagentPreset>("subagent-presets", { ...subagentPresetDraft(draft), workspaceIds }),
+    api.post<WorkspaceSubagentPreset>("specialists", { ...subagentPresetPayload(draft), workspaceIds }),
   update: (id: string, draft: SubagentPresetDraft, expectedVersion: number, workspaceIds?: string[]) =>
-    api.put<WorkspaceSubagentPreset>(path(id), { ...subagentPresetDraft(draft), expectedVersion, ...(workspaceIds === undefined ? {} : { workspaceIds }) }),
+    api.put<WorkspaceSubagentPreset>(`specialists/${encodeURIComponent(id)}`, { ...subagentPresetPayload(draft), expectedVersion, ...(workspaceIds === undefined ? {} : { workspaceIds }) }),
+  toggle: (preset: LibrarySubagentPreset) =>
+    api.put<WorkspaceSubagentPreset>(`specialists/${encodeURIComponent(preset.id)}`, { enabled: !preset.enabled, expectedVersion: preset.version }),
+  fill: (presets: readonly LibrarySubagentPreset[]) =>
+    api.post<WorkspaceSubagentPreset[]>("specialists/fill-missing", { expectedVersions: Object.fromEntries(presets.map((p) => [p.id, p.version])) }),
+  reorder: (request: { presetIds: string[]; expectedVersions: Record<string, number> }) =>
+    api.post<SubagentPresetLibraryResponse>("specialists/order", request),
   delete: (id: string, expectedVersion: number) => api.delete<void>(path(id), { json: { expectedVersion } }),
   reset: () => api.post<SubagentPresetLibraryResponse>("subagent-presets/reset", { confirm: true }),
   setWorkspaceEnabled: (workspaceId: string, presetId: string, enabled: boolean, expectedVersion: number) =>
@@ -33,4 +39,5 @@ export function libraryPresetAssignmentBlock(preset: Pick<WorkspaceSubagentPrese
 export function invalidateSubagentPresetLibrary(queries: { invalidateQueries(options: { queryKey: readonly string[] }): unknown }): void {
   void queries.invalidateQueries({ queryKey: subagentPresetLibraryQueryKey });
   void queries.invalidateQueries({ queryKey: ["workspaces"] });
+  void queries.invalidateQueries({ queryKey: ["collaboration"] });
 }

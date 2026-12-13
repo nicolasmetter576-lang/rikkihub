@@ -1,6 +1,8 @@
 package me.rerere.rikkihub.data.ai
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -28,6 +30,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.yield
 import kotlinx.datetime.TimeZone
@@ -48,12 +51,16 @@ import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.ai.provider.defaultTextSessionId
 import me.rerere.ai.provider.providers.google.StreamedArgumentsFallbackException
 import me.rerere.ai.provider.stream.ToolStreamProtocolException
 import me.rerere.ai.util.CredentialSwitchObserver
 import me.rerere.ai.util.isContextLengthError
 import me.rerere.rikkihub.service.ChunkCompressionPlanner
+import me.rerere.rikkihub.service.ContextRun
+import me.rerere.rikkihub.service.inspectionText
 import me.rerere.rikkihub.service.prepareChunkingInputs
 import me.rerere.ai.ui.ModelSnapshot
 import me.rerere.ai.ui.MessageStopReason
@@ -77,6 +84,11 @@ import me.rerere.rikkihub.data.ai.transformers.transforms
 import me.rerere.rikkihub.data.ai.transformers.visualTransforms
 import me.rerere.rikkihub.data.ai.transformers.transformThinkTags
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
+import me.rerere.rikkihub.data.ai.tools.subagentString
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeScriptReach
+import me.rerere.rikkihub.data.mutation.MutationDomain
+import me.rerere.rikkihub.data.mutation.MutationRuntime
 import me.rerere.rikkihub.data.ai.tools.local.PseudoIo
 import me.rerere.rikkihub.data.ai.tools.local.PseudoIoNames
 import me.rerere.ai.provider.ModelAbility
@@ -90,6 +102,7 @@ import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.ai.tools.ToolExecutionConfig
 import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
 import me.rerere.rikkihub.data.ai.tools.withProviderWireToolRenames
+import me.rerere.rikkihub.data.codex.CodexProvider
 import me.rerere.rikkihub.data.datastore.NetworkSetting
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.workspace.WorkspacePolicyCancellationException
@@ -108,6 +121,12 @@ import me.rerere.rikkihub.data.model.legacyMainPrompt
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.util.Base64
+import javax.crypto.KeyGenerator
+import javax.crypto.Mac
+import javax.crypto.SecretKey
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
@@ -180,6 +199,29 @@ internal fun rateLimitedStatus(error: Throwable): RateLimitedStatus? =
         }
     }?.takeIf { it.statusCode == 429 || it.statusCode == 503 }
 
+internal fun requestPromptSection(
+    assistant: Assistant,
+    memories: List<MemoryFile>,
+    settings: Settings,
+    snapshot: ChatToolSnapshot,
+    model: Model,
+    messages: List<UIMessage>,
+): String = buildString {
+    if (assistant.enableMemory) {
+        appendLine()
+        append(buildMemoryPrompt(memories, settings.toolOverrides))
+    }
+    // 工具prompt（本 attempt 快照的 tools）
+    snapshot.tools.forEach { tool ->
+        appendLine()
+        append(tool.systemPrompt(model, messages))
+    }
+    parallelToolCallsPrompt(settings.toolExecution, snapshot.tools, snapshot.texts)?.let {
+        appendLine()
+        append(it)
+    }
+}
+
 internal const val PARALLEL_SUBAGENTS_PROMPT =
     "Subagents dispatched in the same response also run concurrently and share the workspace, so give " +
         "each one its own files to change."
@@ -208,6 +250,42 @@ private data class ToolPartRef(
     val partIndex: Int,
     val tool: UIMessagePart.Tool,
 )
+
+internal const val COLLABORATION_GRANT = "rk_collaboration_grant"
+
+// A backup can carry pending calls. Neither the signing key nor the storage epoch travels with it.
+private val collaborationKey: SecretKey by lazy {
+    val alias = "rikki_collaboration_calls_v1"
+    val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    store.getKey(alias, null) as? SecretKey ?: KeyGenerator.getInstance(
+        KeyProperties.KEY_ALGORITHM_HMAC_SHA256, "AndroidKeyStore",
+    ).run {
+        init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+            .setDigests(KeyProperties.DIGEST_SHA256).build())
+        generateKey()
+    }
+}
+
+// Null means an ordinary tool, an empty string marks an unprovable collaboration call.
+private fun ChatToolSnapshot.collaborationIdentity(tool: UIMessagePart.Tool): String? {
+    collaborationIdentities[tool.toolName]?.let { identify ->
+        val args = tool.inputAsJson()
+        if (bindings[tool.toolName]?.workspaceIdentity?.stableId == BuiltinToolIds.CODEMODE) {
+            val code = (args as? JsonObject)?.subagentString("code") ?: return null
+            val stable = BuiltinToolIds.SUBAGENT
+            val alias = workspaceCapabilities?.codemodeCallableTools?.get(stable) ?: return null
+            val reach = CodemodeScriptReach.analyze(code, mapOf(stable to stable, alias to stable), emptySet())
+            if (!reach.referencesSubagent && !reach.hasDynamicAccess) return null
+        }
+        return identify(args).orEmpty()
+    }
+    val local = bindings[tool.toolName]?.workspaceIdentity ?: return null
+    if (local.stableId != BuiltinToolIds.SUBAGENT) return null
+    val agent = (tool.inputAsJson() as? JsonObject)?.subagentString("agent") ?: return null
+    if (agent == WorkspaceSubagentPresets.DEFAULT_AGENT) return null
+    return listOf("workspace", local.workspaceId, local.mode, local.viewFingerprint, local.implementationId, agent)
+        .joinToString("") { value -> value?.let { "${it.length}:$it" } ?: "-" }
+}
 
 /**
  * 生产侧同步观测口 (仅 internal, 见 [GenerationLoop.generateTextObserved])。
@@ -365,10 +443,69 @@ class GenerationLoop(
     private val json: Json,
     private val usageRecorder: UsageRecorder? = null,
 ) {
-    /** 用量流水：每次 provider 请求（每步、每次重试）由包装层记一行，来源由调用方给 */
-    private fun providerFor(provider: ProviderSetting, tag: UsageTag): Provider<ProviderSetting> {
-        val impl = providerManager.getProviderByType(provider)
-        return usageRecorder?.wrap(impl, tag) ?: impl
+    // Attach only at dispatch. The observer used for cache replays must retain untagged params.
+    private suspend fun providerFor(provider: ProviderSetting, tag: UsageTag): Provider<ProviderSetting> {
+        val impl = usageRecorder.wrapOrSelf(providerManager.getProviderByType(provider), tag)
+        val run = currentCoroutineContext()[ContextRun] ?: return impl
+        if (tag.source == UsageSource.MEMORY) return impl
+        return object : Provider<ProviderSetting> by impl {
+            private suspend fun <T> capture(
+                messages: List<UIMessage>,
+                params: TextGenerationParams,
+                send: suspend (TextGenerationParams) -> T,
+            ): T {
+                if (params.sensitiveContent) return send(params)
+                // Account-based Antigravity stays entirely outside transport observation.
+                if (provider is ProviderSetting.Antigravity) {
+                    runCatching {
+                        val source = "Antigravity · RikkiHub #${run.requestCount.incrementAndGet()}"
+                        run.add("error", "Antigravity", "账号通道不采集最终请求体。下列内容为应用交给提供商的消息。", source, failed = true)
+                        for (message in messages) run.add("history", message.role.name, message.inspectionText(), source)
+                        for (tool in params.tools) run.add("tool", tool.name, tool.description, source)
+                    }
+                    return send(params)
+                }
+                val tagged = runCatching {
+                    params.copy(requestCapture = TextRequestCapture(
+                        params.model.modelId, run.requestCount.incrementAndGet(), params.customBody, run::add,
+                    ))
+                }.getOrElse {
+                    runCatching { run.add("error", "API", "未能建立请求记录", failed = true) }
+                    return send(params)
+                }
+                try {
+                    return send(tagged)
+                } catch (error: Throwable) {
+                    tagged.requestCapture?.failed(error.javaClass.simpleName)
+                    throw error
+                }
+            }
+
+            override suspend fun generateText(
+                providerSetting: ProviderSetting,
+                messages: List<UIMessage>,
+                params: TextGenerationParams,
+            ): TextGenerationResult = capture(messages, params) { tagged ->
+                impl.generateText(providerSetting, messages, tagged).also {
+                    if (it.finishReason == "MALFORMED_FUNCTION_CALL") tagged.requestCapture?.failed("MALFORMED_FUNCTION_CALL")
+                }
+            }
+
+            override suspend fun streamText(
+                providerSetting: ProviderSetting,
+                messages: List<UIMessage>,
+                params: TextGenerationParams,
+            ): Flow<StreamChunk> = flow {
+                capture(messages, params) { tagged ->
+                    impl.streamText(providerSetting, messages, tagged).collect { chunk ->
+                        if (chunk is StreamChunk.Finish && chunk.finishReason == "MALFORMED_FUNCTION_CALL") {
+                            tagged.requestCapture?.failed("MALFORMED_FUNCTION_CALL")
+                        }
+                        emit(chunk)
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -382,6 +519,28 @@ class GenerationLoop(
 
     // Monotonic in production; deterministic clock for final-publication and retry timing tests.
     internal var generationTimeSource: TimeSource = TimeSource.Monotonic
+
+    private fun ContextRun.recordTool(messageId: Uuid, index: Int, part: UIMessagePart, includeInput: Boolean = true) {
+        val origin = "$messageId · #$index"
+        runCatching {
+            when (part) {
+                is UIMessagePart.Tool -> {
+                    val source = "$origin · ${part.toolCallId}"
+                    if (includeInput) add("tool_input", part.toolName, part.input, source)
+                    part.output.forEachIndexed { i, value ->
+                        val text = if (value is UIMessagePart.Text) value.text else json.encodeToString(UIMessagePart.serializer(), value)
+                        add("tool_result", part.toolName, text, "$source · ${i + 1}/${part.output.size}")
+                    }
+                }
+                is UIMessagePart.ServerTool -> {
+                    val source = "$origin · ${part.toolCallId}"
+                    part.input?.let { add("tool_input", part.toolName, it.toString(), source) }
+                    part.output?.let { add("tool_result", part.toolName, it.toString(), source) }
+                }
+                else -> Unit
+            }
+        }.onFailure { add("error", "工具", "未能记录工具内容", origin, failed = true) }
+    }
 
     // Production backoff; tests shorten the waits.
     internal var rateLimitRetryPolicy: RateLimitRetryPolicy = RateLimitRetryPolicy()
@@ -483,6 +642,7 @@ class GenerationLoop(
             provider,
             usageTag ?: UsageTag(UsageSource.CHAT, assistantId = assistant.id, conversationId = conversationId),
         )
+        val contextRun = currentCoroutineContext()[ContextRun]?.takeUnless { usageTag?.source == UsageSource.MEMORY }
         // Once per collected run (not per tool step, retry, or snapshot rebuild).
         // A real conversation keeps its original identity/priority; standalone manual
         // session headers remain untouched instead of being overwritten by a new UUID.
@@ -531,6 +691,7 @@ class GenerationLoop(
 
         // 单个调用完成即回写并发送：先完成的先出结果；停止生成时已完成的调用保留真实结果。
         suspend fun publishToolResult(executed: ToolPartRef) {
+            contextRun?.recordTool(messages[executed.messageIndex].id, executed.partIndex, executed.tool, includeInput = false)
             messagesLock.withLock {
                 messages = applyToolResultAt(messages, executed)
                 send(GenerationChunk.Messages(messages))
@@ -548,9 +709,45 @@ class GenerationLoop(
         // 明确的 unavailable/错误结果。固定 caller 用最近一次签发快照，无签发时
         // 回落入参包装快照（旧 find 语义）。
         suspend fun currentExecutionSnapshot(): ChatToolSnapshot {
-            if (toolSnapshotProvider != null) return toolSnapshotProvider.invoke()
+            if (toolSnapshotProvider != null) {
+                return toolSnapshotProvider.invoke().withProviderWireToolRenames(provider, settings.toolOverrides)
+            }
             return lastIssuedSnapshot ?: fixedSnapshot
         }
+
+        suspend fun grant(messageId: Uuid, index: Int, tool: UIMessagePart.Tool, identity: String): String {
+            if (identity.isEmpty() || conversationId == null) return ""
+            return try {
+                val runtime = MutationRuntime.forContext(context)
+                runtime.ensureReady()
+                val epoch = runtime.epochs.epoch(MutationDomain.ROOM_CONVERSATION)
+                val mac = Mac.getInstance("HmacSHA256").apply { init(collaborationKey) }
+                listOf(epoch, conversationId, assistant.id, messageId, index, tool.toolCallId, tool.toolName, identity)
+                    .forEach { value ->
+                        val text = value.toString()
+                        mac.update("${text.length}:$text".toByteArray())
+                    }
+                val digest = MessageDigest.getInstance("SHA-256").digest(tool.input.toByteArray())
+                Base64.getEncoder().encodeToString(mac.doFinal(digest))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        suspend fun stillAuthorized(ref: ToolPartRef, snapshot: ChatToolSnapshot?): Boolean {
+            val signed = ref.tool.metadata?.get(COLLABORATION_GRANT)
+            val identity = snapshot?.collaborationIdentity(ref.tool) ?: return signed == null
+            val expected = grant(messages[ref.messageIndex].id, ref.partIndex, ref.tool, identity)
+            return expected.isNotEmpty() && signed == JsonPrimitive(expected)
+        }
+
+        fun ToolPartRef.unavailable() = copy(tool = tool.copy(
+            output = unavailableToolParts(
+                json, "协作目标或权限已变更，或缺少有效授权。请按当前工具目录重新发起调用。", tool.toolName, fixedSnapshot.texts,
+            ),
+        ))
         // provider 请求构建用的快照源（不含执行侧回落：拿不到最新快照不应发出请求）。
         val requestSnapshotProvider: suspend () -> ChatToolSnapshot =
             toolSnapshotProvider ?: { fixedSnapshot }
@@ -606,6 +803,7 @@ class GenerationLoop(
                 val gated = refs.map { ref ->
                     val tool = ref.tool
                     when {
+                        !stillAuthorized(ref, approvalSnapshot) -> ref.unavailable()
                         // 仍在等审批（同一批里还有没处理的）→ 继续等
                         tool.approvalState is ToolApprovalState.Pending -> {
                             hasPendingApproval = true
@@ -650,6 +848,10 @@ class GenerationLoop(
                     }
                     messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts)
                     send(GenerationChunk.Messages(messages))
+                }
+                if (contextRun != null) {
+                    val calls = if (hasPendingApproval) gated else refs
+                    calls.forEach { contextRun.recordTool(messages[it.messageIndex].id, it.partIndex, it.tool) }
                 }
                 return gated to hasPendingApproval
             }
@@ -797,6 +999,22 @@ class GenerationLoop(
                     }
                     messages = messages.dropLast(1) + splitLast
                 }
+                // Provider metadata is untrusted. Mint grants only for this successful
+                // request, after splitting so even empty or duplicate call ids stay distinct.
+                val reply = messages.last()
+                val issuedParts = reply.parts.mapIndexed { index, part ->
+                    if (index >= newPartsFrom && (part is UIMessagePart.ServerTool || part is UIMessagePart.Tool && part.isExecuted)) {
+                        contextRun?.recordTool(reply.id, index, part)
+                    }
+                    if (index < newPartsFrom || part !is UIMessagePart.Tool || part.isExecuted) return@mapIndexed part
+                    val identity = issuedSnapshot.collaborationIdentity(part)
+                    if (identity == null && COLLABORATION_GRANT !in part.metadata.orEmpty()) return@mapIndexed part
+                    val meta = part.metadata.orEmpty().toMutableMap()
+                    if (identity == null) meta.remove(COLLABORATION_GRANT)
+                    else meta[COLLABORATION_GRANT] = JsonPrimitive(grant(reply.id, index, part, identity))
+                    part.copy(metadata = meta.takeIf { it.isNotEmpty() }?.let(::JsonObject))
+                }
+                messages = messages.replaceLast(reply.copy(parts = issuedParts))
                 send(GenerationChunk.Messages(messages))
 
                 // 本轮新产生的未执行工具调用, 带各自 part 下标。已执行 part (含同 id
@@ -931,6 +1149,10 @@ class GenerationLoop(
                                 )
                                 return
                             }
+                        if (!stillAuthorized(ref, executionSnapshot)) {
+                            executedTools += ref.unavailable()
+                            return
+                        }
                         val toolDef = executionSnapshot.bindings[tool.toolName]
                         if (toolDef == null) {
                             Log.w(
@@ -1041,7 +1263,12 @@ class GenerationLoop(
                                     val msg = messages.getOrNull(ref.messageIndex)
                                     val currentPart = msg?.parts?.getOrNull(ref.partIndex) as? UIMessagePart.Tool
                                     if (msg != null && currentPart != null && currentPart.toolCallId == ref.tool.toolCallId) {
-                                        val mutated = mutator(currentPart)
+                                        val next = mutator(currentPart)
+                                        val mutated = next.copy(
+                                            metadata = replaceToolProgressMetadata(
+                                                currentPart.metadata, next.metadata ?: JsonObject(emptyMap()),
+                                            ),
+                                        )
                                         val updatedParts = msg.parts.toMutableList().apply { set(ref.partIndex, mutated) }
                                         messages.toMutableList().apply { set(ref.messageIndex, msg.copy(parts = updatedParts)) }
                                     } else {
@@ -1989,21 +2216,7 @@ class GenerationLoop(
         )
         // rikkihub 自有段：记忆、工具说明、并行提示。每项前面一个换行（空项也占一个），
         // 去掉最前面的换行后放在系统块里，和旧版拼进系统提示词时逐字一致
-        val ownSection = buildString {
-            if (assistant.enableMemory) {
-                appendLine()
-                append(buildMemoryPrompt(memories, settings.toolOverrides))
-            }
-            // 工具prompt（本 attempt 快照的 tools）
-            snapshot.tools.forEach { tool ->
-                appendLine()
-                append(tool.systemPrompt(model, messages))
-            }
-            parallelToolCallsPrompt(settings.toolExecution, snapshot.tools, snapshot.texts)?.let {
-                appendLine()
-                append(it)
-            }
-        }
+        val ownSection = requestPromptSection(assistant, memories, settings, snapshot, model, messages)
         suspend fun List<UIMessage>.runTransformers(which: List<MessageTransformer>) = transforms(
             transformers = which,
             context = context,
@@ -2186,6 +2399,9 @@ class GenerationLoop(
         // 用户主动停止生成时，底层连接也可能以 IOException("canceled") 收尾；
         // 先检查协程状态，确保取消不会被当作网络波动重新拉起。
         currentCoroutineContext().ensureActive()
+        if (error is CodexProvider.FinalAnswerInterruptedException) {
+            throw IllegalStateException(statusStrings.resolve(R.string.chat_generation_codex_interrupted), error)
+        }
         if (!enabled || error !is IOException || retryCount >= MAX_PROVIDER_NETWORK_RETRIES) {
             throw error
         }
@@ -2609,6 +2825,7 @@ private val PROVIDER_TOOL_METADATA_KEYS = setOf(
     "interactions_signature", "interactions_step_index", "interactions_content_index", "interactions_exchange_key",
     TOOL_STEP_START_KEY,
     "codemode_approval_grant",
+    COLLABORATION_GRANT,
 )
 
 /** Progress replaces its own UI metadata, but never erases provider provenance or forges it. */

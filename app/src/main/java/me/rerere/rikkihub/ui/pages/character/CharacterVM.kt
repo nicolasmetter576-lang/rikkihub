@@ -23,6 +23,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.board.BoardCharacterPackBridge
+import me.rerere.rikkihub.data.board.BoardPresetRegistry
+import me.rerere.rikkihub.data.board.BundledBoardInfo
+import me.rerere.rikkihub.data.character.CharacterBoardExportOption
 import me.rerere.rikkihub.data.character.CharacterExportFormat
 import me.rerere.rikkihub.data.character.CharacterService
 import me.rerere.rikkihub.data.character.ImportedRecord
@@ -30,8 +34,10 @@ import me.rerere.rikkihub.data.character.observeListing
 import me.rerere.rikkihub.data.character.setFavorite
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.db.entity.BoardEntity
 import me.rerere.rikkihub.data.model.CharacterRecord
 import me.rerere.rikkihub.data.model.CharacterSummary
+import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.CharacterRepository
 import me.rerere.tavern.card.CardFormatException
 import me.rerere.tavern.core.PromptRole
@@ -44,8 +50,16 @@ class CharacterVM(
     private val repository: CharacterRepository,
     private val service: CharacterService,
     private val settingsStore: SettingsStore,
+    private val boardRepository: BoardRepository,
+    private val boardPresetRegistry: BoardPresetRegistry,
 ) : ViewModel() {
     val settings: StateFlow<Settings> = settingsStore.settingsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, Settings.dummy())
+
+    val persistentBoards: StateFlow<List<BoardEntity>> = boardRepository.observePersistentBoards()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    fun inspectBundledBoard(record: CharacterRecord): BundledBoardInfo? =
+        BoardCharacterPackBridge.extractBundledPack(record.card, boardPresetRegistry)
 
     val query = MutableStateFlow("")
 
@@ -183,12 +197,24 @@ class CharacterVM(
         }
     }
 
-    fun export(id: Uuid, format: CharacterExportFormat, uri: Uri) {
+    fun export(
+        id: Uuid,
+        format: CharacterExportFormat,
+        uri: Uri,
+        boardExportOption: CharacterBoardExportOption = CharacterBoardExportOption.KeepExisting,
+    ) {
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
                     context.contentResolver.openOutputStream(uri)?.use { out ->
-                        service.exportTo(id, format, out)
+                        service.exportTo(
+                            id = id,
+                            format = format,
+                            output = out,
+                            boardExportOption = boardExportOption,
+                            boardRepository = boardRepository,
+                            boardPresetRegistry = boardPresetRegistry,
+                        )
                     } ?: error("Cannot write the file")
                 }
                 _messages.tryEmit(context.getString(R.string.character_export_done))

@@ -132,9 +132,9 @@ class AcpLocalBridgeTest {
         val bridge = AcpLocalBridge().start()
         try {
             val mcpAuth = bridge.toAcpMcpServerJson()["headers"]!!.jsonArray.first().jsonObject.str("value")!!
-            val callBody = buildJsonObject {
+            fun callBody(id: Int) = buildJsonObject {
                 put("jsonrpc", "2.0")
-                put("id", 7)
+                put("id", id)
                 put("method", "tools/call")
                 putJsonObject("params") {
                     put("name", "rk__probe")
@@ -145,18 +145,18 @@ class AcpLocalBridgeTest {
             // Turn 1
             val turn1Source = HistorySource.Ai("conv-A", "msg-1")
             bridge.updateTurnContext(ActiveTurnContext(exposedTools = exposed, historySource = turn1Source))
-            val (s1, r1) = post(bridge.mcpEndpointUrl, callBody, mcpAuth)
+            val (s1, r1) = post(bridge.mcpEndpointUrl, callBody(7), mcpAuth)
             assertEquals(200, s1)
-            assertEquals(turn1Source, observedSource)
+            assertEquals(turn1Source.copy(toolCallId = "7"), observedSource)
             assertTrue(r1.contains("msg-1"))
 
             // Turn 2 on SAME bridge & port after clearActiveTurn + new context
             bridge.clearActiveTurn()
             val turn2Source = HistorySource.Ai("conv-A", "msg-2")
             bridge.updateTurnContext(ActiveTurnContext(exposedTools = exposed, historySource = turn2Source))
-            val (s2, r2) = post(bridge.mcpEndpointUrl, callBody, mcpAuth)
+            val (s2, r2) = post(bridge.mcpEndpointUrl, callBody(8), mcpAuth)
             assertEquals(200, s2)
-            assertEquals(turn2Source, observedSource)
+            assertEquals(turn2Source.copy(toolCallId = "8"), observedSource)
             assertTrue(r2.contains("msg-2"))
         } finally {
             bridge.close()
@@ -254,5 +254,115 @@ class AcpLocalBridgeTest {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    private fun tool(name: String) = BridgeTool.Native(
+        rawName = name,
+        description = "tool $name",
+        inputSchema = InputSchema.Obj(JsonObject(emptyMap())),
+        needsApproval = false,
+        execute = { listOf(UIMessagePart.Text("ran $name")) },
+    )
+
+    private fun JsonObject.bearer(): String = this["headers"]!!.jsonArray.first().jsonObject.str("value")!!
+
+    private fun rpc(method: String, params: JsonObject = JsonObject(emptyMap())) = buildJsonObject {
+        put("jsonrpc", "2.0")
+        put("id", 1)
+        put("method", method)
+        put("params", params)
+    }.toString()
+
+    private fun callBody(name: String) = rpc("tools/call", buildJsonObject {
+        put("name", name)
+        putJsonObject("arguments") {}
+    })
+
+    @Test
+    fun `session routes keep their own tools, tokens and server names`() = runBlocking {
+        val bridge = AcpLocalBridge(ActiveTurnContext(exposedTools = AcpLocalBridge.buildExposedTools(listOf(tool("main"))))).start()
+        try {
+            val steward = bridge.openRoute("rikkihub-steward-a1", ActiveTurnContext(exposedTools = AcpLocalBridge.buildExposedTools(listOf(tool("s")))))
+            val worker = bridge.openRoute("rikkihub-board-b2", ActiveTurnContext(exposedTools = AcpLocalBridge.buildExposedTools(listOf(tool("w")))))
+            val stewardJson = steward.toAcpMcpServerJson()
+            val workerJson = worker.toAcpMcpServerJson()
+            val stewardUrl = stewardJson.str("url")!!
+            val workerUrl = workerJson.str("url")!!
+            assertEquals("rikkihub-steward-a1", stewardJson.str("name"))
+            assertEquals("${bridge.mcpEndpointUrl}/${steward.id}", stewardUrl)
+
+            val (initStatus, initText) = post(stewardUrl, rpc("initialize"), stewardJson.bearer())
+            assertEquals(200, initStatus)
+            assertTrue(initText, initText.contains("\"rikkihub-steward-a1\""))
+
+            val (_, listText) = post(stewardUrl, rpc("tools/list"), stewardJson.bearer())
+            assertTrue(listText, listText.contains("rk__s"))
+            assertFalse("no other session's tools", listText.contains("rk__w") || listText.contains("rk__main"))
+
+            assertTrue(post(stewardUrl, callBody("rk__s"), stewardJson.bearer()).second.contains("ran s"))
+            val crossCall = post(stewardUrl, callBody("rk__w"), stewardJson.bearer()).second
+            assertTrue(crossCall, crossCall.contains("Unknown or disabled tool"))
+
+            // Tokens only open their own route; the process route stays as it was.
+            assertEquals(401, post(workerUrl, rpc("tools/list"), stewardJson.bearer()).first)
+            assertEquals(401, post(bridge.mcpEndpointUrl, rpc("tools/list"), stewardJson.bearer()).first)
+            assertEquals(401, post(stewardUrl, rpc("tools/list"), bridge.toAcpMcpServerJson().bearer()).first)
+            assertEquals(401, post("${bridge.mcpEndpointUrl}/unknown", rpc("tools/list"), stewardJson.bearer()).first)
+            assertTrue(post(bridge.mcpEndpointUrl, callBody("rk__main"), bridge.toAcpMcpServerJson().bearer()).second.contains("ran main"))
+
+            // A closed route is gone; the other keeps working.
+            steward.close()
+            assertEquals(401, post(stewardUrl, rpc("tools/list"), stewardJson.bearer()).first)
+            assertTrue(post(workerUrl, callBody("rk__w"), workerJson.bearer()).second.contains("ran w"))
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun `hooks are judged with the guard of the route bound to the payload's session`() = runBlocking {
+        // The board process: its own context refuses everything, so unbound sessions get nothing.
+        val denyAll = AgyGuardEvalContext(workspaceId = "ws", hostFilesDir = null, usesSharedWorkspace = true)
+        val bridge = AcpLocalBridge(ActiveTurnContext(guardContext = denyAll)).start()
+        try {
+            val route = bridge.openRoute(
+                "rikkihub-steward-a1",
+                ActiveTurnContext(
+                    guardContext = denyAll.copy(mcpServerName = "rikkihub-steward-a1", allowedMcpToolNames = setOf("rk__s")),
+                ),
+            )
+            bridge.bindHooks("sid-s", route)
+            val hookAuth = "Bearer ${bridge.hookToken}"
+            fun decide(session: String, server: String, tool: String): String? {
+                val body = buildJsonObject {
+                    put("hookEventName", "PreToolUse")
+                    put("conversationId", session)
+                    putJsonObject("toolCall") {
+                        put("id", "c1")
+                        put("name", "call_mcp_tool")
+                        putJsonObject("args") {
+                            put("ServerName", server)
+                            put("ToolName", tool)
+                        }
+                    }
+                }.toString()
+                return (Json.parseToJsonElement(post(bridge.hookEndpointUrl, body, hookAuth).second) as JsonObject).str("decision")
+            }
+            assertEquals("allow", decide("sid-s", "rikkihub-steward-a1", "rk__s"))
+            assertEquals("deny", decide("sid-s", AcpLocalBridge.SERVER_NAME, "rk__s"))
+            assertEquals("deny", decide("sid-s", "rikkihub-steward-a1", "rk__other"))
+            assertEquals("unbound session uses the process guard", "deny", decide("sid-x", "rikkihub-steward-a1", "rk__s"))
+            route.close()
+            assertEquals("a closed route's hooks fall back to the process guard", "deny", decide("sid-s", "rikkihub-steward-a1", "rk__s"))
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun `cheat sheet names the session's server`() {
+        val sheet = AcpLocalBridge.buildToolCheatSheet(AcpLocalBridge.buildExposedTools(listOf(tool("s"))), "rikkihub-steward-a1")
+        assertTrue(sheet, sheet.contains("ServerName=\"rikkihub-steward-a1\""))
+        assertFalse(sheet.contains(AcpLocalBridge.SERVER_NAME))
     }
 }

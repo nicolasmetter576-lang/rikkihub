@@ -48,6 +48,8 @@ data class Conversation(
     val cliSession: me.rerere.rikkihub.data.cli.ConversationCliSession? = null,
     // 本会话的压缩设置（档位、模板）；null = 全部跟随全局 Settings.compression
     val compression: me.rerere.rikkihub.data.ai.ConversationCompressionOverride? = null,
+    val collaborationOverride: CollaborationConfig? = null,
+    @Transient val subagents: SubagentPolicy = SubagentPolicy(),
     @Transient
     val newConversation: Boolean = false,
     /**

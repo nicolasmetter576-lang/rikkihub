@@ -41,6 +41,7 @@ import me.rerere.rikkihub.data.datastore.getCurrentChatModel
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Avatar
+import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.model.NodeFavoriteTarget
@@ -52,13 +53,18 @@ import me.rerere.rikkihub.service.ChatError
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.BUSY_REASON_COMPRESSING
 import me.rerere.rikkihub.service.CompressOrigin
+import me.rerere.rikkihub.service.CompressErrorCodes
+import me.rerere.rikkihub.service.CompressRejectedException
 import me.rerere.rikkihub.service.CompressRequest
 import me.rerere.rikkihub.service.CompressState
 import me.rerere.rikkihub.service.CompressSuggestion
+import me.rerere.rikkihub.service.cliSummaryRange
 import me.rerere.rikkihub.data.ai.ConversationCompressionOverride
 import me.rerere.rikkihub.data.mutation.ConversationBusyException
 import me.rerere.rikkihub.ui.hooks.writeStringPreference
 import me.rerere.rikkihub.ui.hooks.ChatInputState
+import me.rerere.rikkihub.data.cli.AgyProfileMode
+import me.rerere.rikkihub.data.cli.CliInput
 import java.util.Locale
 import kotlin.uuid.Uuid
 
@@ -84,6 +90,7 @@ class ChatVM(
 
     // 聊天输入状态 - 保存在 ViewModel 中避免 TransactionTooLargeException
     val inputState = ChatInputState()
+    internal val materialDraft = CompanionMaterialDraft(viewModelScope)
 
     private val _promptPolishErrors = MutableSharedFlow<Throwable>(extraBufferCapacity = 4)
     val promptPolishErrors: SharedFlow<Throwable> = _promptPolishErrors.asSharedFlow()
@@ -322,6 +329,11 @@ class ChatVM(
         viewModelScope.launch { chatService.updateConversationCompression(_conversationId, override) }
     }
 
+    suspend fun updateConversationCollaboration(conversationId: Uuid, config: CollaborationConfig?) {
+        require(conversationId == _conversationId)
+        chatService.updateConversationCollaboration(conversationId, config)
+    }
+
     fun cancelCompression() {
         chatService.cancelCompression(_conversationId)
     }
@@ -374,6 +386,15 @@ class ChatVM(
             onSuccess()
         }
     }
+
+    internal suspend fun inspectContext(role: String, parts: List<UIMessagePart>) =
+        chatService.inspectContext(_conversationId, role, parts)
+
+    internal suspend fun editContext(edit: me.rerere.rikkihub.service.ContextEdit) =
+        chatService.editContext(_conversationId, edit)
+
+    internal suspend fun sendPreview(parts: List<UIMessagePart>, token: String) =
+        chatService.sendPreview(_conversationId, parts, token)
 
     suspend fun loadContextUsageBreakdown(draftParts: List<UIMessagePart>) =
         chatService.contextUsageBreakdown(_conversationId, draftParts)
@@ -433,6 +454,70 @@ class ChatVM(
     // ---- 工作区 CLI ----
 
     val cliProcessState get() = chatService.cliProcessState
+
+    /** null draft means the user entered through the context menu, without submitting the composer. */
+    internal suspend fun compactCli(
+        revision: Long,
+        draft: List<UIMessagePart>?,
+        decide: suspend (String, Boolean) -> Boolean?,
+    ): Boolean {
+        val first = draft?.firstOrNull() as? UIMessagePart.Text
+        val task = first?.text?.let(CliInput::arguments).orEmpty()
+        val followUp = if (draft == null || task.isEmpty()) emptyList() else {
+            val chat = conversation.value
+            val mode = chatService.resolveCliProfileMode(chat)
+                ?: throw IllegalStateException(context.getString(R.string.cli_error_agent_missing))
+            val taskParts = listOf(UIMessagePart.Text(task)) + draft.drop(1)
+            val noHistory = chat.cliSummaryRange().isEmpty()
+            val native = mode == AgyProfileMode.RAW_AGY && chat.cliSession?.acpSessionId != null &&
+                !chat.cliSession.needsHistorySeed && cliProcessState.value?.takeIf {
+                    it.conversationId == _conversationId && it.agentId == chat.cliSession.agentId
+                }?.runtime?.value?.commands?.any { it.name == "compact" } == true
+            val asSummary = when {
+                noHistory -> {
+                    if (decide(context.getString(R.string.cli_task_without_history), false) != true) return false
+                    false
+                }
+                native -> false
+                else -> decide(context.getString(R.string.cli_summary_continue_hint), true) ?: return false
+            }
+            if (conversation.value.revision != revision || conversation.value.cliSession != chat.cliSession) {
+                throw IllegalStateException(context.getString(R.string.chat_page_compress_conversation_changed))
+            }
+            if (!asSummary) {
+                handleMessageSend(if (noHistory) taskParts else draft)
+                return true
+            }
+            taskParts
+        }
+        val operationId = Uuid.random().toString()
+        var useApp = followUp.isNotEmpty()
+        var multiple = false
+        while (true) {
+            try {
+                chatService.startCliCompact(
+                    conversationId = _conversationId,
+                    origin = CompressOrigin.APP,
+                    operationId = operationId,
+                    expectedRevision = revision,
+                    useAppSummary = useApp,
+                    followUp = followUp,
+                    review = settings.value.compression.reviewBeforeApply,
+                    confirmMultiple = multiple,
+                )
+                return true
+            } catch (e: CompressRejectedException) {
+                when (e.code) {
+                    CompressErrorCodes.CLI_APP_SUMMARY_REQUIRED -> if (!useApp) useApp = true else throw e
+                    CompressErrorCodes.CLI_MULTIPLE_REQUESTS -> if (!multiple) multiple = true else throw e
+                    else -> throw e
+                }
+                if (decide(e.message.orEmpty(), false) != true) return false
+            } catch (e: ConversationBusyException) {
+                throw compressionStartError(e)
+            }
+        }
+    }
 
     /**
      * Picks the conversation's CLI (null = ordinary chat). An empty chat switches in place; a chat
@@ -527,9 +612,10 @@ class ChatVM(
 
     suspend fun runAgyGuardSelfTest(workspaceId: String) = chatService.runAgyGuardSelfTest(workspaceId)
 
-    fun restartCliSession() {
+    fun restartCliSession(onAccepted: () -> Unit = {}) {
         viewModelScope.launch {
             runCatching { chatService.restartCliSession(_conversationId) }
+                .onSuccess { onAccepted() }
                 .onFailure {
                     if (it is kotlinx.coroutines.CancellationException) throw it
                     chatService.addError(it, _conversationId, title = context.getString(me.rerere.rikkihub.R.string.error_title_cli))
@@ -539,11 +625,13 @@ class ChatVM(
 
     fun cliStderrTail(): String? = chatService.cliStderrTail(_conversationId)
 
-    fun runCliShellCommand(command: String) {
-        viewModelScope.launch {
-            runCatching { chatService.runCliShellCommand(_conversationId, command) }
-                .onFailure { chatService.addError(it, _conversationId, title = context.getString(me.rerere.rikkihub.R.string.error_title_cli)) }
-        }
+    fun runCliShellCommand(command: String, onAccepted: () -> Unit) = viewModelScope.launch {
+        runCatching { chatService.runCliShellCommand(_conversationId, command) }
+            .onSuccess { onAccepted() }
+            .onFailure {
+                if (it is CancellationException) throw it
+                chatService.addError(it, _conversationId, title = context.getString(me.rerere.rikkihub.R.string.error_title_cli))
+            }
     }
 
     suspend fun probeCliCatalog(agentId: String, workspaceId: String?) =
@@ -569,6 +657,8 @@ class ChatVM(
             }
         }
     }
+
+    suspend fun ensureConversationSaved() = chatService.materializeConversation(_conversationId)
 
     fun saveConversationAsync() {
         viewModelScope.launch {

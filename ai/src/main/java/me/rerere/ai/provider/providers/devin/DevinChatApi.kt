@@ -4,6 +4,9 @@ import me.rerere.ai.provider.providers.devin.ProtoWire.ProtoWireException
 import me.rerere.ai.provider.providers.devin.ProtoWire.appendBytes
 import me.rerere.ai.provider.providers.devin.ProtoWire.appendTag
 import me.rerere.ai.util.tagSensitiveIf
+import me.rerere.ai.provider.TextRequestCapture
+import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
+import me.rerere.ai.provider.writeRedacted
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -39,6 +42,7 @@ data class DevinChatRequest(
     val cascadeId: String = "",
     val customHeaders: Headers = Headers.Builder().build(),
     val sensitiveContent: Boolean = false,
+    val requestCapture: TextRequestCapture? = null,
 ) {
     /** 编码为 GetChatMessageRequest protobuf 字节 */
     fun buildRequestBytes(): ByteArray = buildDevinGetChatMessageRequest(
@@ -127,8 +131,8 @@ class DevinChatApi(
      * - 单帧解析失败 → 跳过该帧 (与 Go executor 一致)
      */
     fun streamChat(request: DevinChatRequest): Flow<DevinStreamEvent> = flow {
-        val body = wrapConnectEnvelope(request.buildRequestBytes())
-            .toRequestBody("application/connect+proto".toMediaType())
+        val frame = wrapConnectEnvelope(request.buildRequestBytes())
+        val body = frame.toRequestBody("application/connect+proto".toMediaType())
 
         val httpRequest = Request.Builder()
             .url(endpoint(DEVIN_CHAT_PATH))
@@ -142,6 +146,9 @@ class DevinChatApi(
             .header("User-Agent", "")
             .header("Sentry-Trace", generateDevinSentryTrace())
             .tagSensitiveIf(request.sensitiveContent)
+            .captureTextRequest(request.requestCapture, "Devin GetChatMessage · Protobuf → JSON") { sink ->
+                writeRedacted(devinRequestContext(frame), sink)
+            }
             .build()
 
         // invokeOnCompletion 在协程取消/正常结束时都会触发; call.cancel() 会中断正在阻塞的

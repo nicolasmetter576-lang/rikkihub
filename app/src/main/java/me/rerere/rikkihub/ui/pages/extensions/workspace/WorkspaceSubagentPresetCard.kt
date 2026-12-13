@@ -1,6 +1,40 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberBottomSheetState
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.unit.sp
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ArrowRight01
+import me.rerere.hugeicons.stroke.Message02
+import me.rerere.hugeicons.stroke.MoreVertical
+import me.rerere.hugeicons.stroke.Settings03
+import me.rerere.hugeicons.stroke.Wrench01
+import me.rerere.hugeicons.stroke.Brain02
+import me.rerere.rikkihub.ui.components.nav.BackButton
+import me.rerere.rikkihub.ui.components.ui.CardGroup
+import me.rerere.rikkihub.ui.components.ui.FormItem
+import me.rerere.rikkihub.ui.components.ui.FormSwitch
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.theme.AppSpacing
+import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,7 +51,6 @@ import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -36,7 +69,14 @@ import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.tools.SUBAGENT_MAX_FIELD_CHARS
+import me.rerere.rikkihub.data.ai.tools.SUBAGENT_DEFAULT_STEPS
 import me.rerere.rikkihub.data.ai.tools.SUBAGENT_WORKER_PREAMBLE
+import me.rerere.rikkihub.data.ai.tools.SPECIALIST_WORKER_PREAMBLE
+import me.rerere.rikkihub.data.ai.tools.SpecialistCapability
+import me.rerere.rikkihub.data.ai.tools.SpecialistCategory
+import me.rerere.rikkihub.data.ai.tools.SubagentPresetGenerationConfig
+import me.rerere.rikkihub.data.ai.tools.allowsWorkspaceTool
+import me.rerere.rikkihub.data.ai.tools.declaredWorkspaceToolIds
 import me.rerere.rikkihub.data.ai.tools.SubagentPresetModelSelection
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
@@ -51,6 +91,8 @@ import me.rerere.rikkihub.ui.components.ai.ModelSelector
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.theme.CustomColors
 import kotlin.uuid.Uuid
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
+import me.rerere.rikkihub.ui.theme.formLabel
 
 /** This augments (rather than replaces) the workspace default model/context and tool settings. */
 @Composable
@@ -70,7 +112,7 @@ fun WorkspaceSubagentPresetCard(workspace: WorkspaceEntity?, vm: WorkspaceDetail
     var preview by remember { mutableStateOf(false) }
 
     Card(modifier = Modifier.fillMaxWidth(), colors = CustomColors.cardColorsOnSurfaceContainer) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(AppSpacing.sm), verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
             Text(stringResource(R.string.subagent_library_page_local_title), style = MaterialTheme.typography.titleMedium)
             Text(stringResource(R.string.subagent_library_page_local_notice), style = MaterialTheme.typography.bodySmall)
             Text(stringResource(R.string.workspace_subagent_preset_notice), style = MaterialTheme.typography.bodySmall)
@@ -102,45 +144,78 @@ fun WorkspaceSubagentPresetCard(workspace: WorkspaceEntity?, vm: WorkspaceDetail
                         }
                     }
                 }
-                if (presets.none { it.libraryPresetId == null }) Text(stringResource(R.string.workspace_subagent_preset_empty))
+                if (locals.isEmpty()) Text(stringResource(R.string.workspace_subagent_preset_empty), style = MaterialTheme.typography.bodySmall)
                 if (presets.size >= WorkspaceSubagentPresets.MAX_PRESETS) {
                     Text(stringResource(R.string.workspace_subagent_preset_limit), style = MaterialTheme.typography.bodySmall)
                 }
                 locals.forEachIndexed { index, preset ->
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("${preset.name} (${preset.key})", style = MaterialTheme.typography.titleSmall)
+                    var showMenu by remember(preset.id) { mutableStateOf(false) }
+                    Column(
+                        modifier = Modifier.fillMaxWidth().clickable(enabled = !busy) { vm.editSubagentPreset(preset) },
+                        verticalArrangement = Arrangement.spacedBy(AppSpacing.xxs),
+                    ) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "${preset.name} (${preset.key})",
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                stringResource(if (preset.enabled) R.string.workspace_subagent_preset_enabled else R.string.workspace_subagent_preset_disabled),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Box {
+                                IconButton(onClick = { showMenu = true }, enabled = !busy) {
+                                    Icon(HugeIcons.MoreVertical, stringResource(R.string.specialist_more))
+                                }
+                                DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.workspace_subagent_preset_clone)) },
+                                        enabled = canCreate,
+                                        onClick = {
+                                            showMenu = false
+                                            vm.cloneSubagentPreset(preset)
+                                        },
+                                    )
+                                    for (offset in listOf(-1, 1)) {
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(if (offset < 0) R.string.workspace_subagent_preset_up else R.string.workspace_subagent_preset_down)) },
+                                            enabled = !busy && index + offset in locals.indices,
+                                            onClick = {
+                                                showMenu = false
+                                                vm.reorderSubagentPresets(presets, preset.id, offset)
+                                            },
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.workspace_subagent_preset_copy)) },
+                                        enabled = !busy && workspaces.any { it.id != workspace?.id },
+                                        onClick = {
+                                            showMenu = false
+                                            copying = preset
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error) },
+                                        enabled = !busy,
+                                        onClick = {
+                                            showMenu = false
+                                            deleting = preset
+                                        },
+                                    )
+                                }
+                            }
+                        }
                         Text(preset.description, style = MaterialTheme.typography.bodySmall)
-                        if (workspaceSubagentPresetKnownModelUnavailable(settings, preset, workspace?.subagentModelId)) {
+                        SpecialistAccessSummary(preset, workspace)
+                        if (workspaceSubagentPresetKnownModelUnavailable(settings, preset, workspace)) {
                             val reference = if (preset.modelSelection == SubagentPresetModelSelection.FIXED)
                                 preset.modelId else workspace?.subagentModelId
                             Text(stringResource(R.string.workspace_subagent_preset_model_unavailable, reference.orEmpty()),
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                        }
-                        Text(
-                            stringResource(if (preset.enabled) R.string.workspace_subagent_preset_enabled else R.string.workspace_subagent_preset_disabled),
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                        Row {
-                            TextButton(onClick = { vm.editSubagentPreset(preset) }, enabled = !busy) {
-                                Text(stringResource(R.string.workspace_subagent_preset_edit))
-                            }
-                            TextButton(onClick = { vm.cloneSubagentPreset(preset) }, enabled = canCreate) {
-                                Text(stringResource(R.string.workspace_subagent_preset_clone))
-                            }
-                            TextButton(onClick = { deleting = preset }, enabled = !busy) {
-                                Text(stringResource(R.string.common_delete))
-                            }
-                        }
-                        Row {
-                            TextButton(onClick = { vm.reorderSubagentPresets(presets, preset.id, -1) }, enabled = !busy && index > 0) {
-                                Text(stringResource(R.string.workspace_subagent_preset_up))
-                            }
-                            TextButton(onClick = { vm.reorderSubagentPresets(presets, preset.id, 1) }, enabled = !busy && index < locals.lastIndex) {
-                                Text(stringResource(R.string.workspace_subagent_preset_down))
-                            }
-                            TextButton(onClick = { copying = preset }, enabled = !busy && workspaces.any { it.id != workspace?.id }) {
-                                Text(stringResource(R.string.workspace_subagent_preset_copy))
-                            }
                         }
                     }
                 }
@@ -194,7 +269,7 @@ fun WorkspaceSubagentPresetCard(workspace: WorkspaceEntity?, vm: WorkspaceDetail
                     Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                         Text(stringResource(R.string.workspace_subagent_preset_preview_notice))
                         Text(workspaceSubagentPresetCataloguePreview(presets.filterNot {
-                            workspaceSubagentPresetKnownModelUnavailable(settings, it, workspace?.subagentModelId)
+                            workspaceSubagentPresetKnownModelUnavailable(settings, it, workspace)
                         }))
                     }
                 }
@@ -230,6 +305,7 @@ internal fun WorkspaceSubagentPresetEditor(
     onDismiss: () -> Unit,
     global: Boolean = false,
     saveBlocked: Boolean = false,
+    assignmentsChanged: Boolean = false,
     extraContent: @Composable () -> Unit = {},
 ) {
     val settings = LocalSettings.current
@@ -237,8 +313,13 @@ internal fun WorkspaceSubagentPresetEditor(
     val error = draft.validationError()
     val duplicateKey = presets?.any { it.id != preset.id && it.key == preset.key.trim() } == true
     var preview by remember(preset.id) { mutableStateOf(false) }
+    val systemRole = preset.builtinKind != null
+    var advanced by remember(preset.id) {
+        mutableStateOf(preset.generationConfig != SubagentPresetGenerationConfig() ||
+            preset.maxSteps != SUBAGENT_DEFAULT_STEPS)
+    }
     val modelProviders = settings.providers.filter { it.enabled }.map { provider ->
-        provider.copyProvider(models = provider.models.filter(::isToolCapableChatModel))
+        provider.copyProvider(models = provider.models.filter { it.type == ModelType.CHAT && (!systemRole || isToolCapableChatModel(it)) })
     }
     val reference = when (preset.modelSelection) {
         SubagentPresetModelSelection.PARENT -> null
@@ -247,9 +328,8 @@ internal fun WorkspaceSubagentPresetEditor(
     }
     val selectedId = reference?.let { runCatching { Uuid.parse(it) }.getOrNull() }
     val selectedModel = settings.findModelById(selectedId)
-    val modelAvailable = selectedModel != null && isToolCapableChatModel(selectedModel) &&
-        selectedModel.findProvider(settings.providers, checkOverwrite = false)?.enabled == true &&
-        presetModelConfigConflict(selectedModel, preset) == null
+    val candidate = if (error == null) runCatching { draft.toPreset() }.getOrDefault(preset) else preset
+    val modelAvailable = selectedModel != null && !workspaceSubagentPresetKnownModelUnavailable(settings, candidate, workspace)
     val modelPreview = when {
         preset.modelSelection == SubagentPresetModelSelection.PARENT ||
             (preset.modelSelection == SubagentPresetModelSelection.WORKSPACE_DEFAULT && reference == null) ->
@@ -257,119 +337,334 @@ internal fun WorkspaceSubagentPresetEditor(
         modelAvailable -> selectedModel?.let { it.displayName.ifBlank { it.modelId } }.orEmpty()
         else -> stringResource(R.string.workspace_subagent_preset_model_unavailable, reference.orEmpty())
     }
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(stringResource(if (global) R.string.subagent_library_page_title else R.string.workspace_subagent_preset_edit)) },
-        text = {
-            Column(
-                Modifier.heightIn(max = 540.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (conflict) Text(stringResource(if (global) R.string.subagent_library_page_conflict else R.string.workspace_subagent_preset_conflict), color = MaterialTheme.colorScheme.error)
-                if (corrupt) Text(stringResource(if (global) R.string.subagent_library_page_corrupt else R.string.workspace_subagent_preset_corrupt), color = MaterialTheme.colorScheme.error)
-                Text(stringResource(R.string.workspace_subagent_preset_explicit_save), style = MaterialTheme.typography.bodySmall)
-                if (draft.workspaceId != null) {
-                    Text(stringResource(R.string.workspace_subagent_preset_copy_target, workspace?.name.orEmpty()),
-                        style = MaterialTheme.typography.titleSmall)
+    val canSave = !busy && !conflict && !corrupt && !saveBlocked && error == null && !duplicateKey
+    val basicFields: @Composable () -> Unit = {
+        WorkspaceSubagentPresetTextField(
+            value = preset.key, label = R.string.workspace_subagent_preset_key,
+            limit = WorkspaceSubagentPresets.MAX_KEY_CHARS, enabled = !busy && draft.expectedVersion == null,
+            onChange = { value -> onChange { it.copy(preset = it.preset.copy(key = value)) } },
+        )
+        if (draft.workspaceId != null) {
+            Text(stringResource(R.string.workspace_subagent_preset_copy_target, workspace?.name.orEmpty()),
+                style = MaterialTheme.typography.titleSmall)
+        }
+        WorkspaceSubagentPresetTextField(
+            value = preset.name, label = R.string.workspace_subagent_preset_name,
+            limit = WorkspaceSubagentPresets.MAX_NAME_CHARS, enabled = !busy && !systemRole,
+            onChange = { value -> onChange { it.copy(preset = it.preset.copy(name = value)) } },
+        )
+        WorkspaceSubagentPresetTextField(
+            value = preset.description, label = R.string.workspace_subagent_preset_description,
+            limit = WorkspaceSubagentPresets.MAX_DESCRIPTION_CHARS, enabled = !busy && !systemRole, multiline = true,
+            onChange = { value -> onChange { it.copy(preset = it.preset.copy(description = value)) } },
+        )
+        if (systemRole) {
+            Text(stringResource(R.string.specialist_system_notice), style = MaterialTheme.typography.bodySmall)
+        } else {
+            WorkspaceSubagentPresetChoice(
+                label = stringResource(R.string.specialist_group), selected = preset.category,
+                choices = SpecialistCategory.entries, enabled = !busy,
+                choiceLabel = { specialistCategoryName(it) },
+                onSelect = { category -> onChange { it.copy(preset = it.preset.copy(category = category)) } },
+            )
+        }
+    }
+    val permissionFields: @Composable () -> Unit = {
+        SpecialistPermissions(preset, global, busy) { capabilities ->
+            onChange { it.copy(preset = it.preset.copy(capabilities = capabilities, legacyWorkspaceAccess = false)) }
+        }
+        if (workspace != null) SpecialistAccessSummary(preset, workspace)
+        FormSwitch(stringResource(R.string.workspace_subagent_preset_accept_context), preset.acceptContext, !busy) { value ->
+            onChange { it.copy(preset = it.preset.copy(acceptContext = value)) }
+        }
+        if (preset.acceptContext && workspace?.subagentAllowContext == false) {
+            Text(stringResource(R.string.workspace_subagent_preset_context_blocked), style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    val modelFields: @Composable () -> Unit = {
+        WorkspaceSubagentPresetChoice(
+            label = stringResource(R.string.workspace_subagent_preset_model),
+            selected = preset.modelSelection,
+            choices = SubagentPresetModelSelection.entries,
+            enabled = !busy,
+            choiceLabel = { workspaceSubagentPresetModelSelectionLabel(it) },
+            onSelect = { selection -> onChange { it.copy(preset = it.preset.copy(
+                modelSelection = selection,
+                modelId = it.preset.modelId.takeIf { selection == SubagentPresetModelSelection.FIXED },
+            )) } },
+        )
+        if (preset.modelSelection == SubagentPresetModelSelection.FIXED) {
+            ModelSelector(
+                modelId = selectedId, providers = modelProviders, type = ModelType.CHAT,
+                onSelect = { model -> onChange { it.copy(preset = it.preset.copy(modelId = model.id.toString())) } },
+            )
+        }
+        Text(modelPreview, style = MaterialTheme.typography.bodySmall,
+            color = if (reference != null && !modelAvailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+        if (selectedModel != null && !isToolCapableChatModel(selectedModel)) {
+            Text(stringResource(R.string.specialist_text_model), style = MaterialTheme.typography.bodySmall)
+        }
+        if (!systemRole) {
+            TextButton(onClick = { advanced = !advanced }) {
+                Text(stringResource(if (advanced) R.string.specialist_collapse else R.string.specialist_advanced))
+            }
+        }
+        if (!systemRole && (advanced || error in setOf(
+                WorkspaceSubagentPresetDraftError.TEMPERATURE, WorkspaceSubagentPresetDraftError.TOP_P,
+                WorkspaceSubagentPresetDraftError.MAX_TOKENS, WorkspaceSubagentPresetDraftError.MAX_STEPS,
+            ))) {
+            Text(stringResource(R.string.workspace_subagent_preset_generation_notice), style = MaterialTheme.typography.bodySmall)
+            WorkspaceSubagentPresetNumberField(draft.temperature, R.string.workspace_subagent_preset_temperature, !busy,
+                onChange = { value -> onChange { it.copy(temperature = value) } })
+            WorkspaceSubagentPresetNumberField(draft.topP, R.string.workspace_subagent_preset_top_p, !busy,
+                onChange = { value -> onChange { it.copy(topP = value) } })
+            WorkspaceSubagentPresetNumberField(draft.maxTokens, R.string.workspace_subagent_preset_max_tokens, !busy,
+                onChange = { value -> onChange { it.copy(maxTokens = value) } })
+            WorkspaceSubagentPresetChoice(
+                label = stringResource(R.string.workspace_subagent_preset_reasoning),
+                selected = preset.generationConfig.reasoningLevel, choices = ReasoningLevel.entries, enabled = !busy,
+                choiceLabel = { workspaceSubagentPresetReasoningLabel(it) },
+                onSelect = { level -> onChange { it.copy(preset = it.preset.copy(
+                    generationConfig = it.preset.generationConfig.copy(reasoningLevel = level),
+                )) } },
+            )
+            WorkspaceSubagentPresetNumberField(draft.maxSteps, R.string.workspace_subagent_preset_max_steps, !busy,
+                onChange = { value -> onChange { it.copy(maxSteps = value) } })
+        }
+    }
+    val promptField: @Composable () -> Unit = {
+        SpecialistPromptEditor(preset, !busy) { updated -> onChange { it.copy(preset = updated) } }
+    }
+    val overview: @Composable () -> Unit = {
+        FormSwitch(stringResource(if (global) R.string.subagent_library_page_global_enabled else R.string.workspace_subagent_preset_enabled), preset.enabled, !busy) { value ->
+            onChange { it.copy(preset = it.preset.copy(enabled = value)) }
+        }
+        if (conflict) Text(stringResource(if (global) R.string.subagent_library_page_conflict else R.string.workspace_subagent_preset_conflict), color = MaterialTheme.colorScheme.error)
+        if (corrupt) Text(stringResource(if (global) R.string.subagent_library_page_corrupt else R.string.workspace_subagent_preset_corrupt), color = MaterialTheme.colorScheme.error)
+        if (error != null) Text(stringResource(workspaceSubagentPresetDraftErrorResource(error)), color = MaterialTheme.colorScheme.error)
+        if (duplicateKey) Text(stringResource(R.string.workspace_subagent_preset_duplicate_key), color = MaterialTheme.colorScheme.error)
+        extraContent()
+        TextButton(onClick = { preview = !preview }) { Text(stringResource(R.string.workspace_subagent_preset_preview)) }
+        if (preview) {
+            SelectionContainer {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(if (global) R.string.subagent_library_page_preview_notice else R.string.workspace_subagent_preset_preview_notice))
+                    Text(stringResource(if (global) R.string.subagent_library_page_title else R.string.workspace_subagent_preset_catalogue), style = MaterialTheme.typography.titleSmall)
+                    Text(workspaceSubagentPresetCataloguePreview(
+                        (if (global) listOf(preset) else presets.orEmpty().filter { it.id != preset.id } + preset).filterNot {
+                            workspaceSubagentPresetKnownModelUnavailable(settings, it, workspace)
+                        },
+                    ))
+                    Text(stringResource(R.string.workspace_subagent_preset_worker_preview), style = MaterialTheme.typography.titleSmall)
+                    val preamble = if (workspace != null && SpecialistCapability.WORKSPACE_READ in preset.capabilities)
+                        SUBAGENT_WORKER_PREAMBLE else SPECIALIST_WORKER_PREAMBLE
+                    Text(if (systemRole) preset.systemPrompt else preamble + "\n\n" + preset.systemPrompt)
+                    Text(modelPreview)
                 }
-                WorkspaceSubagentPresetTextField(
-                    value = preset.key, label = R.string.workspace_subagent_preset_key,
-                    limit = WorkspaceSubagentPresets.MAX_KEY_CHARS, enabled = !busy && draft.expectedVersion == null,
-                    onChange = { value -> onChange { it.copy(preset = it.preset.copy(key = value)) } },
-                )
-                WorkspaceSubagentPresetTextField(
-                    value = preset.name, label = R.string.workspace_subagent_preset_name,
-                    limit = WorkspaceSubagentPresets.MAX_NAME_CHARS, enabled = !busy,
-                    onChange = { value -> onChange { it.copy(preset = it.preset.copy(name = value)) } },
-                )
-                WorkspaceSubagentPresetTextField(
-                    value = preset.description, label = R.string.workspace_subagent_preset_description,
-                    limit = WorkspaceSubagentPresets.MAX_DESCRIPTION_CHARS, enabled = !busy, multiline = true,
-                    onChange = { value -> onChange { it.copy(preset = it.preset.copy(description = value)) } },
-                )
-                WorkspaceSubagentPresetTextField(
-                    value = preset.systemPrompt, label = R.string.workspace_subagent_preset_role_prompt,
-                    limit = SUBAGENT_MAX_FIELD_CHARS, enabled = !busy, multiline = true,
-                    onChange = { value -> onChange { it.copy(preset = it.preset.copy(systemPrompt = value)) } },
-                )
-                WorkspaceSubagentPresetChoice(
-                    label = stringResource(R.string.workspace_subagent_preset_model),
-                    selected = preset.modelSelection,
-                    choices = SubagentPresetModelSelection.entries,
-                    enabled = !busy,
-                    choiceLabel = { workspaceSubagentPresetModelSelectionLabel(it) },
-                    onSelect = { selection -> onChange { it.copy(preset = it.preset.copy(
-                        modelSelection = selection,
-                        modelId = it.preset.modelId.takeIf { selection == SubagentPresetModelSelection.FIXED },
-                    )) } },
-                )
-                if (preset.modelSelection == SubagentPresetModelSelection.FIXED) {
-                    ModelSelector(
-                        modelId = selectedId, providers = modelProviders, type = ModelType.CHAT,
-                        onSelect = { model -> onChange { it.copy(preset = it.preset.copy(modelId = model.id.toString())) } },
+            }
+        }
+    }
+    if (!global) {
+        ModalBottomSheet(
+            onDismissRequest = { if (!busy) onDismiss() },
+            sheetGesturesEnabled = !busy,
+            sheetState = rememberBottomSheetState(
+                initialValue = SheetValue.Hidden,
+                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            ),
+        ) {
+            Column(Modifier.fillMaxWidth().imePadding().padding(horizontal = AppSpacing.sm)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        stringResource(R.string.workspace_subagent_preset_edit),
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.compactSheetTitle,
                     )
+                    TextButton(onClick = onDismiss, enabled = !busy) { Text(stringResource(R.string.common_cancel)) }
+                    TextButton(onClick = onSave, enabled = canSave) { Text(stringResource(R.string.common_save)) }
                 }
-                Text(modelPreview, style = MaterialTheme.typography.bodySmall,
-                    color = if (reference != null && !modelAvailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(stringResource(R.string.workspace_subagent_preset_generation_notice), style = MaterialTheme.typography.bodySmall)
-                WorkspaceSubagentPresetTextField(draft.temperature, R.string.workspace_subagent_preset_temperature,
-                    WORKSPACE_SUBAGENT_PRESET_NUMBER_CHARS, !busy,
-                    onChange = { value -> onChange { it.copy(temperature = value) } })
-                WorkspaceSubagentPresetTextField(draft.topP, R.string.workspace_subagent_preset_top_p,
-                    WORKSPACE_SUBAGENT_PRESET_NUMBER_CHARS, !busy,
-                    onChange = { value -> onChange { it.copy(topP = value) } })
-                WorkspaceSubagentPresetTextField(draft.maxTokens, R.string.workspace_subagent_preset_max_tokens,
-                    WORKSPACE_SUBAGENT_PRESET_NUMBER_CHARS, !busy,
-                    onChange = { value -> onChange { it.copy(maxTokens = value) } })
-                WorkspaceSubagentPresetChoice(
-                    label = stringResource(R.string.workspace_subagent_preset_reasoning),
-                    selected = preset.generationConfig.reasoningLevel, choices = ReasoningLevel.entries, enabled = !busy,
-                    choiceLabel = { workspaceSubagentPresetReasoningLabel(it) },
-                    onSelect = { level -> onChange { it.copy(preset = it.preset.copy(
-                        generationConfig = it.preset.generationConfig.copy(reasoningLevel = level),
-                    )) } },
-                )
-                WorkspaceSubagentPresetTextField(draft.maxSteps, R.string.workspace_subagent_preset_max_steps,
-                    WORKSPACE_SUBAGENT_PRESET_NUMBER_CHARS, !busy,
-                    onChange = { value -> onChange { it.copy(maxSteps = value) } })
-                WorkspaceSubagentPresetSwitch(stringResource(R.string.workspace_subagent_preset_accept_context), preset.acceptContext, !busy) { value ->
-                    onChange { it.copy(preset = it.preset.copy(acceptContext = value)) }
+                Column(
+                    modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = AppSpacing.sm),
+                    verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                ) {
+                    Text(stringResource(R.string.workspace_subagent_preset_explicit_save), style = MaterialTheme.typography.bodySmall)
+                    basicFields()
+                    permissionFields()
+                    promptField()
+                    modelFields()
+                    overview()
                 }
-                if (preset.acceptContext && workspace?.subagentAllowContext == false) {
-                    Text(stringResource(R.string.workspace_subagent_preset_context_blocked), style = MaterialTheme.typography.bodySmall)
-                }
-                WorkspaceSubagentPresetSwitch(stringResource(if (global) R.string.subagent_library_page_global_enabled else R.string.workspace_subagent_preset_enabled), preset.enabled, !busy) { value ->
-                    onChange { it.copy(preset = it.preset.copy(enabled = value)) }
-                }
-                extraContent()
-                if (error != null) Text(stringResource(workspaceSubagentPresetDraftErrorResource(error)), color = MaterialTheme.colorScheme.error)
-                if (duplicateKey) Text(stringResource(R.string.workspace_subagent_preset_duplicate_key), color = MaterialTheme.colorScheme.error)
-                TextButton(onClick = { preview = !preview }) { Text(stringResource(R.string.workspace_subagent_preset_preview)) }
-                if (preview) {
-                    SelectionContainer {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(stringResource(if (global) R.string.subagent_library_page_preview_notice else R.string.workspace_subagent_preset_preview_notice))
-                            Text(stringResource(if (global) R.string.subagent_library_page_title else R.string.workspace_subagent_preset_catalogue), style = MaterialTheme.typography.titleSmall)
-                            Text(workspaceSubagentPresetCataloguePreview(
-                                (if (global) listOf(preset) else presets.orEmpty().filter { it.id != preset.id } + preset).filterNot {
-                                    workspaceSubagentPresetKnownModelUnavailable(settings, it, workspace?.subagentModelId)
-                                },
-                            ))
-                            Text(stringResource(R.string.workspace_subagent_preset_worker_preview), style = MaterialTheme.typography.titleSmall)
-                            Text(SUBAGENT_WORKER_PREAMBLE + "\n\n" + preset.systemPrompt)
-                            Text(modelPreview)
+            }
+        }
+        return
+    }
+
+    var page by rememberSaveable(preset.id) { mutableStateOf<SpecialistPage?>(null) }
+    var discard by remember { mutableStateOf(false) }
+    val original = remember(preset.id) { draft }
+    val back = {
+        when {
+            page != null -> page = null
+            draft != original || assignmentsChanged -> discard = true
+            else -> onDismiss()
+        }
+    }
+    BackHandler { if (!busy) back() }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(page?.let { stringResource(it.title) } ?: preset.name.ifBlank { stringResource(R.string.specialist_new) },
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                },
+                navigationIcon = { BackButton { if (!busy) back() } },
+                actions = {
+                    if (page == null) TextButton(onClick = onSave, enabled = canSave) { Text(stringResource(R.string.common_save)) }
+                    else TextButton(onClick = { page = null }) { Text(stringResource(R.string.common_confirm)) }
+                },
+                colors = CustomColors.topBarColors, expandedHeight = AppTopBarHeight,
+            )
+        },
+        containerColor = CustomColors.topBarColors.containerColor,
+    ) { padding ->
+        key(page) {
+            Column(Modifier.fillMaxSize().padding(padding).imePadding().verticalScroll(rememberScrollState()).padding(AppSpacing.sm),
+                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+                when (page) {
+                    SpecialistPage.BASIC -> basicFields()
+                    SpecialistPage.PROMPT -> promptField()
+                    SpecialistPage.PERMISSIONS -> permissionFields()
+                    SpecialistPage.MODEL -> modelFields()
+                    null -> {
+                        Text(preset.description.ifBlank { stringResource(R.string.workspace_subagent_preset_explicit_save) },
+                            style = MaterialTheme.typography.bodyMedium)
+                        if (systemRole) Text(stringResource(R.string.specialist_system_notice), style = MaterialTheme.typography.bodySmall)
+                        CardGroup {
+                            for (entry in SpecialistPage.entries) {
+                                if (systemRole && (entry == SpecialistPage.BASIC || entry == SpecialistPage.PERMISSIONS)) continue
+                                item(
+                                    onClick = { page = entry },
+                                    leadingContent = { Icon(when (entry) {
+                                        SpecialistPage.BASIC -> HugeIcons.Settings03
+                                        SpecialistPage.PROMPT -> HugeIcons.Message02
+                                        SpecialistPage.PERMISSIONS -> HugeIcons.Wrench01
+                                        SpecialistPage.MODEL -> HugeIcons.Brain02
+                                    }, null) },
+                                    headlineContent = { Text(stringResource(entry.title)) },
+                                    supportingContent = {
+                                        Text(when (entry) {
+                                            SpecialistPage.BASIC -> preset.key + " · " + specialistCategoryName(preset.category)
+                                            SpecialistPage.PROMPT -> preset.systemPrompt.ifBlank { stringResource(R.string.workspace_subagent_preset_role_prompt) }
+                                            SpecialistPage.PERMISSIONS -> specialistCapabilitiesText(preset.capabilities)
+                                            SpecialistPage.MODEL -> modelPreview
+                                        }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    },
+                                    trailingContent = { Icon(HugeIcons.ArrowRight01, null) },
+                                )
+                            }
                         }
+                        overview()
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onSave, enabled = !busy && !conflict && !corrupt && !saveBlocked && error == null && !duplicateKey) {
-                Text(stringResource(R.string.common_save))
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text(stringResource(R.string.common_cancel)) } },
+        }
+    }
+    if (discard) WorkspaceSubagentPresetConfirmation(
+        title = stringResource(R.string.workspace_device_files_discard_changes),
+        message = stringResource(R.string.workspace_device_files_discard_changes_body),
+        onDismiss = { discard = false }, onConfirm = onDismiss,
     )
+}
+
+private enum class SpecialistPage(val title: Int) {
+    BASIC(R.string.assistant_page_tab_basic),
+    PROMPT(R.string.assistant_page_system_prompt),
+    PERMISSIONS(R.string.specialist_permissions),
+    MODEL(R.string.workspace_subagent_preset_model),
+}
+
+@Composable
+private fun SpecialistPromptEditor(
+    preset: WorkspaceSubagentPreset,
+    enabled: Boolean,
+    onChange: (WorkspaceSubagentPreset) -> Unit,
+) {
+    var split by rememberSaveable(preset.id) { mutableStateOf(preset.promptSections.isNotEmpty()) }
+    val original = stringResource(R.string.assistant_page_prompt_section_seed_title)
+    val sections = preset.promptSections
+    var deleting by remember { mutableStateOf<Int?>(null) }
+    Row(horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+        FilterChip(selected = !split, onClick = { split = false },
+            label = { Text(stringResource(R.string.assistant_page_system_prompt_mode_whole)) })
+        FilterChip(selected = split, enabled = enabled, onClick = {
+            if (sections.isEmpty() && preset.systemPrompt.isNotEmpty()) {
+                onChange(preset.withSections(listOf(WorkspaceSubagentPreset.PromptSection(original, preset.systemPrompt, true))))
+            }
+            split = true
+        }, label = { Text(stringResource(R.string.assistant_page_system_prompt_mode_sections)) })
+    }
+    if (!split) {
+        if (sections.isNotEmpty()) Text(stringResource(R.string.assistant_page_prompt_whole_merged_hint),
+            style = MaterialTheme.typography.bodySmall)
+        WorkspaceSubagentPresetTextField(
+            value = preset.systemPrompt, label = R.string.workspace_subagent_preset_role_prompt,
+            limit = SUBAGENT_MAX_FIELD_CHARS, enabled = enabled, multiline = true,
+            onChange = { onChange(preset.withWholePrompt(it)) },
+        )
+        return
+    }
+    Text(stringResource(R.string.assistant_page_prompt_sections_desc), style = MaterialTheme.typography.bodySmall)
+    fun change(edit: MutableList<WorkspaceSubagentPreset.PromptSection>.() -> Unit) {
+        onChange(preset.withSections(sections.toMutableList().apply(edit)))
+    }
+    sections.forEachIndexed { index, section ->
+        Card(Modifier.fillMaxWidth(), colors = CustomColors.cardColorsOnSurfaceContainer) {
+            Column(Modifier.padding(AppSpacing.xs), verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+                    OutlinedTextField(section.title, { title ->
+                        change { this[index] = section.copy(title = title.take(WorkspaceSubagentPresets.MAX_NAME_CHARS)) }
+                    }, Modifier.weight(1f), singleLine = true, enabled = enabled,
+                        label = { Text(stringResource(R.string.assistant_page_prompt_section_title)) })
+                    val label = stringResource(R.string.specialist_enabled, section.title.ifBlank {
+                        stringResource(R.string.assistant_page_prompt_section_untitled)
+                    })
+                    Switch(section.enabled, { checked -> change { this[index] = section.copy(enabled = checked) } },
+                        modifier = Modifier.semantics { contentDescription = label }, enabled = enabled)
+                }
+                OutlinedTextField(section.content, { content ->
+                    change { this[index] = section.copy(content = content.take(SUBAGENT_MAX_FIELD_CHARS)) }
+                }, Modifier.fillMaxWidth(), enabled = enabled, minLines = 2, maxLines = 8,
+                    label = { Text(stringResource(R.string.assistant_page_prompt_section_content)) })
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    for (offset in listOf(-1, 1)) {
+                        TextButton(enabled = enabled && index + offset in sections.indices,
+                            onClick = { change { add(index + offset, removeAt(index)) } }) {
+                            Text(stringResource(if (offset < 0) R.string.workspace_subagent_preset_up else R.string.workspace_subagent_preset_down))
+                        }
+                    }
+                    TextButton(enabled = enabled, onClick = { deleting = index }) {
+                        Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        }
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+        TextButton(enabled = enabled && sections.size < WorkspaceSubagentPresets.MAX_PROMPT_SECTIONS,
+            onClick = { change { add(WorkspaceSubagentPreset.PromptSection("", "", true)) } }) {
+            Text(stringResource(R.string.assistant_page_prompt_section_add))
+        }
+        Text("${sections.sumOf { it.content.length }}/$SUBAGENT_MAX_FIELD_CHARS", style = MaterialTheme.typography.labelSmall)
+    }
+    deleting?.let { index ->
+        val title = sections[index].title.ifBlank { stringResource(R.string.assistant_page_prompt_section_untitled) }
+        WorkspaceSubagentPresetConfirmation(
+            title = stringResource(R.string.common_delete),
+            message = stringResource(R.string.common_delete_confirm_message, title),
+            onDismiss = { deleting = null },
+            onConfirm = { deleting = null; change { removeAt(index) } },
+        )
+    }
 }
 
 @Composable
@@ -380,16 +675,37 @@ private fun WorkspaceSubagentPresetTextField(
     OutlinedTextField(
         value = value, onValueChange = { onChange(workspaceSubagentPresetBoundedText(it, limit)) },
         label = { Text(stringResource(label)) }, enabled = enabled,
+        textStyle = if (multiline) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.formLabel,
         singleLine = !multiline, minLines = if (multiline) 3 else 1, maxLines = if (multiline) 8 else 1,
         supportingText = { Text("${value.length}/$limit") }, modifier = Modifier.fillMaxWidth(),
     )
 }
 
 @Composable
-private fun WorkspaceSubagentPresetSwitch(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
+private fun WorkspaceSubagentPresetNumberField(
+    value: String, label: Int, enabled: Boolean, onChange: (String) -> Unit,
+) {
+    val name = stringResource(label)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        if (maxWidth < 280.dp * LocalDensity.current.fontScale) {
+            WorkspaceSubagentPresetTextField(
+                value, label, WORKSPACE_SUBAGENT_PRESET_NUMBER_CHARS, enabled, onChange = onChange,
+            )
+        } else {
+            FormItem(
+                label = { Text(name) },
+                tail = {
+                    OutlinedTextField(
+                        value = value,
+                        onValueChange = { onChange(workspaceSubagentPresetBoundedText(it, WORKSPACE_SUBAGENT_PRESET_NUMBER_CHARS)) },
+                        modifier = Modifier.width(120.dp).semantics { contentDescription = name },
+                        textStyle = MaterialTheme.typography.formLabel,
+                        enabled = enabled,
+                        singleLine = true,
+                    )
+                },
+            )
+        }
     }
 }
 
@@ -400,7 +716,20 @@ private fun <T> WorkspaceSubagentPresetChoice(
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box {
-        OutlinedButton(onClick = { expanded = true }, enabled = enabled, shape = MaterialTheme.shapes.medium) { Text("$label: ${choiceLabel(selected)}") }
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = enabled) { expanded = true },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+        ) {
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.formLabel)
+            Text(
+                choiceLabel(selected),
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 17.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Icon(HugeIcons.ArrowRight01, contentDescription = null)
+        }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             choices.forEach { choice ->
                 DropdownMenuItem(text = { Text(choiceLabel(choice)) }, onClick = { expanded = false; onSelect(choice) })
@@ -443,16 +772,19 @@ internal fun workspaceSubagentPresetReasoningLabel(level: ReasoningLevel): Strin
 })
 
 /** Unknown parent resolution is not treated as unavailable; fixed references never fall back. */
-private fun workspaceSubagentPresetKnownModelUnavailable(
-    settings: Settings, preset: WorkspaceSubagentPreset, workspaceModelId: String?,
+internal fun workspaceSubagentPresetKnownModelUnavailable(
+    settings: Settings, preset: WorkspaceSubagentPreset, workspace: WorkspaceEntity?,
 ): Boolean {
     val reference = when (preset.modelSelection) {
         SubagentPresetModelSelection.PARENT -> return false
-        SubagentPresetModelSelection.WORKSPACE_DEFAULT -> workspaceModelId ?: return false
+        SubagentPresetModelSelection.WORKSPACE_DEFAULT -> workspace?.subagentModelId ?: return false
         SubagentPresetModelSelection.FIXED -> preset.modelId ?: return true
     }
     val model = settings.findModelById(runCatching { Uuid.parse(reference) }.getOrNull()) ?: return true
-    return !isToolCapableChatModel(model) || model.findProvider(settings.providers, checkOverwrite = false)?.enabled != true ||
+    val requiresTools = preset.builtinKind != null || workspace?.let { declaredWorkspaceToolIds(it).any(preset::allowsWorkspaceTool) } == true
+    return model.type != ModelType.CHAT || requiresTools && !isToolCapableChatModel(model) ||
+        model.findProvider(settings.providers, checkOverwrite = false)?.enabled != true ||
+        model.findProvider(settings.providers)?.enabled != true ||
         presetModelConfigConflict(model, preset) != null
 }
 

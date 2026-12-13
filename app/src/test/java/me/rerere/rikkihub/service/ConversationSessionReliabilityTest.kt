@@ -14,7 +14,10 @@ import kotlinx.coroutines.runBlocking
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.mutation.MutationConflictException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -303,6 +306,53 @@ class ConversationSessionReliabilityTest {
                 scope.cancel()
             }
         }
+
+    @Test
+    fun `collaboration permissions publish after commit without losing streamed messages or the latest version`() = runBlocking {
+        val scope = newScope()
+        val original = Conversation.ofId(Uuid.random()).copy(
+            collaborationOverride = CollaborationConfig(enabledSpecialistIds = emptySet()), revision = 8, generation = 3,
+        )
+        val session = ConversationSession(original.id, original, scope, {})
+        val allowed = CollaborationConfig(mode = CollaborationMode.FUSION)
+        try {
+            session.initialize { original }
+            val failure = IllegalStateException("disk full")
+            val result = runCatching {
+                session.updateCollaboration(original, allowed, persist = { _, _ -> throw failure })
+            }
+            // Coroutine stack trace recovery may copy the exception and retain the original as its cause.
+            assertTrue(generateSequence(result.exceptionOrNull()) { it.cause }.any { it === failure })
+            assertEquals(original, session.state.value)
+
+            val commit = CompletableDeferred<Unit>()
+            val saving = launch(start = CoroutineStart.UNDISPATCHED) {
+                session.updateCollaboration(original, allowed, persist = { current, next ->
+                    assertEquals(allowed, next)
+                    commit.await()
+                    current.revision + 1
+                })
+            }
+            val streaming = original.updateCurrentMessages(listOf(partialReply()))
+            session.replaceConversation(streaming)
+            assertEquals(original.collaborationOverride, session.state.value.collaborationOverride)
+            commit.complete(Unit)
+            saving.join()
+            assertEquals(streaming.messageNodes, session.state.value.messageNodes)
+            val updated = session.replaceConversation(streaming)
+            assertEquals(allowed, updated.collaborationOverride)
+            assertEquals(9L, updated.revision)
+            assertEquals(3L, updated.generation)
+            val stale = runCatching {
+                session.updateCollaboration(original, null, persist = { _, _ -> error("Stale update reached the DAO") })
+            }
+            assertTrue(stale.exceptionOrNull() is MutationConflictException)
+            assertEquals(updated, session.state.value)
+        } finally {
+            session.cleanup()
+            scope.cancel()
+        }
+    }
 
     @Test
     fun `moving a conversation clears folder and rebinds assistant while keeping full history`() =

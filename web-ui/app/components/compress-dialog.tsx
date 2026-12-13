@@ -668,12 +668,14 @@ export function CompressReviewDialog({
   conversationId,
   summary,
   compressState = null,
+  onResolve,
   open,
   onOpenChange,
 }: {
   conversationId: string;
   summary: string;
   compressState?: CompressStateDto | null;
+  onResolve?: (value: string | null) => Promise<void>;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -684,7 +686,11 @@ export function CompressReviewDialog({
   const resolve = async (value: string | null) => {
     setBusy(true);
     try {
-      await api.post(`conversations/${conversationId}/compress/review`, { summary: value });
+      if (onResolve) await onResolve(value);
+      else await api.post(`conversations/${conversationId}/compress/review`, {
+        summary: value,
+        operationId: compressState?.cliOperationId ?? undefined,
+      }, { retry: 0 });
       onOpenChange(false);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("conversations.compress.error_failed"));

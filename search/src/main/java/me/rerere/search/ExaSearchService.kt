@@ -6,6 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
@@ -223,10 +225,12 @@ object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
     ) = buildJsonObject {
         val query = params["query"]?.jsonPrimitive?.content ?: error("query is required")
         val maxAgeHours = optionalMaxAgeHours(params)
+        val includeDomains = optionalDomains(params, "includeDomains")
+        val excludeDomains = optionalDomains(params, "excludeDomains")
         val hasEvidenceOptions = hasOptionalString(params, "startPublishedDate") ||
             hasOptionalString(params, "endPublishedDate") ||
-            hasOptionalStringArray(params, "includeDomains") ||
-            hasOptionalStringArray(params, "excludeDomains") ||
+            includeDomains != null ||
+            excludeDomains != null ||
             maxAgeHours != null
 
         put("query", JsonPrimitive(query))
@@ -234,8 +238,8 @@ object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
         put("type", JsonPrimitive(params["type"]?.jsonPrimitive?.content ?: "auto"))
         putOptionalString(this, params, "startPublishedDate")
         putOptionalString(this, params, "endPublishedDate")
-        putOptionalStringArray(this, params, "includeDomains")
-        putOptionalStringArray(this, params, "excludeDomains")
+        includeDomains?.let { put("includeDomains", it) }
+        excludeDomains?.let { put("excludeDomains", it) }
         put("contents", buildJsonObject {
             if (hasEvidenceOptions) {
                 put("text", buildJsonObject {
@@ -307,28 +311,19 @@ object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
             ?.let { builder.put(name, it) }
     }
 
-    private fun putOptionalStringArray(
-        builder: kotlinx.serialization.json.JsonObjectBuilder,
-        params: JsonObject,
-        name: String,
-    ) {
-        val values = params[name]?.jsonArray
-            ?.mapNotNull { it.jsonPrimitive.contentOrNull?.takeIf(String::isNotBlank) }
-            ?.takeIf { it.isNotEmpty() }
-            ?: return
-        builder.put(name, buildJsonArray { values.forEach { add(it) } })
+    private fun optionalDomains(params: JsonObject, name: String): JsonArray? {
+        val domains = params[name] ?: return null
+        require(domains !is JsonNull) { "Exa $name must be an array. Omit the field to apply no restriction." }
+        return buildJsonArray {
+            domains.jsonArray.forEach { domain ->
+                domain.jsonPrimitive.contentOrNull?.takeIf(String::isNotBlank)?.let { add(it) }
+            }
+        }.takeIf { it.isNotEmpty() }
     }
 
     private fun hasOptionalString(params: JsonObject, name: String): Boolean =
         runCatching {
             params[name]?.jsonPrimitive?.contentOrNull?.isNotBlank() == true
-        }.getOrDefault(false)
-
-    private fun hasOptionalStringArray(params: JsonObject, name: String): Boolean =
-        runCatching {
-            params[name]?.jsonArray?.any {
-                it.jsonPrimitive.contentOrNull?.isNotBlank() == true
-            } == true
         }.getOrDefault(false)
 
     private fun optionalMaxAgeHours(params: JsonObject): Int? =

@@ -21,6 +21,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -141,6 +142,7 @@ internal class AutoScreenTranslateController(
     private val blockCache = AutoTranslateBlockCache()
 
     private var startFlowJob: Job? = null
+    private var resumeJob: Job? = null
     private var watchLoopJob: Job? = null
     private var inFlightJob: Job? = null
     private var settingsWatchJob: Job? = null
@@ -154,7 +156,7 @@ internal class AutoScreenTranslateController(
     private val overlayWindow = AutoTranslateOverlayWindow(
         onAlignmentMismatch = { mismatched ->
             if (mismatched && _uiState.value.isWatching) {
-                publishUiState(errorHint = app.getString(R.string.auto_translate_paused_geometry))
+                addPauseReasonOnMain(PauseReason.GEOMETRY_UNVERIFIED)
             }
         },
     )
@@ -232,8 +234,10 @@ internal class AutoScreenTranslateController(
 
     fun startReselect() {
         if (!_uiState.value.isActive) return
+        resumeJob?.cancel()
         val prevRegion = effectiveRegion ?: lastSelectedRawRegion
-        scope.launch(Dispatchers.Main.immediate) {
+        startFlowJob?.cancel()
+        startFlowJob = scope.launch(Dispatchers.Main.immediate) {
             controlMutex.withLock {
                 // Advance verified epochs BEFORE cancelling in-flight job so stale OCR never lands in new ROI (B5)
                 sessionEpoch++
@@ -246,9 +250,13 @@ internal class AutoScreenTranslateController(
                 watchLoopJob = null
                 committedSnapshot = null
                 consecutiveCleanFrameFails = 0
-                overlayWindow.detach()
-                releaseActiveCaptureTransportLocked()
+                settingsWatchJob?.cancel()
+                windowVerifyJob?.cancel()
+                captureHideMutex.withLock { overlayWindow.detach() }
                 unregisterWatchMonitorsLocked()
+                if (activeWatchToken != 0L) ocrRuntime.endAutoWatch(activeWatchToken)
+                activeWatchToken = 0L
+                releaseActiveCaptureTransportLocked()
                 pauseReasons.clear()
                 _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.SELECTING, displayMode = displayMode)
             }
@@ -272,13 +280,10 @@ internal class AutoScreenTranslateController(
 
     fun toggleUserPause() {
         val state = _uiState.value
-        if (!state.isWatching && !state.isPaused) return
-        scope.launch(Dispatchers.Main.immediate) {
-            if (state.isPaused) {
-                resumeFromControlBar()
-            } else {
-                addPauseReasonOnMain(PauseReason.USER)
-            }
+        if (state.isPaused && resumeJob?.isActive != true) {
+            resumeJob = scope.launch(Dispatchers.Main.immediate) { resumeFromControlBar() }
+        } else if (state.isWatching) {
+            addPauseReasonOnMain(PauseReason.USER)
         }
     }
 
@@ -302,6 +307,8 @@ internal class AutoScreenTranslateController(
         if (PauseReason.FULL_TEXT_READER !in pauseReasons) return
         scope.launch(Dispatchers.Main.immediate) {
             pauseReasons.remove(PauseReason.FULL_TEXT_READER)
+            // A stopped projection requires a fresh, explicit user action to request consent.
+            if (pauseReasons.isEmpty() && !useAccessibilityCapture) pauseReasons.add(PauseReason.USER)
             if (pauseReasons.isEmpty()) {
                 resumeAfterPauseCleared()
             } else {
@@ -321,9 +328,11 @@ internal class AutoScreenTranslateController(
      * Unified idempotent teardown wired to bar Close, notification Stop, ball disable,
      * overlay revocation, Accessibility disconnect, and toggle-off (S6).
      */
-    suspend fun stop() = withContext(Dispatchers.Main.immediate) {
+    suspend fun stop() = withContext(NonCancellable + Dispatchers.Main.immediate) {
         startFlowJob?.cancel()
         startFlowJob = null
+        resumeJob?.cancel()
+        resumeJob = null
         controlMutex.withLock {
             sessionEpoch++
             selectionGeneration++
@@ -366,7 +375,8 @@ internal class AutoScreenTranslateController(
      * Deterministic, awaitable handoff invoked BEFORE manual `startScreenshotTranslate` checks
      * `captureInProgress` or `isAwaitingProjectionConsent` (B4).
      */
-    suspend fun suspendForManualCapture() = withContext(Dispatchers.Main.immediate) {
+    suspend fun suspendForManualCapture() = withContext(NonCancellable + Dispatchers.Main.immediate) {
+        resumeJob?.cancel()
         val currentPhase = _uiState.value.phase
         if (currentPhase == AutoWatchPhase.IDLE) return@withContext
         if (currentPhase == AutoWatchPhase.SELECTING || currentPhase == AutoWatchPhase.STARTING) {
@@ -382,15 +392,9 @@ internal class AutoScreenTranslateController(
             watchLoopJob = null
             pauseReasons.add(PauseReason.MANUAL_CAPTURE)
 
-            // Wait for any in-flight API <= 33 hide transaction to complete & release hide token
-            captureHideMutex.withLock {
-                overlayWindow.updateRenderState(
-                    snapshot = null,
-                    paused = true,
-                    wholeRegionMode = displayMode == AutoTranslateDisplayMode.WHOLE_REGION,
-                    drawSentinel = !isApi34WindowCapture(),
-                )
-            }
+            captureHideMutex.withLock { overlayWindow.detach() }
+            updateNotificationPausedOnMain(paused = true)
+            publishUiState(isProcessing = false)
 
             // If holding a continuous MediaProjection session, await scoped teardown before manual starts
             val reqId = activeProjectionRequestId
@@ -399,8 +403,6 @@ internal class AutoScreenTranslateController(
                 activeProjectionRequestId = null
                 MediaProjectionHub.stopSessionAndAwaitClosed(reqId, ProjectionMode.CONTINUOUS)
             }
-            updateNotificationPausedOnMain(paused = true)
-            publishUiState(isProcessing = false)
         }
     }
 
@@ -523,145 +525,144 @@ internal class AutoScreenTranslateController(
         // B6: For Accessibility capture channels, promote specialUse FGS WHILE Overlay.AutoTranslateSelectRegion
         // (visible TYPE_APPLICATION_OVERLAY) is STILL attached to WM!
         var fgsToken = 0L
-        if (willUseA11yCapture) {
-            fgsToken = AutoTranslateFgsHub.nextStartToken()
-            val promoted = AutoTranslateFgsHub.startAndAwaitForeground(app, fgsToken)
-            if (!promoted) {
-                bridge.closeSelectionOverlay()
-                _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
-                Toast.makeText(app, R.string.auto_translate_fgs_failed, Toast.LENGTH_SHORT).show()
-                return
+        var projHandle: ContinuousProjectionHandle? = null
+        try {
+            if (willUseA11yCapture) {
+                fgsToken = AutoTranslateFgsHub.nextStartToken()
+                val promoted = AutoTranslateFgsHub.startAndAwaitForeground(app, fgsToken)
+                if (!promoted) {
+                    fgsToken = 0L
+                    bridge.closeSelectionOverlay()
+                    _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
+                    Toast.makeText(app, R.string.auto_translate_fgs_failed, Toast.LENGTH_SHORT).show()
+                    return
+                }
             }
-        }
 
-        _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.STARTING, displayMode = displayMode)
-        // Close selection scrim and wait 2 frames + commit buffer before snapshotting interactive windows
-        bridge.closeSelectionOverlay()
-        awaitSurfaceFlingerCommit()
+            _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.STARTING, displayMode = displayMode)
+            // Close selection scrim and wait 2 frames + commit buffer before snapshotting interactive windows
+            bridge.closeSelectionOverlay()
+            awaitSurfaceFlingerCommit()
 
-        val displayInfo = bridge.getDisplayInfo()
-        val liveService = RikkihubAccessibilityService.activeInstance
-        val windows = liveService?.snapshotInteractiveWindows(
-            displayId = displayInfo.displayId,
-            includeRootPackage = true,
-        )
-        if (liveService == null || windows == null) {
-            if (fgsToken != 0L) AutoTranslateFgsHub.invalidateToken(app, fgsToken)
-            _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
-            Toast.makeText(app, R.string.auto_translate_window_not_found, Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val resolution = TargetWindowResolver.resolveTarget(
-            rawRegion = rawRegion,
-            systemBarRects = displayInfo.systemBarRects,
-            windows = windows,
-            ownWindowIds = emptySet(),
-            ownOverlayRects = bridge.getOwnOverlayRects(),
-            ownPackageName = app.packageName,
-            displayId = displayInfo.displayId,
-            displayWidth = displayInfo.width,
-            displayHeight = displayInfo.height,
-            displayRotation = displayInfo.rotation,
-            requireFullDisplayGeometry = api >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
-        )
-
-        val resolved = when (resolution) {
-            is TargetResolutionResult.Resolved -> resolution
-            TargetResolutionResult.RegionTooSmall -> {
-                if (fgsToken != 0L) AutoTranslateFgsHub.invalidateToken(app, fgsToken)
-                _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
-                Toast.makeText(app, R.string.auto_translate_region_too_small, Toast.LENGTH_SHORT).show()
-                return
-            }
-            TargetResolutionResult.NoTargetWindow -> {
-                if (fgsToken != 0L) AutoTranslateFgsHub.invalidateToken(app, fgsToken)
+            val displayInfo = bridge.getDisplayInfo()
+            val liveService = RikkihubAccessibilityService.activeInstance
+            val windows = liveService?.snapshotInteractiveWindows(
+                displayId = displayInfo.displayId,
+                includeRootPackage = true,
+            )
+            if (liveService == null || windows == null) {
                 _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
                 Toast.makeText(app, R.string.auto_translate_window_not_found, Toast.LENGTH_SHORT).show()
                 return
             }
-            TargetResolutionResult.CrossWindowOrOccluded -> {
-                if (fgsToken != 0L) AutoTranslateFgsHub.invalidateToken(app, fgsToken)
+
+            val resolution = TargetWindowResolver.resolveTarget(
+                rawRegion = rawRegion,
+                systemBarRects = displayInfo.systemBarRects,
+                windows = windows,
+                ownWindowIds = emptySet(),
+                ownOverlayRects = bridge.getOwnOverlayRects(),
+                ownPackageName = app.packageName,
+                displayId = displayInfo.displayId,
+                displayWidth = displayInfo.width,
+                displayHeight = displayInfo.height,
+                displayRotation = displayInfo.rotation,
+                requireFullDisplayGeometry = api >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            )
+
+            val resolved = when (resolution) {
+                is TargetResolutionResult.Resolved -> resolution
+                TargetResolutionResult.RegionTooSmall -> {
+                    _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
+                    Toast.makeText(app, R.string.auto_translate_region_too_small, Toast.LENGTH_SHORT).show()
+                    return
+                }
+                TargetResolutionResult.NoTargetWindow -> {
+                    _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
+                    Toast.makeText(app, R.string.auto_translate_window_not_found, Toast.LENGTH_SHORT).show()
+                    return
+                }
+                TargetResolutionResult.CrossWindowOrOccluded -> {
+                    _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
+                    Toast.makeText(app, R.string.auto_translate_cross_window_rejected, Toast.LENGTH_SHORT).show()
+                    return
+                }
+                TargetResolutionResult.GeometryUnverified -> {
+                    _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
+                    Toast.makeText(app, R.string.auto_translate_paused_geometry, Toast.LENGTH_SHORT).show()
+                    return
+                }
+            }
+
+            // For API 26-33 MediaProjection channel, acquire continuous projection (reuses its mediaProjection FGS)
+            if (!willUseA11yCapture) {
+                when (val openRes = screenCaptureManager.openContinuousProjection(
+                    onSystemStop = { mainHandler.post { stopAsync() } },
+                    onNotificationStop = { mainHandler.post { stopAsync() } },
+                )) {
+                    is ScreenCaptureManager.ContinuousOpenResult.Opened -> projHandle = openRes.handle
+                    ScreenCaptureManager.ContinuousOpenResult.UserCancelled -> {
+                        _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
+                        return
+                    }
+                    ScreenCaptureManager.ContinuousOpenResult.Busy -> {
+                        _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
+                        Toast.makeText(app, R.string.screenshot_translate_busy, Toast.LENGTH_SHORT).show()
+                        return
+                    }
+                    is ScreenCaptureManager.ContinuousOpenResult.Failed -> {
+                        _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
+                        Toast.makeText(app, R.string.screenshot_translate_capture_failed, Toast.LENGTH_SHORT).show()
+                        return
+                    }
+                }
+            }
+
+            val finalService = RikkihubAccessibilityService.activeInstance
+            if (finalService == null) {
                 _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
-                Toast.makeText(app, R.string.auto_translate_cross_window_rejected, Toast.LENGTH_SHORT).show()
+                Toast.makeText(app, R.string.auto_translate_stopped_a11y_disconnected, Toast.LENGTH_SHORT).show()
                 return
             }
-            TargetResolutionResult.GeometryUnverified -> {
-                if (fgsToken != 0L) AutoTranslateFgsHub.invalidateToken(app, fgsToken)
+
+            val attached = overlayWindow.attach(
+                service = finalService,
+                region = resolved.effectiveRegion,
+                drawSentinel = !isApi34WindowCapture(),
+            )
+            if (!attached) {
                 _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
-                Toast.makeText(app, R.string.auto_translate_paused_geometry, Toast.LENGTH_SHORT).show()
+                Toast.makeText(app, R.string.assistive_overlay_failed, Toast.LENGTH_SHORT).show()
                 return
             }
-        }
 
-        // For API 26-33 MediaProjection channel, acquire continuous projection (reuses its mediaProjection FGS)
-        var projHandle: ContinuousProjectionHandle? = null
-        if (!willUseA11yCapture) {
-            when (val openRes = screenCaptureManager.openContinuousProjection(
-                onSystemStop = { mainHandler.post { stopAsync() } },
-                onNotificationStop = { mainHandler.post { stopAsync() } },
-            )) {
-                is ScreenCaptureManager.ContinuousOpenResult.Opened -> projHandle = openRes.handle
-                ScreenCaptureManager.ContinuousOpenResult.UserCancelled -> {
-                    _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
-                    return
-                }
-                ScreenCaptureManager.ContinuousOpenResult.Busy -> {
-                    _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
-                    Toast.makeText(app, R.string.screenshot_translate_busy, Toast.LENGTH_SHORT).show()
-                    return
-                }
-                is ScreenCaptureManager.ContinuousOpenResult.Failed -> {
-                    _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
-                    Toast.makeText(app, R.string.screenshot_translate_capture_failed, Toast.LENGTH_SHORT).show()
-                    return
-                }
+            controlMutex.withLock {
+                sessionEpoch++
+                selectionGeneration++
+                detector.reset()
+                blockCache.clear()
+                activeWatchToken = ocrRuntime.beginAutoWatch()
+                activeFgsToken = fgsToken
+                activeProjectionHandle = projHandle
+                activeProjectionRequestId = projHandle?.requestId
+                fgsToken = 0L
+                projHandle = null
+                useAccessibilityCapture = willUseA11yCapture
+                anchor = resolved.anchor
+                effectiveRegion = resolved.effectiveRegion
+                committedSnapshot = null
+                pauseReasons.clear()
+                consecutiveCleanFrameFails = 0
+
+                registerWatchMonitorsLocked()
+                publishUiState(isProcessing = false, errorHint = null)
+                startSettingsObserverLocked(sessionEpoch)
+                syncOverlayViewOnMain()
+                startWatchLoopLocked(sessionEpoch)
             }
-        }
-
-        val finalService = RikkihubAccessibilityService.activeInstance
-        if (finalService == null) {
+        } finally {
             if (fgsToken != 0L) AutoTranslateFgsHub.invalidateToken(app, fgsToken)
             projHandle?.stop()
-            _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
-            Toast.makeText(app, R.string.auto_translate_stopped_a11y_disconnected, Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val attached = overlayWindow.attach(
-            service = finalService,
-            region = resolved.effectiveRegion,
-            drawSentinel = !isApi34WindowCapture(),
-        )
-        if (!attached) {
-            if (fgsToken != 0L) AutoTranslateFgsHub.invalidateToken(app, fgsToken)
-            projHandle?.stop()
-            _uiState.value = AutoWatchUiState(phase = AutoWatchPhase.IDLE, displayMode = displayMode)
-            Toast.makeText(app, R.string.assistive_overlay_failed, Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        controlMutex.withLock {
-            sessionEpoch++
-            selectionGeneration++
-            detector.reset()
-            blockCache.clear()
-            activeWatchToken = ocrRuntime.beginAutoWatch()
-            activeFgsToken = fgsToken
-            activeProjectionHandle = projHandle
-            activeProjectionRequestId = projHandle?.requestId
-            useAccessibilityCapture = willUseA11yCapture
-            anchor = resolved.anchor
-            effectiveRegion = resolved.effectiveRegion
-            committedSnapshot = null
-            pauseReasons.clear()
-            consecutiveCleanFrameFails = 0
-
-            registerWatchMonitorsLocked()
-            startSettingsObserverLocked(sessionEpoch)
-            publishUiState(isProcessing = false, errorHint = null)
-            syncOverlayViewOnMain()
-            startWatchLoopLocked(sessionEpoch)
         }
     }
 
@@ -673,27 +674,9 @@ internal class AutoScreenTranslateController(
         }
         if (PauseReason.VISION_CONSENT_NEEDED in pauseReasons) {
             if (!ensureModeAndPrivacyReady(bridge)) return
-            pauseReasons.remove(PauseReason.VISION_CONSENT_NEEDED)
         }
 
-        // If continuous MediaProjection was released (e.g. by manual screenshot takeover), re-authorize (B6)
-        if (!useAccessibilityCapture && activeProjectionHandle == null) {
-            when (val openRes = screenCaptureManager.openContinuousProjection(
-                onSystemStop = { mainHandler.post { stopAsync() } },
-                onNotificationStop = { mainHandler.post { stopAsync() } },
-            )) {
-                is ScreenCaptureManager.ContinuousOpenResult.Opened -> {
-                    activeProjectionHandle = openRes.handle
-                    activeProjectionRequestId = openRes.handle.requestId
-                }
-                ScreenCaptureManager.ContinuousOpenResult.UserCancelled -> return
-                else -> {
-                    Toast.makeText(app, R.string.screenshot_translate_capture_failed, Toast.LENGTH_SHORT).show()
-                    return
-                }
-            }
-        }
-
+        if (screenCaptureManager.isScreenLockedOrOff()) return
         // Re-resolve target window if it was lost/occluded
         if (PauseReason.WINDOW_LOST in pauseReasons || PauseReason.OCCLUDED in pauseReasons) {
             val reg = effectiveRegion
@@ -702,43 +685,86 @@ internal class AutoScreenTranslateController(
                 displayId = disp.displayId,
                 includeRootPackage = true,
             )
-            if (reg != null && windows != null) {
-                val reResolved = TargetWindowResolver.resolveTarget(
-                    rawRegion = reg,
-                    systemBarRects = disp.systemBarRects,
-                    windows = windows,
-                    ownWindowIds = emptySet(),
-                    ownOverlayRects = allOwnOverlayRects(),
-                    ownPackageName = app.packageName,
-                    displayId = disp.displayId,
-                    displayWidth = disp.width,
-                    displayHeight = disp.height,
-                    displayRotation = disp.rotation,
-                    requireFullDisplayGeometry = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
-                )
-                if (reResolved is TargetResolutionResult.Resolved) {
-                    anchor = reResolved.anchor
-                    effectiveRegion = reResolved.effectiveRegion
-                    blockCache.clear()
-                } else {
-                    Toast.makeText(app, R.string.auto_translate_window_not_found, Toast.LENGTH_SHORT).show()
+            if (reg == null || windows == null) {
+                Toast.makeText(app, R.string.auto_translate_window_not_found, Toast.LENGTH_SHORT).show()
+                return
+            }
+            val reResolved = TargetWindowResolver.resolveTarget(
+                rawRegion = reg,
+                systemBarRects = disp.systemBarRects,
+                windows = windows,
+                ownWindowIds = emptySet(),
+                ownOverlayRects = allOwnOverlayRects(),
+                ownPackageName = app.packageName,
+                displayId = disp.displayId,
+                displayWidth = disp.width,
+                displayHeight = disp.height,
+                displayRotation = disp.rotation,
+                requireFullDisplayGeometry = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            )
+            if (reResolved is TargetResolutionResult.Resolved) {
+                anchor = reResolved.anchor
+                effectiveRegion = reResolved.effectiveRegion
+                blockCache.clear()
+            } else {
+                Toast.makeText(app, R.string.auto_translate_window_not_found, Toast.LENGTH_SHORT).show()
+                return
+            }
+        } else if (checkWatchWindowHealthOnMain() !is WatchVerifyResult.Ok) {
+            return
+        }
+
+        // Resolve the target first. No projection should be left running after a failed resume.
+        if (!useAccessibilityCapture) {
+            val epoch = sessionEpoch
+            val reasons = pauseReasons.toSet()
+            activeProjectionRequestId?.let {
+                MediaProjectionHub.stopSessionAndAwaitClosed(it, ProjectionMode.CONTINUOUS)
+                activeProjectionRequestId = null
+            }
+            if (!_uiState.value.isPaused || sessionEpoch != epoch || pauseReasons != reasons) return
+            val opened = screenCaptureManager.openContinuousProjection(
+                onSystemStop = { mainHandler.post { stopAsync() } },
+                onNotificationStop = { mainHandler.post { stopAsync() } },
+            )
+            when (opened) {
+                is ScreenCaptureManager.ContinuousOpenResult.Opened -> {
+                    if (!_uiState.value.isPaused || sessionEpoch != epoch || pauseReasons != reasons) {
+                        opened.handle.stop()
+                        return
+                    }
+                    activeProjectionHandle = opened.handle
+                    activeProjectionRequestId = opened.handle.requestId
+                }
+                ScreenCaptureManager.ContinuousOpenResult.UserCancelled -> return
+                else -> {
+                    Toast.makeText(app, R.string.screenshot_translate_capture_failed, Toast.LENGTH_SHORT).show()
                     return
                 }
             }
         }
-
         pauseReasons.clear()
         resumeAfterPauseCleared()
     }
 
     private suspend fun resumeAfterPauseCleared() {
         controlMutex.withLock {
-            if (!_uiState.value.isActive) return
+            if (!_uiState.value.isPaused || pauseReasons.isNotEmpty()) return
+            if (!overlayWindow.isAttached) {
+                val service = RikkihubAccessibilityService.activeInstance
+                val region = effectiveRegion
+                if (service == null || region == null || !overlayWindow.attach(service, region, !isApi34WindowCapture())) {
+                    addPauseReasonOnMain(PauseReason.GEOMETRY_UNVERIFIED)
+                    Toast.makeText(app, R.string.assistive_overlay_failed, Toast.LENGTH_SHORT).show()
+                    return
+                }
+            }
             sessionEpoch++
             detector.reset()
+            committedSnapshot = null
             consecutiveCleanFrameFails = 0
             updateNotificationPausedOnMain(paused = false)
-            publishUiState(isProcessing = false, errorHint = null)
+            publishUiState(isProcessing = false, errorHint = null, clearSnapshot = true)
             syncOverlayViewOnMain()
             startWatchLoopLocked(sessionEpoch)
         }
@@ -757,13 +783,19 @@ internal class AutoScreenTranslateController(
         if (!current.isActive) return
         val wasWatching = current.isWatching
         pauseReasons.add(reason)
-        if (wasWatching) {
+        if (reason == PauseReason.WINDOW_LOST || reason == PauseReason.OCCLUDED || reason == PauseReason.SCREEN_OFF) {
+            overlayWindow.detach()
+        }
+        if (wasWatching || activeProjectionHandle != null) {
             sessionEpoch++
             detector.reset()
             watchLoopJob?.cancel()
             watchLoopJob = null
             inFlightJob?.cancel()
             inFlightJob = null
+            // Stopping the sampling loop alone leaves Android sharing the display.
+            activeProjectionHandle?.stop()
+            activeProjectionHandle = null
             updateNotificationPausedOnMain(paused = true)
         }
         publishUiState(isProcessing = false)
@@ -773,12 +805,18 @@ internal class AutoScreenTranslateController(
     private fun checkWatchWindowHealthOnMain(): WatchVerifyResult {
         val currentAnchor = anchor ?: return WatchVerifyResult.WindowLost
         val reg = effectiveRegion ?: return WatchVerifyResult.WindowLost
-        val bridge = hostBridge ?: return WatchVerifyResult.WindowLost
+        val bridge = hostBridge ?: run {
+            addPauseReasonOnMain(PauseReason.WINDOW_LOST)
+            return WatchVerifyResult.WindowLost
+        }
         val disp = bridge.getDisplayInfo()
         val windows = RikkihubAccessibilityService.activeInstance?.snapshotInteractiveWindows(
             displayId = disp.displayId,
             includeRootPackage = false,
-        ) ?: return WatchVerifyResult.WindowLost
+        ) ?: run {
+            addPauseReasonOnMain(PauseReason.WINDOW_LOST)
+            return WatchVerifyResult.WindowLost
+        }
 
         val verify = TargetWindowResolver.verifyWatchState(
             anchor = currentAnchor,
@@ -832,7 +870,7 @@ internal class AutoScreenTranslateController(
                         inFlightJob?.cancel()
                         inFlightJob = null
                         committedSnapshot = null
-                        publishUiState(isProcessing = false, errorHint = null)
+                        publishUiState(isProcessing = false, errorHint = null, clearSnapshot = true)
                         syncOverlayViewOnMain()
                     }
                 }
@@ -1002,23 +1040,22 @@ internal class AutoScreenTranslateController(
 
         // API 30-33 Accessibility full-screen capture (hide strictly AFTER scheduler acquires mutex & rate-limit wait)
         if (useAccessibilityCapture) {
-            val res = accessibilityScheduler.captureAutoWatchFullscreen(
-                beforeAttempt = {
-                    withContext(Dispatchers.Main.immediate) {
-                        captureHideMutex.lock()
+            val res = captureHideMutex.withLock {
+                accessibilityScheduler.captureAutoWatchFullscreen(
+                    beforeAttempt = {
                         overlayWindow.setHiddenForCapture(true)
-                        bridge.hideAssistiveUiForCapture()
-                    }
-                },
-                afterAttempt = {
-                    mainHandler.post {
+                        if (!bridge.hideAssistiveUiForCapture()) {
+                            addPauseReasonOnMain(PauseReason.CLEAN_FRAME_FAILED)
+                            throw CancellationException("Could not hide translation overlays")
+                        }
+                    },
+                    afterAttempt = {
                         overlayWindow.setHiddenForCapture(false)
                         bridge.restoreAssistiveUiAfterCapture()
                         syncOverlayViewOnMain()
-                        if (captureHideMutex.isLocked) runCatching { captureHideMutex.unlock() }
-                    }
-                },
-            )
+                    },
+                )
+            }
             return when (res) {
                 is ScreenCaptureResult.Success -> {
                     val mapping = TargetWindowResolver.computeVerifiedCrop(
@@ -1055,9 +1092,12 @@ internal class AutoScreenTranslateController(
         val handle = activeProjectionHandle ?: return null
         return captureHideMutex.withLock {
             if (sessionEpoch != expectedSessionEpoch) return@withLock null
-            overlayWindow.setHiddenForCapture(true)
-            bridge.hideAssistiveUiForCapture()
             try {
+                overlayWindow.setHiddenForCapture(true)
+                if (!bridge.hideAssistiveUiForCapture()) {
+                    addPauseReasonOnMain(PauseReason.CLEAN_FRAME_FAILED)
+                    return@withLock null
+                }
                 when (val res = handle.captureCroppedFrame(region, timeoutMs = 1_200L)) {
                     is ScreenCaptureResult.Success -> {
                         // Scale down if ROI exceeds MAX_ROI_SIDE_PX
@@ -1070,7 +1110,7 @@ internal class AutoScreenTranslateController(
                             maxSide = MAX_ROI_SIDE_PX,
                         )
                     }
-                    ScreenCaptureResult.NoNewFrame -> {
+                    ScreenCaptureResult.NoNewFrame, is ScreenCaptureResult.Failed -> {
                         consecutiveCleanFrameFails++
                         if (consecutiveCleanFrameFails >= MAX_CONSECUTIVE_CLEAN_FRAME_FAILS) {
                             addPauseReasonOnMain(PauseReason.CLEAN_FRAME_FAILED)

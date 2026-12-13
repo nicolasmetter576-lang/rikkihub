@@ -19,6 +19,9 @@ internal class UsageTestDAO : UsageRecordDAO {
         (records.maxOfOrNull { it.id } ?: 0L) + (snapshots.maxOfOrNull { it.id } ?: 0L)
     )
     override suspend fun insert(record: UsageRecordEntity) { records += record }
+    override fun observeConversationTokens(source: String, conversationId: String): Flow<Long> = flowOf(
+        records.filter { it.source == source && it.conversationId == conversationId }.sumOf { it.promptTokens + it.completionTokens }
+    )
     override suspend fun getGroupedUsage(format: String, since: Long): List<UsageGroupRow> {
         this.since = since
         return rows

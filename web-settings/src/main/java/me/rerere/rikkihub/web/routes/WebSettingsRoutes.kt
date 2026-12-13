@@ -83,7 +83,7 @@ fun Route.installWebSettingsRoutes(
     if (chatService != null) {
         storageRoutes(filesManager, conversationRepo, settingsStore, chatService)
         if (favoriteRepo != null) favoriteRoutes(favoriteRepo, conversationRepo, chatService)
-        compressRoutes(chatService, conversationRepo, settingsStore)
+        compressRoutes(chatService, conversationRepo, settingsStore, authConfigProvider)
         tavernConversationRoutes(settingsStore, chatService, conversationRepo)
     }
     if (translationHandler != null) {

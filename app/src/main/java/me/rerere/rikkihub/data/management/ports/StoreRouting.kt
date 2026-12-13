@@ -10,7 +10,7 @@ object StoreRouting {
         ManagementDomain.WORLD_BOOK, ManagementDomain.ASSISTANT, ManagementDomain.DICE,
         ManagementDomain.MODEL_AND_PROMPT_DEFAULTS -> StoreKind.SETTINGS_DATASTORE
         ManagementDomain.SUBAGENT_PRESET, ManagementDomain.CONVERSATION, ManagementDomain.CHARACTER -> StoreKind.MAIN_ROOM
-        ManagementDomain.USER_SKILL -> StoreKind.USER_FILES
+        ManagementDomain.USER_SKILL, ManagementDomain.BOARD_ASSET -> StoreKind.USER_FILES
     }
 
     fun forCollection(id: String): StoreKind = when {

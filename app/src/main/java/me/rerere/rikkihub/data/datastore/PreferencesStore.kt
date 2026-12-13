@@ -103,7 +103,13 @@ import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV2Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV3Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV4Migration
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.SubagentPolicy
+import me.rerere.rikkihub.data.model.genericDefaultsFor
+import me.rerere.rikkihub.data.ai.tools.isToolEnabled
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.model.Avatar
+import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.Dice
 import me.rerere.rikkihub.data.model.Lorebook
 import me.rerere.rikkihub.data.model.QuickMessage
@@ -455,8 +461,9 @@ class SettingsStore private constructor(
                 if (old == null || old.providers != settings.providers)
                     preferences[PROVIDERS] = JsonInstant.encodeToString(settings.providers)
 
-                if (old == null || old.assistants != settings.assistants)
+                if (old == null || old.assistants != settings.assistants) {
                     preferences[ASSISTANTS] = JsonInstant.encodeToString(settings.assistants)
+                }
                 if (old == null || old.deletedAssistantIds != settings.deletedAssistantIds)
                     preferences[DELETED_ASSISTANT_IDS] = JsonInstant.encodeToString(settings.deletedAssistantIds)
                 if (old == null || old.assistantId != settings.assistantId)
@@ -556,9 +563,7 @@ class SettingsStore private constructor(
                 if (old == null || old.builtInCliEnvOverrides != settings.builtInCliEnvOverrides)
                     preferences[BUILT_IN_CLI_ENV_OVERRIDES] = JsonInstant.encodeToString(settings.builtInCliEnvOverrides)
                 if (old == null || old.sharedCliWorkspaceId != settings.sharedCliWorkspaceId) {
-                    val sharedId = settings.sharedCliWorkspaceId?.trim()?.takeIf { it.isNotEmpty() }
-                    if (sharedId == null) preferences.remove(SHARED_CLI_WORKSPACE_ID)
-                    else preferences[SHARED_CLI_WORKSPACE_ID] = sharedId
+                    preferences[SHARED_CLI_WORKSPACE_ID] = settings.sharedCliWorkspaceId.orEmpty().trim()
                 }
                 if (old == null || old.defaultCliPermissionMode != settings.defaultCliPermissionMode) {
                     preferences[DEFAULT_CLI_PERMISSION_MODE] = when (settings.defaultCliPermissionMode) {
@@ -588,7 +593,20 @@ class SettingsStore private constructor(
     private val providersMemo = RawJsonMemo<List<ProviderSetting>> { raw ->
         JsonInstant.decodeFromString<List<ProviderSetting>>(raw).map(::backfillBuiltInProviderMeta)
     }
-    private val assistantsMemo = RawJsonMemo<List<Assistant>> { JsonInstant.decodeFromString(it) }
+    private val assistantsMemo = RawJsonMemo<List<Assistant>> { raw ->
+        val entries = JsonInstant.parseToJsonElement(raw) as kotlinx.serialization.json.JsonArray
+        entries.map { element ->
+            val owner = JsonInstant.decodeFromJsonElement(Assistant.serializer(), element)
+            if ("subagents" in (element as kotlinx.serialization.json.JsonObject)) owner
+            else owner.copy(subagents = SubagentPolicy(
+                legacyWorkspaceId = owner.workspaceId?.toString(),
+                legacySoloOptOut = owner.collaboration?.let {
+                    it.mode == me.rerere.rikkihub.data.model.CollaborationMode.SOLO && !it.mainAware
+                } == true,
+                generic = if (owner.workspaceId == null) false else null,
+            ))
+        }
+    }
     private val promptLibraryMemo = RawJsonMemo<List<PromptEntry>> {
         JsonInstant.decodeFromString(ListSerializer(PromptEntrySerializer), it)
     }
@@ -679,6 +697,7 @@ class SettingsStore private constructor(
             OCR_MODEL !in prefs ||
             PROVIDERS !in prefs ||
             ASSISTANTS !in prefs ||
+            SHARED_CLI_WORKSPACE_ID !in prefs ||
             SETTINGS_MUTATION_LEDGER !in prefs
         ) {
             return true
@@ -708,8 +727,14 @@ class SettingsStore private constructor(
                         mutationRuntime.ensureReady()
                         launchCounter.ensureSeeded { preferences[LAUNCH_COUNT] }
                         val raw = preferences.decodeSettings()
-                        val normalized = raw.withDefaultBackfill().normalizedForPersistence()
                         val ledger = readLedger(preferences).seed(raw)
+                        // 旧版关闭共享时删除键。仅为从未改过这项设置的用户启用自动共享。
+                        val defaults = if (SHARED_CLI_WORKSPACE_ID !in preferences &&
+                            ledger.objects.getValue(SHARED_CLI_WORKSPACE_KEY).revision == 0L
+                        ) {
+                            raw.copy(sharedCliWorkspaceId = Settings.SHARED_CLI_WORKSPACE_AUTO)
+                        } else raw
+                        val normalized = defaults.withDefaultBackfill().normalizedForPersistence()
                         val next = if (raw != normalized) ledger.changed(raw, normalized) else ledger
                         // Full write once: decode defaults for absent keys include random
                         // model-slot UUIDs, which must become durable so every later read of
@@ -951,7 +976,9 @@ class SettingsStore private constructor(
     }
 
     /** Functional edits run against the latest durable state, including before Flow startup. */
-    suspend fun update(fn: (Settings) -> Settings) { mutate(block = fn) }
+    suspend fun update(fn: (Settings) -> Settings) {
+        mutate { current -> fn(current).preservingAssistantCollaboration(current) }
+    }
 
     /** Closed import/restore path: replace the storage epoch, invalidate all old baselines. */
     suspend fun replaceForImport(settings: Settings) {
@@ -1272,14 +1299,17 @@ class SettingsStore private constructor(
         val assistants = settings.assistants
             .distinctByPreservingIdentity { it.id }
             .mapPreservingIdentity { assistant ->
-                // 创造助手不能绑定工作区（App/Web/导入/恢复统一兜底）
-                val workspaceId = if (CreatorAssistantDefinition.isCreator(assistant.id)) null else assistant.workspaceId
+                // 创造助手不能绑定工作区或启用协作（App/Web/导入/恢复统一兜底）
+                val creator = CreatorAssistantDefinition.isCreator(assistant.id)
+                val workspaceId = if (creator) null else assistant.workspaceId
+                val collaboration = if (creator) null else assistant.collaboration
                 val mcpServers = assistant.mcpServers.retainAllPreservingIdentity(validMcpServerIds)
                 val libraryEntryIds = assistant.libraryEntryIds.retainAllPreservingIdentity(validLibraryEntryIds)
                 val lorebookIds = assistant.lorebookIds.retainAllPreservingIdentity(validLorebookIds)
                 val quickMessageIds = assistant.quickMessageIds.retainAllPreservingIdentity(validQuickMessageIds)
                 val diceIds = assistant.diceIds.retainAllPreservingIdentity(validDiceIds)
                 if (workspaceId == assistant.workspaceId &&
+                    collaboration === assistant.collaboration &&
                     mcpServers === assistant.mcpServers &&
                     libraryEntryIds === assistant.libraryEntryIds &&
                     lorebookIds === assistant.lorebookIds &&
@@ -1290,6 +1320,7 @@ class SettingsStore private constructor(
                 } else {
                     assistant.copy(
                         workspaceId = workspaceId,
+                        collaboration = collaboration,
                         mcpServers = mcpServers,
                         libraryEntryIds = libraryEntryIds,
                         lorebookIds = lorebookIds,
@@ -1386,6 +1417,45 @@ class SettingsStore private constructor(
 
     suspend fun updateAssistantModel(assistantId: Uuid, modelId: Uuid) {
         update { it.withAssistantModel(assistantId, modelId) }
+    }
+
+    internal suspend fun migrateSubagentDefaults(workspaces: WorkspaceRepository) {
+        val pending = settingsSnapshot().assistants.mapNotNull { owner ->
+            val policy = owner.subagents
+            policy.legacyWorkspaceId?.takeIf { policy.generic == null || policy.genericDefaults == null }
+        }.toSet()
+        if (pending.isEmpty()) return
+        val sources = pending.associateWith { workspaces.getById(it) }
+        mutate { settings ->
+            settings.copy(assistants = settings.assistants.map { owner ->
+                val policy = owner.subagents
+                val id = policy.legacyWorkspaceId ?: return@map owner
+                if (id !in sources || owner.workspaceId?.toString() != id) return@map owner
+                val row = sources[id]
+                owner.copy(subagents = policy.copy(
+                    generic = policy.generic ?: (row?.isToolEnabled(BuiltinToolIds.SUBAGENT) == true),
+                    genericDefaults = policy.genericDefaults ?: row?.let(policy::genericDefaultsFor),
+                    followWorkspaceDefaults = policy.followWorkspaceDefaults || policy.genericDefaults == null,
+                ))
+            })
+        }
+    }
+
+    suspend fun updateAssistantCollaboration(
+        assistantId: Uuid,
+        config: CollaborationConfig?,
+        expectedSource: Assistant? = null,
+    ) {
+        require(!CreatorAssistantDefinition.isCreator(assistantId)) { "Collaboration unavailable for creator" }
+        mutate { current ->
+            val latest = requireNotNull(current.getAssistantById(assistantId)) { "Unknown assistant" }
+            if (expectedSource != null && latest.collaboration != expectedSource.collaboration) {
+                throw MutationConflictException("Assistant collaboration settings changed")
+            }
+            current.copy(assistants = current.assistants.map { assistant ->
+                if (assistant.id == assistantId) assistant.copy(collaboration = config) else assistant
+            })
+        }
     }
 
     suspend fun updateAssistantReasoningLevel(assistantId: Uuid, reasoningLevel: ReasoningLevel) {
@@ -1560,8 +1630,8 @@ data class Settings(
     val customCliAgents: List<CustomCliAgentConfig> = emptyList(),
     /** 内置 CLI（agy、droid）的环境变量，例如 API Key；按 CLI 的 id 一项。 */
     val builtInCliEnvOverrides: List<CliEnvOverride> = emptyList(),
-    /** 共享 CLI 运行环境：null = 关闭，"auto" = 自动选已装 agy 的本地工作区，或指定本地工作区 ID。 */
-    val sharedCliWorkspaceId: String? = null,
+    /** 共享 CLI 运行环境：默认优先选已装 agy 的共享 Linux，再尝试本地工作区。null 表示关闭。 */
+    val sharedCliWorkspaceId: String? = SHARED_CLI_WORKSPACE_AUTO,
     /** 全局默认的工作区 CLI 审批策略：新建或手动开启 CLI 会话时继承。 */
     val defaultCliPermissionMode: CliPermissionMode = CliPermissionMode.ASK,
     /** 每个 CLI 智能体的默认模型 / 模式 / 配置选项（按 agentId 一项，供新建 CLI 对话预填）。 */
@@ -1639,6 +1709,11 @@ data class DisplaySetting(
     val showMessageJumper: Boolean = true,
     val messageJumperOnLeft: Boolean = false,
     val fontSizeRatio: Float = 1.0f,
+    val chatFontWeight: Int = 400,
+    val chatLineHeightRatio: Float = 1f,
+    val chatParagraphSpacingRatio: Float = 1f,
+    val chatLetterSpacingSp: Float = 0f,
+    val renderChatMarkdown: Boolean = true,
     // Workspace Markdown source stays visible; changing semantic font sizes is opt-in.
     val workspaceMarkdownHeadingSizes: Boolean = false,
     // Workspace editor top toolbar: one scrolling row, or rows of workspaceEditorToolbarPerRow equal-width
@@ -1736,6 +1811,20 @@ data class BackupReminderConfig(
 )
 
 fun Settings.isNotConfigured() = providers.all { it.models.isEmpty() }
+
+/** Ordinary edits and recovery images may contain an older copy of an assistant's permissions. */
+internal fun Settings.preservingAssistantCollaboration(current: Settings): Settings {
+    if (assistants === current.assistants) return this
+    val existing = current.assistants.associateBy { it.id }
+    val merged = assistants.mapPreservingIdentity { assistant ->
+        val latest = existing[assistant.id] ?: return@mapPreservingIdentity assistant
+        val policy = if (assistant.workspaceId == latest.workspaceId) latest.subagents
+            else latest.withWorkspace(assistant.workspaceId).subagents
+        if (assistant.collaboration == latest.collaboration && assistant.subagents == policy) assistant
+        else assistant.copy(collaboration = latest.collaboration, subagents = policy)
+    }
+    return if (merged === assistants) this else copy(assistants = merged)
+}
 
 /** 把助手的聊天模型换成 [modelId]（App 内聊天页、悬浮面板和 Web 端换模型都是这个语义）。 */
 fun Settings.withAssistantModel(assistantId: Uuid, modelId: Uuid): Settings = copy(

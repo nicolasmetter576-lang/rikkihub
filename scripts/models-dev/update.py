@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Rebuild app/src/main/assets/models_dev.json from https://models.dev/api.json.
 
-The app ships this snapshot and never fetches it at run time; run this script and release to update.
+Run this script before release to refresh the bundled fallback. The app also fetches updates at
+runtime and caches a validated snapshot shared by the Android and Web interfaces.
 Python 3 standard library only.
 
     python3 scripts/models-dev/update.py                 # download, write the snapshot

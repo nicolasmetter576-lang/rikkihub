@@ -4,6 +4,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import me.rerere.ai.provider.Model
@@ -261,6 +262,86 @@ class GoogleStreamDecoderTest {
         assertEquals(1, chunks.count { it is StreamChunk.ToolCallStart })
         assertTrue(chunks.none { it is StreamChunk.ToolCallDelta })
         assertTrue(chunks.none { it is StreamChunk.ToolCallEnd })
+    }
+
+    private val emptyFrame = SseEvent(data = """{"candidates":[{"content":{"parts":null}}]}""")
+
+    @Test
+    fun `null arrays preserve surrounding content and trailing usage once`() {
+        val answer = SseEvent(data = """{"candidates":[{"content":{"parts":[{"text":"ok"}]},"groundingMetadata":{"groundingChunks":null},"finishReason":"STOP"}]}""")
+        val usage = SseEvent(data = """{"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}""")
+        for (vertex in listOf(false, true)) {
+            val d = GoogleStreamDecoder("r", "m", vertex)
+            val chunks = decodeAll(d, listOf(emptyFrame, answer, emptyFrame, usage, SseEvent(data = "[DONE]")))
+            assertEquals("ok", chunks.filterIsInstance<StreamChunk.TextDelta>().single().text)
+            assertEquals(1, chunks.count { it is StreamChunk.Usage })
+            assertEquals("STOP", chunks.filterIsInstance<StreamChunk.Finish>().single().finishReason)
+            assertTrue(d.onClosed().isEmpty())
+        }
+    }
+
+    @Test
+    fun `null array never finalizes a tool regardless of order or later stop`() {
+        val call = frame(functionCallPart("c", "write", "{}"), finishReason = "STOP")
+        val both = SseEvent(data = """{"candidates":[{"content":{"parts":[{"functionCall":{}}]},"groundingMetadata":{"groundingChunks":null}}]}""")
+        for (vertex in listOf(false, true)) {
+            for (events in listOf(listOf(call, emptyFrame), listOf(emptyFrame, call), listOf(both))) {
+                val d = GoogleStreamDecoder("r", "m", vertex)
+                val chunks = mutableListOf<StreamChunk>()
+                val e = assertThrows(ToolStreamProtocolException::class.java) {
+                    events.forEach { chunks += d.accept(it).chunks }
+                }
+                assertEquals("google_null_array_tool_conflict", e.code)
+                assertEquals(null, e.rawFinishReason)
+                assertTrue(!d.toolCallRejected && d.onClosed().isEmpty())
+                assertTrue(chunks.none { it is StreamChunk.Finish || it is StreamChunk.ToolCallEnd })
+            }
+        }
+    }
+
+    @Test
+    fun `null array requires real output or explicit filtering and preserves earlier abnormal finish`() {
+        for (part in listOf("""{"text":null}""", """{"text":"   "}""", """{"text":"draft","thought":true}""",
+            """{"inlineData":{"mimeType":"image/png","data":""}}""", """{"thoughtSignature":"sig"}""")) {
+            val d = decoder()
+            d.accept(frame(json.parseToJsonElement(part).jsonObject, finishReason = "STOP"))
+            d.accept(emptyFrame)
+            val e = assertThrows(ToolStreamProtocolException::class.java) { d.onClosed() }
+            assertTrue(e.message!!.contains("parts"))
+            assertTrue(d.onClosed().isEmpty())
+        }
+        for (reason in listOf("MAX_TOKENS", "SAFETY")) {
+            val first = frame(textPart(if (reason == "SAFETY") "" else "null"), finishReason = reason)
+            val chunks = decodeAll(decoder(), listOf(first, emptyFrame, frame(finishReason = "STOP")))
+            assertEquals(reason, chunks.filterIsInstance<StreamChunk.Finish>().single().finishReason)
+        }
+        val image = decodeAll(decoder(), listOf(emptyFrame, frame(imagePart("YWJj"), finishReason = "STOP")))
+        assertTrue(image.last() is StreamChunk.Finish)
+    }
+
+    @Test
+    fun `non Vertex rejection before or after null is never emitted as a retryable finish`() {
+        for (reason in listOf("MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL")) {
+            val rejected = frame(finishReason = reason)
+            for (frames in listOf(listOf(rejected, emptyFrame), listOf(emptyFrame, rejected))) {
+                val d = decoder()
+                val failure = assertThrows(ToolStreamProtocolException::class.java) { decodeAll(d, frames) }
+                assertEquals(null, failure.rawFinishReason)
+                assertTrue(!d.toolCallRejected && d.onClosed().isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun `newly reachable malformed frames cannot leak upstream values`() {
+        for (data in listOf("""{"leak":"SENTINEL"""", """{"error":{"status":"SENTINEL"}}""",
+            """{"promptFeedback":{"blockReason":"SENTINEL"}}""", """{"candidates":[{"content":{"parts":[{"unknown":"SENTINEL"}]}}]}""")) {
+            val d = decoder()
+            d.accept(emptyFrame)
+            val e = assertThrows(Exception::class.java) { d.accept(SseEvent(data = data)) }
+            assertTrue(!e.stackTraceToString().contains("SENTINEL"))
+            assertTrue(d.onClosed().isEmpty())
+        }
     }
 
     private fun decodeAll(decoder: GoogleStreamDecoder, events: List<SseEvent>): List<StreamChunk> =

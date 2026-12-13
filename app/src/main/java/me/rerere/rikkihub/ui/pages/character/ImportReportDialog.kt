@@ -1,9 +1,11 @@
 package me.rerere.rikkihub.ui.pages.character
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -28,7 +30,10 @@ fun ImportReportDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.character_report_title, result.record.name)) },
         text = {
-            Column(modifier = Modifier.padding(top = 4.dp)) {
+            Column(
+                modifier = Modifier.padding(top = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 if (report.greetings > 0) Text(stringResource(R.string.character_report_greetings, report.greetings))
                 when (val book = report.book) {
                     is BookOutcome.Created -> Text(stringResource(R.string.character_report_book_created, book.name, book.entries))
@@ -36,6 +41,16 @@ fun ImportReportDialog(
                     null -> Unit
                 }
                 if (report.regexScripts > 0) Text(stringResource(R.string.character_report_regex, report.regexScripts))
+                report.bundledBoardName?.let { boardName ->
+                    Text(stringResource(R.string.character_report_bundled_board, boardName))
+                    if (report.bundledBoardHasScript) {
+                        Text(
+                            text = stringResource(R.string.character_report_bundled_board_script_warn),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
             }
         },
         confirmButton = {

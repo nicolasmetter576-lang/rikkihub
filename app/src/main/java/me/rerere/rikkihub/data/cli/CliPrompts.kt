@@ -354,7 +354,7 @@ object CliPrompts {
     /** Identity of a chat history: edits, deletions, branch switches and regenerations all change it. */
     fun fingerprint(messages: List<UIMessage>): String = hash(messages.joinToString(",") { it.id.toString() })
 
-    /** One message of [transcript]: [number] counts from 1 over the transcribed messages; [role] is `User` or `Assistant`. */
+    /** [number] counts from 1 within the effective context, including any prior summary. */
     data class TranscriptEntry(val number: Int, val role: String, val createdAt: LocalDateTime, val body: String)
 
     /**
@@ -373,7 +373,7 @@ object CliPrompts {
             !isLocalCommand(message) && !isLocalCommand(messages.getOrNull(index + 1))
         }.mapNotNull { message ->
             val role = when (message.role) {
-                MessageRole.USER -> "User"
+                MessageRole.USER -> if (message.isContextCheckpoint) "Earlier conversation summary" else "User"
                 MessageRole.ASSISTANT -> "Assistant"
                 else -> return@mapNotNull null
             }

@@ -12,6 +12,21 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - AMOLED 다크 모드
   - 강력 모드
 - 인터페이스
+  - 작업 공간 Markdown 글자 크기 효과 [switch]
+  - 코드 블록 자동 줄 바꿈 [switch]
+  - 코드 블록 자동 접기 [switch]
+  - 줄 번호 표시 [switch]
+- 메시지 표시
+  - 채팅 글꼴
+  - 사용자 지정 글꼴
+  - 채팅 글꼴 크기
+  - 글자 굵기
+  - 줄 간격
+  - 문단 간격
+  - 자간
+  - Markdown 렌더링 [switch]
+  - LaTeX 렌더링 활성화 [switch]
+  - 인용된 텍스트 강조 [switch]
   - 사용자 아바타 표시 [switch]
   - 어시스턴트 메시지 버블 표시 [switch]
   - 버블 불투명도
@@ -23,15 +38,6 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 사고 자동 접기 [switch]
   - 긴 사용자 메시지 접기 [switch]
   - 접는 기준(글자 수)
-  - LaTeX 렌더링 활성화 [switch]
-  - 인용된 텍스트 강조 [switch]
-  - 작업 공간 Markdown 글자 크기 효과 [switch]
-  - 채팅 글꼴
-  - 사용자 지정 글꼴
-  - 채팅 글꼴 크기
-  - 코드 블록 자동 줄 바꿈 [switch]
-  - 코드 블록 자동 접기 [switch]
-  - 줄 번호 표시 [switch]
 - 일반
   - 앱 시작 시 새 채팅 생성
   - 어시스턴트 전환 시 새 채팅 생성
@@ -143,11 +149,12 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 ## 채팅 및 어시스턴트
 
 - 어시스턴트
-- 하위 에이전트 프리셋
+- 전문가 라이브러리
 - 빠른 메시지
 - 프롬프트 라이브러리
 - 로어북
 - 주사위
+- 보드 라이브러리
 - 프롬프트 다듬기
   - 대화 맥락 포함 [switch]
   - 포함할 메시지 수
@@ -181,6 +188,12 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 - 에이전트 스킬
 - 도구
   - 도구 호출 병렬 실행
+  - 전담 도우미나 관리자에게 도움 요청
+  - 전문가 호출
+  - 전문가에게 작업 배정
+  - 검토 보고서 제출
+  - Fusion 전담 도우미 시스템 프롬프트
+  - Trine 관리자 시스템 프롬프트
 - 프롬프트 템플릿
 
 ## 글쓰기

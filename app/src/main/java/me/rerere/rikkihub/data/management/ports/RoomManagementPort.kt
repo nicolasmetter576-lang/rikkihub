@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
+import me.rerere.rikkihub.data.model.SubagentPolicy
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
 import me.rerere.rikkihub.data.creator.session.CreatorCanonicalizer
 import me.rerere.rikkihub.data.management.adapters.character.CharacterCollections
@@ -59,6 +60,9 @@ interface RoomManagementBackend {
     suspend fun libraryUpdate(preset: WorkspaceSubagentPreset, expectedVersion: Long, workspaceIds: Set<String>?)
     suspend fun libraryDelete(presetId: String, expectedVersion: Long)
     suspend fun libraryReorder(orderedIds: List<String>)
+    suspend fun libraryReorder(orderedIds: List<String>, expectedVersions: Map<String, Long>) = libraryReorder(orderedIds)
+    suspend fun legacyPresetPatch(workspaceId: String?, preset: WorkspaceSubagentPreset, expectedVersion: Long): Unit =
+        throw UnsupportedOperationException("Legacy specialist proposals are not supported")
     suspend fun localCreate(workspaceId: String, preset: WorkspaceSubagentPreset)
     suspend fun localUpdate(workspaceId: String, preset: WorkspaceSubagentPreset, expectedVersion: Long)
     suspend fun localDelete(workspaceId: String, presetId: String, expectedVersion: Long)
@@ -136,6 +140,10 @@ class RoomManagementPort(
     private fun rowJson(c: Conversation, busy: String?): Map<String, kotlinx.serialization.json.JsonElement> = mapOf(
         "id" to JsonPrimitive(c.id.toString()),
         "assistantId" to JsonPrimitive(c.assistantId.toString()),
+        "subagents" to JsonInstant.encodeToJsonElement(SubagentPolicy.serializer(), c.subagents),
+        "collaborationOverride" to (c.collaborationOverride?.let {
+            JsonInstant.encodeToJsonElement(me.rerere.rikkihub.data.model.CollaborationConfig.serializer(), it)
+        } ?: JsonNull),
         "title" to JsonPrimitive(c.title),
         "isPinned" to JsonPrimitive(c.isPinned),
         "folderId" to (c.folderId?.let { JsonPrimitive(it.toString()) } ?: JsonNull),
@@ -228,13 +236,27 @@ class RoomManagementPort(
                     throw ConcurrencyConflict(null, entry.collectionId, entry.expected, collectionToken(entry.collectionId))
             }
             try {
-                execute(op, operationId)
+                when (op) {
+                    is StoreOperationCodec.LegacySubagentStep -> executeSubagent(op.operation, expected, legacy = true)
+                    is SubagentPresetStoreOp -> executeSubagent(op, expected, legacy = false)
+                    else -> execute(op, operationId)
+                }
             } catch (e: MutationConflictException) {
                 throw ConcurrencyConflict(op.objectRefs.firstOrNull(), null, null, null)
             } catch (e: me.rerere.rikkihub.data.ai.tools.SubagentPresetConflictException) {
                 throw ConcurrencyConflict(op.objectRefs.firstOrNull(), null, null, null)
             }
-            val after = op.objectRefs.mapNotNull { ref -> currentToken(ref)?.let { TokenRef(ref, it) } }
+            val after = op.objectRefs.mapNotNull { ref -> currentToken(ref)?.let { TokenRef(ref, it) } }.toMutableList()
+            if (op is SubagentPresetStoreOp) {
+                // Deletion leaves no object token. Keep the affected collections as undo baselines.
+                for (entry in expected.filterIsInstance<ReadSetEntry.Collection>()) {
+                    val ref = ObjectRef(ManagementDomain.SUBAGENT_PRESET, "collection:${entry.collectionId}")
+                    val token = if (entry.collectionId == SubagentCollections.LIBRARY)
+                        entry.expected.copy(revision = entry.expected.revision + 1)
+                    else collectionToken(entry.collectionId)
+                    after += TokenRef(ref, token)
+                }
+            }
             val receipt = StoreReceipt(operationId, store, System.currentTimeMillis(), after,
                 operationFingerprint = fingerprint, storageEpoch = backend.epoch())
             backend.writeReceipt(receiptId(operationId), op.objectRefs.joinToString(",") { it.toString() },
@@ -274,7 +296,6 @@ class RoomManagementPort(
                         "$operationId#$index", patch, ConversationHostIds())
                 }
             }
-            is SubagentPresetStoreOp -> executeSubagent(op)
             is CharacterStoreOp -> executeCharacter(op)
             else -> throw IllegalArgumentException("Unknown Room operation")
         }
@@ -296,46 +317,58 @@ class RoomManagementPort(
         }
     }
 
-    private suspend fun executeSubagent(op: SubagentPresetStoreOp) {
+    private suspend fun executeSubagent(op: SubagentPresetStoreOp, expected: List<ReadSetEntry>, legacy: Boolean) {
+        val objects = expected.filterIsInstance<ReadSetEntry.Object>().associate { it.ref.id to it.expected.revision }
+        fun version(id: String) = objects[id] ?: throw MutationConflictException("Missing preset version")
+
+        suspend fun presets(workspaceId: String): List<WorkspaceSubagentPreset> {
+            val row = backend.workspaces().firstOrNull { it.id == workspaceId }
+                ?: throw MutationConflictException("Workspace unavailable")
+            val baseline = expected.filterIsInstance<ReadSetEntry.Collection>()
+                .firstOrNull { it.collectionId == SubagentCollections.workspacePresets(workspaceId) }
+            if (baseline?.expected?.revision != digest64(row.subagentPresets))
+                throw MutationConflictException("Workspace presets changed")
+            return WorkspaceSubagentPresets.tryParse(row.subagentPresets)
+                ?: throw MutationConflictException("Workspace presets are corrupt")
+        }
+
         when (op) {
             is SubagentPresetStoreOp.LibraryCreate -> backend.libraryCreate(op.preset, op.workspaceIds)
             is SubagentPresetStoreOp.LibraryRestore -> backend.libraryCreate(op.preset, op.workspaceIds)
-            is SubagentPresetStoreOp.LibraryPatch -> backend.libraryUpdate(op.preset, op.expectedVersion, null)
-            is SubagentPresetStoreOp.LibraryDelete -> {
-                val current = backend.library().firstOrNull { it.id == op.presetId }
-                    ?: throw MutationConflictException("Shared preset already removed")
-                backend.libraryDelete(op.presetId, current.version)
+            is SubagentPresetStoreOp.LibraryPatch -> {
+                if (op.expectedVersion != version("library:${op.preset.id}"))
+                    throw MutationConflictException("Shared preset changed")
+                if (legacy) backend.legacyPresetPatch(null, op.preset, op.expectedVersion)
+                else backend.libraryUpdate(op.preset, op.expectedVersion, null)
             }
-            is SubagentPresetStoreOp.LibraryReorder -> backend.libraryReorder(op.orderedPresetIds)
+            is SubagentPresetStoreOp.LibraryDelete ->
+                backend.libraryDelete(op.presetId, version("library:${op.presetId}"))
+            is SubagentPresetStoreOp.LibraryReorder -> {
+                val versions = backend.library().associate { it.id to it.version }
+                val baseline = expected.filterIsInstance<ReadSetEntry.Collection>()
+                    .firstOrNull { it.collectionId == SubagentCollections.LIBRARY }
+                if (backend.libraryRevision() != baseline?.expected?.revision)
+                    throw MutationConflictException("Shared library changed")
+                backend.libraryReorder(op.orderedPresetIds, versions)
+            }
             is SubagentPresetStoreOp.LibrarySetScope -> {
                 val current = backend.library().firstOrNull { it.id == op.presetId }
                     ?: throw MutationConflictException("Shared preset unavailable")
                 val linked = backend.workspaces().filter { row ->
                     WorkspaceSubagentPresets.tryParse(row.subagentPresets).orEmpty().any { it.libraryPresetId == op.presetId }
                 }.map { it.id }.toSet()
-                backend.libraryUpdate(current, current.version, linked + op.attachWorkspaceIds - op.detachWorkspaceIds)
+                backend.libraryUpdate(current, version("library:${op.presetId}"), linked + op.attachWorkspaceIds - op.detachWorkspaceIds)
             }
             is SubagentPresetStoreOp.LocalUpsert -> {
-                val row = backend.workspaces().firstOrNull { it.id == op.workspaceId }
-                    ?: throw MutationConflictException("Workspace unavailable")
-                val existing = WorkspaceSubagentPresets.tryParse(row.subagentPresets)?.firstOrNull { it.id == op.preset.id }
-                if (existing == null) backend.localCreate(op.workspaceId, op.preset)
-                else backend.localUpdate(op.workspaceId, op.preset, existing.version)
+                val original = objects["workspace:${op.workspaceId}:${op.preset.id}"]
+                if (original == null) backend.localCreate(op.workspaceId, op.preset)
+                else if (legacy) backend.legacyPresetPatch(op.workspaceId, op.preset, original)
+                else backend.localUpdate(op.workspaceId, op.preset, original)
             }
-            is SubagentPresetStoreOp.LocalDelete -> {
-                val row = backend.workspaces().firstOrNull { it.id == op.workspaceId }
-                    ?: throw MutationConflictException("Workspace unavailable")
-                val existing = WorkspaceSubagentPresets.tryParse(row.subagentPresets)?.firstOrNull { it.id == op.presetId }
-                    ?: throw MutationConflictException("Preset already removed")
-                backend.localDelete(op.workspaceId, op.presetId, existing.version)
-            }
-            is SubagentPresetStoreOp.LocalReorder -> {
-                val row = backend.workspaces().firstOrNull { it.id == op.workspaceId }
-                    ?: throw MutationConflictException("Workspace unavailable")
-                val current = WorkspaceSubagentPresets.tryParse(row.subagentPresets)
-                    ?: throw MutationConflictException("Workspace presets are corrupt")
-                backend.localReorder(op.workspaceId, op.orderedPresetIds, current.associate { it.id to it.version })
-            }
+            is SubagentPresetStoreOp.LocalDelete ->
+                backend.localDelete(op.workspaceId, op.presetId, version("workspace:${op.workspaceId}:${op.presetId}"))
+            is SubagentPresetStoreOp.LocalReorder ->
+                backend.localReorder(op.workspaceId, op.orderedPresetIds, presets(op.workspaceId).associate { it.id to it.version })
         }
     }
 

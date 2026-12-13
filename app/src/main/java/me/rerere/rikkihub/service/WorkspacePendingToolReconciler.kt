@@ -1,20 +1,27 @@
 package me.rerere.rikkihub.service
 
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.CodemodeMetadata
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
+import me.rerere.rikkihub.data.ai.COLLABORATION_GRANT
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
+import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
+import me.rerere.rikkihub.data.ai.tools.subagentString
 import me.rerere.rikkihub.data.ai.tools.declaredWorkspaceToolIds
 import me.rerere.rikkihub.data.ai.tools.forbiddenWorkspaceToolNames
 import me.rerere.rikkihub.data.ai.tools.resolvedName
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.specialistDispatch
+import me.rerere.rikkihub.data.model.allowsGenericSubagent
 
 /**
  * pending 清理纯逻辑：会话树里「未开始/未执行」的工作区工具调用
@@ -199,6 +206,8 @@ internal fun Conversation.patchWorkspacePendingToolCalls(
 internal fun buildWorkspacePendingToolJudge(
     sessionWorkspace: WorkspaceEntity?,
     toolOverrides: Map<String, ToolOverride>,
+    conversation: Conversation? = null,
+    assistant: Assistant? = null,
 ): WorkspacePendingToolJudge {
     val resolvedNames: Map<String, String> =
         if (sessionWorkspace != null) {
@@ -229,6 +238,7 @@ internal fun buildWorkspacePendingToolJudge(
         sessionWorkspace.filesReady &&
         sessionWorkspace.resolvedCodemodeMode != CodemodeMode.OFF
     val codemodeOnly = codemodeEnabled && sessionWorkspace?.resolvedCodemodeMode == CodemodeMode.ONLY
+    val dispatchName = BuiltinToolCatalog.require(BuiltinToolIds.SUBAGENT).resolvedName(toolOverrides)
 
     return WorkspacePendingToolJudge { part, _ ->
         val cmMeta = part.metadataAs<CodemodeMetadata>()
@@ -244,6 +254,20 @@ internal fun buildWorkspacePendingToolJudge(
                     WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "WORKSPACE_MISMATCH")
                 else ->
                     WorkspacePendingToolResolution(WorkspacePendingToolStatus.READY)
+            }
+        }
+        if (conversation != null && assistant != null && part.toolName == dispatchName && !codemodeOnly &&
+            part.toolName !in collidedWireNames
+        ) {
+            val agent = (part.inputAsJson() as? JsonObject)?.subagentString("agent")
+            val generic = agent == null || agent == WorkspaceSubagentPresets.DEFAULT_AGENT
+            val allowed = if (generic) conversation.allowsGenericSubagent(assistant) else conversation.specialistDispatch(assistant)
+            if (!allowed) {
+                return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "DISPATCH_DISABLED")
+            }
+            // 通用任务可能有启动审批。保留待审卡，生成循环会按本次会话和目标复核签名。
+            if (generic && part.metadata?.get(COLLABORATION_GRANT) != null) {
+                return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.READY)
             }
         }
         when {

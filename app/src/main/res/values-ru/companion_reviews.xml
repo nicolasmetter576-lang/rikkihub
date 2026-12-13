@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="review_automatic">Автоправка %1$d/%2$d · Оригинал сохранён</string>
+    <string name="review_manual">По рекомендациям · Оригинал сохранён</string>
+    <string name="review_info">Проверено</string>
+    <string name="review_suggestion">Совет</string>
+    <string name="review_critical">Важно</string>
+    <string name="review_expand">Показать отчёт</string>
+    <string name="review_collapse">Свернуть отчёт</string>
+    <string name="review_revise">Исправить ответ</string>
+    <string name="review_next">Учесть в следующий раз</string>
+    <string name="review_log">Журнал запуска</string>
+    <string name="review_open">Открыть чат помощника</string>
+    <string name="review_ignore">Скрыть</string>
+    <string name="review_queued">Выбранные замечания уйдут со следующим сообщением.</string>
+    <string name="review_keep_draft">Исправленный вариант появится в новой ветке. Можно вернуться к оригиналу.</string>
+    <string name="review_history">Это старая версия. Исправить можно только последний ответ.</string>
+    <string name="review_private">Передача в основной чат отключена.</string>
+    <string name="review_busy">Дождитесь конца ответа.</string>
+    <string name="review_unavailable">Проверьте последний ответ, получателя и ожидающие задачи.</string>
+    <string name="review_running">%1$s проверяет</string>
+    <string name="review_waiting">В очереди %1$d</string>
+    <string name="review_stop">Стоп</string>
+    <string name="review_stopping">Остановка…</string>
+    <string name="review_role_change">Роль изменена с %1$s на %2$s. Продолжайте с новой ролью и её инструментами.</string>
+    <string name="review_switch">Смена роли</string>
+    <string name="review_cli_unsupported">Для вызова специалистов используйте встроенный Antigravity или модель с поддержкой инструментов.</string>
+    <string name="review_api_limit">Только для нового содержимого нужно около %1$d токенов. Доступно около %2$d. Разделите материал или смените модель.</string>
+    <string name="review_continue_request">Посмотрите, что осталось незавершённым в прошлом задании. Проверьте сохранённые изменения и продолжите работу. Не повторяйте выполненные действия. Ответьте здесь.</string>
+    <string name="review_incomplete">Не завершено</string>
+    <string name="review_incomplete_hint">Незавершённые задачи не участвуют в правке и не передаются в основной чат. Подробности есть в журнале.</string>
+    <string name="review_wrong_target">Роль, доска или ветка изменились. Отчёт доступен только для чтения.</string>
+    <string name="review_auto_summaries">При создании отчёта в очереди хватило места только для кратких описаний всех предложений и критических замечаний.</string>
+    <string name="review_auto_full">При создании отчёта в очереди не хватило места для замечаний.</string>
+    <string name="review_reference_full">В очереди мало места. Прежний выбор сохранён. Выберите меньше замечаний или повторите попытку после отправки других сообщений.</string>
+    <string name="review_reference_too_long">Некоторые замечания длиннее 4 000 символов. Снимите с них отметку и повторите попытку. Прежний выбор сохранён.</string>
+</resources>

@@ -3,6 +3,7 @@ package me.rerere.rikkihub.ui.pages.assistant.detail
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.DashboardSquare02
 import me.rerere.hugeicons.stroke.BookOpen01
 import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.ArrowRight01
@@ -53,6 +54,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.character.PresetPorting
 import me.rerere.rikkihub.data.model.Assistant
@@ -60,6 +62,7 @@ import me.rerere.rikkihub.data.model.promptPreviewText
 import me.rerere.rikkihub.data.model.Avatar
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
+import me.rerere.rikkihub.ui.pages.chat.board.AssistantDefaultBoardName
 import me.rerere.rikkihub.ui.components.ui.UIAvatar
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalNavController
@@ -216,6 +219,13 @@ fun AssistantDetailPage(id: String) {
                         trailingContent = { Icon(HugeIcons.ArrowRight01, null) },
                     )
                     item(
+                        onClick = { navController.navigate(Screen.BoardLibrary(assistantId = id)) },
+                        leadingContent = { Icon(HugeIcons.DashboardSquare02, null) },
+                        supportingContent = { AssistantDefaultBoardName(id) },
+                        headlineContent = { Text(stringResource(R.string.board_assistant_default)) },
+                        trailingContent = { Icon(HugeIcons.ArrowRight01, null) },
+                    )
+                    item(
                         onClick = { navController.navigate(Screen.AssistantRequest(id)) },
                         leadingContent = { Icon(HugeIcons.Code, null) },
                         headlineContent = { Text(stringResource(R.string.assistant_page_tab_request)) },
@@ -233,6 +243,14 @@ fun AssistantDetailPage(id: String) {
                         headlineContent = { Text(stringResource(R.string.assistant_page_tab_local_tools)) },
                         trailingContent = { Icon(HugeIcons.ArrowRight01, null) },
                     )
+                    if (!CreatorAssistantDefinition.isCreator(assistant.id)) {
+                        item(
+                            onClick = { navController.navigate(Screen.AssistantGenericSubagent(id)) },
+                            leadingContent = { Icon(HugeIcons.Message02, null) },
+                            headlineContent = { Text(stringResource(R.string.dispatch_generic)) },
+                            trailingContent = { Icon(HugeIcons.ArrowRight01, null) },
+                        )
+                    }
                 }
             }
         }

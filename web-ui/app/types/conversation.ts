@@ -40,6 +40,8 @@ export interface CliRuntimeEvent {
   conversationId?: string | null;
   agentId?: string | null;
   busy?: boolean;
+  commandsReady?: boolean;
+  commandRevision?: string | null;
   currentModelId?: string | null;
   currentModeId?: string | null;
   usedTokens?: number | null;

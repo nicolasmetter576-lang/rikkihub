@@ -28,14 +28,14 @@ class WorkspaceBindingAndRootfsRoutesTest {
     }
 
     @Test
-    fun `only the target assistant's workspace changes, everything else is kept`() {
+    fun `binding and unbinding advance only the target assistant's subagent revision`() {
         val other = Assistant(name = "other", workspaceId = Uuid.random())
         val target = Assistant(name = "target", promptPreset = AssistantPresets.withSystemPrompt("keep me"), enabledSkills = setOf("s"))
         val workspace = Uuid.random()
         val updated = withWorkspaceId(listOf(other, target), target.id, workspace)!!
         assertEquals(other, updated[0])
-        assertEquals(target.copy(workspaceId = workspace), updated[1])
-        assertEquals(target.copy(workspaceId = null), withWorkspaceId(updated, target.id, null)!![1])
+        assertEquals(target.copy(workspaceId = workspace, subagents = target.subagents.copy(revision = target.subagents.revision + 1)), updated[1])
+        assertEquals(target.copy(subagents = target.subagents.copy(revision = target.subagents.revision + 2)), withWorkspaceId(updated, target.id, null)!![1])
         assertNull(withWorkspaceId(listOf(other), target.id, workspace))
     }
 

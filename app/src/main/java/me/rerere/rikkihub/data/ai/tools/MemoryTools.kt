@@ -17,6 +17,7 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.model.MemoryFile
 import me.rerere.rikkihub.data.repository.MemoryRepository
+import me.rerere.rikkihub.data.repository.MemoryWriteApproval
 import me.rerere.rikkihub.data.repository.MemoryWriteResult
 import java.time.Instant
 
@@ -50,6 +51,8 @@ private fun description(id: String) = BuiltinToolCatalog.require(id).defaultDesc
 fun buildMemoryTools(
     repository: MemoryRepository,
     memoryId: String,
+    allowConflictRead: Boolean = true,
+    approvalFor: ((operation: String) -> MemoryWriteApproval)? = null,
 ): List<Tool> = listOf(
     Tool(
         name = MemoryToolNames.READ,
@@ -111,8 +114,8 @@ fun buildMemoryTools(
             val path = args.string("path")
             val content = args.string("content")
             guarded(content) {
-                repository.writeFile(memoryId, path, content, args.string("if_version"))
-            }.toToolOutput(path)
+                repository.writeFile(memoryId, path, content, args.string("if_version"), approvalFor?.invoke(MemoryToolNames.WRITE))
+            }.toToolOutput(path, allowConflictRead)
         }
     ),
     Tool(
@@ -133,8 +136,11 @@ fun buildMemoryTools(
             val path = args.string("path")
             val newStr = args.string("new_str")
             guarded(newStr) {
-                repository.replaceInFile(memoryId, path, args.string("old_str"), newStr, args.string("if_version"))
-            }.toToolOutput(path)
+                repository.replaceInFile(
+                    memoryId, path, args.string("old_str"), newStr, args.string("if_version"),
+                    approvalFor?.invoke(MemoryToolNames.STR_REPLACE),
+                )
+            }.toToolOutput(path, allowConflictRead)
         }
     ),
     Tool(
@@ -155,8 +161,8 @@ fun buildMemoryTools(
             val content = args.string("content")
             if (content.isBlank()) error("content must not be blank")
             guarded(content) {
-                repository.appendToFile(memoryId, path, content, args.string("if_version"))
-            }.toToolOutput(path)
+                repository.appendToFile(memoryId, path, content, args.string("if_version"), approvalFor?.invoke(MemoryToolNames.APPEND))
+            }.toToolOutput(path, allowConflictRead)
         }
     ),
     Tool(
@@ -173,7 +179,7 @@ fun buildMemoryTools(
         },
         execute = { args ->
             val path = args.string("path")
-            repository.deleteFile(memoryId, path, args.string("if_version")).toToolOutput(path)
+            repository.deleteFile(memoryId, path, args.string("if_version"), approvalFor?.invoke(MemoryToolNames.DELETE)).toToolOutput(path, allowConflictRead)
         }
     ),
     Tool(
@@ -261,7 +267,7 @@ private inline fun guarded(content: String, write: () -> MemoryWriteResult): Mem
 }
 
 // 冲突时带上最新内容和版本，模型可以在同一轮里合并后重试
-private fun MemoryWriteResult.toToolOutput(path: String): List<UIMessagePart> = toolOutput {
+private fun MemoryWriteResult.toToolOutput(path: String, allowConflictRead: Boolean): List<UIMessagePart> = toolOutput {
     when (val result = this@toToolOutput) {
         is MemoryWriteResult.Success -> {
             val file = result.file
@@ -269,7 +275,8 @@ private fun MemoryWriteResult.toToolOutput(path: String): List<UIMessagePart> = 
             if (file != null) put("version", file.version) else put("deleted", true)
         }
 
-        is MemoryWriteResult.Conflict -> putConflict(path, result.current)
+        is MemoryWriteResult.Conflict -> if (allowConflictRead) putConflict(path, result.current)
+            else put("error", "Version conflict. This role cannot read the current memory file.")
         is MemoryWriteResult.Rejected -> put("error", result.reason)
     }
 }

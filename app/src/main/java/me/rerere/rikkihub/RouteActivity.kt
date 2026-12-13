@@ -123,6 +123,7 @@ import me.rerere.rikkihub.ui.pages.assistant.detail.AssistantBasicPage
 import me.rerere.rikkihub.ui.pages.assistant.detail.AssistantDetailPage
 import me.rerere.rikkihub.ui.pages.assistant.detail.AssistantExtensionsPage
 import me.rerere.rikkihub.ui.pages.assistant.detail.AssistantLocalToolPage
+import me.rerere.rikkihub.ui.pages.assistant.detail.AssistantGenericSubagentPage
 import me.rerere.rikkihub.ui.pages.assistant.detail.AssistantMcpPage
 import me.rerere.rikkihub.ui.pages.assistant.detail.AssistantMemoryPage
 import me.rerere.rikkihub.ui.pages.assistant.detail.AssistantPromptPage
@@ -136,6 +137,7 @@ import me.rerere.rikkihub.ui.pages.extensions.PromptPage
 import me.rerere.rikkihub.ui.pages.character.CharacterDetailPage
 import me.rerere.rikkihub.ui.pages.character.CharacterListPage
 import me.rerere.rikkihub.ui.pages.character.PersonaPage
+import me.rerere.rikkihub.ui.pages.chat.board.BoardLibraryPage
 import me.rerere.rikkihub.ui.pages.extensions.SettingRegexPage
 import me.rerere.rikkihub.ui.pages.extensions.SettingWorldInfoPage
 import me.rerere.rikkihub.ui.pages.extensions.QuickMessagesPage
@@ -181,6 +183,7 @@ import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesNetworkPage
 import me.rerere.rikkihub.ui.pages.setting.SettingLanSyncPage
 import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesWorkspacePage
 import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesUIPage
+import me.rerere.rikkihub.ui.pages.setting.SettingMessageDisplayPage
 import me.rerere.rikkihub.ui.pages.setting.SettingThemePage
 import me.rerere.rikkihub.ui.pages.setting.SettingToolDetailPage
 import me.rerere.rikkihub.ui.pages.setting.subagent.SubagentLibraryPage
@@ -759,6 +762,10 @@ class RouteActivity : ComponentActivity() {
                                 AssistantLocalToolPage(key.id)
                             }
 
+                            entry<Screen.AssistantGenericSubagent> { key ->
+                                AssistantGenericSubagentPage(key.id)
+                            }
+
                             entry<Screen.AssistantInjections> { key ->
                                 AssistantExtensionsPage(key.id)
                             }
@@ -822,6 +829,10 @@ class RouteActivity : ComponentActivity() {
 
                             entry<Screen.SettingPreferencesUI> {
                                 SettingPreferencesUIPage()
+                            }
+
+                            entry<Screen.SettingMessageDisplay> {
+                                SettingMessageDisplayPage()
                             }
 
                             entry<Screen.SettingPreferencesNetwork> {
@@ -1000,6 +1011,10 @@ class RouteActivity : ComponentActivity() {
 
                             entry<Screen.SettingRegex> {
                                 SettingRegexPage()
+                            }
+
+                            entry<Screen.BoardLibrary> { key ->
+                                BoardLibraryPage(assistantId = key.assistantId)
                             }
 
                             entry<Screen.Skills> {
@@ -1226,6 +1241,9 @@ sealed interface Screen : NavKey {
     data class AssistantLocalTool(val id: String) : Screen
 
     @Serializable
+    data class AssistantGenericSubagent(val id: String) : Screen
+
+    @Serializable
     data class AssistantInjections(val id: String) : Screen
 
     @Serializable
@@ -1269,6 +1287,9 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingPreferencesUI : Screen
+
+    @Serializable
+    data object SettingMessageDisplay : Screen
 
     @Serializable
     data object SettingPreferencesNetwork : Screen
@@ -1395,6 +1416,9 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingRegex : Screen
+
+    @Serializable
+    data class BoardLibrary(val assistantId: String? = null) : Screen
 
     @Serializable
     data object Skills : Screen

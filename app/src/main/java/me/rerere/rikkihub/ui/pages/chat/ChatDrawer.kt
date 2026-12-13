@@ -28,8 +28,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import androidx.compose.material3.DrawerDefaults
-import androidx.compose.material3.DrawerState
-import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.ContainedLoadingIndicator
@@ -85,6 +83,7 @@ import me.rerere.rikkihub.data.model.Folder
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.ui.components.ai.AssistantPicker
 import me.rerere.rikkihub.ui.components.ai.updateCardAppearance
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.utils.moveByKey
 import me.rerere.rikkihub.ui.components.ui.BackupReminderCard
 import me.rerere.rikkihub.ui.components.ui.Tooltip
@@ -110,38 +109,29 @@ fun ChatDrawerContent(
     vm: ChatVM,
     settings: Settings,
     currentId: Uuid,
-    drawerState: DrawerState? = null,
+    contentVisible: Boolean = true,
+    modifier: Modifier = Modifier.width(300.dp),
 ) {
     val context = LocalContext.current
     val activity = context as ComponentActivity
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
+    // Keep Paging3 collection active at a stable composition site while the drawer is closed.
     val conversations = drawerVm.conversations.collectAsLazyPagingItems()
 
-    val closedOffsetPx = -with(LocalDensity.current) { 300.dp.roundToPx().toFloat() }
-    val contentVisible by remember(drawerState, closedOffsetPx) {
-        derivedStateOf {
-            drawerState == null ||
-                drawerState.isOpen ||
-                drawerState.targetValue == DrawerValue.Open ||
-                drawerState.isAnimationRunning ||
-                (!drawerState.currentOffset.isNaN() && drawerState.currentOffset > closedOffsetPx + 0.5f)
-        }
-    }
+    if (!contentVisible) return
 
     ModalDrawerSheet(
         // AMOLED 强劲模式下侧边栏和页面同为纯黑，描边分出右侧边界
-        modifier = Modifier.width(300.dp).amoledOutline(DrawerDefaults.shape)
+        modifier = modifier.amoledOutline(DrawerDefaults.shape)
     ) {
-        if (contentVisible) {
-            ChatDrawerBody(
-                navController = navController,
-                vm = vm,
-                drawerVm = drawerVm,
-                conversations = conversations,
-                settings = settings,
-                currentId = currentId,
-            )
-        }
+        ChatDrawerBody(
+            navController = navController,
+            vm = vm,
+            drawerVm = drawerVm,
+            conversations = conversations,
+            settings = settings,
+            currentId = currentId,
+        )
     }
 }
 
@@ -463,8 +453,8 @@ private fun ChatDrawerBody(
             ) {
                 Text(
                     text = stringResource(R.string.chat_page_move_to_folder),
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.padding(bottom = 8.dp)
+                    style = MaterialTheme.typography.compactSheetTitle,
+                    modifier = Modifier.padding(bottom = 4.dp)
                 )
 
                 // 移出文件夹（未归类）
@@ -638,8 +628,8 @@ private fun ChatDrawerBody(
             ) {
                 Text(
                     text = stringResource(R.string.chat_page_move_to_assistant),
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.padding(bottom = 8.dp)
+                    style = MaterialTheme.typography.compactSheetTitle,
+                    modifier = Modifier.padding(bottom = 4.dp)
                 )
 
                 LazyColumn(

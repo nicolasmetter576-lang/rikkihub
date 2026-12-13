@@ -8,6 +8,7 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolConcurrency
 import me.rerere.ai.ui.WorkspaceToolIdentity
 import me.rerere.ai.core.mayRunInParallel
+import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.ai.mcp.McpTool
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.utils.JsonInstant
@@ -44,6 +45,22 @@ class ToolConcurrencyPolicyTest {
         assertFalse(config.isBuiltinParallel(BuiltinToolIds.CREATOR_PREVIEW_CHANGE))
         // 默认表里的每个 id 都是真实存在的可配置工具
         assertTrue(ToolConcurrencyDefaults.configurableIds().containsAll(ToolConcurrencyDefaults.PARALLEL_BY_DEFAULT))
+    }
+
+    @Test
+    fun `Trine uses the full global tool budget and preserves serial dispatch overrides`() {
+        val config = ToolExecutionConfig(maxParallel = 7)
+        assertEquals(7, config.specialistDispatchLimit())
+        assertEquals(1, config.copy(parallel = false).specialistDispatchLimit())
+        assertEquals(1, config.copy(parallelOverrides = mapOf(BuiltinToolIds.DISPATCH_SPECIALIST to false)).specialistDispatchLimit())
+    }
+
+    @Test
+    fun `custom Trine prompts receive the global tool budget through the existing placeholder`() {
+        val id = BuiltinToolIds.TRINE_STEWARD_SYSTEM
+        val overrides = mapOf(id to ToolOverride(systemPrompt = "Limit={{parallel_specialists}}"))
+        val config = ToolExecutionConfig(maxParallel = 6)
+        assertEquals("Limit=6", collaborationSystemPrompt(id, overrides, PromptTexts.ORIGINAL_EN, config.specialistDispatchLimit()))
     }
 
     @Test

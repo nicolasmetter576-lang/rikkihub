@@ -30,6 +30,7 @@ import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Tools
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
 import me.rerere.rikkihub.ui.components.richtext.HighlightCodeBlock
@@ -135,21 +136,25 @@ object ToolUIRegistry {
         overrides: Map<String, ToolOverride> = emptyMap(),
     ): ToolUIRenderer {
         val id = resolveBuiltinToolId(toolName, overrides)
+        if (id == BuiltinToolIds.BOARD_DISPATCH || id == "invoke_specialist" || id == "dispatch_specialist") {
+            return SubagentToolUI
+        }
         return renderers[id] ?: renderers[toolName]
             ?: AcpToolUI.takeIf { toolName.startsWith(me.rerere.rikkihub.data.cli.AcpParts.TOOL_PREFIX) }
             ?: DefaultToolUIRenderer
     }
 
-    /** 按工具部件查找渲染器：除名称与 Override 外，还按 metadata 形态兜底（自定义改名后依然正确渲染）。 */
+    /**
+     * 按工具部件查找渲染器：优先认子代理 / 看板派活与脚本编排元数据（避免 agy 的 `acp_*` 渲染器截走看板派活卡），
+     * 再按工具名与 Override 解析。
+     */
     fun resolve(
         tool: UIMessagePart.Tool,
         overrides: Map<String, ToolOverride> = emptyMap(),
     ): ToolUIRenderer {
-        val byName = resolve(tool.toolName, overrides)
-        if (byName !== DefaultToolUIRenderer) return byName
-        if (tool.metadataAs<CodemodeMetadata>() != null) return CodemodeToolUI
         if (tool.metadataAs<SubagentMetadata>() != null) return SubagentToolUI
-        return DefaultToolUIRenderer
+        if (tool.metadataAs<CodemodeMetadata>() != null) return CodemodeToolUI
+        return resolve(tool.toolName, overrides)
     }
 }
 

@@ -324,6 +324,25 @@ class VertexStreamedArgumentsTest {
     }
 
     @Test
+    fun `null array conflicts bypass shape fallback except for an earlier Vertex rejection`() {
+        val empty = """{"candidates":[{"content":{"parts":null}}]}"""
+        val rejected = """{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL","content":{"parts":null}}]}"""
+        val vertex = ProviderSetting.Google(vertexAI = true, apiKey = "k")
+        val params = TextGenerationParams(model(), tools = listOf(writeFile))
+        val (configs, failures) = requests(vertex, params, listOf(
+            ok(empty, rejected), ok(start, empty), ok(start, end, empty), ok(empty, piece("$.a", "x")),
+            ok(rejected), ok(stop),
+        ))
+        failures.take(4).forEach { failure ->
+            assertTrue("$failure", failure is ToolStreamProtocolException)
+            assertNull((failure as ToolStreamProtocolException).rawFinishReason)
+        }
+        assertTrue(failures[4] is StreamedArgumentsFallbackException)
+        assertNull(failures.last())
+        assertTrue(configs.last().streams())
+    }
+
+    @Test
     fun `STOP without the closing frame retries once without the field`() {
         val vertex = ProviderSetting.Google(vertexAI = true, apiKey = "k")
         val params = TextGenerationParams(model(), tools = listOf(writeFile))

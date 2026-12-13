@@ -16,6 +16,12 @@ interface UsageRecordDAO {
     @Insert
     suspend fun insert(record: UsageRecordEntity)
 
+    @Query(
+        "SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM usage_record " +
+            "WHERE source = :source AND conversation_id = :conversationId"
+    )
+    fun observeConversationTokens(source: String, conversationId: String): Flow<Long>
+
     /**
      * 按本地时间分桶，再按提供商 / 模型 / 来源分组汇总。[format] 是 strftime 格式
      * （按天 `%Y-%m-%d`，按月 `%Y-%m`）。行数约为 桶数 × 模型数 × 来源数，其余汇总在内存里做。

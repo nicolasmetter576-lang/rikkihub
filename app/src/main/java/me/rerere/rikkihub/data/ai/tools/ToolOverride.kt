@@ -106,21 +106,26 @@ fun Tool.applyBuiltinOverride(
     // 用户覆写和远程说明钩子的文字照旧走 interpolateToolText；默认文字来自当前模板，一遍渲染完。
     val customDescription = override?.description?.takeIf { it.isNotBlank() } ?: defaultDescriptionOverride?.invoke(base.id)
     // 作品模式按工作区语言取 book_zh / book_en 前缀的键；英文作品工具用基础规格，没有变体规格，但同样有 book_en 键。
-    val textId = if (promptLanguage != null) BookToolPrompts.variantId(promptLanguage, base.id) else spec.id
+    val textId = if (promptLanguage != null && base.category != BuiltinToolCategory.COLLABORATION)
+        BookToolPrompts.variantId(promptLanguage, base.id) else spec.id
     val descriptionKey = "tool.$textId.description"
-    val description = when {
+    val resolvedDescription = when {
         customDescription != null -> interpolateToolText(customDescription, placeholders)
         texts.has(descriptionKey) -> texts.text(descriptionKey, placeholders)
         else -> interpolateToolText(spec.defaultDescription, placeholders)
     }
+    // Live specialist names and permissions come from the same snapshot as the parameter enum.
+    val specialistDirectory = base.id == BuiltinToolIds.INVOKE_SPECIALIST || base.id == BuiltinToolIds.DISPATCH_SPECIALIST
     val originalSystemPrompt = systemPrompt
     val customPrompt = override?.systemPrompt
     val systemPromptKey = "tool.$textId.system_prompt"
     val originalParameters = parameters
     return copy(
         name = resolvedName,
-        description = description,
-        parameters = if (promptLanguage == null) originalParameters else {
+        description = if (specialistDirectory && description.isNotBlank() && description != spec.defaultDescription) {
+            "$resolvedDescription\n$description"
+        } else resolvedDescription,
+        parameters = if (promptLanguage == null || base.category == BuiltinToolCategory.COLLABORATION) originalParameters else {
             {
                 BookToolPrompts.describeParameters(
                     language = promptLanguage,
@@ -152,6 +157,28 @@ fun Tool.applyBuiltinOverride(
             }
         },
     )
+}
+
+internal fun collaborationSystemPrompt(
+    id: String,
+    overrides: Map<String, ToolOverride>,
+    texts: PromptTexts,
+    dispatchLimit: Int,
+    toolPrefix: String = "",
+    specialistName: String = "",
+): String {
+    val vars = mapOf(
+        "tool_prefix" to toolPrefix,
+        "parallel_specialists" to dispatchLimit.toString(),
+        "specialist_name" to specialistName,
+    )
+    val key = "tool.$id.system_prompt"
+    val custom = overrides[id]?.systemPrompt?.takeIf { it.isNotBlank() }
+    return when {
+        custom != null -> interpolateToolText(custom, vars)
+        texts.has(key) -> texts.text(key, vars)
+        else -> interpolateToolText(BuiltinToolCatalog.require(id).defaultSystemPrompt.orEmpty(), vars)
+    }
 }
 
 fun Iterable<Tool>.applyBuiltinOverrides(

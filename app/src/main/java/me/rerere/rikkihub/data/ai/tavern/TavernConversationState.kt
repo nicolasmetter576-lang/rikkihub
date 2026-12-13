@@ -10,6 +10,7 @@ import me.rerere.rikkihub.data.model.AuthorsNoteDefaults
 import me.rerere.tavern.core.PromptRole
 import me.rerere.tavern.prompt.AuthorsNote
 import me.rerere.tavern.prompt.ExtensionPromptType
+import me.rerere.tavern.variable.VariableScope
 import me.rerere.tavern.worldinfo.TimedEffectsState
 
 /**
@@ -23,6 +24,21 @@ data class TavernConversationState(
     val authorsNote: AuthorsNote? = null,
     private val rest: JsonObject = JsonObject(emptyMap()),
 ) {
+    internal fun localScope(overrides: JsonObject?): VariableScope =
+        VariableScope(if (overrides.isNullOrEmpty()) variables else variables + overrides)
+
+    /** 覆盖值只参与本次求值。保存其他宏改动时，恢复被覆盖的原键（包括原来没有的键）。 */
+    internal fun savedVariables(local: VariableScope, overrides: JsonObject?): JsonObject {
+        val values = local.toJson()
+        if (overrides.isNullOrEmpty()) return values
+        val result = LinkedHashMap(values)
+        for (key in overrides.keys) {
+            val original = variables[key]
+            if (original == null) result.remove(key) else result[key] = original
+        }
+        return JsonObject(result)
+    }
+
     /** 写回会话的 JSON：只覆盖本类认识的键，其余原样带上；值为空的键不写。 */
     fun toMetadata(): JsonObject {
         val out = LinkedHashMap<String, JsonElement>(rest)

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="companion_continue">계속 처리</string>
+    <string name="companion_continue_title">%1$s에게 계속 맡길까요?</string>
+    <string name="companion_continue_message">이전 진행 상황을 확인한 뒤 작업을 계속합니다. 이미 변경한 파일이나 메모리 등은 자동으로 복원되지 않습니다. 기본 채팅은 이전 동기 요청의 답변을 다시 기다리지 않습니다.</string>
+    <string name="companion_continue_unavailable">계속할 수 없습니다. 작업, 역할, 보드 또는 분기가 바뀌었는지 확인한 후 다시 요청하세요.</string>
+</resources>

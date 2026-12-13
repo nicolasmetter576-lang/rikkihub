@@ -17,7 +17,10 @@ BOOK_DESCRIPTION_ENTRIES = {
 BOOK_SYSTEM_PROMPT_ENTRIES = {"workspace_reminder": "B-16"}
 BOOK_BASE_TOOLS = {"book_contents", "book_read", "book_search", "book_update"}
 # These specs are not tools: their description is help text in settings, never sent to the model.
-UI_ONLY_DESCRIPTION = {"workspace_reminder", "harness_minimal_reminder"}
+UI_ONLY_DESCRIPTION = {
+    "workspace_reminder", "harness_minimal_reminder", "board_steward_system", "board_worker_system",
+    "fusion_assistant_system", "trine_steward_system",
+}
 
 TITLE = re.compile(r"^([a-z_]+)(?:（[^）]*）)?\s*·\s*(说明|系统提示)(?:（[^）]*）)?$")
 
@@ -33,7 +36,7 @@ def build(catalog, checklist, report):
     by_title = {}
     for eid, e in entries.items():
         m = TITLE.match(e["title"])
-        if m and eid[0] in "WLMC":
+        if m and eid[0] in "WLMCK":
             by_title[(m.group(1), m.group(2))] = eid
 
     out = []

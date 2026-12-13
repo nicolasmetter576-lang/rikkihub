@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.ai.tools
 
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
@@ -32,19 +33,23 @@ import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.repository.WorkspaceTextWindow
 import me.rerere.rikkihub.data.workspace.UpstreamCaptureTruncation
-import me.rerere.rikkihub.data.workspace.WorkspaceUnavailableException
 import me.rerere.rikkihub.utils.generateUnifiedDiff
+import me.rerere.rikkihub.data.model.GenericSubagentDefaults
 import me.rerere.workspace.MAX_OUTPUT_CHARS
 import me.rerere.workspace.WORKSPACE_TEMP_FILE_GLOB
 import me.rerere.workspace.WORKSPACE_TEMP_FILE_MAX_AGE_MINUTES
 import me.rerere.workspace.WorkspaceCommandResult
+import me.rerere.workspace.WorkspaceDeviceDirectoryGuard
 import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceFileReadLimitExceededException
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.workspaceTempFileName
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeExecutionElement
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeImageVaultElement
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeSubagentGrantElement
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import org.koin.java.KoinJavaComponent.getKoin
 
@@ -143,6 +148,7 @@ internal fun buildWorkspaceTools(
     bookStore: BookStore? = null,
     /** Raw configured remote directory path (when workspace.remoteEnabled == true). */
     remotePath: String? = null,
+    allowedStableIds: Set<String>? = null,
 ): List<Tool> {
     // schema 过滤口径与守卫一致：目录损坏（!filesReady）一个工具都不声明；未装 Linux 时文件/子代理/作品/codemode 工具正常声明，命令行工具由 hasToolBackend 过滤
     if (!workspace.filesReady) return emptyList()
@@ -167,7 +173,9 @@ internal fun buildWorkspaceTools(
         return interpolateToolText(raw, directPlaceholders)
     }
 
-    val enabledIds = declaredWorkspaceToolIds(workspace)
+    val enabledIds = declaredWorkspaceToolIds(workspace).let { ids ->
+        if (allowedStableIds == null) ids else ids.intersect(allowedStableIds)
+    }
     // 候选身份统一取装配时刻的 per-tool epoch（runner.currentToolEpoch）；
     // activationEpoch 与守卫 admission.expectedToolEpoch 同源，防关→开旧实例复活。
     fun identityOf(stableId: String) = workspaceToolIdentity(workspace, stableId, toolRunner)
@@ -273,6 +281,10 @@ internal fun buildWorkspaceTools(
         }
         // subagent 工具按启用面装配；includeSubagent=false 用于子代理 child，保持不可递归
         if (includeSubagent && subagentHost != null && BuiltinToolIds.SUBAGENT in enabledIds) {
+            val catalog = subagentCatalog ?: captureSubagentCatalog(
+                workspace, subagentHost, includeBookTools = filesScope == null && bookStore != null,
+            )
+            if (!catalog.allowGeneric && catalog.available.isEmpty()) return@buildList
             add(
                 createSubagentTool(
                     workspace = workspace,
@@ -282,7 +294,7 @@ internal fun buildWorkspaceTools(
                     cwd = cwd,
                     persistentBashSessionManager = persistentBashSessionManager,
                     toolRunner = toolRunner,
-                    catalog = subagentCatalog ?: captureSubagentCatalog(workspace, subagentHost),
+                    catalog = catalog,
                     filesScope = filesScope,
                     bookStore = bookStore,
                     description = defaultDesc(BuiltinToolIds.SUBAGENT),
@@ -703,8 +715,11 @@ private fun createStrReplaceEditorTool(
     needsApproval = { needsApproval(BuiltinToolIds.STR_REPLACE_EDITOR) },
     workspaceIdentity = workspaceToolIdentity(workspace, BuiltinToolIds.STR_REPLACE_EDITOR),
     execute = {
-        val repo = requireWorkspaceRepo(workspaceRepository)
         val params = it.jsonObject
+        require(params["view_range"] !is JsonNull) {
+            "view_range must be an array of two line numbers. Omit it to use the default range."
+        }
+        val repo = requireWorkspaceRepo(workspaceRepository)
         val output = executeStrReplaceEditor(
             workspaceId = workspace.id,
             args = StrReplaceEditorArgs(
@@ -728,6 +743,47 @@ private fun createStrReplaceEditorTool(
     },
 )
 
+internal fun createGenericSubagentTool(
+    host: WorkspaceSubagentHost,
+    defaults: GenericSubagentDefaults,
+): Tool {
+    suspend fun dispatch(args: JsonElement, progress: ToolExecutionContext?): List<UIMessagePart> {
+        if (!host.allowGeneric || !host.dispatchCurrent()) {
+            return failParts("unavailable", "Subagent dispatch is unavailable.", null, progress)
+        }
+        return WorkspaceSubagentRunner(
+            host.generationHandler, host.settingsStore, host.reminderTransformer, host.context,
+        ).run(
+            parentConversationId = host.conversationId,
+            parentAssistant = host.parentAssistant.withWorkspace(null),
+            parentModel = host.parentModel,
+            cwd = null,
+            harnessMinimal = false,
+            allowContext = defaults.allowContext,
+            subagentModelId = defaults.modelId,
+            args = args,
+            childTools = emptyList(),
+            toolContext = progress,
+            texts = host.texts.withToolNames { it },
+            genericCapabilities = defaults.capabilities,
+            additionalTools = { host.genericTools?.invoke(defaults).orEmpty() },
+            dispatchCurrent = host.dispatchCurrent,
+        )
+    }
+    return Tool(
+        name = BuiltinToolIds.SUBAGENT,
+        description = "Delegate a self-contained task. The worker has no workspace files or chat history. It may use tools enabled by the assistant if its model supports them.",
+        parameters = { subagentParameters(defaults.allowContext, withoutWorkspace = true) },
+        needsApproval = { defaults.requireApproval },
+        execute = { dispatch(it, null) },
+        executeWithContext = ::dispatch,
+    )
+}
+
+private fun JsonElement.requestsGenericSubagent(): Boolean =
+    ((this as? JsonObject)?.subagentString("agent") ?: WorkspaceSubagentPresets.DEFAULT_AGENT) ==
+        WorkspaceSubagentPresets.DEFAULT_AGENT
+
 private fun createSubagentTool(
     workspace: WorkspaceEntity,
     needsApproval: (String) -> Boolean,
@@ -743,8 +799,15 @@ private fun createSubagentTool(
 ) = Tool(
     name = BuiltinToolIds.SUBAGENT,
     description = description,
-    parameters = { subagentParameters(catalog.allowContext, catalog.available) },
-    needsApproval = { needsApproval(BuiltinToolIds.SUBAGENT) },
+    parameters = {
+        val acceptContext = catalog.allowGeneric && catalog.genericDefaults.allowContext ||
+            catalog.allowContext && catalog.available.any { it.acceptContext }
+        subagentParameters(acceptContext, catalog.available, catalog.allowGeneric)
+    },
+    needsApproval = { args ->
+        needsApproval(BuiltinToolIds.SUBAGENT) ||
+            (catalog.allowGeneric && args.requestsGenericSubagent() && catalog.genericDefaults.requireApproval)
+    },
     workspaceIdentity = workspaceToolIdentity(workspace, BuiltinToolIds.SUBAGENT),
     execute = { args ->
         dispatchSubagent(
@@ -775,91 +838,75 @@ private suspend fun dispatchSubagent(
     bookStore: BookStore?,
 ): List<UIMessagePart> {
     // Selection, context policy and model availability precede child mounting, runner/log/metadata.
-    val parsed = parseSubagentArgs(args, catalog.allowContext)
+    val allowContext = if (args.requestsGenericSubagent()) catalog.genericDefaults.allowContext else catalog.allowContext
+    val parsed = parseSubagentArgs(args, allowContext)
     if (parsed is SubagentParseResult.Fail) return failParts(parsed.status, parsed.message, null)
     val request = (parsed as SubagentParseResult.Ok).args
+    if (!host.dispatchCurrent() || !catalog.allowGeneric && request.agent == WorkspaceSubagentPresets.DEFAULT_AGENT) {
+        return failParts("unavailable", "Subagent dispatch is unavailable.", request.description, toolContext)
+    }
     val preset = if (request.agent == WorkspaceSubagentPresets.DEFAULT_AGENT) null else {
         catalog.available.firstOrNull { it.key == request.agent }
             ?: return failParts("unavailable", "Selected subagent preset is unavailable", request.description)
     }
-    if (preset != null && args is kotlinx.serialization.json.JsonObject && "context" in args &&
+    if (preset != null && args is JsonObject && "context" in args &&
         (!catalog.allowContext || !preset.acceptContext)) {
         return failParts("error", "Context is not allowed for this subagent preset", request.description)
     }
     if (preset != null && availableSubagentPresetModel(host.settingsStore.settingsFlow.value,
-        host.parentModel, catalog.workspaceModelId, preset) == null) {
+        host.parentModel, catalog.workspaceModelId, preset, requiresTools = false) == null) {
         return failParts("model_unavailable", "Selected preset model or configuration is unavailable", request.description)
     }
     val repo = requireWorkspaceRepo(workspaceRepository)
-    // child 工具快照 provider：每个 provider 请求/重试都在 gate.withSnapshot
-    // 锁内重读最新实体装配（child 继承最新禁用集合、capabilities 与 forbidden
-    // 同步同一时刻实体）；不带 subagent（不递归）、不带审批（runner 侧剥）。
-    // 派发瞬间的 harnessMinimal/allowContext/subagentModelId 也取锁内最新值，
-    // 不信任装配时刻的 workspace 参数体。
-    val childToolSnapshotProvider: suspend () -> WorkspaceToolSnapshot? = {
-        try {
-            repo.runtimeGate.withSnapshot(workspace.id) { epochs ->
-                repo.getById(workspace.id)?.let { latest ->
-                    val latestRemotePath = if (latest.remoteEnabled) repo.remotePath(latest.id) else null
-                    createWorkspaceToolSnapshot(
-                        workspace = latest,
-                        workspaceRepository = repo,
-                        cwd = cwd,
-                        persistentBashSessionManager = persistentBashSessionManager,
-                        subagentHost = null,
-                        includeSubagent = false,
-                        toolRunner = toolRunner,
-                        caller = WorkspaceToolCaller.SUBAGENT_CHILD,
-                        loadWorkspace = { id -> repo.getById(id) },
-                        overrides = emptyMap(), // child 不应用 Override：wire 名即稳定 ID
-                        placeholders = builtinToolPlaceholders(cwd = cwd, workspaceName = latest.name),
-                        snapshotEpochs = epochs,
-                        exposedTargets = repo.executionMountTargets(latest, filesScope),
-                        filesScope = filesScope,
-                        bookStore = bookStore,
-                        remotePath = latestRemotePath,
-                        useSkillWireName = null,
-                        // 继承父生成的模板；child 不应用 Override，工具名按默认名
-                        texts = host.texts.withToolNames { it },
-                    )
-                }
-            }
-        } catch (_: me.rerere.rikkihub.data.workspace.WorkspaceDeviceConfigException) {
-            null
-        } catch (denied: WorkspaceUnavailableException) {
-            // closed/quarantined 快照读快失败：工作区不可用，child 无法装配
-            null
-        }
+    val authorization = workspaceToolIdentity(workspace, BuiltinToolIds.SUBAGENT, toolRunner)
+    val grant = currentCoroutineContext()[CodemodeSubagentGrantElement]
+    suspend fun loadCurrent(): WorkspaceEntity {
+        val latest = repo.getById(workspace.id)
+            ?: throw WorkspaceToolUnavailableException(authorization, WorkspaceToolUnavailableException.Reason.WORKSPACE_MISSING)
+        // 在途任务沿用已签发的角色和模型。授权一旦收窄，旧实例即使在开关重开后也不可复活。
+        if (!host.dispatchCurrent() ||
+            toolRunner != null && toolRunner.currentToolEpoch(workspace.id, BuiltinToolIds.SUBAGENT) != authorization.activationEpoch ||
+            !latest.isToolEnabled(BuiltinToolIds.SUBAGENT) ||
+            (request.context != null && !latest.subagentAllowContext) ||
+            (grant == null && latest.resolvedCodemodeMode == CodemodeMode.ONLY) ||
+            (grant != null && !grant.isCurrent(latest)) ||
+            (preset != null && WorkspaceSubagentPresets.tryParse(latest.subagentPresets).orEmpty().none {
+                it.id == preset.id && it.libraryPresetId == preset.libraryPresetId && it.enabled &&
+                    it.builtinKind == null && it.capabilities.containsAll(preset.capabilities) &&
+                    (request.context == null || it.acceptContext)
+            })
+        ) throw WorkspaceToolUnavailableException(authorization, WorkspaceToolUnavailableException.Reason.GATE_DENIED)
+        return latest
     }
-    // 每次子代理运行一个独立的持久 bash 所属者：并行的子代理不共用 shell 状态
-    //（cwd/环境变量），运行结束（含取消、出错）关闭自己的 shell。
-    val bashOwner = PersistentBashOwner("subagent:${kotlin.uuid.Uuid.random()}")
-    try {
-        return kotlinx.coroutines.withContext(bashOwner) {
-            WorkspaceSubagentRunner(
-                generationHandler = host.generationHandler,
-                settingsStore = host.settingsStore,
-                reminderTransformer = host.reminderTransformer,
-                context = host.context,
-            ).run(
-                parentAssistant = host.parentAssistant,
-                parentModel = host.parentModel,
-                cwd = cwd,
-                harnessMinimal = workspace.harnessMinimal,
-                allowContext = catalog.allowContext,
-                subagentModelId = catalog.workspaceModelId,
-                args = args,
-                texts = host.texts.withToolNames { it },
-                childTools = emptyList(),
-                toolContext = toolContext,
-                childToolSnapshotProvider = childToolSnapshotProvider,
-                preset = preset,
-            )
-        }
-    } finally {
-        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-            persistentBashSessionManager?.closeOwner(workspace.id, bashOwner.owner, filesScope)
-        }
+    return withWorkspaceSubagentTools(
+        workspace.id, repo, cwd, filesScope, persistentBashSessionManager,
+        bookStore, toolRunner, host.texts, preset, ::loadCurrent,
+    ) { snapshot ->
+        WorkspaceSubagentRunner(
+            generationHandler = host.generationHandler,
+            settingsStore = host.settingsStore,
+            reminderTransformer = host.reminderTransformer,
+            context = host.context,
+        ).run(
+            parentConversationId = host.conversationId,
+            parentAssistant = host.parentAssistant,
+            parentModel = host.parentModel,
+            cwd = cwd,
+            harnessMinimal = workspace.harnessMinimal,
+            allowContext = allowContext,
+            subagentModelId = if (preset == null) catalog.genericDefaults.modelId else catalog.workspaceModelId,
+            args = args,
+            texts = host.texts.withToolNames { it },
+            childTools = emptyList(),
+            toolContext = toolContext,
+            childToolSnapshotProvider = snapshot,
+            preset = preset,
+            genericCapabilities = catalog.genericDefaults.capabilities,
+            additionalTools = if (preset == null) {
+                { host.genericTools?.invoke(catalog.genericDefaults).orEmpty() }
+            } else null,
+            dispatchCurrent = host.dispatchCurrent,
+        )
     }
 }
 
@@ -1082,6 +1129,18 @@ private suspend fun WorkspaceRepository.writeToolText(
     return writeTextInRootfs(latest.id, path, text, overwrite, filesScope)
 }
 
+// Different tools and workspaces can mount the same FUSE directory under different aliases.
+// Bound the lock count and keep the original exclusive open for writers outside this process.
+private val deviceCreateLocks = Array(64) { Mutex() }
+
+private fun String.deviceFilePath(): String? {
+    val segments = split('/').filter { it.isNotEmpty() && it != "." }
+    if (segments.size < 3 || segments.first() != WorkspaceDeviceDirectoryGuard.DEVICE_GUEST_ROOT.trimStart('/') ||
+        !segments[1].matches(WorkspaceDeviceDirectoryGuard.ALIAS_REGEX)
+    ) return null
+    return segments.drop(2).joinToString("/")
+}
+
 private suspend fun WorkspaceRepository.writeTextInRootfs(
     workspaceId: String,
     path: String,
@@ -1092,15 +1151,21 @@ private suspend fun WorkspaceRepository.writeTextInRootfs(
     // The write runs in a shell; a confined shell would silently create outside paths in the
     // scratch shell tree, so the file-tool boundary rejects them first.
     if (filesScope != null) statRootfs(workspaceId, path, filesScope)
-    val bytes = text.toByteArray(Charsets.UTF_8)
-    val result = runRootfsCommand(
-        workspaceId = workspaceId,
-        filesScope = filesScope,
-        action = "Write file",
-        command = buildWriteTextInRootfsCommand(path, bytes.size, overwrite),
-        stdin = bytes,
-    )
-    return result.stdout.parseRootfsEntry()
+    suspend fun write(): WorkspaceFileEntry {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val result = runRootfsCommand(
+            workspaceId = workspaceId,
+            filesScope = filesScope,
+            action = "Write file",
+            command = buildWriteTextInRootfsCommand(path, bytes.size, overwrite),
+            stdin = bytes,
+        )
+        return result.stdout.parseRootfsEntry()
+    }
+    val devicePath = if (overwrite) null else path.deviceFilePath()
+    if (devicePath == null) return write()
+    val index = (devicePath.lowercase().hashCode() and Int.MAX_VALUE) % deviceCreateLocks.size
+    return deviceCreateLocks[index].withLock { write() }
 }
 
 internal fun buildWriteTextInRootfsCommand(
@@ -1112,6 +1177,71 @@ internal fun buildWriteTextInRootfsCommand(
     val pathArg = path.shellQuote()
     val existsMessage = "File already exists: $path".shellQuote()
     if (!overwrite) {
+        val deviceFile = path.deviceFilePath() != null
+        val parentStat = $$"""stat -L -c '%d:%i' -- "$parent" 2>/dev/null"""
+        val rememberParent = if (deviceFile) "__rikki_parent_id=\$($parentStat) || __rikki_parent_id=" else ""
+        // Android shared storage may not show a competing creation immediately. Only recheck
+        // a missing target under the same parent, without retrying the exclusive open.
+        val classifyConflict = if (deviceFile) $$"""
+            target=$$pathArg
+            case "$__rikki_err" in
+              *"$target: cannot overwrite existing file"|*"$target: File exists")
+                __rikki_err=$$existsMessage
+                ;;
+              *"$target: No such file or directory")
+                for delay in 0 0.01 0.02 0.04; do
+                  [ -n "$__rikki_parent_id" ] || break
+                  [ "$delay" = 0 ] || sleep "$delay" >/dev/null 2>&1 || break
+                  [ -d "$parent" ] && [ -x "$parent" ] || break
+                  __rikki_current_id=$($$parentStat) || break
+                  [ "$__rikki_current_id" = "$__rikki_parent_id" ] || break
+                  if [ -e "$target" ] || [ -L "$target" ]; then
+                    __rikki_err=$$existsMessage
+                    break
+                  fi
+                done
+                ;;
+            esac
+        """ else """
+            if [ -e $pathArg ] || [ -L $pathArg ]; then
+              __rikki_err=$existsMessage
+            fi
+        """
+        // The winning writer can also see ENOENT just after close. Read one non-following
+        // stat snapshot for both the length check and the result, never reopening for write.
+        val readBack = if (deviceFile) $$"""
+            target=$$pathArg
+            __rikki_written=
+            for delay in 0 0.01 0.02 0.04; do
+              if [ "$delay" != 0 ]; then
+                [ -n "$__rikki_parent_id" ] || break
+                sleep "$delay" >/dev/null 2>&1 || break
+                __rikki_current_id=$($$parentStat) || break
+                [ "$__rikki_current_id" = "$__rikki_parent_id" ] || break
+              fi
+              if __rikki_meta=$(stat -c '%f:%s:%Y' -- "$target" 2>&1); then
+                case "$__rikki_meta" in
+                  8???:*) ;;
+                  *) printf 'Not a regular file: %s\n' "$target" >&2; exit 1 ;;
+                esac
+                __rikki_meta=${__rikki_meta#*:}
+                __rikki_written=${__rikki_meta%:*}
+                __rikki_mtime=${__rikki_meta##*:}
+                break
+              fi
+              case "$__rikki_meta" in
+                *": No such file or directory") ;;
+                *) break ;;
+              esac
+            done
+            if [ -z "$__rikki_written" ]; then
+              printf '%s\n' "$__rikki_meta" >&2
+              exit 1
+            fi
+        """ else $$"""__rikki_written=$(stat -c '%s' -- $$pathArg) || exit 1"""
+        val entry = if (deviceFile) {
+            $$"""printf 'f\0%s\0%s\0%s\0' "$__rikki_written" "$__rikki_mtime" "$target" """
+        } else statEntryCommand(path)
         return """
             if [ -e $pathArg ] || [ -L $pathArg ]; then
               printf '%s\n' $existsMessage >&2
@@ -1119,6 +1249,7 @@ internal fun buildWriteTextInRootfsCommand(
             fi
             parent=${'$'}(dirname -- $pathArg) || exit 1
             mkdir -p -- "${'$'}parent" || exit 1
+            $rememberParent
             # POSIX set -C opens with O_CREAT|O_EXCL so concurrent creators cannot clobber each other.
             # Run inside a subshell because dash/busybox sh abort the whole shell on special-builtin
             # redirection errors, and emit a sentinel on fd 3 once the path is claimed so write errors
@@ -1133,21 +1264,18 @@ internal fun buildWriteTextInRootfsCommand(
                   exit "${'$'}__rikki_rc"
                   ;;
                 *)
-                  if [ -e $pathArg ] || [ -L $pathArg ]; then
-                    printf '%s\n' $existsMessage >&2
-                  elif [ -n "${'$'}__rikki_err" ]; then
-                    printf '%s\n' "${'$'}__rikki_err" >&2
-                  fi
+                  $classifyConflict
+                  [ -n "${'$'}__rikki_err" ] && printf '%s\n' "${'$'}__rikki_err" >&2
                   exit 1
                   ;;
               esac
             fi
-            __rikki_written=${'$'}(stat -c '%s' -- $pathArg) || exit 1
+            $readBack
             if [ "${'$'}__rikki_written" != "$expectedBytes" ]; then
               printf 'Incomplete write (%s/%s bytes): %s\n' "${'$'}__rikki_written" "$expectedBytes" $pathArg >&2
               exit 1
             fi
-            ${statEntryCommand(path)}
+            $entry
         """.trimIndent()
     }
     return """

@@ -9,6 +9,7 @@ import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.tools.MemoryToolNames
+import me.rerere.rikkihub.data.ai.tools.SpecialistPresets
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
 import me.rerere.rikkihub.data.ai.tools.acpMemoryWrite
@@ -87,6 +88,8 @@ class AgyBatch2Test {
                     description = "Reviews prose pacing.",
                     systemPrompt = "You are a strict prose critic.",
                     enabled = true,
+                    capabilities = SpecialistPresets.fullWorkspace,
+                    legacyWorkspaceAccess = true,
                 ),
                 WorkspaceSubagentPreset(
                     key = "disabled_worker",
@@ -94,6 +97,8 @@ class AgyBatch2Test {
                     description = "Should not project",
                     systemPrompt = "Ignored",
                     enabled = false,
+                    capabilities = SpecialistPresets.fullWorkspace,
+                    legacyWorkspaceAccess = true,
                 ),
                 WorkspaceSubagentPreset(
                     key = "local_custom",
@@ -101,6 +106,14 @@ class AgyBatch2Test {
                     description = "Collides with workspace agent",
                     systemPrompt = "Shadowed",
                     enabled = true,
+                    capabilities = SpecialistPresets.fullWorkspace,
+                    legacyWorkspaceAccess = true,
+                ),
+                WorkspaceSubagentPreset(
+                    key = "controlled",
+                    name = "Controlled",
+                    description = "Uses role-specific permissions",
+                    systemPrompt = "Do not inherit workspace tools.",
                 ),
             ),
         )
@@ -112,6 +125,7 @@ class AgyBatch2Test {
             updatedAt = 1L,
             bookMode = true,
             subagentPresets = presetsJson,
+            toolEnablement = """{"workspace_write_file":false,"workspace_shell":false}""",
         )
         val projected = AgyProfileStore.projectWorkspaceSubagentPresets(
             workspace = ws,
@@ -120,6 +134,7 @@ class AgyBatch2Test {
         assertEquals(listOf("critic", "local_custom"), projected.map { it.key })
         assertTrue(projected.all { "invoke_subagent" !in it.tools })
         assertTrue(projected.all { "read_file" in it.tools })
+        assertTrue(projected.all { it.tools == listOf("read_file", "edit_file") })
 
         val wsFiles = tempFolder.newFolder("ws-files")
         File(wsFiles, ".agents/agents").mkdirs()
@@ -143,6 +158,14 @@ class AgyBatch2Test {
             writeToDisk = true,
         )
         assertEquals(listOf("critic"), prepared.preview.projectedSubagentPresets)
+        assertEquals(
+            mapOf(
+                "disabled_worker" to AgyProjectionIssue.DISABLED,
+                "local_custom" to AgyProjectionIssue.NAME_CONFLICT,
+                "controlled" to AgyProjectionIssue.CONTROLLED,
+            ),
+            prepared.preview.subagentProjectionIssues,
+        )
         val criticFile = File(store.profileDir(cid.toString()), "config/agents/critic.md")
         val collidingFile = File(store.profileDir(cid.toString()), "config/agents/local_custom.md")
         assertTrue(criticFile.isFile)

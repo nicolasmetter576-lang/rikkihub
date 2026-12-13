@@ -84,6 +84,7 @@ import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.hooks.useEditState
 import me.rerere.rikkihub.ui.pages.setting.components.ProviderConfigure
 import me.rerere.rikkihub.ui.theme.CustomColors
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.utils.ImageUtils
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
@@ -285,7 +286,7 @@ private fun RecommendProviderButton(
             ) {
                 Text(
                     text = stringResource(R.string.setting_provider_page_recommend),
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.compactSheetTitle,
                     modifier = Modifier.padding(bottom = 4.dp)
                 )
                 Column(
@@ -402,12 +403,12 @@ private fun ImportProviderButton(
             title = {
                 Text(
                     text = stringResource(R.string.setting_provider_page_import_dialog_title),
-                    style = MaterialTheme.typography.headlineSmall
+                    style = MaterialTheme.typography.titleMedium
                 )
             },
             text = {
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(24.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
                         text = stringResource(R.string.setting_provider_page_import_dialog_message),
@@ -417,7 +418,7 @@ private fun ImportProviderButton(
 
                     Column(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         // 主要操作：扫描二维码
                         Button(

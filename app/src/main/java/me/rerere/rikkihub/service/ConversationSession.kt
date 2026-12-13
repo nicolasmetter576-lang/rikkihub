@@ -23,9 +23,11 @@ import me.rerere.rikkihub.data.ai.restoreProtocolFailedAttempt
 import me.rerere.rikkihub.data.ai.tavern.PreparedTurn
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.assistive.AssistivePostAction
+import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.model.pendingToolCalls
+import me.rerere.rikkihub.data.mutation.MutationConflictException
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.uuid.Uuid
@@ -112,6 +114,10 @@ class ConversationSession(
             diceIds = current.diceIds,
             cliSession = current.cliSession,
             compression = current.compression,
+            collaborationOverride = current.collaborationOverride,
+            subagents = current.subagents,
+            revision = current.revision,
+            generation = current.generation,
         ) else conversation
         onReplace(updated, current)
         state.value = updated
@@ -143,6 +149,26 @@ class ConversationSession(
     ) = withPersistence {
         withContext(NonCancellable) {
             persist(updateState(update))
+        }
+    }
+
+    /** Publish permissions only after the CAS succeeds. Streaming messages may advance during the write. */
+    internal suspend fun updateCollaboration(
+        expected: Conversation,
+        config: CollaborationConfig?,
+        persist: suspend (Conversation, CollaborationConfig?) -> Long,
+        policy: me.rerere.rikkihub.data.model.SubagentPolicy = expected.subagents,
+    ) = withPersistence {
+        val current = state.value
+        if (current.generation != expected.generation || current.assistantId != expected.assistantId ||
+            current.collaborationOverride != expected.collaborationOverride || current.subagents != expected.subagents ||
+            current.workspaceCwd != expected.workspaceCwd || current.workspaceCwdScoped != expected.workspaceCwdScoped
+        ) throw MutationConflictException("Conversation changed while updating collaboration")
+        withContext(NonCancellable) {
+            val revision = persist(current.copy(subagents = policy), config)
+            updateState { latest ->
+                latest.copy(collaborationOverride = config, subagents = policy, revision = revision)
+            }
         }
     }
 
@@ -275,6 +301,18 @@ class ConversationSession(
     /** Guarded by this session's monitor, like the generation job slot. */
     @Volatile
     internal var compressJob: Job? = null
+
+    // A Web retry can arrive after another operation has replaced the visible progress.
+    private val cliResults = linkedMapOf<String, CompressState>()
+
+    internal fun cliReceipt(id: String): CompressState? =
+        compressState.value?.takeIf { it.cliOperationId == id } ?: cliResults[id]
+
+    internal fun rememberCliResult(state: CompressState) {
+        val id = state.cliOperationId ?: return
+        cliResults[id] = state
+        if (cliResults.size > 32) cliResults.remove(cliResults.keys.first())
+    }
 
     val isCompressing: Boolean get() = compressJob != null
 

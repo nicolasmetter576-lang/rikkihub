@@ -303,6 +303,7 @@ val appModule = module {
         )
     }
 
+    single { get<ChatToolFactory>().approvals }
     single {
         ChatToolFactory(
             memoryRepository = get(),
@@ -319,6 +320,11 @@ val appModule = module {
             creatorToolSurface = get(),
             bookStore = get(),
             filesManager = get(),
+            agyHost = get(),
+            subagentPresetRepository = get(),
+            usageRecorder = get(),
+            boards = get(),
+            boardWorker = get(),
         )
     }
 
@@ -361,6 +367,8 @@ val appModule = module {
             },
             assistantRegistry = get(),
             managementRead = { get<me.rerere.rikkihub.data.management.runtime.ManagementRuntime>().readPort },
+            boardAssetPort = get(),
+            boards = get(),
             conversationLister = { filter, offset, limit ->
                 conversations.managedConversationPage(
                     me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.ID, filter, offset, limit,
@@ -405,6 +413,7 @@ val appModule = module {
                 receiptsDir = java.io.File(context.noBackupFilesDir, "management/receipts/files"),
                 mutationRuntime = mutationRuntime,
             ),
+            boardAssetPort = get(),
             cipher = me.rerere.rikkihub.data.management.recovery.AesGcmPayloadCipher.android(),
             mutationAccepted = { me.rerere.rikkihub.data.management.runtime.ManagementReadiness.mutationBaseAccepted },
             definitionVersion = { me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.DEFINITION_VERSION },
@@ -431,6 +440,89 @@ val appModule = module {
 
     // 酒馆引擎：宏、JS 正则（QuickJS）与分词，进程内共享一份
     single { me.rerere.rikkihub.data.ai.tavern.TavernRuntime() }
+
+    single {
+        val context = get<android.content.Context>()
+        val mutationRuntime = me.rerere.rikkihub.data.mutation.MutationRuntime.forContext(context)
+        me.rerere.rikkihub.data.management.ports.BoardAssetManagementPort(
+            presetRegistry = get(),
+            receiptsDir = java.io.File(context.noBackupFilesDir, "management/receipts/board_assets"),
+            epochProvider = { mutationRuntime.epochs.epoch(me.rerere.rikkihub.data.mutation.MutationDomain.SKILLS_FILES) },
+        )
+    }
+
+    single<me.rerere.rikkihub.data.board.BoardSnapshotRenderer> {
+        me.rerere.rikkihub.ui.pages.chat.board.BoardOffscreenRenderer(
+            context = get(),
+            repository = get(),
+            presetRegistry = get(),
+        )
+    }
+
+    single {
+        me.rerere.rikkihub.data.board.BoardMediaGenCoordinator(
+            repository = get(),
+            settingsStore = get(),
+            mediaGenerationManager = get(),
+            providerManager = get(),
+            okHttpClient = get(),
+            appScope = get(),
+        )
+    }
+
+    single {
+        val context = get<Context>()
+        me.rerere.rikkihub.data.board.BoardWorker(
+            statusContext = context,
+            readGuide = { context.assets.open("board/guide.md").bufferedReader().use { it.readText() } },
+            settingsStore = get(),
+            repository = get(),
+            templates = get(),
+            agent = me.rerere.rikkihub.data.board.BoardAgent(get()),
+            agyHost = get(),
+            usageRecorder = get(),
+            presetRegistry = get(),
+            snapshotRenderer = get(),
+        )
+    }
+
+    single {
+        me.rerere.rikkihub.data.board.CompanionEngine(
+            filesDir = get<Context>().filesDir,
+            settingsStore = get(),
+            dao = get(),
+            boards = get(),
+            generationLoop = get(),
+            worker = get(),
+            templates = get(),
+            appScope = get(),
+            library = get(),
+            chatTools = get(),
+            bookHistory = get(),
+            materialize = { id -> get<ChatService>().materializeConversation(id) },
+            pendingChats = { get<me.rerere.rikkihub.data.db.dao.ConversationDAO>().getConversationsWithCompanionInbox() },
+            statusContext = get<Context>(),
+            // Resolved at call time: ChatService itself depends on the companion.
+            mainChat = { id -> get<ChatService>().boardStewardView(id) },
+            agyHost = get(),
+            agyTarget = { conversation -> get<ChatService>().boardAgyTarget(conversation) },
+            mainProblem = { chat, assistant, model -> get<ChatService>().collaborationMainProblem(chat, assistant, model) },
+            usageRecorder = get(),
+        )
+    }
+
+    single {
+        me.rerere.rikkihub.data.board.BoardAgyHost(
+            context = get(),
+            manager = get(),
+            stewards = get(),
+            appScope = get(),
+        )
+    }
+
+    single { me.rerere.rikkihub.data.board.BoardTemplates(get()) }
+    single { me.rerere.rikkihub.data.board.BoardPresetRegistry(get()) }
+    single { me.rerere.rikkihub.data.board.BoardPackCodec(get()) }
 
     single {
         ChatService(
@@ -461,6 +553,8 @@ val appModule = module {
             skillManager = get(),
             bookHistory = get(),
             noteRepository = get(),
+            boardRepository = get(),
+            boardSteward = get(),
             agyGuardConfigStore = get(),
             agyProfileStore = get(),
         )
@@ -526,6 +620,7 @@ val appModule = module {
             envSetupService = get(),
             localConversion = get(),
             lanSync = get(),
+            modelsDevUpdater = get(),
         )
     }
 }

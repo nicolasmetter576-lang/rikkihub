@@ -54,7 +54,7 @@
     "checkpoint_hint": "分隔线以上的消息不再发送给模型，由这份摘要代替。删除摘要即可恢复发送完整历史。",
     "checkpoint_cleared_title": "已清空上下文",
     "checkpoint_cleared_hint": "仅保留屏幕聊天记录；此分隔线之前的内容不会再发送给模型。",
-    "usage_open_breakdown": "查看上下文构成",
+    "usage_open_breakdown": "查看该条上下文记录",
     "usage_unknown": "未报告",
     "usage_incomplete": "已报告 · 不完整",
     "usage_legacy": "旧数据 · 完整性未知",

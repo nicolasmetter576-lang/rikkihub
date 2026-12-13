@@ -19,11 +19,12 @@ import androidx.compose.foundation.content.ReceiveContentListener
 import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.content.hasMediaType
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -37,7 +38,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -73,6 +73,8 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -87,14 +89,15 @@ import dev.chrisbanes.haze.blur.hazeBlur
 import dev.chrisbanes.haze.blur.material3.Material3
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
-import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.asr.ASRStatus
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp02
+import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Files02
 import me.rerere.hugeicons.stroke.ComputerTerminal01
@@ -107,11 +110,9 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.ui.context.LocalNavController
-import me.rerere.workspace.WorkspaceShellStatus
 import kotlinx.coroutines.flow.flowOf
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
-import me.rerere.rikkihub.data.datastore.getCurrentChatModel
 import me.rerere.rikkihub.data.datastore.getQuickMessagesOfAssistant
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.QuickMessage
@@ -121,9 +122,9 @@ import me.rerere.rikkihub.ui.components.ai.completion.ChatCompletionContext
 import me.rerere.rikkihub.ui.components.ai.completion.ChatCompletionItem
 import me.rerere.rikkihub.ui.components.ai.completion.ChatCompletionList
 import me.rerere.rikkihub.ui.components.ai.completion.ChatCompletionProvider
+import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkihub.ui.components.ui.KeepScreenOn
 import me.rerere.rikkihub.ui.pages.chat.PromptPolishState
-import me.rerere.rikkihub.ui.components.ui.ToggleSurface
 import me.rerere.rikkihub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkihub.ui.components.ui.permission.PermissionRecordAudio
 import me.rerere.rikkihub.ui.components.ui.permission.rememberPermissionState
@@ -131,6 +132,7 @@ import me.rerere.rikkihub.ui.context.LocalASRState
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.hooks.ChatInputState
+import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.utils.SoundEffectPlayer
 import org.koin.compose.koinInject
 import kotlin.time.Duration.Companion.seconds
@@ -153,6 +155,7 @@ fun ChatInput(
     onUpdateChatModel: (Model) -> Unit,
     onUpdateSearchService: (Int) -> Unit,
     onMoreClick: () -> Unit,
+    collaborationButton: @Composable () -> Unit,
     onUploadFileClick: () -> Unit,
     onExtensionsClick: () -> Unit,
     onCancelClick: () -> Unit,
@@ -175,6 +178,9 @@ fun ChatInput(
     // A CLI chat's own capsule; it replaces the model and search pickers, and polish (HTTP model features) goes away.
     cliCapsule: (@Composable () -> Unit)? = null,
     assistiveConversationId: Uuid? = null,
+    materialTarget: String? = null,
+    materialRecipient: String? = null,
+    materialBusy: Boolean = false,
 ) {
     val toaster = LocalToaster.current
     val polishing = polishState is PromptPolishState.Running
@@ -184,6 +190,11 @@ fun ChatInput(
     val assistant = remember(settings.assistants, settings.assistantId) {
         settings.getCurrentAssistant()
     }
+    val quickMessages = remember(settings.quickMessages, assistant.quickMessageIds) {
+        settings.getQuickMessagesOfAssistant(assistant)
+    }
+
+    var isFullScreen by remember { mutableStateOf(false) }
     val navController = LocalNavController.current
     val workspaceRepository: WorkspaceRepository = koinInject()
     val boundWorkspace by remember(assistant.workspaceId, workspaceRepository) {
@@ -197,7 +208,7 @@ fun ChatInput(
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
 
-    val containerShape = MaterialTheme.shapes.largeIncreased
+    val containerShape = MaterialTheme.shapes.large
     val modelListState = rememberModelListState(
         modelId = assistant.chatModelId ?: settings.chatModelId,
         providers = settings.providers,
@@ -319,9 +330,76 @@ fun ChatInput(
                 color = if (settings.displaySetting.enableBlurEffect) Color.Transparent else hazeTintColor,
             ) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                    modifier = Modifier.padding(horizontal = AppSpacing.xs, vertical = AppSpacing.xxs),
                 ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = AppSpacing.xxs),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val model = modelListState.currentModel
+                        Box(Modifier.weight(1f)) {
+                            if (cliCapsule != null) {
+                                cliCapsule()
+                            } else {
+                                ChatModelButton(
+                                    label = model?.let { it.displayName.ifBlank { it.modelId } }
+                                        ?: stringResource(R.string.model_list_select_model),
+                                    onClick = modelListState::open,
+                                    onLongClick = { navController.navigate(Screen.SettingProvider) },
+                                ) {
+                                    if (model == null) {
+                                        Icon(HugeIcons.Brain02, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    } else {
+                                        AutoAIIcon(
+                                            name = model.modelId,
+                                            modifier = Modifier.size(22.dp).clearAndSetSemantics { },
+                                            color = Color.Transparent,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (cliCapsule == null && currentSearchMode(enableSearch, model) != SearchMode.OFF) {
+                            val enableSearchMsg = stringResource(R.string.web_search_enabled)
+                            val disableSearchMsg = stringResource(R.string.web_search_disabled)
+                            SearchPickerButton(
+                                modifier = Modifier.padding(start = AppSpacing.xxs).widthIn(max = 96.dp),
+                                enableSearch = enableSearch,
+                                settings = settings,
+                                onToggle = onToggleSearch,
+                                onUpdateSearchMode = { mode ->
+                                    onUpdateSearchMode(mode)
+                                    val enabled = mode != SearchMode.OFF
+                                    toaster.show(
+                                        message = if (enabled) enableSearchMsg else disableSearchMsg,
+                                        duration = 1.seconds,
+                                        type = if (enabled) ToastType.Success else ToastType.Normal,
+                                    )
+                                },
+                                onUpdateSearchService = onUpdateSearchService,
+                                model = model,
+                            )
+                        }
+                        if (quickMessages.isNotEmpty()) {
+                            QuickMessageButton(quickMessages, state, enabled = !polishing)
+                        }
+                        collaborationButton()
+                        IconButton(
+                            onClick = { isFullScreen = true },
+                            enabled = !polishing,
+                            modifier = Modifier.size(width = 36.dp, height = 30.dp),
+                        ) {
+                            Icon(
+                                HugeIcons.Fullscreen,
+                                contentDescription = stringResource(R.string.text_area_fullscreen_edit),
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
                     if (voiceState.phase != VoicePhase.Off) {
                         VoiceModeRow(
                             state = voiceState,
@@ -333,7 +411,12 @@ fun ChatInput(
                         )
                     }
                     if (state.messageContent.isNotEmpty()) {
-                        MediaFileInputRow(state = state)
+                        MediaFileInputRow(
+                            state = state,
+                            materialTarget = materialTarget,
+                            materialRecipient = materialRecipient,
+                            busy = materialBusy,
+                        )
                     }
 
                     TextInputRow(
@@ -345,77 +428,23 @@ fun ChatInput(
                     )
 
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xxs),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (cliCapsule != null) {
-                                cliCapsule()
-                            } else {
-                                // Model Picker
-                                ModelSelectorButton(
-                                    state = modelListState,
-                                    onlyIcon = true,
-                                    modifier = Modifier,
-                                    onLongClick = { navController.navigate(Screen.SettingProvider) },
-                                )
-
-                                // Search
-                                val enableSearchMsg = stringResource(R.string.web_search_enabled)
-                                val disableSearchMsg = stringResource(R.string.web_search_disabled)
-                                val chatModel = remember(
-                                    settings.providers, assistant.chatModelId, settings.chatModelId
-                                ) {
-                                    settings.getCurrentChatModel()
-                                }
-                                // 搜索默认关：平时收在「+」面板里，开着（本地或模型内置）时才显示在这里；点按关掉，长按打开搜索设置
-                                if (enableSearch || chatModel?.tools?.contains(BuiltInTools.Search) == true) SearchPickerButton(
-                                    enableSearch = enableSearch,
-                                    settings = settings,
-                                    onToggle = onToggleSearch,
-                                    onUpdateSearchMode = { mode ->
-                                        onUpdateSearchMode(mode)
-                                        val enabled = mode != SearchMode.OFF
-                                        toaster.show(
-                                            message = if (enabled) enableSearchMsg else disableSearchMsg,
-                                            duration = 1.seconds,
-                                            type = if (enabled) {
-                                                ToastType.Success
-                                            } else {
-                                                ToastType.Normal
-                                            }
-                                        )
-                                    },
-                                    onUpdateSearchService = onUpdateSearchService,
-                                    model = chatModel,
-                                )
-                            }
-
-                            boundWorkspace?.takeIf {
-                                it.shellReady
-                            }?.let { workspace ->
+                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                            boundWorkspace?.takeIf { it.shellReady }?.let { workspace ->
                                 ToolbarIconButton(
                                     onClick = { navController.navigate(Screen.WorkspaceTerminal(workspace.id)) },
                                     imageVector = HugeIcons.ComputerTerminal01,
                                     contentDescription = stringResource(R.string.workspace_terminal),
                                 )
                             }
-
                             ToolbarIconButton(
                                 onClick = onUploadFileClick,
                                 imageVector = HugeIcons.Files02,
                                 contentDescription = stringResource(R.string.upload_file),
                             )
-
                             ToolbarIconButton(
                                 onClick = onExtensionsClick,
                                 imageVector = HugeIcons.Package,
@@ -423,13 +452,8 @@ fun ChatInput(
                             )
                         }
 
-                        ActionIconButton(
-                            onClick = onMoreClick
-                        ) {
-                            Icon(
-                                imageVector = HugeIcons.Add01,
-                                contentDescription = stringResource(R.string.more_options)
-                            )
+                        IconButton(onClick = onMoreClick, modifier = Modifier.size(36.dp)) {
+                            Icon(HugeIcons.Add01, contentDescription = stringResource(R.string.more_options))
                         }
 
                         if (cliCapsule == null) PolishButton(
@@ -478,6 +502,15 @@ fun ChatInput(
         }
     }
 
+    if (isFullScreen) {
+        FullScreenEditor(
+            textState = state.textContent,
+            placeholder = placeholderText ?: stringResource(R.string.chat_input_placeholder),
+        ) {
+            isFullScreen = false
+        }
+    }
+
     ModelListSheet(
         state = modelListState,
         onSelect = onUpdateChatModel,
@@ -507,7 +540,7 @@ private fun SendButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .size(30.dp)
+            .size(36.dp)
             .testTag("chat_send_button")
             .clip(CircleShape)
             .combinedClickable(
@@ -517,7 +550,7 @@ private fun SendButton(
             )
     ) {
         Surface(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.size(32.dp),
             shape = CircleShape,
             color = containerColor,
             content = {},
@@ -549,7 +582,7 @@ private fun PolishButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(30.dp)
+            .size(36.dp)
             .testTag("chat_polish_button")
             .clip(CircleShape)
             .combinedClickable(
@@ -594,49 +627,49 @@ private fun PolishButton(
 }
 
 @Composable
-private fun ToolbarIconButton(
+internal fun ChatModelButton(
+    label: String,
     onClick: () -> Unit,
-    imageVector: ImageVector,
-    contentDescription: String,
+    modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
+    icon: @Composable () -> Unit,
 ) {
-    ToggleSurface(
-        checked = false,
-        onClick = onClick,
+    Surface(
+        modifier = modifier
+            .clip(CircleShape)
+            .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick),
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.secondaryContainer,
     ) {
         Row(
-            modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp),
+            modifier = Modifier.heightIn(min = 26.dp).padding(horizontal = AppSpacing.xs, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AppSpacing.xxs),
         ) {
-            Box(
-                modifier = Modifier.size(24.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = imageVector,
-                    contentDescription = contentDescription,
-                )
-            }
+            icon()
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Icon(HugeIcons.ArrowDown01, contentDescription = null, modifier = Modifier.size(14.dp))
         }
     }
 }
 
 @Composable
-private fun ActionIconButton(
+private fun RowScope.ToolbarIconButton(
     onClick: () -> Unit,
-    content: @Composable () -> Unit,
+    imageVector: ImageVector,
+    contentDescription: String,
 ) {
-    Surface(
+    IconButton(
         onClick = onClick,
-        modifier = Modifier.size(30.dp),
-        shape = CircleShape,
-        tonalElevation = 0.dp,
-        color = Color.Transparent,
+        modifier = Modifier.weight(1f, fill = false).size(width = 44.dp, height = 36.dp),
     ) {
-        Box(
-            modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center
-        ) {
-            content()
-        }
+        Icon(imageVector, contentDescription = contentDescription, modifier = Modifier.size(22.dp))
     }
 }
 
@@ -650,13 +683,6 @@ private fun TextInputRow(
 ) {
     val settings = LocalSettings.current
     val filesManager: FilesManager = koinInject()
-    val assistant = remember(settings.assistants, settings.assistantId) {
-        settings.getCurrentAssistant()
-    }
-    val quickMessages = remember(settings.quickMessages, assistant.quickMessageIds) {
-        settings.getQuickMessagesOfAssistant(assistant)
-    }
-
     var isEditingReasoning by remember { mutableStateOf(false) }
 
     Column(
@@ -691,7 +717,6 @@ private fun TextInputRow(
         }
 
         var isFocused by remember { mutableStateOf(false) }
-        var isFullScreen by remember { mutableStateOf(false) }
         var completionList by remember { mutableStateOf<ChatCompletionList?>(null) }
         val receiveContentListener = remember(
             settings.displaySetting.pasteLongTextAsFile, settings.displaySetting.pasteLongTextThreshold
@@ -763,7 +788,7 @@ private fun TextInputRow(
                                 .thenBy { it.label.length }
                                 .thenBy { it.label.lowercase() }
                         )
-                        .take(8)
+                        .take(list.displayLimit)
                     list.copy(items = mergedItems)
                 }
             }
@@ -784,14 +809,20 @@ private fun TextInputRow(
             readOnly = readOnly,
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = 40.dp)
                 .testTag("chat_input")
                 .contentReceiver(receiveContentListener)
                 .onFocusChanged {
                     isFocused = it.isFocused
                 },
-            shape = MaterialTheme.shapes.largeIncreased,
+            contentPadding = PaddingValues(AppSpacing.xs),
             placeholder = {
-                Text(placeholderText ?: stringResource(R.string.chat_input_placeholder))
+                Text(
+                    text = placeholderText ?: stringResource(R.string.chat_input_placeholder),
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             },
             lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
             keyboardOptions = KeyboardOptions(
@@ -809,35 +840,7 @@ private fun TextInputRow(
                 focusedContainerColor = Color.Transparent,
                 unfocusedContainerColor = Color.Transparent,
             ),
-            trailingIcon = {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (isFocused) {
-                        IconButton(
-                            onClick = {
-                                isFullScreen = !isFullScreen
-                            }) {
-                            Icon(HugeIcons.Fullscreen, null)
-                        }
-                    }
-                }
-            },
-            leadingIcon = if (quickMessages.isNotEmpty()) {
-                {
-                    QuickMessageButton(quickMessages = quickMessages, state = state, enabled = !readOnly)
-                }
-            } else null,
         )
-        if (isFullScreen) {
-            FullScreenEditor(
-                textState = state.textContent,
-                placeholder = placeholderText ?: stringResource(R.string.chat_input_placeholder),
-            ) {
-                isFullScreen = false
-            }
-        }
         val reasoningState = state.editingReasoning
         if (isEditingReasoning && reasoningState != null) {
             FullScreenEditor(
@@ -941,10 +944,14 @@ private fun QuickMessageButton(
     val hapticFeedback = LocalHapticFeedback.current
     IconButton(
         enabled = enabled,
-        onClick = {
-            expanded = !expanded
-        }) {
-        Icon(HugeIcons.Zap, null)
+        onClick = { expanded = !expanded },
+        modifier = Modifier.size(width = 36.dp, height = 30.dp),
+    ) {
+        Icon(
+            HugeIcons.Zap,
+            contentDescription = stringResource(R.string.assistant_page_quick_messages),
+            modifier = Modifier.size(18.dp),
+        )
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },

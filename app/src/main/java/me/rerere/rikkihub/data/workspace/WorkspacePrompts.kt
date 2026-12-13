@@ -449,7 +449,11 @@ internal fun availableWorkspaceToolsBlockInternal(
     }
     val lines = ordered.mapNotNull { stableId ->
         capabilities.availableToolNames[stableId]?.let {
-            capabilityToolLine(stableId, it, remoteContext, effectiveShellReady)
+            if (stableId == BuiltinToolIds.STR_REPLACE_EDITOR && capabilities.editorViewOnly) {
+                "  - `$it`: view files and directories with `command=view`."
+            } else {
+                capabilityToolLine(stableId, it, remoteContext, effectiveShellReady)
+            }
         }
     }
     val codemodeWire = capabilities.codemodeWireName
@@ -465,7 +469,7 @@ internal fun availableWorkspaceToolsBlockInternal(
             val prefer = preferLine(
                 harnessMinimal = capabilities.harnessMinimal,
                 shell = shellWireName(capabilities),
-                editor = editorWireName(capabilities),
+                editor = if (capabilities.editorViewOnly) null else editorWireName(capabilities),
                 remoteContext = remoteContext,
             )
             if (prefer.isNotBlank()) append(prefer)

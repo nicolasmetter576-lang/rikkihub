@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,6 +12,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -47,6 +50,7 @@ import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceTransferMode
 import me.rerere.workspace.WorkspaceTransferProgress
@@ -170,18 +174,26 @@ internal fun WorkspaceTransferSheet(
             Text(
                 text = when {
                     mode == WorkspaceTransferMode.MOVE && entries.size == 1 ->
-                        stringResource(R.string.workspace_move_title, entry.name)
+                        stringResource(R.string.workspace_move)
                     mode == WorkspaceTransferMode.MOVE -> stringResource(R.string.workspace_move_title_multi, entries.size)
-                    entries.size == 1 -> stringResource(R.string.workspace_copy_title, entry.name)
+                    entries.size == 1 -> stringResource(R.string.workspace_copy)
                     else -> stringResource(R.string.workspace_copy_title_multi, entries.size)
                 },
-                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.compactSheetTitle,
             )
+            if (entries.size == 1) {
+                SelectionContainer {
+                    Text(
+                        text = entry.path,
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                    )
+                }
+            }
             Text(
                 text = stringResource(R.string.workspace_move_desc),
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 

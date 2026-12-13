@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="collab_preview_legacy">Die bisherige Board-Verwaltung delegiert nur Board-Pflege. Wähle Trine oder speichere die Einstellungen für die Zusammenarbeit, um weitere Fachleute einzusetzen.</string>
+    <string name="collab_preview_solo_off">Anfragen an Fachleute und das Board sind für den Hauptchat deaktiviert. Du kannst sie unten aktivieren.</string>
+    <string name="collab_preview_board_off">Die Board-Pflege ist deaktiviert. Aktiviere die Rolle in der Fachbibliothek.</string>
+    <string name="collab_preview_board_only">Diese Rolle ist nur für die Board-Pflege vorgesehen. Wähle eine andere Assistenz.</string>
+    <string name="collab_preview_activate">Trine aktivieren</string>
+    <string name="collab_preview_scope">Fachleute auswählen</string>
+    <string name="collab_preview_manual">Eigene Auswahl · %1$d in der Bibliothek aktiv</string>
+    <string name="collab_preview_failed">Vorschau nicht verfügbar. Du siehst nur die Auswahl aus der Bibliothek.</string>
+    <string name="collab_preview_tools">Verfügbare Werkzeuge · %1$d</string>
+    <string name="collab_preview_count">Verfügbare Fachleute · %1$d</string>
+    <string name="collab_preview_no_tools">Keine weiteren Werkzeuge verfügbar. Chat und Prüfung sind weiterhin möglich.</string>
+    <string name="collab_preview_empty">Keine Fachleute ausgewählt. Passe die Auswahl an, um Anfragen zu erlauben.</string>
+    <string name="dispatch_title">Aufgaben an Experten delegieren</string>
+    <string name="dispatch_default">Assistentenvorgabe</string>
+    <string name="dispatch_following">Vom Assistenten</string>
+    <string name="dispatch_restore">Vorgabe übernehmen</string>
+    <string name="dispatch_hint">Gilt für einzelne Aufträge. Dateizugriff wird getrennt gewährt.</string>
+    <string name="dispatch_paused">Aufgaben an Experten pausiert.</string>
+    <string name="dispatch_generic">Allgemeiner Unteragent</string>
+    <string name="dispatch_repair">Schnell beheben</string>
+    <string name="dispatch_missing">Kein Arbeitsbereich für den Dateizugriff gewählt.</string>
+    <string name="dispatch_approval">Jeder Lesezugriff erfordert eine Bestätigung. Hintergrundaufgaben können diese nicht erteilen.</string>
+    <string name="dispatch_disabled">Kein Lesewerkzeug im Arbeitsbereich aktiviert.</string>
+    <string name="dispatch_denied">Diese Rolle darf keine Dateien lesen.</string>
+    <string name="dispatch_workspace">Arbeitsbereich öffnen</string>
+    <string name="dispatch_moved">Den allgemeinen Unteragenten beim Assistenten konfigurieren. Experten im Zusammenarbeitsmodus auswählen.</string>
+    <string name="dispatch_advanced">Erweitert · Alte Verknüpfungen</string>
+    <string name="dispatch_advanced_hint">Diese Verknüpfungen gelten für das bisherige Subagentenwerkzeug im Arbeitsbereich. Im Kooperationsmodus sind Rollen direkt aus der Bibliothek verfügbar.</string>
+    <string name="dispatch_legacy_tool">Bisheriges Unteragentenwerkzeug</string>
+    <string name="dispatch_no_approval">Alle Assistenten in „%1$s“ mit Zugriff auf %2$s könnten es ohne Nachfrage nutzen. Bestätigung deaktivieren?</string>
+    <string name="dispatch_follow_model">Modell des übergeordneten Chats verwenden</string>
+    <string name="dispatch_context">Auszüge zulassen</string>
+    <string name="dispatch_ask">Vor dem Start nachfragen</string>
+    <string name="dispatch_generic_limit">Gilt für allgemeine Aufgaben dieses Assistenten. Beim bisherigen Werkzeug gelten weiterhin die Vorgaben des Arbeitsbereichs zu Auszügen und Startfreigaben.</string>
+    <string name="dispatch_confirm_model">Auftrag an %1$s senden?</string>
+    <string name="dispatch_task">Auftragsinhalt</string>
+    <string name="dispatch_steward">Experten durch Leitung</string>
+    <string name="generic_web_search">Websuche</string>
+    <string name="generic_web_read">Webseiten lesen</string>
+    <string name="generic_external_read">Schreibgeschützte externe Tools ohne Freigabe</string>
+    <string name="generic_inherit">Nur vom Assistenten aktivierte Tools sind verfügbar. Reine Textmodelle erhalten nur Textaufgaben. Gilt für alle Modi.</string>
+</resources>

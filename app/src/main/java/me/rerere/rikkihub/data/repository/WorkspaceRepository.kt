@@ -187,6 +187,9 @@ class WorkspaceRepository(
     suspend fun getById(id: String): WorkspaceEntity? = dao.getById(id)
 
     /** Lightweight remote_path projection (zero network, no KeyStore, preserves raw value without trimming). */
+    internal suspend fun remoteSubagentTarget(workspaceId: String) =
+        remoteConfigDao?.getByWorkspaceId(workspaceId)?.toEndpointConfig()
+
     suspend fun remotePath(workspaceId: String): String? =
         remoteConfigDao?.getRemotePathByWorkspaceId(workspaceId)?.takeIf { it.isNotBlank() }
 
@@ -224,7 +227,6 @@ class WorkspaceRepository(
                     }
                     WorkspaceToolEnablement.parse(next.toolEnablement)
                     if (next.subagentPresets != current.subagentPresets) {
-                        WorkspaceSubagentPresets.parse(next.subagentPresets)
                         validateLinkedPresetOwnership(current, next)
                     }
                     workspaceConfigChangeSpec(current, next).also { spec ->
@@ -315,6 +317,7 @@ class WorkspaceRepository(
     private fun validateLinkedPresetOwnership(current: WorkspaceEntity, next: WorkspaceEntity) {
         val before = WorkspaceSubagentPresets.tryParse(current.subagentPresets)
         val after = WorkspaceSubagentPresets.parse(next.subagentPresets)
+        require(after.none { it.builtinKind != null }) { "System specialists cannot be workspace presets" }
         if (before == null) {
             require(after.none { it.libraryPresetId != null }) { "Corrupt workspace repair cannot create shared links" }
             return
@@ -571,13 +574,19 @@ class WorkspaceRepository(
         require(preset.libraryPresetId == null) { "Local presets cannot forge a library association" }
         assignedId?.let { require(runCatching { Uuid.parse(it) }.isSuccess) { "Invalid assigned preset id" } }
         val newId = assignedId ?: Uuid.random().toString()
-        val normalized = WorkspaceSubagentPresets.normalize(preset).copy(
-            id = newId, version = 1, executionRevision = 1,
+        val draft = if (preset.builtinKind != null || (assignedId == null && preset.legacyWorkspaceAccess)) {
+            WorkspaceSubagentPresets.independentCopy(preset)
+        } else preset
+        val normalized = WorkspaceSubagentPresets.normalize(draft).copy(
+            id = newId,
+            version = if (assignedId == null) 1 else draft.version,
+            executionRevision = if (assignedId == null) 1 else draft.executionRevision,
         )
         val saved = applyConfigPatch(workspaceId) { workspace ->
             val current = WorkspaceSubagentPresets.parse(workspace.subagentPresets)
             if (current.any { it.id == newId }) throw SubagentPresetConflictException("Preset id already exists")
-            val sortOrder = current.maxOfOrNull { it.sortOrder }?.let { Math.addExact(it, 1) } ?: 0
+            val sortOrder = if (assignedId != null && normalized.version > 1) normalized.sortOrder
+                else current.maxOfOrNull { it.sortOrder }?.let { Math.addExact(it, 1) } ?: 0
             workspace.copy(subagentPresets = WorkspaceSubagentPresets.encode(
                 current + normalized.copy(sortOrder = sortOrder),
             ))
@@ -590,17 +599,22 @@ class WorkspaceRepository(
         workspaceId: String,
         preset: WorkspaceSubagentPreset,
         expectedVersion: Long,
+    ): WorkspaceSubagentPreset = updateSubagentPreset(workspaceId, preset.id, expectedVersion) { preset }
+
+    suspend fun updateSubagentPreset(
+        workspaceId: String,
+        presetId: String,
+        expectedVersion: Long,
+        edit: (WorkspaceSubagentPreset) -> WorkspaceSubagentPreset,
     ): WorkspaceSubagentPreset {
-        val normalized = WorkspaceSubagentPresets.normalize(preset)
         val saved = applyConfigPatch(workspaceId) { workspace ->
             val current = WorkspaceSubagentPresets.parse(workspace.subagentPresets)
-            val old = current.firstOrNull { it.id == normalized.id }
-                ?: throw NoSuchElementException("Subagent preset not found: ${normalized.id}")
+            val old = current.firstOrNull { it.id == presetId }
+                ?: throw NoSuchElementException("Subagent preset not found: $presetId")
             checkSubagentPresetVersion(old, expectedVersion)
             if (old.libraryPresetId != null) throw SubagentPresetConflictException("Edit shared presets through the preset library")
-            require(normalized.id == old.id && normalized.key == old.key) {
-                "Subagent preset id and key cannot be changed"
-            }
+            val normalized = WorkspaceSubagentPresets.normalize(edit(old))
+            WorkspaceSubagentPresets.validateEdit(old, normalized)
             val updated = normalized.copy(
                 sortOrder = old.sortOrder,
                 version = Math.addExact(old.version, 1L),
@@ -612,7 +626,7 @@ class WorkspaceRepository(
                 current.map { if (it.id == old.id) updated else it },
             ))
         } ?: throw NoSuchElementException("Workspace not found: $workspaceId")
-        return WorkspaceSubagentPresets.parse(saved.subagentPresets).first { it.id == normalized.id }
+        return WorkspaceSubagentPresets.parse(saved.subagentPresets).first { it.id == presetId }
     }
 
     suspend fun deleteSubagentPreset(workspaceId: String, presetId: String, expectedVersion: Long) {

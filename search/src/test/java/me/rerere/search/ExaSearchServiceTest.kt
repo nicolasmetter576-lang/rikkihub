@@ -1,5 +1,6 @@
 package me.rerere.search
 
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.boolean
@@ -17,6 +18,43 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExaSearchServiceTest {
+    @Test
+    fun `null domain restrictions fail before choosing a key even when other evidence options are present`() = runBlocking {
+        val keys = SearchService.keyRoulette
+        val http = SearchService.httpClient
+        var selections = 0
+        var requests = 0
+        try {
+            SearchService.keyRoulette = object : SearchKeyRoulette {
+                override fun next(keys: String, providerId: String): String {
+                    selections++
+                    return "test"
+                }
+            }
+            SearchService.httpClient = http.newBuilder().addInterceptor {
+                requests++
+                error("No Exa request expected")
+            }.build()
+            for (field in listOf("includeDomains", "excludeDomains")) {
+                val input = buildJsonObject {
+                    put("query", "SENTINEL")
+                    put("startPublishedDate", "2026-01-01")
+                    put("includeDomains", buildJsonArray { add(JsonPrimitive("example.org")) })
+                    put(field, JsonNull)
+                }
+                val result = ExaSearchService.search(input, SearchCommonOptions(), SearchServiceOptions.ExaOptions())
+                val failure = result.exceptionOrNull()!!
+                assertTrue(failure.message!!.contains(field))
+                assertTrue(!failure.message!!.contains("SENTINEL"))
+            }
+            assertEquals(0, selections)
+            assertEquals(0, requests)
+        } finally {
+            SearchService.keyRoulette = keys
+            SearchService.httpClient = http
+        }
+    }
+
     @Test
     fun `search mapping preserves publication date and highlights`() {
         val result = ExaSearchService.mapSearchResult(

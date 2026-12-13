@@ -1,0 +1,267 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.document_excerpt",
+  "kind": "preset",
+  "name": "文档 / 摘录展示卡",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "以通用纯声明式排版展示文档摘录、引文、结构化记录或受限档案，支持 note/quote/record/redacted 四种变体。",
+  "tags": [
+    "卡片",
+    "文档",
+    "摘录",
+    "记录",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.document_excerpt",
+      "aliases": [
+        "card.artifact_prop"
+      ],
+      "category": "card",
+      "name": "文档 / 摘录展示卡",
+      "description": "支持通用笔记、引文、带编号记录与防剧透受限文档四种纯声明式样式。",
+      "tags": [
+        "卡片",
+        "文档",
+        "引文"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "variant": {
+          "type": "string",
+          "default": "record",
+          "enum": [
+            "note",
+            "quote",
+            "record",
+            "redacted"
+          ]
+        },
+        "entityId": {
+          "type": "string",
+          "required": false
+        },
+        "docBind": {
+          "type": "string",
+          "default": "document"
+        },
+        "maskRedacted": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "agentGuide": "展示重要摘录、合同条款、实验凭证、信件或关键记录时选用。需隐去未公开内容时放进 hidden 字段，宿主会自动执行防剧透隔离。底部按钮读 document.actions（绑定实体时读该实体的 actions），每项写 { label, fill }，点按后把 fill 填入输入框；想点按即发送就把 fill 换成 send。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "card",
+        "variant": "${params.variant}",
+        "children": [
+          {
+            "type": "row",
+            "gap": 8,
+            "align": "center",
+            "justify": "between",
+            "wrap": true,
+            "children": [
+              {
+                "type": "text",
+                "bind": {
+                  "$ifParam": "entityId",
+                  "then": "_entities.${params.entityId}.name",
+                  "else": "${params.docBind}.title"
+                },
+                "fallback": "${t.excerpt}",
+                "style": "title"
+              },
+              {
+                "type": "text",
+                "if": {
+                  "$ifParam": "entityId",
+                  "then": "_entities.${params.entityId}.subtitle",
+                  "else": "${params.docBind}.code"
+                },
+                "bind": {
+                  "$ifParam": "entityId",
+                  "then": "_entities.${params.entityId}.subtitle",
+                  "else": "${params.docBind}.code"
+                },
+                "style": "mono small muted"
+              }
+            ]
+          },
+          {
+            "type": "divider"
+          },
+          {
+            "type": "text",
+            "bind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.summary",
+              "else": "${params.docBind}.body"
+            },
+            "fallback": "${t.emptyBody}"
+          },
+          {
+            "type": "secret_box",
+            "label": "${t.restricted}",
+            "bind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.hidden",
+              "else": "${params.docBind}.hidden"
+            },
+            "redactedFlagBind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}._redacted",
+              "else": "${params.docBind}._redacted"
+            },
+            "maskWhenHidden": "${params.maskRedacted}"
+          },
+          {
+            "type": "kv",
+            "if": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.fields.0",
+              "else": "${params.docBind}.fields.0"
+            },
+            "bind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.fields",
+              "else": "${params.docBind}.fields"
+            }
+          },
+          {
+            "type": "row",
+            "gap": 6,
+            "align": "center",
+            "justify": "between",
+            "wrap": true,
+            "children": [
+              {
+                "type": "text",
+                "if": "${params.docBind}.source",
+                "bind": "${params.docBind}.source",
+                "style": "muted small"
+              },
+              {
+                "type": "tags",
+                "if": {
+                  "$ifParam": "entityId",
+                  "then": "_entities.${params.entityId}.tags.0",
+                  "else": "${params.docBind}.tags.0"
+                },
+                "bind": {
+                  "$ifParam": "entityId",
+                  "then": "_entities.${params.entityId}.tags",
+                  "else": "${params.docBind}.tags"
+                },
+                "limit": 5
+              }
+            ]
+          },
+          {
+            "type": "list",
+            "if": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.actions.0",
+              "else": "${params.docBind}.actions.0"
+            },
+            "bind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.actions",
+              "else": "${params.docBind}.actions"
+            },
+            "direction": "row",
+            "gap": 6,
+            "limit": 3,
+            "item": {
+              "type": "button",
+              "label": "{{item.label}}",
+              "style": "ghost",
+              "size": "touch",
+              "fill": "{{item.fill}}{{item.action.fill}}",
+              "send": "{{item.send}}{{item.action.send}}"
+            }
+          }
+        ]
+      },
+      "dockFallback": {
+        "type": "row",
+        "gap": 6,
+        "align": "center",
+        "wrap": false,
+        "compact": true,
+        "children": [
+          {
+            "type": "chip",
+            "bind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.name",
+              "else": "${params.docBind}.title"
+            },
+            "fallback": "${t.excerptShort}",
+            "iconRef": "core-map-v1/obj_document",
+            "ellipsis": true
+          },
+          {
+            "type": "text",
+            "bind": {
+              "$ifParam": "entityId",
+              "then": "_entities.${params.entityId}.subtitle",
+              "else": "${params.docBind}.code"
+            },
+            "style": "mono small muted",
+            "ellipsis": true
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "文档 / 摘录展示卡",
+          "description": "支持通用笔记、引文、带编号记录与防剧透受限文档四种纯声明式样式。",
+          "tags": [
+            "卡片",
+            "文档",
+            "引文"
+          ],
+          "strings": {
+            "emptyBody": "暂无正文内容。",
+            "excerpt": "文档摘录",
+            "excerptShort": "摘录",
+            "restricted": "受限段落"
+          }
+        },
+        "en": {
+          "name": "Document Excerpt Card",
+          "description": "Declarative note, quote, record, or redacted excerpt card.",
+          "tags": [
+            "card",
+            "general"
+          ],
+          "strings": {
+            "emptyBody": "No content yet.",
+            "excerpt": "Excerpt",
+            "excerptShort": "Excerpt",
+            "restricted": "Restricted passage"
+          }
+        }
+      }
+    }
+  ]
+}

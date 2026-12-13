@@ -43,5 +43,7 @@ dependencies {
     implementation(libs.jsoup)
     implementation(libs.quickjs)
     testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.test.runner)
     testImplementation(kotlin("reflect"))
 }

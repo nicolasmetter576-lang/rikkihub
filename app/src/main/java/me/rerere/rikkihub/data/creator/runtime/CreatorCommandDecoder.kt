@@ -7,7 +7,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkihub.data.creator.session.CreatorObjectKind
@@ -17,14 +19,18 @@ import me.rerere.rikkihub.data.management.adapters.SettingsAction
 import me.rerere.rikkihub.data.management.adapters.LenientEnums
 import me.rerere.rikkihub.data.management.adapters.SettingsCollectionInterpreter
 import me.rerere.rikkihub.data.management.adapters.SettingsDomainCommand
+import me.rerere.rikkihub.data.management.adapters.board.BoardAssetCommand
 import me.rerere.rikkihub.data.management.adapters.character.CharacterAction
 import me.rerere.rikkihub.data.management.adapters.character.CharacterManagementCommand
 import me.rerere.rikkihub.data.management.adapters.character.CharacterNative
 import me.rerere.rikkihub.data.management.adapters.conversation.ConversationManagementCommand
 import me.rerere.rikkihub.data.management.adapters.skills.SkillCommand
 import me.rerere.rikkihub.data.management.adapters.subagent.SubagentPresetCommand
+import me.rerere.rikkihub.data.management.ports.BoardAssetKind
+import me.rerere.rikkihub.data.management.ports.BoardAssetManagementPort
 import me.rerere.rikkihub.data.management.ports.ManagementCommand
 import me.rerere.rikkihub.data.mutation.ConversationMutationCommand
+import me.rerere.rikkihub.data.model.CollaborationConfig
 
 /** A model operation that cannot become a typed command (structured error back to the model). */
 class CreatorCommandRejected(val code: String, detail: String) : IllegalArgumentException(detail)
@@ -89,7 +95,9 @@ object CreatorCommandDecoder {
                 if (canonical(op.command, listOf("Patch", "Set")) == null) reject("BAD_COMMAND", "TAVERN_SETTINGS supports Patch")
                 SettingsDomainCommand("settings.tavern", SettingsAction.Patch("tavern", fields(p, "tavern")))
             }
-            CreatorObjectKind.ASSISTANT -> when (canonical(op.command, listOf("CreateTag", "PatchTag", "DeleteTag"))) {
+            CreatorObjectKind.ASSISTANT -> when (canonical(op.command, listOf("CreateTag", "PatchTag", "DeleteTag", "SetCollaboration"))) {
+                "SetCollaboration" -> SettingsDomainCommand("settings.assistants",
+                    SettingsAction.SetCollaboration(target(op), collaboration(p)))
                 // Older form of ASSISTANT_TAG commands.
                 "CreateTag", "PatchTag", "DeleteTag" -> settings(CreatorObjectKind.ASSISTANT_TAG, "settings.assistantTags",
                     op.copy(command = canonical(op.command, listOf("CreateTag", "PatchTag", "DeleteTag"))!!.removeSuffix("Tag")), p, TAG_COMMANDS)
@@ -138,6 +146,9 @@ object CreatorCommandDecoder {
             CreatorObjectKind.SKILL -> skill(op, p)
             CreatorObjectKind.CONVERSATION -> conversation(op, p)
             CreatorObjectKind.CHARACTER -> character(op, p)
+            CreatorObjectKind.BOARD_PRESET -> boardAsset(kind, BoardAssetKind.PRESET, op, p)
+            CreatorObjectKind.BOARD_SKIN -> boardAsset(kind, BoardAssetKind.SKIN, op, p)
+            CreatorObjectKind.BOARD_BLUEPRINT -> boardAsset(kind, BoardAssetKind.BLUEPRINT, op, p)
             CreatorObjectKind.MCP_SERVER, CreatorObjectKind.WORKSPACE -> error("read-only")
         }
     }
@@ -300,6 +311,13 @@ object CreatorCommandDecoder {
         (p.remove("fields") as? JsonObject)?.let { fields ->
             if (command.startsWith("Create")) p.putIfAbsent("draft", fields) else p.putIfAbsent("patch", fields)
         }
+        val fields = (p["draft"] ?: p["patch"]) as? JsonObject
+        fields?.get("capabilities")?.let { rawCapabilities ->
+            if (rawCapabilities !is JsonArray || rawCapabilities.any { it !is JsonPrimitive || !it.isString } ||
+                rawCapabilities.distinct().size != rawCapabilities.size) {
+                reject("BAD_INPUT", "capabilities must be an array of distinct permission names")
+            }
+        }
         val takesPresetId = command !in setOf("CreateLibraryPreset", "CreateLocalPreset", "ReorderLibrary", "ReorderLocalPresets")
         if (takesPresetId && "presetId" !in p && target != null) p["presetId"] = JsonPrimitive(target)
         if (command.endsWith("LocalPreset") && command != "CreateLocalPreset" && "workspaceId" !in p) {
@@ -373,11 +391,27 @@ object CreatorCommandDecoder {
         }
     }
 
+    private fun collaboration(raw: JsonObject): CollaborationConfig? {
+        onlyKeys(raw, "config")
+        val value = raw["config"] ?: reject("BAD_INPUT", "Supply config from effectiveCollaboration, or null to inherit")
+        if (value is JsonNull) return null
+        val expected = (strict.encodeToJsonElement(CollaborationConfig.serializer(), CollaborationConfig()) as JsonObject).keys
+        if (value !is JsonObject || value.keys != expected) {
+            reject("BAD_INPUT", "Copy effectiveCollaboration and edit only the desired values. Required keys $expected")
+        }
+        return try {
+            strict.decodeFromJsonElement(CollaborationConfig.serializer(), value)
+        } catch (_: IllegalArgumentException) {
+            reject("BAD_INPUT", "Invalid collaboration settings. Read the current configuration before editing it.")
+        }
+    }
+
     private fun conversation(op: CreatorOperation, raw: JsonObject): ConversationManagementCommand {
         val supported = CONVERSATION_COMMANDS.keys.toList() + listOf("SoftDelete", "Restore", "Patch", "Delete", "Create", "Append")
         val name = canonical(op.command, supported) ?: reject("BAD_COMMAND",
             "CONVERSATION supports: ${CONVERSATION_COMMANDS.keys + listOf("SoftDelete", "Restore")}")
         val command = when (name) {
+            "SetCollaboration" -> ConversationMutationCommand.SetCollaboration(collaboration(raw))
             "SoftDelete", "Delete" -> { onlyKeys(raw); ConversationMutationCommand.SoftDelete }
             "Restore" -> { onlyKeys(raw); ConversationMutationCommand.Restore }
             else -> {
@@ -397,6 +431,91 @@ object CreatorCommandDecoder {
         if (command !is ConversationMutationCommand.CreateOrdinaryConversation && op.targetId.isNullOrBlank())
             reject("BAD_INPUT", "targetId (the conversation id) is required")
         return ConversationManagementCommand(op.targetId, command)
+    }
+
+    private fun boardAsset(
+        kind: CreatorObjectKind,
+        assetKind: BoardAssetKind,
+        op: CreatorOperation,
+        raw: JsonObject,
+    ): BoardAssetCommand {
+        val command = canonical(op.command, BOARD_ASSET_COMMANDS)
+            ?: reject("BAD_COMMAND", "${kind.name} supports: $BOARD_ASSET_COMMANDS")
+        return when (command) {
+            "Create" -> {
+                val baseSpec: JsonObject = when {
+                    "spec" in raw -> {
+                        onlyKeys(raw, "spec")
+                        raw["spec"] as? JsonObject ?: reject("BAD_INPUT", "params.spec must be a JSON object")
+                    }
+                    "fields" in raw -> {
+                        onlyKeys(raw, "fields")
+                        raw["fields"] as? JsonObject ?: reject("BAD_INPUT", "params.fields must be a JSON object")
+                    }
+                    else -> raw
+                }
+                if (baseSpec.isEmpty()) reject("BAD_INPUT", "params.spec must be a non-empty ${kind.name} JSON object")
+                val targetId = op.targetId?.trim()?.takeIf { it.isNotEmpty() }
+                val specId = (baseSpec["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                if (targetId != null && specId != null && targetId != specId) {
+                    reject("BAD_INPUT", "targetId '$targetId' does not match spec.id '$specId'")
+                }
+                val finalId = specId ?: targetId
+                    ?: reject("BAD_INPUT", "spec.id is required (safe id like 'card.my_panel' or 'map.my_dungeon')")
+                if (!BoardAssetManagementPort.isSafeId(finalId)) {
+                    reject("BAD_INPUT", "Invalid id '$finalId': use 1..64 chars of [a-zA-Z0-9._-], starting with a letter or digit, no '..' or slashes")
+                }
+                val specWithId = if (specId == finalId) baseSpec else JsonObject(baseSpec + ("id" to JsonPrimitive(finalId)))
+                BoardAssetCommand.Create(assetKind, specWithId)
+            }
+            "Patch" -> {
+                val targetId = target(op)
+                val replaceFlag = optionalBoolean(raw, "replace")
+                val overrideBuiltin = optionalBoolean(raw, "overrideBuiltin") ?: false
+                val newId = raw["newId"]?.let { el ->
+                    val p = el as? JsonPrimitive ?: reject("BAD_INPUT", "params.newId must be a string")
+                    if (!p.isString || p.content.isBlank()) reject("BAD_INPUT", "params.newId must be a non-blank string")
+                    p.content.trim()
+                }
+                val (patchObj, defaultReplace) = when {
+                    "patch" in raw -> {
+                        onlyKeys(raw, "patch", "replace", "newId", "overrideBuiltin")
+                        val obj = raw["patch"] as? JsonObject ?: reject("BAD_INPUT", "params.patch must be a JSON object")
+                        obj to false
+                    }
+                    "fields" in raw -> {
+                        onlyKeys(raw, "fields", "replace", "newId", "overrideBuiltin")
+                        val obj = raw["fields"] as? JsonObject ?: reject("BAD_INPUT", "params.fields must be a JSON object")
+                        obj to false
+                    }
+                    "spec" in raw -> {
+                        onlyKeys(raw, "spec", "replace", "newId", "overrideBuiltin")
+                        val obj = raw["spec"] as? JsonObject ?: reject("BAD_INPUT", "params.spec must be a JSON object")
+                        obj to true
+                    }
+                    else -> JsonObject(raw - setOf("replace", "newId", "overrideBuiltin")) to false
+                }
+                if (patchObj.isEmpty()) reject("BAD_INPUT", "params.patch must contain at least one field")
+                BoardAssetCommand.Patch(
+                    assetKind = assetKind,
+                    targetId = targetId,
+                    patch = patchObj,
+                    replace = replaceFlag ?: defaultReplace,
+                    newId = newId,
+                    overrideBuiltin = overrideBuiltin,
+                )
+            }
+            else -> {
+                onlyKeys(raw)
+                BoardAssetCommand.Delete(assetKind, target(op))
+            }
+        }
+    }
+
+    private fun optionalBoolean(raw: JsonObject, key: String): Boolean? {
+        val el = raw[key] ?: return null
+        val p = el as? JsonPrimitive ?: reject("BAD_INPUT", "params.$key must be a boolean")
+        return p.booleanOrNull ?: reject("BAD_INPUT", "params.$key must be a boolean")
     }
 
     /** Polymorphic decode of a CLOSED subtype list; the discriminator comes from `command`. */
@@ -489,8 +608,9 @@ object CreatorCommandDecoder {
             "DeleteFile", "RenameFile", "CreateDirectory", "DeleteDirectory", "RenameDirectory", "RenameSkill", "DeleteSkill")
     }
     val CHARACTER_COMMANDS = listOf("Create", "Patch")
+    val BOARD_ASSET_COMMANDS = listOf("Create", "Patch", "Delete")
     val CONVERSATION_COMMANDS by lazy {
-        names(ConversationMutationCommand.serializer(), "PatchMetadata", "CreateOrdinaryConversation",
+        names(ConversationMutationCommand.serializer(), "PatchMetadata", "SetCollaboration", "CreateOrdinaryConversation",
             "AppendPlainMessage", "EditPlainTextAsNewCandidate", "SelectCandidate", "DeleteCandidate", "PruneNode")
     }
 
@@ -499,7 +619,7 @@ object CreatorCommandDecoder {
         CreatorObjectKind.QUICK_MESSAGE, CreatorObjectKind.MODE_INJECTION, CreatorObjectKind.LOREBOOK, CreatorObjectKind.DICE -> SETTINGS_COMMANDS
         CreatorObjectKind.LOREBOOK_ENTRY, CreatorObjectKind.PRESET_ENTRY, CreatorObjectKind.REGEX_SCRIPT -> SUBOBJECT_COMMANDS
         CreatorObjectKind.TAVERN_SETTINGS -> listOf("Patch")
-        CreatorObjectKind.ASSISTANT -> listOf("Create", "Patch", "Delete", "Clone", "Reorder")
+        CreatorObjectKind.ASSISTANT -> listOf("Create", "Patch", "Delete", "Clone", "Reorder", "SetCollaboration")
         CreatorObjectKind.ASSISTANT_TAG -> TAG_COMMANDS
         CreatorObjectKind.MODEL_DEFINITION -> listOf("Create", "Patch", "Delete", "Clone", "Reorder")
         CreatorObjectKind.PROVIDER -> PROVIDER_COMMANDS
@@ -509,6 +629,7 @@ object CreatorCommandDecoder {
         CreatorObjectKind.SKILL -> SKILL_COMMANDS.keys.toList()
         CreatorObjectKind.CONVERSATION -> CONVERSATION_COMMANDS.keys.toList() + listOf("SoftDelete", "Restore")
         CreatorObjectKind.CHARACTER -> CHARACTER_COMMANDS
+        CreatorObjectKind.BOARD_PRESET, CreatorObjectKind.BOARD_SKIN, CreatorObjectKind.BOARD_BLUEPRINT -> BOARD_ASSET_COMMANDS
         CreatorObjectKind.MCP_SERVER, CreatorObjectKind.WORKSPACE -> emptyList()
     }
 

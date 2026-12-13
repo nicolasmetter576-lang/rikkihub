@@ -85,7 +85,7 @@ class SettingsMutationUtilsTest {
 
         val merged = mergeAssistant(
             existing, incoming.withMainPromptText("hi"),
-            presentKeys = setOf("name", "promptPreset"),
+            presentKeys = setOf("name", "promptPreset", "workspaceId"),
         )
 
         assertEquals("new", merged.name)
@@ -105,6 +105,7 @@ class SettingsMutationUtilsTest {
         assertEquals(existing.localTools, merged.localTools)
         // workspace / memory / reminder 字段可写
         assertEquals(workspaceId, merged.workspaceId)
+        assertEquals(existing.workspaceId, mergeAssistant(existing, incoming, presentKeys = setOf("name")).workspaceId)
         assertTrue(merged.enableMemory)
         assertTrue(merged.useGlobalMemory)
         assertTrue(merged.enableRecentChatsReference)

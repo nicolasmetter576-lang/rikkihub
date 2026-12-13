@@ -5,6 +5,7 @@ import me.rerere.ai.util.httpFailure
 import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
+import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.util.tagSensitiveIf
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +22,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonArrayBuilder
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -57,6 +59,8 @@ import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.provider.stream.ToolStreamProtocolException
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.ui.GoogleThoughtMetadata
+import me.rerere.ai.ui.MessageStopReason
+import me.rerere.ai.ui.classifyProviderFinishReason
 import me.rerere.ai.ui.ServerToolMetadata
 import me.rerere.ai.ui.ServerToolProtocol
 import me.rerere.ai.ui.ServerToolStatus
@@ -289,19 +293,22 @@ class GoogleProvider(
                         return@use emptyList()
                     }
                     val body = response.body?.string() ?: error("empty body")
-                    Log.d(TAG, "listModels: $body")
                     val bodyObject = json.parseToJsonElement(body).jsonObject
+                    check(bodyObject["models"] !is JsonNull) { "Google models must be an array, received null" }
                     val models = bodyObject["models"]?.jsonArray ?: return@use emptyList()
 
-                    models.mapNotNull {
-                        val modelObject = it.jsonObject
+                    models.mapIndexedNotNull { index, model ->
+                        val modelObject = model.jsonObject
+                        check(modelObject["supportedGenerationMethods"] !is JsonNull) {
+                            "Google models[$index].supportedGenerationMethods must be an array, received null"
+                        }
 
                         // 忽略非chat/embedding模型
                         val supportedGenerationMethods =
                             modelObject["supportedGenerationMethods"]!!.jsonArray
                                 .map { method -> method.jsonPrimitive.content }
                         if ("generateContent" !in supportedGenerationMethods && "embedContent" !in supportedGenerationMethods) {
-                            return@mapNotNull null
+                            return@mapIndexedNotNull null
                         }
 
                         Model(
@@ -344,6 +351,7 @@ class GoogleProvider(
                 headers(providerSetting.mergeCustomHeaders(params.customHeaders))
                 configureSessionHeaders(url.toString(), params.resolvedSessionId(providerSetting))
                 tagSensitiveIf(params.sensitiveContent)
+                captureTextRequest(params.requestCapture, "Gemini generateContent")
                 post(requestBody)
                 configureReferHeaders(providerSetting.baseUrl)
             }
@@ -361,20 +369,28 @@ class GoogleProvider(
                 val bodyStr = response.body?.string() ?: ""
                 val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
 
-                val candidate = bodyJson["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
-                val finishReason = if (candidate == null) {
-                    bodyJson["promptFeedback"]?.jsonObject?.get("blockReason")?.jsonPrimitive?.contentOrNull
-                        ?.takeIf { it.isNotBlank() } ?: error("No candidates in response")
+                val candidates = bodyJson["candidates"]
+                val candidate = candidates?.takeUnless { it is JsonNull }?.jsonArray?.firstOrNull()?.jsonObject
+                val block = (bodyJson["promptFeedback"] as? JsonObject)?.get("blockReason")
+                val (message, reason) = if (candidate == null) {
+                    val blockReason = (block as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                    if (candidates is JsonNull) {
+                        check(bodyJson["error"].let { it == null || it is JsonNull } &&
+                            classifyProviderFinishReason(blockReason) == MessageStopReason.CONTENT_FILTER) {
+                            "Google candidates is null without a valid content block"
+                        }
+                    }
+                    UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()) to
+                        (blockReason ?: error("No candidates in response"))
                 } else {
-                    candidate["finishReason"]?.jsonPrimitive?.contentOrNull
+                    parseMessage(candidate, block, bodyJson["error"])
                 }
                 val usage = GoogleUsageNormalizer().update(bodyJson["usageMetadata"] as? JsonObject).accumulateUsage()
                 TextGenerationResult(
                     id = Uuid.random().toString(),
                     model = params.model.modelId,
-                    message = candidate?.let { parseMessage(it, sensitiveContent = params.sensitiveContent) }
-                        ?: UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()),
-                    finishReason = finishReason,
+                    message = message,
+                    finishReason = reason,
                     usage = usage.snapshot,
                     hasCompleteUsage = usage.hasCompleteUsage,
                 )
@@ -425,6 +441,7 @@ class GoogleProvider(
                 headers(providerSetting.mergeCustomHeaders(params.customHeaders))
                 configureSessionHeaders(url.toString(), params.resolvedSessionId(providerSetting))
                 tagSensitiveIf(params.sensitiveContent)
+                captureTextRequest(params.requestCapture, "Gemini generateContent")
                 post(requestBody)
                 configureReferHeaders(providerSetting.baseUrl)
             }
@@ -758,37 +775,56 @@ class GoogleProvider(
             "user" -> MessageRole.USER
             "system" -> MessageRole.SYSTEM
             "model" -> MessageRole.ASSISTANT
-            else -> error("Unknown role $role")
+            else -> error("Unknown Google message role")
         }
     }
 
-    private fun parseMessage(message: JsonObject, sensitiveContent: Boolean = false): UIMessage {
-        val role = googleRoleToCommonRole(
-            message["role"]?.jsonPrimitive?.contentOrNull ?: "model"
-        )
+    private fun parseMessage(
+        message: JsonObject,
+        block: JsonElement?,
+        upstreamError: JsonElement?,
+    ): Pair<UIMessage, String?> {
+        val role = googleRoleToCommonRole(message["role"]?.jsonPrimitive?.contentOrNull ?: "model")
         val content = message["content"]?.jsonObject ?: error("No content")
-        val parts = parseMessageParts(content["parts"]?.jsonArray)
-
-        val groundingMetadata = message["groundingMetadata"]?.jsonObject
-        if (!sensitiveContent) {
-            Log.i(TAG, "parseMessage: $groundingMetadata")
+        val grounding = message["groundingMetadata"]?.jsonObject
+        var reason = message["finishReason"]?.jsonPrimitive?.contentOrNull
+        val parts = if (content["parts"] is JsonNull || grounding?.get("groundingChunks") is JsonNull) {
+            check(upstreamError == null || upstreamError is JsonNull) { "Google reported a generation error" }
+            val recovery = GoogleArrayRecovery()
+            val recovered = recovery.readParts(content, grounding)
+            reason?.takeIf { it.isNotBlank() }?.let(recovery::observeFinish)
+            if (block != null && block !is JsonNull) {
+                check(block is JsonPrimitive && block.isString &&
+                    classifyProviderFinishReason(block.content) == MessageStopReason.CONTENT_FILTER) {
+                    "Invalid Google promptFeedback.blockReason"
+                }
+                recovery.observeFinish(block.content)
+            }
+            reason = recovery.finish(reason)
+            if (classifyProviderFinishReason(reason) == MessageStopReason.CONTENT_FILTER) {
+                return UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()) to reason
+            }
+            recovered.orEmpty().forEachIndexed { index, item ->
+                val part = item.jsonObject
+                val value = part["text"] ?: (part["inlineData"] as? JsonObject)?.get("data")
+                check(value == null || value is JsonPrimitive && value.isString) {
+                    "Invalid Google candidates[0].content.parts[$index] payload"
+                }
+            }
+            recovered
+        } else {
+            content["parts"]?.jsonArray
         }
-        val annotations = parseSearchGroundingMetadata(groundingMetadata, sensitiveContent)
-
         return UIMessage(
             role = role,
-            parts = parts,
-            annotations = annotations
-        )
+            parts = parseMessageParts(parts),
+            annotations = parseSearchGroundingMetadata(grounding),
+        ) to reason
     }
 
-    private fun parseSearchGroundingMetadata(
-        jsonObject: JsonObject?,
-        sensitiveContent: Boolean = false,
-    ): List<UIMessageAnnotation> {
-        if (jsonObject == null) return emptyList()
-        val groundingChunks = jsonObject["groundingChunks"]?.jsonArray ?: emptyList()
-        val chunks = groundingChunks.mapNotNull { chunk ->
+    private fun parseSearchGroundingMetadata(jsonObject: JsonObject?): List<UIMessageAnnotation> {
+        val groundingChunks = jsonObject?.get("groundingChunks")?.takeUnless { it is JsonNull }?.jsonArray ?: return emptyList()
+        return groundingChunks.mapNotNull { chunk ->
             val web = chunk.jsonObject["web"]?.jsonObject ?: return@mapNotNull null
             val uri = web["uri"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
             val title = web["title"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
@@ -797,10 +833,6 @@ class GoogleProvider(
                 url = uri
             )
         }
-        if (!sensitiveContent) {
-            Log.i(TAG, "parseSearchGroundingMetadata: $chunks")
-        }
-        return chunks
     }
 
     private fun parseMessageParts(parts: JsonArray?): List<UIMessagePart> = buildList {
@@ -927,7 +959,7 @@ class GoogleProvider(
                 )
             }
 
-            else -> error("unknown message part type: $jsonObject")
+            else -> error("Unknown Google message part type")
         }
     }
 

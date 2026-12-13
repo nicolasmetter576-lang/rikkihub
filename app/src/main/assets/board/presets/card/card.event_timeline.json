@@ -1,0 +1,197 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.event_timeline",
+  "kind": "preset",
+  "name": "时间线 / 事件记录卡",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "纵向时间线展示事件节点、时间戳、分类标签、正文摘要与关联实体芯片。",
+  "tags": [
+    "卡片",
+    "时间线",
+    "日志",
+    "事件",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.event_timeline",
+      "aliases": [
+        "card.chronicle"
+      ],
+      "category": "card",
+      "name": "时间线 / 事件记录卡",
+      "description": "按时间或阶段记录关键事件，支持最新置顶、实体联动芯片与防剧透内部注释。",
+      "tags": [
+        "卡片",
+        "时间轴",
+        "记录"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "eventsBind": {
+          "type": "string",
+          "default": "timeline"
+        },
+        "reverse": {
+          "type": "boolean",
+          "default": true
+        },
+        "maxVisible": {
+          "type": "integer",
+          "default": 8,
+          "min": 3,
+          "max": 20
+        },
+        "emptyText": {
+          "type": "string",
+          "default": "${t.empty}"
+        }
+      },
+      "agentGuide": "每发生值得回溯的关键节点时向 state.timeline 追加一条精简记录（time、title、text、可选 entityIds），保持单条 1~2 句避免膨胀 state。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "list",
+        "bind": "${params.eventsBind}",
+        "reverse": "${params.reverse}",
+        "limit": "${params.maxVisible}",
+        "emptyText": "${params.emptyText}",
+        "timelineStyle": true,
+        "gap": 10,
+        "item": {
+          "type": "column",
+          "gap": 3,
+          "children": [
+            {
+              "type": "row",
+              "gap": 6,
+              "align": "center",
+              "wrap": true,
+              "children": [
+                {
+                  "type": "text",
+                  "if": "item.time",
+                  "bind": "item.time",
+                  "style": "mono small muted"
+                },
+                {
+                  "type": "chip",
+                  "if": "item.tag",
+                  "bind": "item.tag",
+                  "color": "{{item.color}}",
+                  "dot": true
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "if": "item.title",
+              "bind": "item.title",
+              "style": "small"
+            },
+            {
+              "type": "text",
+              "bind": "item.text",
+              "fallback": "{{item}}",
+              "style": "muted small"
+            },
+            {
+              "type": "list",
+              "if": "item.entityIds.0",
+              "source": "entities",
+              "idsBind": "item.entityIds",
+              "direction": "row",
+              "gap": 4,
+              "limit": 4,
+              "item": {
+                "type": "chip",
+                "text": "{{item.name}}",
+                "dot": false,
+                "action": {
+                  "openEntity": "{{item.id}}"
+                }
+              }
+            },
+            {
+              "type": "secret_box",
+              "if": "item.hidden",
+              "label": "${t.hiddenNote}",
+              "bind": "item.hidden"
+            }
+          ]
+        }
+      },
+      "dockFallback": {
+        "type": "list",
+        "bind": "${params.eventsBind}",
+        "reverse": "${params.reverse}",
+        "limit": 1,
+        "item": {
+          "type": "row",
+          "gap": 6,
+          "align": "center",
+          "wrap": false,
+          "compact": true,
+          "children": [
+            {
+              "type": "text",
+              "if": "item.time",
+              "bind": "item.time",
+              "style": "mono small muted"
+            },
+            {
+              "type": "text",
+              "bind": "item.text",
+              "fallback": "{{item.title}}",
+              "style": "small",
+              "ellipsis": true,
+              "grow": 1
+            }
+          ]
+        }
+      },
+      "i18n": {
+        "zh": {
+          "name": "时间线 / 事件记录卡",
+          "description": "按时间或阶段记录关键事件，支持最新置顶、实体联动芯片与防剧透内部注释。",
+          "tags": [
+            "卡片",
+            "时间轴",
+            "记录"
+          ],
+          "strings": {
+            "empty": "尚无事件记录。",
+            "hiddenNote": "幕后记录"
+          }
+        },
+        "en": {
+          "name": "Event Timeline Card",
+          "description": "Chronological event feed with timestamps, tags, and linked entity chips.",
+          "tags": [
+            "card",
+            "general"
+          ],
+          "strings": {
+            "empty": "No events yet.",
+            "hiddenNote": "Behind the scenes"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -10,6 +10,8 @@ import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.MemoryFile
 import me.rerere.rikkihub.data.model.mergeMemoryFiles
 
+typealias MemoryWriteApproval = suspend (path: String, before: String?, after: String?) -> Boolean
+
 enum class MemoryConflictStrategy {
     SKIP,
     MERGE,
@@ -90,7 +92,8 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
         path: String,
         content: String,
         ifVersion: String? = null,
-    ): MemoryWriteResult = update(assistantId, path, ifVersion, allowCreate = true) { Edit.Content(content) }
+        approve: MemoryWriteApproval? = null,
+    ): MemoryWriteResult = update(assistantId, path, ifVersion, approve, allowCreate = true) { Edit.Content(content) }
 
     /** 把唯一匹配的 [oldStr] 换成 [newStr]，[newStr] 为空即删除 */
     suspend fun replaceInFile(
@@ -99,7 +102,8 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
         oldStr: String,
         newStr: String,
         ifVersion: String?,
-    ): MemoryWriteResult = update(assistantId, path, ifVersion) { current ->
+        approve: MemoryWriteApproval? = null,
+    ): MemoryWriteResult = update(assistantId, path, ifVersion, approve) { current ->
         if (oldStr.isEmpty()) return@update Edit.Reject("old_str must not be empty.")
         val index = current.indexOf(oldStr)
         when {
@@ -119,7 +123,8 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
         path: String,
         line: String,
         ifVersion: String?,
-    ): MemoryWriteResult = update(assistantId, path, ifVersion) { current ->
+        approve: MemoryWriteApproval? = null,
+    ): MemoryWriteResult = update(assistantId, path, ifVersion, approve) { current ->
         val separator = if (current.isEmpty() || current.endsWith("\n")) "" else "\n"
         Edit.Content(current + separator + line.trimEnd('\n', '\r') + "\n")
     }
@@ -128,15 +133,8 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
         assistantId: String,
         path: String,
         ifVersion: String? = null,
-    ): MemoryWriteResult = writeLock.withLock {
-        val normalized = MemoryFile.normalizePath(path) ?: return invalidPath(path)
-        val current = memoryDAO.getFile(assistantId, normalized)?.toMemoryFile()
-        if (current == null || (ifVersion != null && ifVersion != current.version)) {
-            return MemoryWriteResult.Conflict(current)
-        }
-        memoryDAO.deleteFile(assistantId, normalized)
-        MemoryWriteResult.Success(null)
-    }
+        approve: MemoryWriteApproval? = null,
+    ): MemoryWriteResult = update(assistantId, path, ifVersion, approve) { Edit.Content(null) }
 
     suspend fun deleteFilesOfAssistant(assistantId: String) {
         memoryDAO.deleteFilesOfAssistant(assistantId)
@@ -266,7 +264,7 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
     }
 
     private sealed interface Edit {
-        data class Content(val content: String) : Edit
+        data class Content(val content: String?) : Edit
         data class Reject(val reason: String) : Edit
     }
 
@@ -274,37 +272,58 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
         assistantId: String,
         path: String,
         ifVersion: String?,
+        approve: MemoryWriteApproval?,
         allowCreate: Boolean = false,
         edit: (current: String) -> Edit,
-    ): MemoryWriteResult = writeLock.withLock {
+    ): MemoryWriteResult {
         val normalized = MemoryFile.normalizePath(path) ?: return invalidPath(path)
-        val current = memoryDAO.getFile(assistantId, normalized)?.toMemoryFile()
-        val versionMatches = when (ifVersion) {
-            null -> current != null || allowCreate
-            NEW_FILE_VERSION -> current == null && allowCreate
-            else -> current?.version == ifVersion
-        }
-        if (!versionMatches) return MemoryWriteResult.Conflict(current)
-
-        val content = when (val result = edit(current?.content.orEmpty())) {
-            is Edit.Reject -> return MemoryWriteResult.Rejected(result.reason)
-            is Edit.Content -> result.content
-        }
-        // 只拦会让文件变大的超限写入：迁移来的旧记忆可能本来就超限，得允许一点点删小
-        if (!MemoryFile.fitsLimit(content.toByteArray().size, current?.content?.toByteArray()?.size)) {
-            return MemoryWriteResult.Rejected(
-                "$normalized would exceed the ${MemoryFile.MAX_BYTES / 1024}KB limit. " +
-                    "Merge duplicates and drop outdated details instead of adding more."
+        suspend fun read() = memoryDAO.getFile(assistantId, normalized)?.toMemoryFile()
+        suspend fun save(content: String?): MemoryWriteResult {
+            if (content == null) {
+                memoryDAO.deleteFile(assistantId, normalized)
+                return MemoryWriteResult.Success(null)
+            }
+            val entity = MemoryFileEntity(
+                assistantId = assistantId,
+                path = normalized,
+                content = content,
+                updatedAt = System.currentTimeMillis(),
             )
+            memoryDAO.upsertFile(entity)
+            return MemoryWriteResult.Success(entity.toMemoryFile())
         }
-        val entity = MemoryFileEntity(
-            assistantId = assistantId,
-            path = normalized,
-            content = content,
-            updatedAt = System.currentTimeMillis(),
-        )
-        memoryDAO.upsertFile(entity)
-        MemoryWriteResult.Success(entity.toMemoryFile())
+
+        suspend fun applyChange(): MemoryWriteResult {
+            val current = read()
+            val versionMatches = when (ifVersion) {
+                null -> current != null || allowCreate
+                NEW_FILE_VERSION -> current == null && allowCreate
+                else -> current?.version == ifVersion
+            }
+            if (!versionMatches) return MemoryWriteResult.Conflict(current)
+
+            val content = when (val result = edit(current?.content.orEmpty())) {
+                is Edit.Reject -> return MemoryWriteResult.Rejected(result.reason)
+                is Edit.Content -> result.content
+            }
+            // An oversized legacy file may still shrink.
+            if (content != null && !MemoryFile.fitsLimit(content.toByteArray().size, current?.content?.toByteArray()?.size)) {
+                return MemoryWriteResult.Rejected(
+                    "$normalized would exceed the ${MemoryFile.MAX_BYTES / 1024}KB limit. " +
+                        "Merge duplicates and drop outdated details instead of adding more."
+                )
+            }
+            if (approve == null) return save(content)
+            if (!approve(normalized, current?.content, content)) {
+                return MemoryWriteResult.Rejected("The user declined the memory change or the approval expired. Do not retry.")
+            }
+            // No repository lock is held while the user reviews the proposed edit.
+            return writeLock.withLock {
+                val latest = read()
+                if (latest?.version == current?.version) save(content) else MemoryWriteResult.Conflict(latest)
+            }
+        }
+        return if (approve == null) writeLock.withLock { applyChange() } else applyChange()
     }
 
     private fun invalidPath(path: String) = MemoryWriteResult.Rejected(

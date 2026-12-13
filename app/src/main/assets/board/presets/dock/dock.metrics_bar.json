@@ -1,0 +1,195 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.dock.metrics_bar",
+  "kind": "preset",
+  "name": "紧凑指标仪表条",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "左侧主锚点胶囊 + 中部 1~3 条高密度微进度条 + 右侧短状态标签，数字等宽对齐。",
+  "tags": [
+    "状态栏",
+    "指标",
+    "进度",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "dock.metrics_bar",
+      "aliases": [
+        "dock.hud_compact"
+      ],
+      "category": "dock",
+      "name": "紧凑指标仪表条",
+      "description": "左侧主锚点 + 最多 3 条高密度微进度条 + 右侧状态标签，适合持续追踪核心量化数值。",
+      "tags": [
+        "状态栏",
+        "仪表",
+        "指标"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "themeDefaults": {
+        "dockStyle": "card",
+        "dockHeight": "auto",
+        "dockInteractive": true
+      },
+      "params": {
+        "anchorEntityId": {
+          "type": "string",
+          "required": false,
+          "desc": "绑定 _entities 中的实体 ID（优先）"
+        },
+        "anchorBind": {
+          "type": "string",
+          "default": "title",
+          "desc": "自定义主锚点路径"
+        },
+        "anchorFallback": {
+          "type": "string",
+          "default": "${t.overview}"
+        },
+        "anchorIcon": {
+          "type": "string",
+          "default": "core-map-v1/place_pin"
+        },
+        "metersBind": {
+          "type": "string",
+          "default": "meters"
+        },
+        "maxMeters": {
+          "type": "integer",
+          "default": 3,
+          "min": 1,
+          "max": 3
+        },
+        "tagsBind": {
+          "type": "string",
+          "default": "statusTags"
+        },
+        "maxTags": {
+          "type": "integer",
+          "default": 2,
+          "min": 0,
+          "max": 3
+        },
+        "accentColor": {
+          "type": "color",
+          "required": false
+        }
+      },
+      "agentGuide": "适合追踪 1~3 项核心量化指标。若已用 board_entity_upsert 建立主实体，只需传 anchorEntityId 即可自动同步该实体的名称、meters 与 tags，日常只需 patch 实体数值。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": true,
+        "dockOnly": true,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "row",
+        "gap": 6,
+        "align": "center",
+        "wrap": true,
+        "compact": true,
+        "children": [
+          {
+            "type": "chip",
+            "bind": {
+              "$ifParam": "anchorEntityId",
+              "then": "_entities.${params.anchorEntityId}.name",
+              "else": "${params.anchorBind}"
+            },
+            "fallback": "${params.anchorFallback}",
+            "iconRef": "${params.anchorIcon}",
+            "color": "${params.accentColor}",
+            "ellipsis": true,
+            "action": {
+              "$ifParam": "anchorEntityId",
+              "then": {
+                "openEntity": "${params.anchorEntityId}"
+              },
+              "else": {
+                "nav": "openTray"
+              }
+            }
+          },
+          {
+            "type": "list",
+            "bind": {
+              "$ifParam": "anchorEntityId",
+              "then": "_entities.${params.anchorEntityId}.meters",
+              "else": "${params.metersBind}"
+            },
+            "direction": "row",
+            "gap": 8,
+            "limit": "${params.maxMeters}",
+            "grow": 1,
+            "item": {
+              "type": "bar",
+              "compact": true,
+              "label": "{{item.label}}",
+              "bind": "item.value",
+              "maxBind": "item.max",
+              "format": "{value}/{max}",
+              "color": "{{item.color}}"
+            }
+          },
+          {
+            "type": "list",
+            "bind": {
+              "$ifParam": "anchorEntityId",
+              "then": "_entities.${params.anchorEntityId}.tags",
+              "else": "${params.tagsBind}"
+            },
+            "direction": "row",
+            "gap": 4,
+            "limit": "${params.maxTags}",
+            "item": {
+              "type": "chip",
+              "text": "{{item}}",
+              "dot": false,
+              "ellipsis": true
+            }
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "紧凑指标仪表条",
+          "description": "左侧主锚点 + 最多 3 条高密度微进度条 + 右侧状态标签，适合持续追踪核心量化数值。",
+          "tags": [
+            "状态栏",
+            "仪表",
+            "指标"
+          ],
+          "strings": {
+            "overview": "概览"
+          }
+        },
+        "en": {
+          "name": "Compact Metrics Bar",
+          "description": "Anchor chip, up to 3 high-density progress bars, and status tags.",
+          "tags": [
+            "dock",
+            "general"
+          ],
+          "strings": {
+            "overview": "Overview"
+          }
+        }
+      }
+    }
+  ]
+}

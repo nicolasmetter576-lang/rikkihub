@@ -127,7 +127,8 @@ internal fun parseAssistantUpdate(
 ): Pair<Assistant, List<LocalToolOption>?> {
     val localTools = parseLocalToolsField(rawBody)
     val incoming = try {
-        JsonInstant.decodeFromJsonElement(Assistant.serializer(), rawBody)
+        // Collaboration and file grants have their own versioned editors.
+        JsonInstant.decodeFromJsonElement(Assistant.serializer(), JsonObject(rawBody - "collaboration" - "subagents"))
     } catch (e: IllegalArgumentException) {
         throw BadRequestException("Invalid assistant payload")
     }
@@ -189,7 +190,7 @@ internal fun mergeAssistant(
     enabledSkills: Set<String>? = null,
 ): Assistant {
     fun present(key: String) = presentKeys == null || key in presentKeys
-    return existing.copy(
+    return existing.withWorkspace(if (present("workspaceId")) incoming.workspaceId else existing.workspaceId).copy(
         localTools = localTools ?: existing.localTools,
         enabledSkills = enabledSkills ?: existing.enabledSkills,
         name = incoming.name,
@@ -216,9 +217,6 @@ internal fun mergeAssistant(
         quickMessageIds = incoming.quickMessageIds,
         enableWebSearch = incoming.enableWebSearch,
         useAssistantAvatar = incoming.useAssistantAvatar,
-        workspaceId = incoming.workspaceId,
-        defaultCliAgentId = if (incoming.workspaceId != existing.workspaceId) null else existing.defaultCliAgentId,
-        defaultCliPermissionMode = if (incoming.workspaceId != existing.workspaceId) null else existing.defaultCliPermissionMode,
         enableMemory = incoming.enableMemory,
         useGlobalMemory = incoming.useGlobalMemory,
         // 旧版网页不带这个键，不能拿默认值覆盖用户关掉的设置

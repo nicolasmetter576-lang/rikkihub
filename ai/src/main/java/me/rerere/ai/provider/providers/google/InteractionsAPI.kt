@@ -64,6 +64,7 @@ import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
+import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.util.tagSensitiveIf
 import me.rerere.common.http.await
 import okhttp3.RequestBody
@@ -251,6 +252,7 @@ internal class InteractionsAPI(
                 }
             }
             .tagSensitiveIf(params.sensitiveContent)
+            .captureTextRequest(params.requestCapture, "Gemini Interactions")
             .configureReferHeaders(providerSetting.baseUrl)
             .build()
     }

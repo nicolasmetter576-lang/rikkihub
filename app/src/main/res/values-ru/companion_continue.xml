@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="companion_continue">Продолжить</string>
+    <string name="companion_continue_title">Поручить «%1$s» продолжить?</string>
+    <string name="companion_continue_message">Помощник проверит, что уже сделано, и продолжит работу. Изменения в файлах, памяти и других данных сохранятся. Основной чат не будет снова ждать ответа на прошлый запрос.</string>
+    <string name="companion_continue_unavailable">Продолжить не удалось. Проверьте, не изменились ли задача, роль, доска или ветка, и отправьте задачу заново.</string>
+</resources>

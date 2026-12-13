@@ -8,14 +8,13 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
+import me.rerere.rikkihub.data.ai.tools.SpecialistPresets
 import me.rerere.rikkihub.data.ai.tools.SubagentPresetConflictException
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
-import me.rerere.rikkihub.data.ai.tools.workspaceSubagentPresetTemplates
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.entity.SubagentPresetLibraryEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
-import java.util.UUID
 import kotlin.uuid.Uuid
 
 @Serializable
@@ -39,7 +38,7 @@ private class RoomSubagentPresetLibraryStore(private val db: AppDatabase) : Suba
     override suspend fun read() = dao.read()
     override suspend fun initialize(entity: SubagentPresetLibraryEntity) { dao.initialize(entity) }
     override suspend fun compareAndSet(next: SubagentPresetLibraryEntity, expectedRevision: Long) =
-        dao.compareAndSet(next.presets, next.revision, expectedRevision) == 1
+        dao.compareAndSet(next.presets, next.revision, expectedRevision, next.builtinsVersion) == 1
     override suspend fun <T> transaction(block: suspend () -> T): T = db.withTransaction { block() }
 }
 
@@ -59,16 +58,18 @@ class SubagentPresetRepository internal constructor(
         const val MAX_LIBRARY_PRESETS = 64
         const val MAX_TARGET_WORKSPACES = 256
 
-        /** Stable source identities; initialization creates definitions, never assignments. */
-        fun builtInPresets(): List<WorkspaceSubagentPreset> = workspaceSubagentPresetTemplates().mapIndexed { order, preset ->
-            preset.copy(
-                id = UUID.nameUUIDFromBytes("rikkihub.shared.subagent.${preset.key}".toByteArray(Charsets.UTF_8)).toString(),
-                sortOrder = order,
-            )
-        }
+        val archivistId = SpecialistPresets.archivistId
+        val boardMaintainerId = SpecialistPresets.boardMaintainerId
+
+        fun builtInPresets(): List<WorkspaceSubagentPreset> = SpecialistPresets.all
+
+        /** Includes blocked items so a full library or an occupied key can be explained. */
+        fun missingBuiltIns(presets: List<WorkspaceSubagentPreset>) = SpecialistPresets.missing(presets, upgrading = false)
 
         internal fun decode(entity: SubagentPresetLibraryEntity): List<WorkspaceSubagentPreset> {
-            require(entity.id == 1 && entity.revision in 1 until Long.MAX_VALUE) { "Invalid preset library state" }
+            require(entity.id == 1 && entity.revision in 1 until Long.MAX_VALUE && entity.builtinsVersion in 0..1) {
+                "Invalid preset library state"
+            }
             val presets = WorkspaceSubagentPresets.parse(entity.presets, MAX_LIBRARY_PRESETS)
             require(presets.all { it.libraryPresetId == null }) { "Library definitions cannot themselves be linked" }
             return presets.sortedWith(compareBy({ it.sortOrder }, { it.key }))
@@ -78,11 +79,59 @@ class SubagentPresetRepository internal constructor(
     private val mutationMutex = Mutex()
 
     private suspend fun initialized(): SubagentPresetLibraryEntity {
-        store.read()?.let { return it }
-        store.initialize(SubagentPresetLibraryEntity(
-            presets = WorkspaceSubagentPresets.encode(builtInPresets(), MAX_LIBRARY_PRESETS),
-        ))
-        return store.read() ?: error("Preset library initialization failed")
+        store.read()?.takeIf { it.builtinsVersion != 0 }?.let { return it }
+        // Called by both readers and writers already holding mutationMutex. Serialize in Room.
+        return store.transaction {
+            val row = store.read() ?: run {
+                store.initialize(SubagentPresetLibraryEntity(
+                    presets = WorkspaceSubagentPresets.encode(builtInPresets(), MAX_LIBRARY_PRESETS),
+                ))
+                store.read() ?: error("Preset library initialization failed")
+            }
+            if (row.builtinsVersion != 0) return@transaction row
+            val current = runCatching { decode(row) }.getOrNull() ?: return@transaction row
+            appendBuiltIns(row, current)
+        }
+    }
+
+    /** Only an explicit request can bring back one of the four original roles a user deleted. */
+    suspend fun fillMissingBuiltIns(expectedVersions: Map<String, Long>? = null): List<WorkspaceSubagentPreset> = mutationMutex.withLock {
+        val baseline = initialized()
+        val current = healthyLibrary(baseline)
+        if (expectedVersions != null && expectedVersions != current.associate { it.id to it.version }) {
+            throw SubagentPresetConflictException("Preset library changed before adding built-ins")
+        }
+        store.transaction {
+            requireUnchangedLibrary(baseline)
+            val updated = appendBuiltIns(baseline, current)
+            decode(updated).filter { added -> current.none { it.id == added.id } }
+        }
+    }
+
+    private suspend fun appendBuiltIns(
+        baseline: SubagentPresetLibraryEntity,
+        current: List<WorkspaceSubagentPreset>,
+    ): SubagentPresetLibraryEntity {
+        val upgrading = baseline.builtinsVersion == 0
+        val missing = SpecialistPresets.missing(current, upgrading)
+            .filter { template -> current.none { it.id == template.id || it.key == template.key } }
+            .take(MAX_LIBRARY_PRESETS - current.size)
+        if (!upgrading && missing.isEmpty()) return baseline
+        val revision = Math.addExact(baseline.revision, 1L)
+        val nextOrder = (current.maxOfOrNull { it.sortOrder } ?: -1).toLong() + 1
+        val additions = missing.mapIndexed { index, preset ->
+            // Re-adding the same stable UUID must not revive issued calls or stale editors.
+            val version = if (upgrading) 1L else revision
+            preset.copy(sortOrder = (nextOrder + index).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                version = version, executionRevision = version)
+        }
+        val next = baseline.copy(
+            presets = WorkspaceSubagentPresets.encode(current + additions, MAX_LIBRARY_PRESETS),
+            revision = revision,
+            builtinsVersion = 1,
+        )
+        if (!store.compareAndSet(next, baseline.revision)) throw SubagentPresetConflictException()
+        return next
     }
 
     fun libraryFlow(): Flow<SubagentPresetLibraryState> = flow {
@@ -112,8 +161,13 @@ class SubagentPresetRepository internal constructor(
         val targets = boundedTargets(workspaceIds)
         require(preset.libraryPresetId == null) { "A library definition cannot be a linked workspace snapshot" }
         assignedId?.let { require(runCatching { Uuid.parse(it) }.isSuccess) { "Invalid assigned preset id" } }
-        val normalized = WorkspaceSubagentPresets.normalize(preset).copy(
-            id = assignedId ?: Uuid.random().toString(), version = 1, executionRevision = 1, libraryPresetId = null,
+        val draft = if (assignedId == null && (preset.builtinKind != null || preset.legacyWorkspaceAccess)) {
+            WorkspaceSubagentPresets.independentCopy(preset)
+        } else preset
+        val normalized = WorkspaceSubagentPresets.normalize(draft).copy(
+            id = assignedId ?: Uuid.random().toString(),
+            version = if (assignedId == null) 1 else draft.version,
+            executionRevision = if (assignedId == null) 1 else draft.executionRevision,
         )
         WorkspaceSubagentPresets.validate(normalized)
         return mutationMutex.withLock {
@@ -121,7 +175,8 @@ class SubagentPresetRepository internal constructor(
             val current = healthyLibrary(baseline)
             require(current.size < MAX_LIBRARY_PRESETS) { "At most $MAX_LIBRARY_PRESETS shared presets are allowed" }
             if (current.any { it.id == normalized.id }) throw SubagentPresetConflictException("Preset id already exists")
-            val next = normalized.copy(sortOrder = current.maxOfOrNull { it.sortOrder }?.let { Math.addExact(it, 1) } ?: 0)
+            val next = if (assignedId != null && normalized.version > 1) normalized else
+                normalized.copy(sortOrder = current.maxOfOrNull { it.sortOrder }?.let { Math.addExact(it, 1) } ?: 0)
             val updated = current + next
             WorkspaceSubagentPresets.validateAll(updated, MAX_LIBRARY_PRESETS)
             publishMutation(baseline, updated, next.id, next, targets)
@@ -134,18 +189,23 @@ class SubagentPresetRepository internal constructor(
         preset: WorkspaceSubagentPreset,
         expectedVersion: Long,
         workspaceIds: Set<String>? = null,
+    ): WorkspaceSubagentPreset = update(preset.id, expectedVersion, workspaceIds) { preset }
+
+    suspend fun update(
+        presetId: String,
+        expectedVersion: Long,
+        workspaceIds: Set<String>?,
+        edit: (WorkspaceSubagentPreset) -> WorkspaceSubagentPreset,
     ): WorkspaceSubagentPreset {
         val targets = workspaceIds?.let(::boundedTargets)
-        require(preset.libraryPresetId == null) { "A library definition cannot be a linked workspace snapshot" }
-        val normalized = WorkspaceSubagentPresets.normalize(preset)
-        WorkspaceSubagentPresets.validate(normalized)
         return mutationMutex.withLock {
             val baseline = initialized()
             val current = healthyLibrary(baseline)
-            val old = current.firstOrNull { it.id == normalized.id }
+            val old = current.firstOrNull { it.id == presetId }
                 ?: throw NoSuchElementException("Shared subagent preset not found")
             requireVersion(old, expectedVersion)
-            require(normalized.key == old.key) { "Preset key is immutable" }
+            val normalized = WorkspaceSubagentPresets.normalize(edit(old))
+            WorkspaceSubagentPresets.validateEdit(old, normalized)
             val next = normalized.copy(
                 sortOrder = old.sortOrder,
                 version = Math.addExact(old.version, 1),
@@ -188,9 +248,12 @@ class SubagentPresetRepository internal constructor(
     }
 
     /** Global library order: exact membership, server-owned sortOrder, one CAS publication. */
-    suspend fun reorder(orderedIds: List<String>) = mutationMutex.withLock {
+    suspend fun reorder(orderedIds: List<String>, expectedVersions: Map<String, Long>? = null) = mutationMutex.withLock {
         val baseline = initialized()
         val current = healthyLibrary(baseline)
+        if (expectedVersions != null && expectedVersions != current.associate { it.id to it.version }) {
+            throw SubagentPresetConflictException("Preset library changed before reorder")
+        }
         require(orderedIds.size == current.size && orderedIds.toSet() == current.map { it.id }.toSet()) {
             "Library order must contain the entire exact ID set without duplicates"
         }
@@ -234,7 +297,7 @@ class SubagentPresetRepository internal constructor(
                 requireUnchangedLibrary(baseline)
                 workspaces.writePreparedPresetLibraryBatch(plans)
                 val recoveredRevision = if (baseline.revision in 1 until Long.MAX_VALUE - 1) baseline.revision + 1 else 1L
-                val cleared = baseline.copy(presets = "[]", revision = recoveredRevision)
+                val cleared = baseline.copy(presets = "[]", revision = recoveredRevision, builtinsVersion = 1)
                 if (!store.compareAndSet(cleared, baseline.revision)) throw SubagentPresetConflictException()
             }
         })
@@ -280,6 +343,9 @@ class SubagentPresetRepository internal constructor(
         val existingSource = decode(baseline).any { it.id == sourceId }
         val oldTargets = if (existingSource) linkedWorkspaceIds(initialRows, sourceId) else emptySet()
         val desired = requestedTargets ?: oldTargets
+        require(definition?.builtinKind == null || desired.isEmpty()) {
+            "The built-in board maintainer cannot be assigned to a workspace"
+        }
         val known = initialRows.map { it.id }.toSet()
         if (!known.containsAll(desired)) throw NoSuchElementException("One or more target workspaces no longer exist")
         val affected = (oldTargets + desired).sorted()

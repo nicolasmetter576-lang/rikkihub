@@ -62,7 +62,6 @@ cd rikkihub
 |---|---|---|
 | `./gradlew :app:assembleRelease` | RikkiRana | `me.rerere.rikkihub` |
 | `./gradlew :app:assembleDebug` | RikkiUmi | `me.rerere.rikkihub.debug` |
-| `./gradlew :app:assembleDebug -Prikkihub.coexist=true` | RikkiTomo | `me.rerere.rikkihub.subagent.debug` |
 
 ## 许可证
 

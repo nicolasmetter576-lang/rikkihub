@@ -23,6 +23,7 @@ import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.MemoryRepository
 import me.rerere.rikkihub.data.repository.memoryId
 import me.rerere.rikkihub.web.BadRequestException
+import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.projectAssistantForWeb
 import me.rerere.rikkihub.web.projectAssistantListForWeb
@@ -78,39 +79,31 @@ fun Route.assistantRoutes(
                 throw BadRequestException("Invalid assistant payload")
             }
             val (incoming, localTools) = parseAssistantUpdate(rawBody)
-            val settings = settingsStore.settingsFlow.value
-            val existing = settings.assistants.find { it.id == id }
-                ?: throw NotFoundException("Assistant not found")
             // Names deleted meanwhile are dropped rather than rejected (the same race the app prunes).
             val enabledSkills = parseEnabledSkillsField(rawBody)?.let { requested ->
                 val available = availableSkillNames?.invoke() ?: return@let requested
                 requested.filterTo(LinkedHashSet()) { it in available }
             }
-            val merged = mergeAssistant(
-                existing, incoming, localTools, presentKeys = rawBody.keys, enabledSkills = enabledSkills,
-            )
-            validateAssistantWritable(merged, settings)
-            // 原样带回已存的值不算重新选择：模板删掉后引用仍保留，不能因此挡住别的字段的保存
-            val chosenTemplate = incoming.promptTemplateId.takeIf { "promptTemplateId" in rawBody.keys && it != existing.promptTemplateId }
-            if (chosenTemplate != null && findPromptTemplate(settings, chosenTemplate) == null) {
-                throw BadRequestException("Unknown prompt template")
-            }
-            var stored: Assistant? = null
+            lateinit var existing: Assistant
+            lateinit var stored: Assistant
             settingsStore.update { current ->
-                current.copy(
-                    assistants = current.assistants.map { assistant ->
-                        if (assistant.id == id) {
-                            withPromptTemplateChoice(merged, incoming, assistant, rawBody.keys).also { stored = it }
-                        } else {
-                            assistant
-                        }
-                    }
+                existing = current.assistants.find { it.id == id } ?: throw NotFoundException("Assistant not found")
+                val merged = mergeAssistant(
+                    existing, incoming, localTools, presentKeys = rawBody.keys, enabledSkills = enabledSkills,
                 )
+                validateAssistantWritable(merged, current)
+                // 原样带回已存的值不算重新选择：模板删掉后引用仍保留，不能因此挡住别的字段的保存
+                stored = withPromptTemplateChoice(merged, incoming, existing, rawBody.keys)
+                val chosenTemplate = stored.promptTemplateId
+                if (chosenTemplate != null && chosenTemplate != existing.promptTemplateId &&
+                    findPromptTemplate(current, chosenTemplate) == null
+                ) throw BadRequestException("Unknown prompt template")
+                current.copy(assistants = current.assistants.map { if (it.id == id) stored else it })
             }
-            if (existing.useGlobalMemory != merged.useGlobalMemory || existing.enableMemory != merged.enableMemory) {
-                memoryScheduler?.onAssistantMemoryScopeChanged(id, existing.memoryId, merged.memoryId)
+            if (existing.useGlobalMemory != stored.useGlobalMemory || existing.enableMemory != stored.enableMemory) {
+                memoryScheduler?.onAssistantMemoryScopeChanged(id, existing.memoryId, stored.memoryId)
             }
-            call.respond(HttpStatusCode.OK, projectAssistantForWeb(stored ?: merged))
+            call.respond(HttpStatusCode.OK, projectAssistantForWeb(stored))
         }
 
         // Chat-page skill picker: only enabledSkills changes, applied to the latest stored assistant
@@ -185,12 +178,16 @@ fun Route.assistantRoutes(
                 throw BadRequestException("Invalid payload")
             }
             val workspaceId = parseAssistantWorkspaceId(rawBody)
+            val expected = rawBody["expectedWorkspaceId"]?.let { parseAssistantWorkspaceId(JsonObject(mapOf("workspaceId" to it))) }
             if (workspaceId != null && workspaceExists != null && !workspaceExists(workspaceId.toString())) {
                 throw NotFoundException("Workspace not found")
             }
             if (settingsStore.settingsFlow.value.assistants.none { it.id == id }) throw NotFoundException("Assistant not found")
             var updated: Assistant? = null
             settingsStore.update { current ->
+                if ("expectedWorkspaceId" in rawBody && current.assistants.firstOrNull { it.id == id }?.workspaceId != expected) {
+                    throw ConflictException("Workspace changed")
+                }
                 val assistants = withWorkspaceId(current.assistants, id, workspaceId) ?: return@update current
                 updated = assistants.first { it.id == id }
                 current.copy(assistants = assistants)
@@ -227,15 +224,20 @@ fun Route.assistantRoutes(
             if (CreatorAssistantDefinition.isCreator(id)) {
                 throw BadRequestException("The creator assistant cannot be cloned")
             }
-            val settings = settingsStore.settingsFlow.value
-            val existing = settings.assistants.find { it.id == id }
-                ?: throw NotFoundException("Assistant not found")
-            val cloned = existing.copy(
-                id = kotlin.uuid.Uuid.random(),
-                name = "${existing.name} (Clone)",
-                avatar = if (existing.avatar is Avatar.Image) Avatar.Dummy else existing.avatar,
-            )
+            lateinit var cloned: Assistant
             settingsStore.update { current ->
+                val existing = current.assistants.find { it.id == id } ?: throw NotFoundException("Assistant not found")
+                cloned = existing.copy(
+                    id = Uuid.random(),
+                    subagents = existing.subagents.copy(
+                        legacyWorkspaceId = null,
+                        genericDefaults = existing.subagents.genericDefaults.takeUnless { existing.subagents.followWorkspaceDefaults },
+                        followWorkspaceDefaults = false,
+                        revision = 0,
+                    ),
+                    name = "${existing.name} (Clone)",
+                    avatar = if (existing.avatar is Avatar.Image) Avatar.Dummy else existing.avatar,
+                )
                 current.copy(assistants = current.assistants + cloned)
             }
             call.respond(HttpStatusCode.Created, projectAssistantForWeb(cloned))

@@ -1,0 +1,202 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.card.resource_grid",
+  "kind": "preset",
+  "name": "物品 / 资源清单网格卡",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "支持顶部容量条、分类筛选、矢量图标网格与单击展开单品详情及交互动作的资源清单卡。",
+  "tags": [
+    "卡片",
+    "物品",
+    "资源",
+    "清单",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "card.resource_grid",
+      "aliases": [
+        "card.inventory_grid"
+      ],
+      "category": "card",
+      "name": "物品 / 资源清单网格卡",
+      "description": "以紧凑图标网格管理物品、工具或素材清单，点选即展开详情与动作，无需弹窗跳转。",
+      "tags": [
+        "卡片",
+        "清单",
+        "网格"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "sourceMode": {
+          "type": "string",
+          "default": "entities",
+          "enum": [
+            "entities",
+            "array"
+          ]
+        },
+        "inventoryBind": {
+          "type": "string",
+          "default": "inventory"
+        },
+        "categories": {
+          "type": "array",
+          "default": [
+            "${t.all}",
+            "${t.common}",
+            "${t.key}"
+          ],
+          "maxItems": 5
+        },
+        "capacityLabel": {
+          "type": "string",
+          "default": "${t.capacity}"
+        },
+        "capacityBind": {
+          "type": "string",
+          "default": "resources.used"
+        },
+        "capacityMaxBind": {
+          "type": "string",
+          "default": "resources.capacity"
+        },
+        "summaryBind": {
+          "type": "string",
+          "default": "resources.summary"
+        },
+        "emptyText": {
+          "type": "string",
+          "default": "${t.empty}"
+        }
+      },
+      "agentGuide": "推荐配合 board_entity_upsert(kind='item') 维护物品清单；每个物品可设 icon（如 core-map-v1/obj_key、core-map-v1/obj_book）、count、category 与 actions。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "column",
+        "gap": 8,
+        "children": [
+          {
+            "type": "row",
+            "if": "${params.capacityMaxBind}",
+            "gap": 8,
+            "align": "center",
+            "justify": "between",
+            "wrap": false,
+            "children": [
+              {
+                "type": "bar",
+                "compact": true,
+                "grow": 1,
+                "label": "${params.capacityLabel}",
+                "bind": "${params.capacityBind}",
+                "maxBind": "${params.capacityMaxBind}",
+                "format": "{value} / {max}"
+              },
+              {
+                "type": "chip",
+                "if": "${params.summaryBind}",
+                "bind": "${params.summaryBind}",
+                "dot": false
+              }
+            ]
+          },
+          {
+            "type": "items",
+            "source": "${params.sourceMode}",
+            "bind": {
+              "$ifParam": "sourceMode",
+              "equals": "entities",
+              "then": "_entities",
+              "else": "${params.inventoryBind}"
+            },
+            "filter": {
+              "kind": "item"
+            },
+            "categories": "${params.categories}",
+            "emptyText": "${params.emptyText}",
+            "showSecrets": true
+          }
+        ]
+      },
+      "dockFallback": {
+        "type": "row",
+        "gap": 6,
+        "align": "center",
+        "wrap": false,
+        "compact": true,
+        "children": [
+          {
+            "type": "chip",
+            "if": "${params.summaryBind}",
+            "bind": "${params.summaryBind}",
+            "iconRef": "core-map-v1/obj_bag",
+            "dot": false
+          },
+          {
+            "type": "bar",
+            "if": "${params.capacityMaxBind}",
+            "compact": true,
+            "grow": 1,
+            "label": "${params.capacityLabel}",
+            "bind": "${params.capacityBind}",
+            "maxBind": "${params.capacityMaxBind}",
+            "format": "{value}/{max}"
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "物品 / 资源清单网格卡",
+          "description": "以紧凑图标网格管理物品、工具或素材清单，点选即展开详情与动作，无需弹窗跳转。",
+          "tags": [
+            "卡片",
+            "清单",
+            "网格"
+          ],
+          "strings": {
+            "all": "全部",
+            "capacity": "容量",
+            "common": "常用",
+            "empty": "当前清单为空。",
+            "key": "关键"
+          }
+        },
+        "en": {
+          "name": "Resource Grid Card",
+          "description": "Capacity bar, category filter, vector icon grid, and tap-to-expand item details.",
+          "tags": [
+            "card",
+            "general"
+          ],
+          "strings": {
+            "all": "All",
+            "capacity": "Capacity",
+            "common": "Common",
+            "empty": "Nothing here yet.",
+            "key": "Key"
+          }
+        }
+      }
+    }
+  ]
+}

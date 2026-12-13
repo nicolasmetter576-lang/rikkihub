@@ -52,6 +52,7 @@ export interface UploadedFileDto {
 
 export interface UploadFilesResponseDto {
   files: UploadedFileDto[];
+  rejected?: { fileName: string; reason: "unsupported" | "invalid" | "encrypted" }[];
 }
 
 export interface ConversationListInvalidateEventDto {
@@ -94,6 +95,14 @@ export interface ChartDto {
 
 export interface MessageDto {
   id: string;
+  companionRevision?: {
+    reportId: string;
+    automatic: boolean;
+    round: number;
+    limit: number;
+    originalId?: string | null;
+    complete?: boolean;
+  } | null;
   role: string;
   parts: UIMessagePart[];
   annotations?: UIMessageAnnotation[];
@@ -161,6 +170,7 @@ export interface ConversationDto {
   createAt: number;
   updateAt: number;
   isGenerating: boolean;
+  replyMessageId?: string | null;
   queueSize?: number;
   queuePaused?: boolean;
 }
@@ -224,6 +234,7 @@ export interface ConversationNodeUpdateEventDto {
   node: MessageNodeDto;
   updateAt: number;
   isGenerating: boolean;
+  replyMessageId?: string | null;
   serverTime: number;
 }
 
@@ -254,6 +265,8 @@ export interface ConversationErrorsEventDto {
 export type CompressStatus = "running" | "awaiting_review" | "succeeded" | "failed" | "cancelled";
 
 export interface CompressStateDto {
+  cliOperationId?: string | null;
+  cliNative?: boolean;
   conversationId: string;
   status: CompressStatus;
   /** "auto": started by automatic compression or an overflow retry. */

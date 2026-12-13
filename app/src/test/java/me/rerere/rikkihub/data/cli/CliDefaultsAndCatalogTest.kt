@@ -405,7 +405,7 @@ class CliDefaultsAndCatalogTest {
                 },
             )
             session.initialize()
-            session.open(savedSessionId = null, cwd = "/workspace", newSessionMeta = null)
+            val channel = session.open(savedSessionId = null, cwd = "/workspace", newSessionMeta = null).channel
 
             // Seeded configValues had model=m-seeded + effort=high, while explicit Web modelId=m-web must win!
             val cli = ConversationCliSession(
@@ -413,11 +413,11 @@ class CliDefaultsAndCatalogTest {
                 modelId = "m-web",
                 configValues = mapOf("model" to "m-seeded", "effort" to "high"),
             )
-            applyCliChoices(session, cli)
+            applyCliChoices(channel, cli)
 
             assertEquals(listOf("effort" to "high", "model" to "m-web"), recordedCalls)
-            assertEquals("m-web", session.runtime.value.configOptions.first { it.id == "model" }.currentValue)
-            assertEquals("high", session.runtime.value.configOptions.first { it.id == "effort" }.currentValue)
+            assertEquals("m-web", channel.runtime.value.configOptions.first { it.id == "model" }.currentValue)
+            assertEquals("high", channel.runtime.value.configOptions.first { it.id == "effort" }.currentValue)
             session.close()
         } finally {
             scope.cancel()

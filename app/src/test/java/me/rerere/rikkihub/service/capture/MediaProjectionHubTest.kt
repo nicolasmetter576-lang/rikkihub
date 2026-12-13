@@ -64,4 +64,57 @@ class MediaProjectionHubTest {
         assertNotNull(session2)
         MediaProjectionHub.release(req2)
     }
+
+    @Test
+    fun cancelledManualCaptureWaitsForRealTeardownEvenAfterTimeout() = runTest {
+        val id = "cancel-manual"
+        val session = MediaProjectionHub.tryRegister(id)!!
+        var aborts = 0
+        val handle = object : ProjectionServiceHandle {
+            override val requestId = id
+            override suspend fun captureOneFrame(timeoutMs: Long) = ScreenCaptureResult.NoNewFrame
+            override fun abort() { aborts++ }
+        }
+        try {
+            assertTrue(MediaProjectionHub.onServiceReady(id, handle))
+            MediaProjectionHub.release(id)
+            assertFalse(MediaProjectionHub.stopSessionAndAwaitClosed(id, ProjectionMode.SINGLE_SHOT, 100L))
+            assertEquals(1, aborts)
+            assertFalse(session.closed.isCompleted)
+            assertEquals(id to ProjectionSessionState.STOPPING, MediaProjectionHub.activeSessionState())
+            assertNull(MediaProjectionHub.tryRegister("too-early"))
+        } finally {
+            MediaProjectionHub.markClosed(id)
+        }
+        assertTrue(session.closed.isCompleted)
+        assertNull(MediaProjectionHub.activeSessionState())
+    }
+
+    @Test
+    fun lateRunnerAfterCancellationStopsWithoutAffectingNewRequest() = runTest {
+        val id = "old-watch"
+        val session = MediaProjectionHub.tryRegister(id, ProjectionMode.CONTINUOUS)!!
+        MediaProjectionHub.release(id)
+        assertNull(session.continuousReady.await())
+        val next = MediaProjectionHub.tryRegister("new-owner")!!
+        var stopped = false
+        try {
+            val late = object : ContinuousProjectionHandle {
+                override val requestId = id
+                override suspend fun captureCroppedFrame(cropRegion: RegionRect, timeoutMs: Long) =
+                    ScreenCaptureResult.NoNewFrame
+                override fun updateNotificationPaused(paused: Boolean) = Unit
+                override fun stop() {
+                    stopped = true
+                    MediaProjectionHub.markClosed(id)
+                }
+            }
+            assertFalse(MediaProjectionHub.onContinuousReady(id, late))
+            assertTrue(stopped)
+            assertFalse(next.stopRequested)
+            assertEquals(next.requestId, MediaProjectionHub.activeSessionState()?.first)
+        } finally {
+            MediaProjectionHub.release(next.requestId)
+        }
+    }
 }

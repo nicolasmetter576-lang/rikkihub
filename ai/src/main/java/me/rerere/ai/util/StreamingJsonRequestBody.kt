@@ -33,6 +33,7 @@ class StreamingJsonRequestBody<T : Any>(
     private val earlyReleaseMinBytes: Long = DEFAULT_EARLY_RELEASE_MIN_BYTES,
 ) : RequestBody() {
     private val payloadRef = AtomicReference<T?>(payload)
+    internal val jsonPayload: JsonObject? get() = payloadRef.get() as? JsonObject
     @Volatile
     private var cachedLength: Long = -1L
     @Volatile

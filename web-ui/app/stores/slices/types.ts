@@ -28,6 +28,7 @@ export interface ChatInputSlice {
     diceIds: string[];
   };
   clearDraft: (conversationId: string) => void;
+  finishDraftSubmission: (sourceKey: string, targetKey: string, submitted: Draft) => void;
   isEmpty: (conversationId: string) => boolean;
   getSubmitParts: (conversationId: string) => UIMessagePart[];
 }

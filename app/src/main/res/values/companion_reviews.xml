@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="review_automatic">Auto-revised %1$d/%2$d · Original kept</string>
+    <string name="review_manual">Revised from review · Original kept</string>
+    <string name="review_info">Checked</string>
+    <string name="review_suggestion">Suggestion</string>
+    <string name="review_critical">Critical issue</string>
+    <string name="review_expand">Show review</string>
+    <string name="review_collapse">Hide review</string>
+    <string name="review_revise">Revise reply</string>
+    <string name="review_next">Use next turn</string>
+    <string name="review_log">View run log</string>
+    <string name="review_open">Open companion chat</string>
+    <string name="review_ignore">Dismiss</string>
+    <string name="review_queued">Selected notes will go with your next message.</string>
+    <string name="review_keep_draft">Revising creates another version. The original stays available.</string>
+    <string name="review_history">For a previous version. Only the latest reply can be revised.</string>
+    <string name="review_private">Sharing with the main chat is off.</string>
+    <string name="review_busy">Wait for the main reply to finish.</string>
+    <string name="review_unavailable">Cannot apply now. Check the latest reply, recipient and pending tasks.</string>
+    <string name="review_running">%1$s reviewing</string>
+    <string name="review_waiting">%1$d queued</string>
+    <string name="review_stop">Stop</string>
+    <string name="review_stopping">Stopping…</string>
+    <string name="review_role_change">Role changed from %1$s to %2$s. Continue with the current role and its tools.</string>
+    <string name="review_switch">Role change</string>
+    <string name="review_cli_unsupported">For specialist calls, use built-in Antigravity or a chat model with tools.</string>
+    <string name="review_api_limit">New content alone needs about %1$d tokens. This model has room for %2$d. Split the material or switch models.</string>
+    <string name="review_continue_request">Review the previous unfinished turn and continue where it stopped. Check what has already been saved before acting. Do not repeat completed actions. Reply here.</string>
+    <string name="review_incomplete">Incomplete</string>
+    <string name="review_incomplete_hint">Unfinished tasks are listed for reference only. Open their logs for details.</string>
+    <string name="review_wrong_target">This report belongs to a different role, board or branch. You can still read it.</string>
+    <string name="review_auto_summaries">At the time of review, only the summaries of all suggestions and critical issues fit in the queue.</string>
+    <string name="review_auto_full">When this report was created, the queue had no room for the review notes.</string>
+    <string name="review_reference_full">There is not enough room in the queue. Your previous selection is unchanged. Select fewer notes or try again after other letters are sent.</string>
+    <string name="review_reference_too_long">One or more selected notes exceed 4,000 characters. Deselect them and try again. Your previous selection is unchanged.</string>
+</resources>

@@ -15,6 +15,7 @@ import me.rerere.ai.ui.metadataAs
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
+import me.rerere.rikkihub.data.ai.tools.SpecialistCapability
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.utils.JsonInstant
 
@@ -250,6 +251,9 @@ data class SubagentRunLog(
     val messages: List<UIMessage>? = null,
     /** 旧版 transcript; v2 日志也会附带, 仅在 messages 缺失/解析失败时使用 */
     val legacyTranscript: List<SubagentLegacyTurn> = emptyList(),
+    val runId: String? = null,
+    val resumedFromRunId: String? = null,
+    val capabilities: Set<SpecialistCapability>? = null,
 )
 
 /** 旧版 transcript 的一条记录 */
@@ -306,6 +310,11 @@ fun parseSubagentRunLog(text: String): SubagentRunLog? {
     }.orEmpty()
 
     return SubagentRunLog(
+        runId = string("run_id"),
+        resumedFromRunId = string("resumedFromRunId"),
+        capabilities = obj["capabilities"]?.jsonArrayOrNull?.mapNotNull { field ->
+            SpecialistCapability.entries.firstOrNull { it.name == field.jsonPrimitiveOrNull?.contentOrNull }
+        }?.toSet(),
         prompt = string("prompt"),
         description = string("description"),
         context = string("context"),

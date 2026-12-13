@@ -150,6 +150,38 @@ internal class BookHistoryStore(
 
     fun relativePath(file: File): String? = relative(file)
 
+    // A workspace lock orders operations. A review spans a whole reply, possibly several operations.
+    @Synchronized
+    fun checkTurnAccess(
+        file: File,
+        source: HistorySource.Ai,
+        companions: Set<TurnKey>,
+        generating: (String, String) -> Boolean,
+    ) {
+        val path = relative(file) ?: return
+        val turn = source.turn
+        val previous = turnTable.get(turn)
+        if (companions.isEmpty() && previous == null) return
+        val conflicts = companions.isNotEmpty() && turnTable.all().any { record ->
+            record.finishedAt == null && record.key != turn && (source.companion || record.key in companions) &&
+                record.files.values.any { it.path == path || it.path.startsWith("$path/") } &&
+                generating(record.conversationId, record.messageId)
+        }
+        if (conflicts) throw me.rerere.workspace.WorkspaceLockedException(
+            "$path is being edited by another reply. Retry after it finishes and re-read the file.",
+        )
+        // Resuming a tool after approval must not incorporate an intervening companion's edit in the old diff.
+        if (previous != null) {
+            val tracked = index()[path] ?: return
+            val last = tracked.head?.source as? HistorySource.Ai ?: return
+            if (tracked.key in previous.files && last.turn != turn && (last.companion || source.companion)) {
+                throw me.rerere.workspace.WorkspaceLockedException(
+                    "$path has changed in another reply. Start a new turn and re-read the file.",
+                )
+            }
+        }
+    }
+
     // ---- 进程内写入（钩子） ------------------------------------------------------------------
 
     /**

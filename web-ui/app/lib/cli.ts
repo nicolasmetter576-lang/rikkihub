@@ -2,6 +2,7 @@ import api, { ApiError } from "~/services/api";
 import type {
   AgyProfileMode,
   CliPermissionMode,
+  CompressStateDto,
   CliRuntimeEvent,
   ConversationCliSession,
   CustomCliAgentConfig,
@@ -56,6 +57,150 @@ export function isCliControlForbiddenError(error: unknown): boolean {
   return error instanceof ApiError && error.errorCode === WEB_CLI_CONTROL_FORBIDDEN_CODE;
 }
 
+export type CliPanelSection = "status" | "model" | "mode" | "effort";
+
+export function cliPanelSection(command: CliLocalCommand): CliPanelSection | null {
+  switch (command) {
+    case "/model": return "model";
+    case "/mode": return "mode";
+    case "/status": return "status";
+    case "/thinking":
+    case "/effort": return "effort";
+    case "/restart":
+    case "/login": return null;
+  }
+}
+
+interface CliChoice {
+  id: string;
+  name: string;
+  description?: string | null;
+}
+
+interface CliOption {
+  id: string;
+  name: string;
+  category?: string | null;
+  currentValue: string;
+  options: CliChoice[];
+}
+
+interface CliCommand {
+  name: string;
+  description: string;
+  inputHint?: string | null;
+}
+
+interface CliRuntimeInfo {
+  configOptions: CliOption[];
+  models: CliChoice[];
+  currentModelId?: string | null;
+  modes: CliChoice[];
+  currentModeId?: string | null;
+  commandsReady?: boolean;
+  commands: CliCommand[];
+}
+
+export interface CliRuntimeSnapshot {
+  active: boolean;
+  conversationId: string;
+  agentId?: string | null;
+  busy: boolean;
+  runtime?: CliRuntimeInfo | null;
+  catalog?: CliRuntimeInfo | null;
+  revision?: number;
+  effectiveProfileMode?: AgyProfileMode | null;
+  compactSupported?: boolean;
+  optionControl?: boolean;
+}
+
+export interface CliOptionGroup extends CliOption {
+  kind: "config" | "model" | "mode";
+  section: CliPanelSection | null;
+}
+
+export function cliOptionGroups(snapshot: CliRuntimeSnapshot): CliOptionGroup[] {
+  const info = snapshot.catalog ?? snapshot.runtime;
+  if (!info) return [];
+  const groups: CliOptionGroup[] = info.configOptions.map((option) => {
+    const key = option.category ?? option.id;
+    const section = key === "model" || key === "mode" ? key
+      : ["thought_level", "effort", "thinking", "reasoning_effort"].includes(key) ? "effort" : null;
+    return { ...option, section, kind: "config" };
+  });
+  for (const key of ["model", "mode"] as const) {
+    const options = key === "model" ? info.models : info.modes;
+    const currentValue = key === "model" ? info.currentModelId : info.currentModeId;
+    if (options.length && !groups.some((item) => item.section === key)) {
+      groups.push({ kind: key, section: key, id: key, options, name: "", currentValue: currentValue ?? "" });
+    }
+  }
+  return groups;
+}
+
+export function cliSuggestions(value: string, session: ConversationCliSession, snapshot?: CliRuntimeSnapshot | null) {
+  if (!/^\/[^\s/]*$/u.test(value)) return [];
+  const search = value.slice(1).toLowerCase();
+  const items = new Map<string, { name: string; source: "app" | "agent" | "pending"; detail?: string }>();
+  for (const command of CLI_LOCAL_COMMANDS) {
+    if (command === "/login" || (command === "/thinking" && !search.startsWith("th"))) continue;
+    items.set(command.slice(1), { name: command.slice(1), source: "app" });
+  }
+  const agy = session.agentId === "builtin:agy";
+  const live = snapshot?.active && snapshot.agentId === session.agentId ? snapshot.runtime : null;
+  if (agy && snapshot?.compactSupported) items.set("compact", { name: "compact", source: "app" });
+  if (live?.commandsReady) {
+    for (const cmd of live.commands) {
+      const name = cmd.name.replace(/^\//u, "");
+      if (!name || /[\s/\p{Cc}]/u.test(name) || items.has(name)) continue;
+      items.set(name, { name, source: "agent", detail: cmd.inputHint || cmd.description.split("\n")[0].slice(0, 90) });
+    }
+  } else if (agy) {
+    for (const name of ["plan", "learn"]) items.set(name, { name, source: "pending" });
+  }
+  return [...items.values()].filter((item) => item.name.toLowerCase().startsWith(search));
+}
+
+export function cliCompactInput(value: string): string | null {
+  const text = value.trimStart();
+  return /^\/compact(?:\s|$)/u.test(text) ? text.slice("/compact".length).trimStart() : null;
+}
+
+export function fetchCliRuntime(id: string, signal?: AbortSignal) {
+  return api.get<CliRuntimeSnapshot>(`conversations/${id}/cli/runtime`, { signal, retry: 0, cache: "no-store" });
+}
+
+export interface CliCompactRequest {
+  operationId: string;
+  expectedRevision: number;
+  useAppSummary: boolean;
+  followUp: string;
+  fileIds: number[];
+  review: boolean;
+  confirmMultiple?: boolean;
+}
+
+export async function requestCliCompact(
+  id: string, request: CliCompactRequest, confirm: (code: string, message: string) => boolean,
+): Promise<CompressStateDto | null> {
+  const payload = { target: "main", ...request };
+  for (;;) {
+    try {
+      const response = await api.post<{ state: CompressStateDto }>(`conversations/${id}/cli/compact`, payload, { retry: 0 });
+      return response.state;
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.code !== 409) throw err;
+      if (err.errorCode === "CLI_APP_SUMMARY_REQUIRED" && !payload.useAppSummary) {
+        if (!confirm(err.errorCode, err.message)) return null;
+        payload.useAppSummary = true;
+      } else if (err.errorCode === "CLI_MULTIPLE_REQUESTS" && !payload.confirmMultiple) {
+        if (!confirm(err.errorCode, err.message)) return null;
+        payload.confirmMultiple = true;
+      } else throw err;
+    }
+  }
+}
+
 export interface UpdateConversationCliRequest {
   agentId?: string | null;
   permissionMode?: "ask" | "auto";
@@ -106,6 +251,19 @@ export interface AgyContextPreviewDto {
   workspaceMainAgents: string[];
   workspaceSubagents: string[];
   projectedSubagentPresets?: string[];
+  companionMode?: "SOLO" | "FUSION" | "TRINE" | null;
+  companionName?: string | null;
+  canRequest?: boolean;
+  controlledSpecialists?: {
+    key: string;
+    name: string;
+    description: string;
+    model: string;
+    tools: string[];
+    acceptsContext: boolean;
+    viewOnlyEditor: boolean;
+  }[];
+  specialistUnavailable?: Record<string, string>;
   agentProfileHash: string;
   generatedAgentFrontmatter?: string;
   stableSections?: AgyContextSectionDto[];
@@ -180,6 +338,7 @@ export interface ConversationCliPreviewResponse {
   conversationId: string;
   preview: AgyContextPreviewDto;
   trace: AgyTranscriptTraceDto;
+  limited?: boolean;
 }
 
 export interface AgyGuardConfigDto {
@@ -258,7 +417,7 @@ export async function updateSharedCliWorkspace(workspaceId: string | null): Prom
 export async function fetchConversationCliPreview(
   conversationId: string,
 ): Promise<ConversationCliPreviewResponse> {
-  return api.get<ConversationCliPreviewResponse>(`conversations/${conversationId}/cli/preview`);
+  return api.get<ConversationCliPreviewResponse>(`conversations/${conversationId}/cli/preview`, { cache: "no-store" });
 }
 
 export const SHARED_CLI_HOST_ID = "__shared_runtime__";

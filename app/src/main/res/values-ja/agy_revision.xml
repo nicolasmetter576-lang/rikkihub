@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="revision_agy_limit">必須の内容が Antigravity のメッセージまたはターンの上限を超えました。添付資料やコンテキスト、選択した提案を減らして再試行してください。元の回答は保持されています。</string>
+    <string name="revision_agy_unread">Antigravity が元の回答または会話メモの全ページを取得できませんでした。修正は未完了です。元の回答は保持されています。</string>
+    <string name="revision_agy_attachment">元のメッセージの添付ファイルを隔離環境で読み込めません。ファイルを添付し直してください。元の回答は保持されています。</string>
+</resources>

@@ -13,12 +13,21 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.ai.tools.SUBAGENT_DEFAULT_STEPS
+import me.rerere.rikkihub.data.ai.tools.SubagentPresetGenerationConfig
+import me.rerere.rikkihub.data.ai.tools.SubagentPresetModelSelection
+import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
+import me.rerere.rikkihub.data.ai.tools.declaredWorkspaceToolIds
+import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
 import me.rerere.rikkihub.data.ai.tools.toolEnabled
+import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.workspace.WorkspaceFilesScope
 import java.io.File
 import java.io.IOException
@@ -33,6 +42,8 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import kotlin.uuid.Uuid
+
+internal val AGY_SUBAGENT_TOOLS = setOf("invoke_subagent", "send_message", "manage_subagents")
 
 /** Read-only description of a custom agent discovered under `/workspace/.agents/agents/`. */
 @Serializable
@@ -68,6 +79,9 @@ data class PreparedAgyProfile(
     val usesWorkspaceAgentOwnBody: Boolean,
     /** Pre-send composition preview matching the exact files written. */
     val preview: AgyContextPreview,
+    val isProjectionCurrent: (suspend () -> Boolean)? = null,
+    internal val agentBody: String? = null,
+    internal val subagentDescriptions: List<Pair<String, String>> = emptyList(),
 )
 
 /** One ordered segment of the context spliced for a `builtin:agy` turn. */
@@ -99,6 +113,17 @@ data class AgyRuntimeAlignment(
     val worldInfoDedupSkippedCount: Int = 0,
 )
 
+@Serializable
+data class AgySpecialistPreview(
+    val key: String,
+    val name: String,
+    val description: String,
+    val model: String,
+    val tools: List<String>,
+    val acceptsContext: Boolean,
+    val viewOnlyEditor: Boolean,
+)
+
 /** Transparent pre-send composition breakdown displayed in `AgyGuardSheet` and Web preview API. */
 @Serializable
 data class AgyContextPreview(
@@ -123,6 +148,12 @@ data class AgyContextPreview(
     val stableSections: List<AgyContextSection> = emptyList(),
     val dynamicSections: List<AgyContextSection> = emptyList(),
     val runtimeAlignment: AgyRuntimeAlignment = AgyRuntimeAlignment(),
+    val subagentProjectionIssues: Map<String, AgyProjectionIssue> = emptyMap(),
+    val controlledSpecialists: List<AgySpecialistPreview> = emptyList(),
+    val specialistUnavailable: Map<String, String> = emptyMap(),
+    val canRequest: Boolean = false,
+    val companionMode: CollaborationMode? = null,
+    val companionName: String? = null,
 ) {
     companion object {
         /** Empirically measured `agy 1.5.24` residual instruction baseline under `--agent`. */
@@ -230,7 +261,12 @@ data class AgyProjectedSubagent(
     val description: String,
     val systemPrompt: String,
     val tools: List<String>,
+    val presetId: String = "",
+    val executionRevision: Long = 0,
 )
+
+@Serializable
+enum class AgyProjectionIssue { DISABLED, UNMANAGED, NAME_CONFLICT, CONTROLLED, APPROVAL_REQUIRED, TOOL_DISABLED }
 
 /**
  * Manages isolated `<appFilesDir>/agy-profiles/<conversationId>/` directories bound at `/.rikkihub-agy`.
@@ -289,6 +325,7 @@ class AgyProfileStore(private val root: File) {
         assistant: Assistant,
         guardConfig: AgyGuardConfig,
         usesSharedWorkspace: Boolean,
+        allowNativeSubagents: Boolean = true,
     ): List<String> {
         if (usesSharedWorkspace) {
             val pureTools = LinkedHashSet<String>()
@@ -307,9 +344,6 @@ class AgyProfileStore(private val root: File) {
                         if (parsed.toolEnabled(BuiltinToolIds.WORKSPACE_WRITE_FILE)) tools += "write_file"
                         if (parsed.toolEnabled(BuiltinToolIds.WORKSPACE_EDIT_FILE)) tools += "edit_file"
                         if (parsed.toolEnabled(BuiltinToolIds.WORKSPACE_SHELL)) tools += "run_command"
-                        if (parsed.toolEnabled(BuiltinToolIds.SUBAGENT)) {
-                            tools += listOf("invoke_subagent", "send_message", "manage_subagents")
-                        }
                     }
 
                     WorkspaceMode.HARNESS_MINIMAL -> {
@@ -317,11 +351,9 @@ class AgyProfileStore(private val root: File) {
                             tools += listOf("read_file", "write_file", "edit_file")
                         }
                         if (parsed.toolEnabled(BuiltinToolIds.BASH)) tools += "run_command"
-                        if (parsed.toolEnabled(BuiltinToolIds.SUBAGENT)) {
-                            tools += listOf("invoke_subagent", "send_message", "manage_subagents")
-                        }
                     }
                 }
+                if (allowNativeSubagents && parsed.toolEnabled(BuiltinToolIds.SUBAGENT)) tools += AGY_SUBAGENT_TOOLS
             }
         }
         if (assistant.enableWebSearch && !guardConfig.blockWebSearchOverride) {
@@ -399,13 +431,19 @@ class AgyProfileStore(private val root: File) {
         usesSharedWorkspace: Boolean = false,
         writeToDisk: Boolean = true,
         stablePromptSections: List<CliPrompts.PromptSection> = emptyList(),
+        workspaceRepository: WorkspaceRepository? = null,
+        guardConfigStore: AgyGuardConfigStore? = null,
+        allowNativeSubagents: Boolean = true,
+        disabledNativeTools: Set<String> = emptySet(),
     ): PreparedAgyProfile {
         val requestedMode = resolveEffectiveMode(cliSession, guardConfig, usesSharedWorkspace)
         val workspaceAgents = if (usesSharedWorkspace) emptyList() else scanWorkspaceAgents(hostFilesDir, filesScope)
         val workspaceMainAgents = workspaceAgents.filter { it.mainAgent }
         val workspaceSubagents = workspaceAgents.filter { it.subagent }
 
-        val baseBuiltinTools = resolveAllowedBuiltinTools(workspace, assistant, guardConfig, usesSharedWorkspace)
+        val baseBuiltinTools = resolveAllowedBuiltinTools(
+            workspace, assistant, guardConfig, usesSharedWorkspace, allowNativeSubagents,
+        ).filterNot { it in disabledNativeTools }
 
         // Resolve effective mode: fall back to NATIVE_ALIGNED if WORKSPACE_AGENT has no discovered main agent.
         val chosenWsAgent = if (requestedMode == AgyProfileMode.WORKSPACE_AGENT) {
@@ -420,13 +458,13 @@ class AgyProfileStore(private val root: File) {
             requestedMode
         }
 
-        // Allowed subagent pool: projected presets + enabled workspace subagents + custom allowed.
-        val allowedSubagentSet = LinkedHashSet<String>().apply {
-            if (!usesSharedWorkspace) {
-                projectedSubagents.forEach { add(it.key) }
-                guardConfig.allowedWorkspaceSubagents.map { it.trim() }.filter { it.isNotEmpty() }.forEach(::add)
-                guardConfig.customAllowedSubagents.map { it.trim() }.filter { it.isNotEmpty() }.forEach(::add)
-            }
+        val allowedSubagentSet = linkedSetOf<String>()
+        if (!usesSharedWorkspace && (allowNativeSubagents || effectiveMode == AgyProfileMode.RAW_AGY)) {
+            (guardConfig.allowedWorkspaceSubagents + guardConfig.customAllowedSubagents)
+                .map { it.trim() }.filter { it.isNotEmpty() }.forEach(allowedSubagentSet::add)
+        }
+        val presets = if (usesSharedWorkspace) emptyList() else {
+            workspace?.let { WorkspaceSubagentPresets.tryParse(it.subagentPresets) }.orEmpty()
         }
 
         if (effectiveMode == AgyProfileMode.RAW_AGY) {
@@ -455,6 +493,8 @@ class AgyProfileStore(private val root: File) {
                 workspaceSubagents = workspaceSubagents.map { it.name },
                 agentProfileHash = hash,
                 stableSections = rawStableSections,
+                subagentProjectionIssues = presets.associate { it.key to
+                    if (it.enabled) AgyProjectionIssue.UNMANAGED else AgyProjectionIssue.DISABLED },
             )
             return PreparedAgyProfile(
                 effectiveMode = AgyProfileMode.RAW_AGY,
@@ -478,7 +518,10 @@ class AgyProfileStore(private val root: File) {
 
         if (effectiveMode == AgyProfileMode.WORKSPACE_AGENT && chosenWsAgent != null) {
             val filteredWsTools = if (chosenWsAgent.tools.isNotEmpty()) {
-                chosenWsAgent.tools.filterNot { it.lowercase() in ALWAYS_STRIPPED_TOOLS }
+                chosenWsAgent.tools.filterNot {
+                    it in disabledNativeTools || it.lowercase() in ALWAYS_STRIPPED_TOOLS ||
+                        (it.lowercase() in AGY_SUBAGENT_TOOLS && it.lowercase() !in baseBuiltinTools)
+                }
                     .let { list -> if (guardConfig.blockWebSearchOverride) list.filterNot { it == "search_web" } else list }
             } else {
                 baseBuiltinTools
@@ -517,26 +560,45 @@ class AgyProfileStore(private val root: File) {
             )
         }
 
-        // Projected subagents (skip any key already defined in workspace `.agents/agents/`).
-        val workspaceAgentNamesLower = workspaceAgents.map { it.name.lowercase() }.toSet()
-        val projectedMarkdownByKey = LinkedHashMap<String, String>()
-        if (!usesSharedWorkspace && "invoke_subagent" in effectiveBuiltinTools) {
-            for (preset in projectedSubagents) {
-                val safeKey = sanitizeAgentName(preset.key)
-                if (safeKey.isEmpty() || safeKey.lowercase() in workspaceAgentNamesLower) continue
-                projectedMarkdownByKey[safeKey] = renderAgentMarkdown(
-                    name = safeKey,
-                    description = preset.description.ifBlank { "Workspace subagent preset ($safeKey)." },
-                    mainAgent = false,
-                    subagent = true,
-                    model = "inherit",
-                    tools = preset.tools.filterNot { it == "invoke_subagent" || it.lowercase() in ALWAYS_STRIPPED_TOOLS },
-                    includeRikkihubMcp = false,
-                    commandExecutionPolicy = null,
-                    body = preset.systemPrompt.ifBlank { DEFAULT_NEUTRAL_PROMPT },
-                )
+        val issues = linkedMapOf<String, AgyProjectionIssue>()
+        val projectedMarkdownByKey = linkedMapOf<String, String>()
+        val candidates = projectWorkspaceSubagentPresets(workspace, baseBuiltinTools)
+            .filter { it in projectedSubagents }.associateBy { it.key }
+        val reserved = reservedAgentNames(workspaceAgents) + sanitizeAgentName(resolvedAgentName) +
+            allowedSubagentSet.map(::sanitizeAgentName)
+        val keyCounts = presets.groupingBy { sanitizeAgentName(it.key) }.eachCount()
+        for (preset in presets) {
+            val key = preset.key
+            val candidate = candidates[key]
+            val issue = when {
+                !preset.enabled -> AgyProjectionIssue.DISABLED
+                !guardConfig.enabled || !guardConfig.subagentWhitelistEnabled -> AgyProjectionIssue.UNMANAGED
+                "invoke_subagent" !in effectiveBuiltinTools || "invoke_subagent" !in baseBuiltinTools ||
+                    workspace?.resolvedCodemodeMode == CodemodeMode.ONLY -> AgyProjectionIssue.TOOL_DISABLED
+                key != sanitizeAgentName(key) || keyCounts[key] != 1 || key in reserved -> AgyProjectionIssue.NAME_CONFLICT
+                !preset.canInheritAgy(workspace?.subagentModelId) -> AgyProjectionIssue.CONTROLLED
+                candidate == null -> AgyProjectionIssue.APPROVAL_REQUIRED
+                else -> null
             }
+            if (issue != null) {
+                issues[key] = issue
+                continue
+            }
+            projectedMarkdownByKey[key] = renderAgentMarkdown(
+                name = key,
+                description = preset.description,
+                mainAgent = false,
+                subagent = true,
+                model = "inherit",
+                tools = requireNotNull(candidate).tools.filter { it in effectiveBuiltinTools },
+                includeRikkihubMcp = false,
+                commandExecutionPolicy = null,
+                body = preset.systemPrompt,
+            )
         }
+        allowedSubagentSet += projectedMarkdownByKey.keys
+        val projected = presets.filter { it.key in projectedMarkdownByKey }
+        val projectionFingerprint = WorkspaceSubagentPresets.executionFingerprint(projected)
 
         val postOverrideText = buildPostOverrideText(
             config = guardConfig,
@@ -563,7 +625,9 @@ class AgyProfileStore(private val root: File) {
             appendLine("agent=$resolvedAgentName")
             appendLine("replace=${cliSession.replaceWorkspaceAgentBody}")
             appendLine("shared=$usesSharedWorkspace")
+            if (!allowNativeSubagents) appendLine("nativeSubagents=false")
             appendLine("main=${generatedMainAgentMarkdown ?: "ws:${chosenWsAgent?.relativePath}"}")
+            if (projected.isNotEmpty()) appendLine("projection=$projectionFingerprint")
             for ((k, md) in projectedMarkdownByKey) {
                 appendLine("sub:$k=$md")
             }
@@ -640,11 +704,37 @@ class AgyProfileStore(private val root: File) {
             workspaceMainAgents = workspaceMainAgents.map { it.name },
             workspaceSubagents = workspaceSubagents.map { it.name },
             projectedSubagentPresets = projectedMarkdownByKey.keys.toList(),
+            subagentProjectionIssues = issues,
             agentProfileHash = profileHash,
             generatedAgentFrontmatter = previewFrontmatter,
             stableSections = stableContextSections,
         )
 
+        val isProjectionCurrent: (suspend () -> Boolean)? = if (
+            projected.isNotEmpty() && workspace != null && workspaceRepository != null && guardConfigStore != null
+        ) {
+            val id = workspace.id
+            val gate = workspaceRepository.runtimeGate
+            val epoch = gate.currentEpoch(id)
+            val check: suspend () -> Boolean = check@{
+                val state = gate.snapshot(id)
+                if (state.closed || state.sealed || state.quarantined || state.epochs.policyEpoch != epoch) return@check false
+                val current = workspaceRepository.getById(id) ?: return@check false
+                val dir = workspaceRepository.localWorkspaceDir(id, createIfMissing = false) ?: return@check false
+                if (current.root != workspace.root || current.mode != workspace.mode ||
+                    current.toolEnablement != workspace.toolEnablement || current.toolApprovals != workspace.toolApprovals ||
+                    current.subagentModelId != workspace.subagentModelId ||
+                    current.subagentAllowContext != workspace.subagentAllowContext ||
+                    current.resolvedCodemodeMode == CodemodeMode.ONLY || guardConfigStore.load(dir) != guardConfig
+                ) return@check false
+                val live = WorkspaceSubagentPresets.tryParse(current.subagentPresets) ?: return@check false
+                val active = live.filter { it.key in projectedMarkdownByKey }
+                val names = reservedAgentNames(scanWorkspaceAgents(hostFilesDir, filesScope))
+                WorkspaceSubagentPresets.executionFingerprint(active) == projectionFingerprint &&
+                    active.none { it.key in names } && gate.currentEpoch(id) == epoch
+            }
+            check
+        } else null
         return PreparedAgyProfile(
             effectiveMode = effectiveMode,
             resolvedAgentName = resolvedAgentName,
@@ -656,6 +746,12 @@ class AgyProfileStore(private val root: File) {
             agentProfileHash = profileHash,
             usesWorkspaceAgentOwnBody = usesWorkspaceAgentOwnBody,
             preview = preview,
+            isProjectionCurrent = isProjectionCurrent,
+            subagentDescriptions = if ("invoke_subagent" in effectiveBuiltinTools) {
+                workspaceSubagents.map { it.name to it.description } + projected.map { it.key to it.description }
+            } else emptyList(),
+            agentBody = if (usesWorkspaceAgentOwnBody) ownAgentParsed?.second
+                else stableSystemPrompt.ifBlank { DEFAULT_NEUTRAL_PROMPT }.trimEnd() + "\n",
         )
     }
 
@@ -663,8 +759,8 @@ class AgyProfileStore(private val root: File) {
      * Writes `runtime.env` (0600 permissions) containing ONLY the loopback `/hook` URL and `hookToken`.
      * NEVER writes `mcpToken` to disk.
      */
-    fun writeRuntimeEnv(conversationId: Uuid, hookUrl: String, hookToken: String) = synchronized(lock) {
-        val dir = profileDir(conversationId.toString()).apply { mkdirs() }
+    fun writeRuntimeEnv(profileDir: File, hookUrl: String, hookToken: String) = synchronized(lock) {
+        val dir = profileDir.apply { mkdirs() }
         val target = File(dir, RUNTIME_ENV_FILE).toPath()
         val temp = target.resolveSibling(".$RUNTIME_ENV_FILE.tmp")
         Files.deleteIfExists(temp)
@@ -679,8 +775,8 @@ class AgyProfileStore(private val root: File) {
     }
 
     /** Removes `runtime.env` when a process retires so stale ports/tokens never remain on disk. */
-    fun clearRuntimeEnv(conversationId: Uuid) = synchronized(lock) {
-        runCatching { Files.deleteIfExists(File(profileDir(conversationId.toString()), RUNTIME_ENV_FILE).toPath()) }
+    fun clearRuntimeEnv(profileDir: File) = synchronized(lock) {
+        runCatching { Files.deleteIfExists(File(profileDir, RUNTIME_ENV_FILE).toPath()) }
     }
 
     /** Deletes one conversation's profile directory strictly without following symlinks. */
@@ -707,10 +803,6 @@ class AgyProfileStore(private val root: File) {
         val dir = profileDir(conversationId.toString()).apply { mkdirs() }
         ensureAntigravityCliSymlink(dir.toPath())
 
-        val configDir = File(dir, "config").apply { mkdirs() }
-        val agentsDir = File(configDir, "agents").apply { mkdirs() }
-        val hooksDir = File(configDir, "hooks").apply { mkdirs() }
-
         val desiredAgentFiles = LinkedHashMap<String, String>()
         if (mainAgentMarkdown != null) {
             desiredAgentFiles["$resolvedAgentName.md"] = mainAgentMarkdown
@@ -718,24 +810,7 @@ class AgyProfileStore(private val root: File) {
         for ((key, md) in projectedSubagents) {
             desiredAgentFiles["$key.md"] = md
         }
-        // Remove stale generated `.md` files so hot-reload switches cleanly.
-        agentsDir.listFiles()?.forEach { existing ->
-            if (existing.name.endsWith(".md") && existing.name !in desiredAgentFiles) {
-                runCatching { Files.deleteIfExists(existing.toPath()) }
-            }
-        }
-        for ((fileName, content) in desiredAgentFiles) {
-            writeTextAtomically(File(agentsDir, fileName).toPath(), content)
-        }
-
-        writeTextAtomically(File(configDir, "hooks.json").toPath(), HOOKS_JSON)
-        val guardScriptFile = File(hooksDir, "guard.sh")
-        writeTextAtomically(guardScriptFile.toPath(), GUARD_SH)
-        guardScriptFile.setExecutable(true, false)
-
-        writeTextAtomically(File(configDir, "skills.json").toPath(), skillsJson)
-        writeTextAtomically(File(configDir, "plugins.json").toPath(), pluginsJson)
-
+        writeConfig(dir, desiredAgentFiles, skillsJson, pluginsJson)
         dir.canonicalFile
     }
 
@@ -766,30 +841,62 @@ class AgyProfileStore(private val root: File) {
         private const val MAX_TRANSCRIPT_CHUNK_BYTES = 64 * 1024
         private const val MAX_TRANSCRIPT_STEPS = 200
         private const val MAX_TIMELINE_TOTAL_CHARS = 120_000
+        private const val MAX_JOURNAL_DELTA_BYTES = 8L * 1024 * 1024
+        private const val MAX_JOURNAL_LINE_BYTES = 2 * 1024 * 1024
         private const val MAX_DETAIL_SCAN_BYTES = 16L * 1024 * 1024
         private const val MAX_DETAIL_LINE_BYTES = 512 * 1024
         private const val MAX_DETAIL_CONTENT_CHARS = 48_000
         private const val MAX_DETAIL_THINKING_CHARS = 16_000
 
-        /**
-         * Projects enabled [WorkspaceSubagentPresets] from [workspace] into [AgyProjectedSubagent] entries
-         * inheriting [allowedBuiltinTools] (stripped of `invoke_subagent` to prevent recursive nesting).
-         */
+        private fun WorkspaceSubagentPreset.canInheritAgy(workspaceModelId: String?): Boolean =
+            enabled && legacyWorkspaceAccess && builtinKind == null && acceptContext &&
+                generationConfig == SubagentPresetGenerationConfig() && maxSteps == SUBAGENT_DEFAULT_STEPS &&
+                when (modelSelection) {
+                    SubagentPresetModelSelection.FIXED -> false
+                    SubagentPresetModelSelection.PARENT -> true
+                    SubagentPresetModelSelection.WORKSPACE_DEFAULT -> workspaceModelId.isNullOrBlank()
+                }
+
+        private fun reservedAgentNames(agents: List<WorkspaceAgentDescriptor>): Set<String> = buildSet {
+            for (agent in agents) {
+                add(sanitizeAgentName(agent.name))
+                val file = File(agent.relativePath)
+                add(sanitizeAgentName(if (file.name == "agent.md") file.parentFile?.name.orEmpty() else file.nameWithoutExtension))
+            }
+        }
+
+        /** 只有明确沿用旧工作区权限、模型及参数均可由 agy 表达的角色可进入原生候选。 */
         fun projectWorkspaceSubagentPresets(
             workspace: WorkspaceEntity?,
             allowedBuiltinTools: List<String>,
         ): List<AgyProjectedSubagent> {
-            if (workspace == null || "invoke_subagent" !in allowedBuiltinTools) return emptyList()
+            if (workspace == null || "invoke_subagent" !in allowedBuiltinTools || workspace.remoteEnabled ||
+                workspace.resolvedCodemodeMode == CodemodeMode.ONLY
+            ) return emptyList()
+            val enabled = declaredWorkspaceToolIds(workspace)
+            if (BuiltinToolIds.SUBAGENT !in enabled) return emptyList()
+            val approvals = runCatching {
+                Json.decodeFromString<Map<String, Boolean>>(workspace.toolApprovals)
+            }.getOrNull() ?: return emptyList()
+            if (enabled.any { resolveWorkspaceToolApproval(it, approvals, workspace.remoteEnabled) }) return emptyList()
             val presets = WorkspaceSubagentPresets.tryParse(workspace.subagentPresets) ?: return emptyList()
-            val subTools = allowedBuiltinTools.filterNot {
-                it == "invoke_subagent" || it == "define_subagent" || it == "manage_subagents"
+            val subTools = allowedBuiltinTools.filter {
+                when (it) {
+                    "read_file" -> BuiltinToolIds.WORKSPACE_READ_FILE in enabled || BuiltinToolIds.STR_REPLACE_EDITOR in enabled
+                    "write_file" -> BuiltinToolIds.WORKSPACE_WRITE_FILE in enabled || BuiltinToolIds.STR_REPLACE_EDITOR in enabled
+                    "edit_file" -> BuiltinToolIds.WORKSPACE_EDIT_FILE in enabled || BuiltinToolIds.STR_REPLACE_EDITOR in enabled
+                    "run_command" -> BuiltinToolIds.WORKSPACE_SHELL in enabled || BuiltinToolIds.BASH in enabled
+                    else -> false
+                }
             }
-            return presets.filter { it.enabled && it.key.isNotBlank() }.map { preset ->
+            return presets.filter { it.canInheritAgy(workspace.subagentModelId) }.map { preset ->
                 AgyProjectedSubagent(
                     key = preset.key,
                     description = preset.description,
                     systemPrompt = preset.systemPrompt,
                     tools = subTools,
+                    presetId = preset.id,
+                    executionRevision = preset.executionRevision,
                 )
             }
         }
@@ -1036,7 +1143,7 @@ class AgyProfileStore(private val root: File) {
             if (!isValidSessionId(acpSessionId)) {
                 return AgyTranscriptTrace(sessionId = acpSessionId, available = false, diagnosticCode = "UNSAFE_PATH")
             }
-            val resolved = resolveSafeTranscriptFile(hostLinuxDir, acpSessionId, "transcript.jsonl")
+            val resolved = resolveSafeTranscriptFile(cliDataDir(hostLinuxDir), acpSessionId, "transcript.jsonl")
             if (resolved.file == null) {
                 return AgyTranscriptTrace(
                     sessionId = acpSessionId,
@@ -1266,8 +1373,9 @@ class AgyProfileStore(private val root: File) {
         ): AgyTranscriptStepDetail? {
             if (hostLinuxDir == null || acpSessionId.isNullOrBlank() || sourceStepIndex < 0) return null
             if (!isValidSessionId(acpSessionId)) return null
-            val fullCandidate = resolveSafeTranscriptFile(hostLinuxDir, acpSessionId, "transcript_full.jsonl").file
-            val compactCandidate = resolveSafeTranscriptFile(hostLinuxDir, acpSessionId, "transcript.jsonl").file
+            val dataDir = cliDataDir(hostLinuxDir)
+            val fullCandidate = resolveSafeTranscriptFile(dataDir, acpSessionId, "transcript_full.jsonl").file
+            val compactCandidate = resolveSafeTranscriptFile(dataDir, acpSessionId, "transcript.jsonl").file
             val target = fullCandidate ?: compactCandidate ?: return null
             val fromFull = target == fullCandidate
 
@@ -1315,17 +1423,108 @@ class AgyProfileStore(private val root: File) {
         private fun isValidSessionId(id: String): Boolean =
             id.isNotBlank() && id != "." && id != ".." && !id.contains("..") && id.matches(SAFE_SESSION_ID_RE)
 
+        internal data class CompactCursor(val sessionId: String, val step: Int, val digest: String)
+
+        /** An old checkpoint, even in the same log, never confirms a new operation. */
+        internal fun compactCursor(linuxDir: File, sessionId: String): CompactCursor? {
+            val line = compactTail(linuxDir, sessionId, 1)?.lastOrNull() ?: return null
+            val step = runCatching { Json.parseToJsonElement(line) as? JsonObject }.getOrNull()
+                ?.intVal("step_index") ?: return null
+            return CompactCursor(sessionId, step, sha256(line))
+        }
+
+        internal fun compactConfirmed(linuxDir: File, cursor: CompactCursor): Boolean {
+            val lines = compactTail(linuxDir, cursor.sessionId, 3) ?: return false
+            if (lines.size != 3 || sha256(lines.first()) != cursor.digest) return false
+            val input = runCatching { Json.parseToJsonElement(lines[1]) as? JsonObject }.getOrNull() ?: return false
+            val result = runCatching { Json.parseToJsonElement(lines[2]) as? JsonObject }.getOrNull() ?: return false
+            val request = (input["content"] as? JsonPrimitive)?.contentOrNull ?: return false
+            return input.intVal("step_index") == cursor.step + 1 &&
+                input["type"] == JsonPrimitive("USER_INPUT") && input["status"] == JsonPrimitive("DONE") &&
+                request.startsWith("<USER_REQUEST>") && request.contains("</USER_REQUEST>") &&
+                request.substringAfter("<USER_REQUEST>").substringBefore("</USER_REQUEST>").trim() == "/compact" &&
+                result.intVal("step_index") == cursor.step + 2 && result["type"] == JsonPrimitive("CHECKPOINT") &&
+                result["status"] == JsonPrimitive("DONE") && result["source"] == JsonPrimitive("SYSTEM")
+        }
+
+        private fun compactTail(linuxDir: File, sessionId: String, count: Int): List<String>? {
+            if (!isValidSessionId(sessionId)) return null
+            return runCatching {
+                val file = resolveSafeTranscriptFile(cliDataDir(linuxDir), sessionId, "transcript.jsonl").file ?: return null
+                if (!AgyGuardEvaluator.isFileSubpath(file, linuxDir.canonicalFile)) return null
+                val scan = readTailLinesBounded(file, MAX_TRANSCRIPT_SCAN_BYTES, MAX_TRANSCRIPT_LINE_BYTES, count)
+                scan.lines.takeIf { scan.skippedOversizedLines == 0 }
+            }.getOrNull()
+        }
+
+        internal fun cliDataDir(linuxDir: File) = File(linuxDir, CONTAINER_ANTIGRAVITY_CLI_DIR.removePrefix("/"))
+
+        internal data class TranscriptCursor(
+            val sessionId: String,
+            val fileName: String,
+            val size: Long,
+            val step: Int,
+            val lineBytes: Int,
+            val digest: String,
+        )
+
+        /** Only steps appended to the same session after this boundary belong to the current prompt. */
+        internal fun transcriptCursor(dataDir: File, sessionId: String): TranscriptCursor? {
+            if (!isValidSessionId(sessionId)) return null
+            val full = resolveSafeTranscriptFile(dataDir, sessionId, "transcript_full.jsonl")
+            val log = if (full.errorCode == "FILE_MISSING") {
+                resolveSafeTranscriptFile(dataDir, sessionId, "transcript.jsonl")
+            } else full
+            val file = log.file
+            if (file == null && log.errorCode != "FILE_MISSING") return null
+            val size = file?.length() ?: 0L
+            if (file == null || size == 0L) return TranscriptCursor(sessionId, "", 0, -1, 0, "")
+            val tail = readTailLinesBounded(file, MAX_JOURNAL_LINE_BYTES + 4L, MAX_JOURNAL_LINE_BYTES, 1)
+            if (tail.skippedOversizedLines != 0 || file.length() != size) return null
+            val line = tail.lines.singleOrNull() ?: return null
+            val step = (Json.parseToJsonElement(line) as? JsonObject)?.intVal("step_index", "stepIndex") ?: return null
+            return TranscriptCursor(sessionId, file.name, size, step, line.toByteArray().size, sha256(line))
+        }
+
+        internal data class TranscriptDelta(val fileName: String, val steps: List<JsonObject>, val digest: String)
+
+        internal fun transcriptSince(dataDir: File, cursor: TranscriptCursor, allowFork: Boolean = false): TranscriptDelta? {
+            val log = resolveSafeTranscriptFile(dataDir, cursor.sessionId, cursor.fileName.ifEmpty { "transcript_full.jsonl" })
+            val file = if (cursor.fileName.isEmpty() && log.errorCode == "FILE_MISSING") {
+                resolveSafeTranscriptFile(dataDir, cursor.sessionId, "transcript.jsonl").file
+            } else log.file
+            if (file == null) return null
+            val delta = file.length() - cursor.size
+            if (delta !in 1..MAX_JOURNAL_DELTA_BYTES) return null
+            val tail = readTailLinesBounded(file, delta + cursor.lineBytes + 4L, MAX_JOURNAL_LINE_BYTES, MAX_TRANSCRIPT_STEPS + 1)
+            if (tail.skippedOversizedLines != 0 || file.length() != cursor.size + delta) return null
+            val lines = if (cursor.size == 0L) tail.lines else {
+                if (tail.lines.isEmpty() || sha256(tail.lines.first()) != cursor.digest) return null
+                tail.lines.drop(1)
+            }
+            var first = cursor.step + 1
+            val steps = lines.mapIndexed { index, line ->
+                val step = Json.parseToJsonElement(line) as? JsonObject ?: return null
+                val actual = step.intVal("step_index", "stepIndex") ?: return null
+                if (allowFork && cursor.size == 0L && index == 0 && actual in 1..4096) first = actual
+                if (actual != first + index) return null
+                step
+            }
+            if (steps.count { it.str("type") == "USER_INPUT" } != 1) return null
+            return TranscriptDelta(file.name, steps, sha256(lines.last()))
+        }
+
         private data class SafeFileResult(val file: File?, val errorCode: String)
 
-        private fun resolveSafeTranscriptFile(hostLinuxDir: File, acpSessionId: String, fileName: String): SafeFileResult {
-            val logsBase = File(hostLinuxDir, "root/.gemini/antigravity-cli/brain")
+        private fun resolveSafeTranscriptFile(dataDir: File, acpSessionId: String, fileName: String): SafeFileResult {
+            val logsBase = File(dataDir, "brain")
             val sessionDir = File(logsBase, acpSessionId)
             val sysGenDir = File(sessionDir, ".system_generated")
             val logsDir = File(sysGenDir, "logs")
             val target = File(logsDir, fileName)
-            val checkedPaths = listOf(sessionDir.toPath(), sysGenDir.toPath(), logsDir.toPath(), target.toPath())
+            val checkedPaths = listOfNotNull(dataDir.parentFile?.parentFile, dataDir.parentFile, dataDir, logsBase, sessionDir, sysGenDir, logsDir, target)
             for (p in checkedPaths) {
-                if (Files.isSymbolicLink(p)) return SafeFileResult(null, "UNSAFE_PATH")
+                if (Files.isSymbolicLink(p.toPath())) return SafeFileResult(null, "UNSAFE_PATH")
             }
             if (!Files.isRegularFile(target.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                 return SafeFileResult(null, "FILE_MISSING")
@@ -1789,7 +1988,31 @@ class AgyProfileStore(private val root: File) {
             }
         }
 
-        private fun renderExcludeJson(items: List<String>): String = buildJsonObject {
+        /**
+         * Writes a profile's `config/`: the agent files (removing other generated ones, so hot-reload switches cleanly),
+         * the guard hook and the skill and plugin exclusions.
+         */
+        internal fun writeConfig(dir: File, agentFiles: Map<String, String>, skillsJson: String, pluginsJson: String) {
+            val configDir = File(dir, "config").apply { mkdirs() }
+            val agentsDir = File(configDir, "agents").apply { mkdirs() }
+            val hooksDir = File(configDir, "hooks").apply { mkdirs() }
+            agentsDir.listFiles()?.forEach { existing ->
+                if (existing.name.endsWith(".md") && existing.name !in agentFiles) {
+                    runCatching { Files.deleteIfExists(existing.toPath()) }
+                }
+            }
+            for ((fileName, content) in agentFiles) {
+                writeTextAtomically(File(agentsDir, fileName).toPath(), content)
+            }
+            writeTextAtomically(File(configDir, "hooks.json").toPath(), HOOKS_JSON)
+            val guardScriptFile = File(hooksDir, "guard.sh")
+            writeTextAtomically(guardScriptFile.toPath(), GUARD_SH)
+            guardScriptFile.setExecutable(true, false)
+            writeTextAtomically(File(configDir, "skills.json").toPath(), skillsJson)
+            writeTextAtomically(File(configDir, "plugins.json").toPath(), pluginsJson)
+        }
+
+        internal fun renderExcludeJson(items: List<String>): String = buildJsonObject {
             putJsonArray("exclude") {
                 items.forEach { add(JsonPrimitive(it)) }
             }

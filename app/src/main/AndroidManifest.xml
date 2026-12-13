@@ -238,6 +238,20 @@
     </service>
 
     <service
+      android:name=".service.AssistiveTileService"
+      android:exported="true"
+      android:icon="@drawable/ic_stat_rikkihub"
+      android:label="@string/setting_page_assistive_ball"
+      android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+      <intent-filter>
+        <action android:name="android.service.quicksettings.action.QS_TILE" />
+      </intent-filter>
+      <meta-data
+        android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+        android:value="true" />
+    </service>
+
+    <service
       android:name=".service.capture.ScreenshotProjectionService"
       android:exported="false"
       android:foregroundServiceType="mediaProjection" />

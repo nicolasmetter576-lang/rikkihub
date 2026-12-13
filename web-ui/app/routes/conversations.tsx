@@ -1,5 +1,6 @@
 import { requestWorkspaceEditorLeave } from "@overlay/components/workspace/use-workspace-editor-session";
 import * as React from "react";
+import { useQuery } from "@tanstack/react-query";
 
 import { useNavigate, useParams } from "react-router";
 
@@ -9,6 +10,11 @@ import {
   scrollToConversationMessage,
 } from "~/components/conversation-quick-jump";
 import { ConversationQueuePanel } from "~/components/conversation-queue-panel";
+import {
+  AgySpecialistPreview, CompanionDraftProvider, CompanionFrame, CompanionReports, CompanionRevisionLabel, CompanionToggle,
+} from "~/components/companion-panel";
+import { SpecialistMemoryReviews } from "~/components/specialist-memory-reviews";
+import { useCompanion } from "~/hooks/use-companion";
 import { ConversationSettingsMenu } from "~/components/conversation-settings-menu";
 import { CONVERSATION_SIDEBAR_STYLE, ConversationSidebar } from "~/components/conversation-sidebar";
 import {
@@ -21,6 +27,7 @@ import { ChatInput } from "~/components/input/chat-input";
 import { CompressDialog, CompressReviewDialog, compressErrorKey, formatCompressResultMeta } from "~/components/compress-dialog";
 import { ContextRecordsDialog } from "~/components/context-records-dialog";
 import { ContextUsageDialog } from "~/components/context-usage-dialog";
+import { ContextManager, type ContextTarget } from "~/components/context-manager";
 import {
   Dialog,
   DialogContent,
@@ -61,6 +68,13 @@ import { useCurrentModel } from "~/hooks/use-current-model";
 import { getAssistantDisplayName, getModelDisplayName } from "~/lib/display";
 import {
   EVENT_CLI_RUNTIME,
+  cliCompactInput,
+  parseCliInput,
+  cliOptionGroups,
+  fetchCliRuntime,
+  requestCliCompact,
+  type CliPanelSection,
+  type CliRuntimeSnapshot,
   type ConversationCliPreviewResponse,
   fetchConversationCliPreview,
   formatCliSessionSummary,
@@ -423,6 +437,7 @@ function useConversationDetail(
 function useDraftInputController({
   activeId,
   isHomeRoute,
+  currentAssistantId,
   homeDraftId,
   setHomeDraftId,
   useConversationPromptInjection,
@@ -432,6 +447,7 @@ function useDraftInputController({
 }: {
   activeId: string | null;
   isHomeRoute: boolean;
+  currentAssistantId: string | null;
   homeDraftId: string;
   setHomeDraftId: React.Dispatch<React.SetStateAction<string>>;
   useConversationPromptInjection: boolean;
@@ -449,8 +465,14 @@ function useDraftInputController({
   const addDraftParts = useChatInputStore((state) => state.addParts);
   const removeDraftPart = useChatInputStore((state) => state.removePartAt);
   const getSubmitParts = useChatInputStore((state) => state.getSubmitParts);
-  const getPromptInjectionIds = useChatInputStore((state) => state.getPromptInjectionIds);
   const clearDraft = useChatInputStore((state) => state.clearDraft);
+
+  const activeHome = React.useRef<{ key: string; assistantId: string | null } | null>(null);
+  React.useLayoutEffect(() => {
+    if (!isHomeRoute || activeId) return;
+    activeHome.current = { key: homeDraftId, assistantId: currentAssistantId };
+    return () => { activeHome.current = null; };
+  }, [activeId, currentAssistantId, homeDraftId, isHomeRoute]);
 
   const inputText = draft?.text ?? "";
   const inputAttachments = draft?.parts ?? EMPTY_INPUT_ATTACHMENTS;
@@ -480,49 +502,53 @@ function useDraftInputController({
   );
 
   const handleSubmit = React.useCallback(
-    async (answer = true) => {
+    async (answer = true, previewToken?: string) => {
       if (!draftKey) return;
 
-      const parts = getSubmitParts(draftKey);
+      const store = useChatInputStore.getState();
+      const parts = store.getSubmitParts(draftKey);
       if (parts.length === 0) return;
 
-      if (activeId) {
-        await api.post<{ status: string }>(`conversations/${activeId}/messages`, {
-          parts,
-          answer,
-        });
-        clearDraft(draftKey);
-        return;
-      }
-
-      const conversationId = uuidv4();
-      setHomeDraftId(createHomeDraftId());
-      const promptInjectionIds = getPromptInjectionIds(draftKey);
-
+      const submitted = store.drafts[draftKey];
+      const conversationId = activeId ?? uuidv4();
       await api.post<{ status: string }>(`conversations/${conversationId}/messages`, {
         parts,
         answer,
-        ...(folderId ? { folderId } : {}),
-        ...(useConversationPromptInjection
-          ? {
-              modeInjectionIds: promptInjectionIds.modeInjectionIds,
-              lorebookIds: promptInjectionIds.lorebookIds,
-              diceIds: promptInjectionIds.diceIds,
-            }
+        previewToken,
+        ...(!activeId && folderId ? { folderId } : {}),
+        ...(!activeId && useConversationPromptInjection
+          ? store.getPromptInjectionIds(draftKey)
           : {}),
       });
-      clearDraft(draftKey);
 
-      navigate(`/c/${conversationId}`);
+      if (activeId) {
+        store.finishDraftSubmission(draftKey, activeId, submitted);
+        return;
+      }
+
+      const home = activeHome.current;
+      const sameHome = home?.key === draftKey;
+      const assistantChanged = sameHome && home.assistantId !== currentAssistantId;
+      const targetDraft = useChatInputStore.getState().drafts[conversationId];
+      store.finishDraftSubmission(
+        draftKey,
+        assistantChanged || targetDraft ? draftKey : conversationId,
+        submitted,
+      );
+      if (!sameHome || assistantChanged) return;
+      if (targetDraft) {
+        toast.info(i18n.t("input:chat.draft_conflict"));
+      } else {
+        setHomeDraftId(createHomeDraftId());
+        navigate(`/c/${conversationId}`);
+      }
       refreshList();
     },
     [
       activeId,
-      clearDraft,
+      currentAssistantId,
       draftKey,
       folderId,
-      getPromptInjectionIds,
-      getSubmitParts,
       navigate,
       refreshList,
       setHomeDraftId,
@@ -570,7 +596,17 @@ export function CliSessionBadge({
   conversationId,
   busy = false,
   onControlError,
+  snapshot,
+  shortcut,
+  onRefresh,
+  onCompact,
+  onRecords,
 }: {
+  snapshot?: CliRuntimeSnapshot | null;
+  shortcut?: { section: CliPanelSection } | null;
+  onRefresh?: () => void;
+  onCompact?: (review: boolean) => Promise<void>;
+  onRecords?: () => void;
   cliSession: ConversationCliSession;
   customCliAgents?: ReadonlyArray<CustomCliAgentConfig> | null;
   conversationId?: string | null;
@@ -579,8 +615,14 @@ export function CliSessionBadge({
 }) {
   const { t } = useTranslation("page");
   const [open, setOpen] = React.useState(false);
+  const [focus, setFocus] = React.useState<CliPanelSection>("status");
+  React.useEffect(() => {
+    if (!shortcut) return;
+    setOpen(true);
+    setFocus(shortcut.section);
+  }, [shortcut]);
   const [pendingAction, setPendingAction] = React.useState<
-    "permission" | "profile" | "restart" | "exit" | null
+    "permission" | "profile" | "restart" | "exit" | "catalog" | "option" | "compact" | null
   >(null);
   const [localError, setLocalError] = React.useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = React.useState(false);
@@ -590,7 +632,8 @@ export function CliSessionBadge({
   const agentName = resolveCliAgentName(cliSession.agentId, customCliAgents);
   const isBuiltinAgy = cliSession.agentId === "builtin:agy";
   const effectiveProfileMode: AgyProfileMode =
-    cliSession.profileMode ?? (cliSession.acpSessionId ? "raw_agy" : "native_aligned");
+    cliSession.usesSharedWorkspace ? "native_aligned"
+      : snapshot?.effectiveProfileMode ?? cliSession.profileMode ?? (cliSession.acpSessionId ? "raw_agy" : "native_aligned");
   const modelId = cliSession.modelId?.trim() || null;
   const modeId = cliSession.modeId?.trim() || null;
   const permissionMode = normalizeCliPermissionMode(cliSession.permissionMode);
@@ -604,18 +647,20 @@ export function CliSessionBadge({
     : `${summary} · ${readonlyHint}`;
 
   const runControl = React.useCallback(
-    async (action: "permission" | "profile" | "restart" | "exit", fn: () => Promise<void>) => {
+    async (action: NonNullable<typeof pendingAction>, fn: () => Promise<void>) => {
       setPendingAction(action);
       setLocalError(null);
       onControlError?.(null);
       try {
         await fn();
+        onRefresh?.();
       } catch (err) {
         const message = isCliControlForbiddenError(err)
           ? t("common:cli_control_forbidden")
           : err instanceof Error
             ? err.message
             : t("conversations.cli.control_failed");
+        if (err instanceof ApiError && err.code === 409) onRefresh?.();
         setLocalError(message);
         onControlError?.(message);
         toast.error(message);
@@ -623,7 +668,7 @@ export function CliSessionBadge({
         setPendingAction(null);
       }
     },
-    [onControlError, t],
+    [onControlError, onRefresh, t],
   );
 
   const handlePermissionChange = React.useCallback(
@@ -679,9 +724,15 @@ export function CliSessionBadge({
     });
   }, [conversationId, runControl, t]);
 
+  const groups = snapshot?.optionControl ? cliOptionGroups(snapshot) : [];
+  const visibleGroups = focus === "status" ? groups : groups.filter((group) => group.section === focus);
+  const controlsDisabled = pendingAction !== null || busy;
   return (
     <div className="flex min-w-0 items-center gap-1.5">
-      <Popover open={open} onOpenChange={setOpen}>
+      <Popover open={open} onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) setFocus("status");
+      }}>
         <PopoverTrigger asChild>
           <button
             type="button"
@@ -701,7 +752,7 @@ export function CliSessionBadge({
             <span className="truncate">{summary}</span>
           </button>
         </PopoverTrigger>
-        <PopoverContent align="start" className="w-80 space-y-2.5 p-3 text-xs">
+        <PopoverContent align="start" className="max-h-[min(78dvh,var(--radix-popover-content-available-height))] w-80 max-w-[94vw] space-y-2.5 overflow-y-auto p-3 text-xs">
           <div className="flex items-center justify-between gap-2">
             <div className="font-medium text-foreground">
               {interactive
@@ -737,6 +788,71 @@ export function CliSessionBadge({
                 : t("conversations.cli.permission_ask")}
             </dd>
           </dl>
+          {interactive && snapshot?.optionControl && (
+            <div className="space-y-2 border-t pt-2" data-testid="cli-option-groups">
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="mr-auto text-muted-foreground">
+                  {focus === "status"
+                    ? t(snapshot.catalog ? "conversations.cli.cached" : "conversations.cli.options")
+                    : t(`conversations.cli.${focus}`)}
+                </span>
+                {focus !== "status" && <Button variant="ghost" size="xs" onClick={() => setFocus("status")}>
+                  {t("conversations.cli.all_options")}
+                </Button>}
+                <Button size="xs" variant="outline" disabled={controlsDisabled}
+                  onClick={() => void runControl("catalog", async () => {
+                    await api.post(`conversations/${conversationId}/cli/catalog`, {}, { timeout: 60_000, retry: 0 });
+                  })}>{t("conversations.cli.reload")}</Button>
+              </div>
+              {visibleGroups.length === 0 && <span className="text-muted-foreground">{t("conversations.cli.options_empty")}</span>}
+              {visibleGroups.map((group) => (
+                <label key={group.kind + group.id} className="flex min-w-0 items-center gap-2">
+                  <span className="max-w-[36%] truncate">{group.name || t(`conversations.cli.${group.section}`)}</span>
+                  <select disabled={controlsDisabled} className="min-w-0 flex-1 rounded border bg-background px-1 py-1"
+                    value={group.currentValue}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      void runControl("option", async () => {
+                        const latest = await fetchCliRuntime(conversationId!);
+                        const current = cliOptionGroups(latest).find((item) => item.kind === group.kind && item.id === group.id);
+                        if (latest.agentId !== cliSession.agentId || latest.effectiveProfileMode !== snapshot.effectiveProfileMode ||
+                            latest.revision == null || !current || current.currentValue !== group.currentValue ||
+                            !current.options.some((choice) => choice.id === value)) {
+                          onRefresh?.();
+                          throw new Error(t("conversations.cli.unavailable"));
+                        }
+                        await api.post(`conversations/${conversationId}/cli/option`, {
+                          agentId: cliSession.agentId, expectedRevision: latest.revision, kind: group.kind, optionId: group.id, value,
+                        }, { retry: 0 });
+                      });
+                    }}>
+                    {!group.options.some((choice) => choice.id === group.currentValue) &&
+                      <option value={group.currentValue} disabled>{group.currentValue || "—"}</option>}
+                    {group.options.map((choice) => <option key={choice.id} value={choice.id}>{choice.name || choice.id}</option>)}
+                  </select>
+                </label>
+              ))}
+              <span className="block text-muted-foreground">
+                {snapshot.runtime?.commandsReady
+                  ? t("conversations.cli.command_count", { count: snapshot.runtime.commands.length })
+                  : t("conversations.cli.commands_pending")}
+              </span>
+            </div>
+          )}
+          {snapshot?.compactSupported && onCompact && <div className="space-y-1.5 border-t pt-2">
+            <p className="text-muted-foreground">{t(effectiveProfileMode === "raw_agy"
+              ? "conversations.cli.compact_native" : "conversations.cli.compact_managed")}</p>
+            <div className="flex flex-wrap gap-1">
+              <Button size="xs" disabled={controlsDisabled} onClick={() => void runControl("compact", () => onCompact(false))}>
+                {t("conversations.cli.compact")}
+              </Button>
+              {effectiveProfileMode !== "raw_agy" && <Button variant="outline" size="xs" disabled={controlsDisabled}
+                onClick={() => void runControl("compact", () => onCompact(true))}>{t("conversations.cli.compact_review")}</Button>}
+              <Button size="xs" variant="ghost" onClick={() => { setOpen(false); onRecords?.(); }}>
+                {t("conversations.cli.records")}
+              </Button>
+            </div>
+          </div>}
           {cliSession.usesSharedWorkspace ? (
             <div
               data-testid="cli-pure-chat-notice"
@@ -833,6 +949,8 @@ export function CliSessionBadge({
                             {previewData.preview.allowedBuiltinTools.length} · Stripped{" "}
                             {previewData.preview.strippedBuiltinTools.length}
                           </div>
+                          <AgySpecialistPreview preview={previewData.preview} />
+                          {previewData.limited && <p className="text-muted-foreground">{t("context.forbidden")}</p>}
                           {previewData.trace.available ? (
                             <div className="text-muted-foreground">
                               Trace {previewData.trace.totalSteps} steps · In{" "}
@@ -923,6 +1041,8 @@ const ConversationTimeline = React.memo(
     detailError,
     selectedNodeMessages,
     isGenerating,
+    replyMessageId,
+    revisionBusy,
     isCliSession = false,
     settings,
     conversationAssistantId,
@@ -946,6 +1066,8 @@ const ConversationTimeline = React.memo(
     detailError: string | null;
     selectedNodeMessages: SelectedNodeMessage[];
     isGenerating: boolean;
+    replyMessageId?: string | null;
+    revisionBusy: boolean;
     isCliSession?: boolean;
     settings: Settings | null;
     conversationAssistantId: string | null;
@@ -956,7 +1078,10 @@ const ConversationTimeline = React.memo(
     onFork: (messageId: string) => Promise<void>;
     onRegenerate: (messageId: string) => Promise<void>;
     onRerollDice: (messageId: string) => Promise<void>;
-    onSelectBranch: (nodeId: string, selectIndex: number) => Promise<void>;
+    onSelectBranch: (nodeId: string, selectIndex: number, expected?: {
+      expectedCurrentId: string;
+      expectedTargetId: string;
+    }) => Promise<void>;
     onToggleFavorite: (nodeId: string) => Promise<void>;
     onTranslate: (messageId: string, language: string) => Promise<void>;
     onClearTranslation: (messageId: string) => Promise<void>;
@@ -967,7 +1092,7 @@ const ConversationTimeline = React.memo(
       answer?: string,
       options?: { messageId?: string; partIndex?: number; expectedScriptSha256?: string },
     ) => Promise<void>;
-    onOpenContextUsage?: () => void;
+    onOpenContextUsage?: (messageId: string) => void;
   }) => {
     const { t } = useTranslation("page");
     const canQuickJump =
@@ -991,6 +1116,9 @@ const ConversationTimeline = React.memo(
       return map;
     }, [settings]);
     const timelineNodes = React.useMemo(() => selectedNodeMessages.map((entry) => entry.node), [selectedNodeMessages]);
+    const awaitingApproval = React.useMemo(() => selectedNodeMessages.some(({ message }) =>
+      message.parts.some((part) => part.type === "tool" && part.approvalState?.type === "pending" && !part.output?.length)
+    ), [selectedNodeMessages]);
     const latestUserMessageId = React.useMemo(
       () =>
         [...selectedNodeMessages].reverse().find(({ message }) => message.role === "USER" && !message.isContextCheckpoint)
@@ -1061,7 +1189,7 @@ const ConversationTimeline = React.memo(
                       ).length > 0
                     }
                     onFork={onFork}
-                    onOpenContextUsage={isCliSession ? undefined : onOpenContextUsage}
+                    onOpenContextUsage={onOpenContextUsage}
                     onRegenerate={onRegenerate}
                     onRerollDice={
                       !isGenerating && message.id === latestUserMessageId ? onRerollDice : undefined
@@ -1072,6 +1200,11 @@ const ConversationTimeline = React.memo(
                     onClearTranslation={onClearTranslation}
                     onToolApproval={onToolApproval}
                   />
+                  {message.role === "ASSISTANT" && <>
+                    <CompanionRevisionLabel key={message.id} node={node} generatingId={isGenerating ? replyMessageId : null}
+                      busy={isGenerating || revisionBusy} pending={awaitingApproval} onSelect={onSelectBranch} />
+                    <CompanionReports messageId={message.id} generating={isGenerating} />
+                  </>}
                   {message.role === "ASSISTANT" ? (
                     <ConversationLockCard
                       workspaceId={assistant?.workspaceId}
@@ -1122,7 +1255,9 @@ export default function ConversationsPage() {
 
   return (
     <WorkbenchProvider value={workbench}>
-      <ConversationsPageInner />
+      <CompanionDraftProvider>
+        <ConversationsPageInner />
+      </CompanionDraftProvider>
     </WorkbenchProvider>
   );
 }
@@ -1252,18 +1387,69 @@ function ConversationsPageInner() {
   const isCliSession = Boolean(detail?.cliSession);
   const [cliRuntime, setCliRuntime] = React.useState<CliRuntimeEvent | null>(null);
   const [cliControlError, setCliControlError] = React.useState<string | null>(null);
+  const [cliShortcut, setCliShortcut] = React.useState<{ section: CliPanelSection } | null>(null);
+  const cliAgent = detail?.cliSession?.agentId;
+  const runtimeQuery = useQuery({
+    queryKey: ["cli-runtime", activeId, cliAgent, cliRuntime?.active, cliRuntime?.commandRevision,
+      detail?.cliSession?.profileMode, detail?.cliSession?.acpSessionId, detail?.cliSession?.lastActiveAtMillis],
+    queryFn: ({ signal }) => fetchCliRuntime(activeId!, signal),
+    enabled: Boolean(activeId && cliAgent),
+    gcTime: 0,
+    retry: false,
+  });
+  const cliSnapshot = runtimeQuery.data?.conversationId === activeId &&
+    (!runtimeQuery.data?.agentId || runtimeQuery.data.agentId === cliAgent) ? runtimeQuery.data : null;
+  const compactRequest = React.useRef<{ id: string; key: string; pending: boolean } | null>(null);
+  const activeCli = React.useRef(activeId);
+  activeCli.current = activeId;
+
+  async function compactCli(review: boolean, followUp = "", fileIds: number[] = []): Promise<boolean> {
+    if (!activeId || !cliSnapshot?.compactSupported || cliAgent !== "builtin:agy") {
+      throw new Error(t("conversations.cli.unavailable"));
+    }
+    if (compactRequest.current?.pending) return false;
+    const key = JSON.stringify([activeId, review, followUp, fileIds]);
+    const attempt = {
+      id: compactRequest.current?.key === key ? compactRequest.current.id : uuidv4(),
+      key, pending: true,
+    };
+    compactRequest.current = attempt;
+    try {
+      const latest = await fetchCliRuntime(activeId);
+      if (activeCli.current !== activeId || latest.conversationId !== activeId ||
+          !latest.compactSupported || latest.agentId !== cliAgent ||
+          latest.effectiveProfileMode !== cliSnapshot.effectiveProfileMode || latest.revision == null) {
+        throw new Error(t("conversations.cli.unavailable"));
+      }
+      const accepted = await requestCliCompact(activeId, {
+        operationId: attempt.id, expectedRevision: latest.revision, useAppSummary: !!followUp,
+        followUp, fileIds, review,
+      }, (code, message) => activeCli.current === activeId && window.confirm(
+        [message, t(code === "CLI_MULTIPLE_REQUESTS" ? "conversations.cli.multiple" : "conversations.cli.fallback")].join("\n"),
+      ));
+      if (accepted && (accepted.conversationId !== activeId || accepted.cliOperationId !== attempt.id)) {
+        throw new Error(t("conversations.cli.unavailable"));
+      }
+      compactRequest.current = null;
+      if (accepted?.status === "failed" || accepted?.status === "cancelled") {
+        throw new Error(accepted.errorMessage || t("conversations.cli.control_failed"));
+      }
+      return !!accepted;
+    } finally {
+      attempt.pending = false;
+    }
+  }
 
   React.useEffect(() => {
     setCliControlError(null);
+    setCliShortcut(null);
     if (!activeId) {
       setCliRuntime(null);
       return;
     }
     setCliRuntime(null);
     return subscribeToEvent<CliRuntimeEvent>(EVENT_CLI_RUNTIME, (event) => {
-      if (!event.active || event.conversationId === activeId) {
-        setCliRuntime(event);
-      }
+      setCliRuntime(event.active && event.conversationId === activeId ? event : null);
     });
   }, [activeId]);
 
@@ -1272,6 +1458,19 @@ function ConversationsPageInner() {
   const [compressDialogOpen, setCompressDialogOpen] = React.useState(false);
   const [contextRecordsOpen, setContextRecordsOpen] = React.useState(false);
   const [contextUsageOpen, setContextUsageOpen] = React.useState(false);
+  const [contextTarget, setContextTarget] = React.useState<ContextTarget | null>(null);
+  const contextAvailable = !isCliSession || cliAgent === "builtin:agy";
+  const canCompress = detail && !isCliSession && detail.messages.length >= 2 && !compressRunning;
+  const canCompact = cliAgent === "builtin:agy" && cliSnapshot?.compactSupported && !compressRunning;
+  const inspectReply = React.useCallback((anchor: string) => setContextTarget({ tab: "records", anchor }), []);
+
+  function openContextCompression() {
+    setContextTarget(null);
+    if (isCliSession) {
+      void compactCli(false).catch(error => toast.error(isCliControlForbiddenError(error)
+        ? t("common:cli_control_forbidden") : extractErrorMessage(error, t("conversations.cli.control_failed"))));
+    } else setCompressDialogOpen(true);
+  }
   const [clearConfirmOpen, setClearConfirmOpen] = React.useState(false);
   const [clearingContext, setClearingContext] = React.useState(false);
   const [pendingStaleEdit, setPendingStaleEdit] = React.useState<{
@@ -1309,7 +1508,8 @@ function ConversationsPageInner() {
     }
     if (compressState.status === "awaiting_review") {
       // Opens once for a run started here; otherwise the banner offers it.
-      if (previous?.status === "running" && compressState.origin === "web") setReviewOpen(true);
+      if (previous?.status === "running" && previous.conversationId === compressState.conversationId &&
+          previous.startedAt === compressState.startedAt && compressState.origin === "web") setReviewOpen(true);
       return;
     }
     setReviewOpen(false);
@@ -1317,8 +1517,12 @@ function ConversationsPageInner() {
     const sameRun =
       (previous?.status === "running" || previous?.status === "awaiting_review") &&
       previous.conversationId === compressState.conversationId &&
+      previous.cliOperationId === compressState.cliOperationId &&
       previous.startedAt === compressState.startedAt;
-    if (!sameRun) return;
+    if (!sameRun) {
+      if (compressState.status === "failed" && compressState.cliOperationId) setCompressFailure(compressState);
+      return;
+    }
     if (compressState.status === "succeeded") {
       const targetId = compressState.targetConversationId;
       if (targetId && targetId !== activeId) {
@@ -1338,13 +1542,17 @@ function ConversationsPageInner() {
     if (!activeId) return;
     setCancellingCompress(true);
     try {
-      await api.delete(`conversations/${activeId}/compress`);
-    } catch {
+      const operation = compressState?.cliOperationId;
+      const suffix = operation ? `?operationId=${encodeURIComponent(operation)}` : "";
+      await api.delete(`conversations/${activeId}/compress${suffix}`, { retry: 0 });
+    } catch (error) {
+      if (isCliControlForbiddenError(error)) toast.error(t("common:cli_control_forbidden"));
+      else if (!(error instanceof ApiError && error.code === 404)) toast.error(t("conversations.cli.control_failed"));
       // 404: it already finished; the SSE state is authoritative.
     } finally {
       setCancellingCompress(false);
     }
-  }, [activeId]);
+  }, [activeId, compressState?.cliOperationId, t]);
 
   const sizeInfo = React.useMemo(
     () => conversationSizeInfo(detail?.messages ?? []),
@@ -1365,6 +1573,7 @@ function ConversationsPageInner() {
   } = useDraftInputController({
     activeId,
     isHomeRoute,
+    currentAssistantId,
     homeDraftId,
     setHomeDraftId,
     useConversationPromptInjection: currentAssistant?.allowConversationPromptInjection === true,
@@ -1420,6 +1629,10 @@ function ConversationsPageInner() {
 
   React.useEffect(() => {
     setEditingSession(null);
+    setContextTarget(null);
+    setContextUsageOpen(false);
+    setContextRecordsOpen(false);
+    setClearConfirmOpen(false);
     requestWorkspaceEditorLeave(() => setWorkspaceDrawerOpen(false));
     clearTranslating();
   }, [activeId, clearTranslating]);
@@ -1534,11 +1747,11 @@ function ConversationsPageInner() {
   );
 
   const handleSelectBranch = React.useCallback(
-    async (nodeId: string, selectIndex: number) => {
+    async (nodeId: string, selectIndex: number, expected?: { expectedCurrentId: string; expectedTargetId: string }) => {
       if (!activeId) return;
       await api.post<{ status: string }>(`conversations/${activeId}/nodes/${nodeId}/select`, {
-        selectIndex,
-      });
+        selectIndex, ...expected,
+      }, expected ? { retry: 0 } : undefined);
     },
     [activeId],
   );
@@ -1993,6 +2206,13 @@ function ConversationsPageInner() {
   }, [settings, detail?.assistantId, detail?.workspaceCwd, detail?.workspaceCwdScoped]);
 
   const activeCharacter = useActiveCharacter(detail?.characterId);
+  const isCliAction = isCliSession && (parseCliInput(inputText).kind !== "prompt" || cliCompactInput(inputText) === "");
+  const contextBusy = syncing || !!detail?.isGenerating || !!detail?.queueSize || compressRunning || compressState?.status === "awaiting_review";
+  const companion = useCompanion(
+    activeId && detail?.id === activeId && !isCreatorConversation(detail.assistantId) ? activeId : undefined,
+    selectedNodeMessages.at(-1)?.message.id,
+    detail?.isGenerating ?? false,
+  );
 
   const chatContent = (
     <div
@@ -2014,6 +2234,8 @@ function ConversationsPageInner() {
                 detailError={detailError}
                 selectedNodeMessages={selectedNodeMessages}
                 isGenerating={!syncing && (detail?.isGenerating ?? false)}
+                replyMessageId={detail?.replyMessageId}
+                revisionBusy={syncing || compressRunning}
                 isCliSession={isCliSession}
                 settings={settings}
                 conversationAssistantId={detail?.assistantId ?? null}
@@ -2028,7 +2250,7 @@ function ConversationsPageInner() {
                 onTranslate={handleTranslateMessage}
                 onClearTranslation={handleClearTranslation}
                 onToolApproval={handleToolApproval}
-                onOpenContextUsage={detail && !isCliSession ? () => setContextUsageOpen(true) : undefined}
+                onOpenContextUsage={detail && contextAvailable ? inspectReply : undefined}
               />
             </ActiveCharacterContext.Provider>
           </WorkspaceImageProvider>
@@ -2094,10 +2316,14 @@ function ConversationsPageInner() {
             className="pb-2"
           />
         ) : null}
+        {!companion.open && <SpecialistMemoryReviews c={companion} />}
         <ChatInput
           value={inputText}
           attachments={inputAttachments}
           conversation={detail}
+          cliSnapshot={cliSnapshot}
+          onOpenCliSection={(section) => setCliShortcut({ section })}
+          onCliCompact={compactCli}
           draftKey={draftKey}
           ready={draftKey !== null}
           isGenerating={detail?.isGenerating ?? false}
@@ -2113,17 +2339,22 @@ function ConversationsPageInner() {
           onRemovePart={handleRemoveInputPart}
           onSend={handleSend}
           onSendNoAnswer={activeId ? handleSendNoAnswer : undefined}
+          companion={companion.data?.model && companion.data.mode !== "SOLO" ? {
+            label: t("companion.route", { role: companion.role }),
+            disabled: companion.busy,
+            send: companion.sendDraft,
+          } : undefined}
           onStop={activeId ? handleStop : undefined}
           onExportConversation={
             detail && detail.messages.length > 0 ? handleExportConversation : undefined
           }
           onCompressConversation={
-            detail && !isCliSession && detail.messages.length >= 2 && !compressRunning
-              ? () => setCompressDialogOpen(true)
+            canCompress || canCompact
+              ? openContextCompression
               : undefined
           }
           onOpenContextBreakdown={
-            detail && !isCliSession ? () => setContextUsageOpen(true) : undefined
+            detail && contextAvailable ? () => setContextTarget({ tab: "preview" }) : undefined
           }
           adaptiveToolbar={!isMobile}
         />
@@ -2140,7 +2371,7 @@ function ConversationsPageInner() {
         ) : null}
         {activeId && compressState?.status === "awaiting_review" && compressState.reviewSummary ? (
           <CompressReviewDialog
-            key={compressState.startedAt}
+            key={compressState.cliOperationId ?? compressState.startedAt}
             conversationId={activeId}
             summary={compressState.reviewSummary}
             compressState={compressState}
@@ -2148,7 +2379,30 @@ function ConversationsPageInner() {
             onOpenChange={setReviewOpen}
           />
         ) : null}
-        {activeId && !isCliSession ? (
+        {activeId && detail?.id === activeId && contextAvailable && contextTarget && (
+          <ContextManager
+            key={activeId}
+            conversationId={activeId}
+            target={contextTarget}
+            nodes={detail.messages}
+            draft={editingSession || isCliAction ? [] : getCurrentSubmitParts()}
+            busy={contextBusy}
+            close={() => setContextTarget(null)}
+            onSend={editingSession || isCliAction ? undefined : token => handleSubmit(true, token)}
+            onCompress={canCompress || canCompact ? openContextCompression : undefined}
+            onCheckpoints={() => { setContextTarget(null); setContextRecordsOpen(true); }}
+            onUsage={isCliSession ? undefined : () => { setContextTarget(null); setContextUsageOpen(true); }}
+            onJump={id => {
+              if (!selectedNodeMessages.some(({ message }) => message.id === id)) {
+                toast.info(t("context.otherVersion"));
+                return;
+              }
+              setContextTarget(null);
+              scrollToConversationMessage(id);
+            }}
+          />
+        )}
+        {activeId && contextAvailable ? (
           <ContextRecordsDialog
             conversationId={activeId}
             open={contextRecordsOpen}
@@ -2397,16 +2651,23 @@ function ConversationsPageInner() {
           </span>
           {cliSession ? (
             <CliSessionBadge
+              key={activeId}
+              snapshot={cliSnapshot}
+              shortcut={cliShortcut}
+              onRefresh={() => void runtimeQuery.refetch()}
+              onCompact={async (review) => { await compactCli(review); }}
+              onRecords={() => setContextTarget({ tab: "records" })}
               cliSession={cliSession}
               customCliAgents={settings?.customCliAgents}
               conversationId={activeId}
-              busy={cliBusy}
+              busy={cliBusy || compressRunning || compressState?.status === "awaiting_review"}
               onControlError={setCliControlError}
             />
           ) : modelLabel ? (
             <span className="min-w-0 truncate text-muted-foreground/70">{modelLabel}</span>
           ) : null}
         </div>
+        <CompanionToggle controller={companion} />
         {isMobile && workspaceId ? (
           <Button
             type="button"
@@ -2441,9 +2702,10 @@ function ConversationsPageInner() {
                 !lastMsg.parts.some((p) => p.type === "text" && p.text.trim());
               return !isClear;
             })()}
-            onOpenCompress={() => setCompressDialogOpen(true)}
-            onOpenContextRecords={() => setContextRecordsOpen(true)}
-            onOpenContextUsage={() => setContextUsageOpen(true)}
+            onOpenCompress={openContextCompression}
+            onMaterials={companion.openMaterials}
+            onOpenContextRecords={() => setContextTarget({ tab: "records" })}
+            onOpenContextUsage={() => setContextTarget({ tab: "preview" })}
             onClearContext={() => setClearConfirmOpen(true)}
           />
         ) : null}
@@ -2465,7 +2727,7 @@ function ConversationsPageInner() {
           </button>
         </div>
       ) : null}
-      {chatContent}
+      <CompanionFrame controller={companion}>{chatContent}</CompanionFrame>
     </div>
   );
 

@@ -55,6 +55,8 @@ import me.rerere.ai.ui.ReasoningType
 import me.rerere.ai.ui.ServerToolMetadata
 import me.rerere.ai.ui.ServerToolProtocol
 import me.rerere.ai.ui.ServerToolStatus
+import me.rerere.ai.ui.MessageStopReason
+import me.rerere.ai.ui.classifyProviderFinishReason
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
@@ -71,6 +73,7 @@ import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
+import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.util.tagSensitiveIf
 import okhttp3.RequestBody
 import me.rerere.ai.util.parseRetryAfterMillis
@@ -86,6 +89,7 @@ import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
+import java.io.IOException
 import kotlin.time.Clock
 
 /** OpenAI Responses API 的 `max_output_tokens` 最小值。 */
@@ -96,6 +100,7 @@ private const val TAG = "ResponseAPI"
 class ResponseAPI(
     private val client: OkHttpClient,
     private val credentialPool: CredentialPool = CredentialPool(),
+    private val interruptedFinalAnswer: ((IOException) -> Exception)? = null,
 ) : OpenAIImpl {
     override suspend fun generateText(
         providerSetting: ProviderSetting.OpenAI,
@@ -138,6 +143,7 @@ class ResponseAPI(
                     }
                 }
                 .tagSensitiveIf(params.sensitiveContent)
+                .captureTextRequest(params.requestCapture, "Responses")
                 .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
                 .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
                 .post(requestBody)
@@ -207,6 +213,7 @@ class ResponseAPI(
                 }
             }
             .tagSensitiveIf(params.sensitiveContent)
+            .captureTextRequest(params.requestCapture, "Responses")
             .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .post(requestBody)
@@ -215,7 +222,7 @@ class ResponseAPI(
             .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))
             .build()
 
-        val decoder = ResponseApiStreamDecoder()
+        val decoder = ResponseApiStreamDecoder(interruptedFinalAnswer)
 
         fun sendChunks(chunks: Iterable<StreamChunk>) {
             // trySendBlocking 阻塞等待通道可收, 不会在缓冲满时丢弃 delta (#1295)
@@ -279,7 +286,8 @@ class ResponseAPI(
                         Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e)
                     }
                 } finally {
-                    close(httpFailure(exception, response, bodyRaw))
+                    val error = httpFailure(exception, response, bodyRaw)
+                    close(if (error is IOException && response?.isSuccessful != false) decoder.streamFailure(error) else error)
                 }
             }
 
@@ -675,29 +683,91 @@ class ResponseAPI(
         })
     }
 
+    // A gateway may send the result before the call or reuse an id. The normal backwards lookup
+    // alone cannot prove that recovering a null reasoning array will not dispatch a local tool.
+    private fun validateRecoveredItems(outputs: JsonArray, status: String?, refused: Boolean, hasText: Boolean) {
+        val completed = JsonPrimitive("completed")
+        val hasCalls = outputs.any {
+            val type = it.jsonObject["type"]?.jsonPrimitive?.content
+            type == "function_call" || type == "function_call_output"
+        }
+        if (hasCalls) {
+            check(status == "completed" && hasText && !refused) { "Responses output has an ambiguous tool result" }
+        }
+        val calls = mutableSetOf<String>()
+        val results = mutableSetOf<String>()
+        outputs.forEachIndexed { index, element ->
+            val item = element.jsonObject
+            val type = item["type"]?.jsonPrimitive?.content
+            val itemStatus = item["status"]
+            if (hasCalls || type == "message") {
+                check(itemStatus == null || itemStatus == completed ||
+                    (!hasCalls && itemStatus == JsonPrimitive("incomplete") &&
+                        (status == "incomplete" || status?.startsWith("incomplete:") == true))) {
+                    "Invalid Responses output[$index].status"
+                }
+            }
+            check(!hasCalls || item["incomplete_details"].let { it == null || it is JsonNull }) {
+                "Incomplete Responses output[$index]"
+            }
+            check(item["error"].let { it == null || it is JsonNull }) { "Responses output[$index] reported an error" }
+            if (type != "function_call" && type != "function_call_output") return@forEachIndexed
+            val id = (item["call_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            check(!id.isNullOrBlank()) { "Invalid Responses output[$index].call_id" }
+            if (type == "function_call") {
+                check(calls.add(id)) { "Duplicate Responses output[$index].call_id" }
+                val name = item["name"] as? JsonPrimitive
+                check(name != null && name.isString && name.content.isNotBlank()) { "Invalid Responses output[$index].name" }
+                val args = item["arguments"] as? JsonPrimitive
+                val valid = args != null && args.isString && try {
+                    json.parseToJsonElement(args.content) is JsonObject
+                } catch (_: IllegalArgumentException) {
+                    false
+                }
+                check(valid) { "Invalid Responses output[$index].arguments" }
+            } else {
+                check(id in calls && results.add(id) && "output" in item) {
+                    "Unmatched Responses output[$index].function_call_output"
+                }
+            }
+        }
+        check(calls == results) { "Responses output has an unresolved function call" }
+    }
+
     internal fun parseResponseOutput(jsonObject: JsonObject): TextGenerationResult {
+        check(jsonObject["output"] !is JsonNull) { "Responses output must be an array, received null" }
         val outputs = jsonObject["output"]?.jsonArray ?: error("output not found")
         val parts = arrayListOf<UIMessagePart>()
         var refused = false
 
-        outputs.forEach { outputItem ->
+        var recoveredPath: String? = null
+        var hasText = false
+        var invalidText = false
+        outputs.forEachIndexed { index, outputItem ->
             val output = outputItem.jsonObject
             val type = output["type"]?.jsonPrimitive?.content ?: error("output type not found")
             when (type) {
                 "reasoning" -> {
+                    fun reasoningArray(field: String): JsonArray? {
+                        val value = output[field]
+                        if (value !is JsonNull) return value?.jsonArray
+                        if (recoveredPath == null) recoveredPath = "output[$index].$field"
+                        return null
+                    }
                     val reasoningMetadata = OpenAIReasoningMetadata(
                         reasoningId = output["id"]?.jsonPrimitive?.contentOrNull,
                         encryptedContent = output["encrypted_content"]?.jsonPrimitive?.contentOrNull,
                     ).toMetadata()
                     val reasoningPartStart = parts.size
-                    output["summary"]?.jsonArray.orEmpty().map { it.jsonObject }.forEach { part ->
+                    reasoningArray("summary").orEmpty().map { it.jsonObject }.forEach { part ->
                         val partType = part["type"]?.jsonPrimitive?.content ?: error("part type not found")
                         when (partType) {
                             "summary_text" -> {
-                                val text = part["text"]?.jsonPrimitive?.content ?: error("text not found")
+                                val value = part["text"]?.jsonPrimitive ?: error("text not found")
+                                if (!value.isString) invalidText = true
                                 parts.add(
                                     UIMessagePart.Reasoning(
-                                        reasoning = text,
+                                        reasoning = value.content,
                                         createdAt = Clock.System.now(),
                                         finishedAt = Clock.System.now(),
                                         metadata = reasoningMetadata,
@@ -707,11 +777,13 @@ class ResponseAPI(
                             }
                         }
                     }
-                    output["content"]?.jsonArray.orEmpty().map { it.jsonObject }.forEach { part ->
+                    reasoningArray("content").orEmpty().map { it.jsonObject }.forEach { part ->
                         if (part["type"]?.jsonPrimitive?.contentOrNull == "reasoning_text") {
+                            val value = part["text"]?.jsonPrimitive ?: error("text not found")
+                            if (!value.isString) invalidText = true
                             parts.add(
                                 UIMessagePart.Reasoning(
-                                    reasoning = part["text"]?.jsonPrimitive?.content ?: error("text not found"),
+                                    reasoning = value.content,
                                     createdAt = Clock.System.now(),
                                     finishedAt = Clock.System.now(),
                                     metadata = reasoningMetadata,
@@ -759,17 +831,16 @@ class ResponseAPI(
                 }
 
                 "message" -> {
+                    check(output["content"] !is JsonNull) { "Responses output[$index].content must be an array, received null" }
                     val content = output["content"]?.jsonArray ?: error("content not found")
                     content.map { it.jsonObject }.forEach { part ->
                         val partType = part["type"]?.jsonPrimitive?.content ?: error("part type not found")
                         when (partType) {
                             "output_text" -> {
-                                val text = part["text"]?.jsonPrimitive?.content ?: error("text not found")
-                                parts.add(
-                                    UIMessagePart.Text(
-                                        text = text
-                                    )
-                                )
+                                val value = part["text"]?.jsonPrimitive ?: error("text not found")
+                                if (!value.isString) invalidText = true
+                                if (value.isString && value.content.isNotBlank()) hasText = true
+                                parts.add(UIMessagePart.Text(text = value.content))
                             }
 
                             "refusal" -> {
@@ -779,7 +850,7 @@ class ResponseAPI(
                                 }
                             }
 
-                            else -> error("unknown part type $partType")
+                            else -> error("Unknown Responses message part at output[$index].content")
                         }
                     }
                 }
@@ -801,6 +872,21 @@ class ResponseAPI(
             status?.startsWith("incomplete:") == true -> status
             refused -> "refusal"
             else -> status
+        }
+        recoveredPath?.let { path ->
+            val incomplete = status == "incomplete" || status?.startsWith("incomplete:") == true
+            check(jsonObject["error"].let { it == null || it is JsonNull } &&
+                ("status" !in jsonObject || status == "completed" || incomplete) &&
+                (incomplete || jsonObject["incomplete_details"].let { it == null || it is JsonNull })) {
+                "Responses $path is null and the response did not complete successfully"
+            }
+            check(!invalidText && (hasText || classifyProviderFinishReason(finishReason) == MessageStopReason.CONTENT_FILTER)) {
+                "Responses $path is null and the response has no usable output"
+            }
+            validateRecoveredItems(outputs, status, refused, hasText)
+            check(parts.none { it is UIMessagePart.Tool && !it.isExecuted }) {
+                "Responses $path is null with a pending tool call"
+            }
         }
         return TextGenerationResult(
             id = jsonObject["id"]?.jsonPrimitive?.contentOrNull ?: "",

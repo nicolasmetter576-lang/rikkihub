@@ -134,7 +134,7 @@ class BackupManagerTest {
                 JsonInstant.decodeFromString<BackupManifest>(it.readText())
             }
             assertEquals(1, manifest.stats.noteCount)
-            assertEquals(49, manifest.databaseSchemaVersion)
+            assertEquals(AppDatabase.VERSION, manifest.databaseSchemaVersion)
         }
 
         liveDatabase.noteDao().deleteById(note.id)

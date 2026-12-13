@@ -15,7 +15,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -51,6 +50,7 @@ import me.rerere.rikkihub.data.lansync.LanSyncManager
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.CardGroup
+import me.rerere.rikkihub.ui.components.ui.FormSwitch
 import me.rerere.rikkihub.ui.components.ui.QRCode
 import me.rerere.rikkihub.ui.components.ui.QRCodeScannerDialog
 import me.rerere.rikkihub.ui.components.ui.permission.PermissionLocalNetwork
@@ -375,9 +375,8 @@ private fun DeviceDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (!draft.isNew) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(stringResource(R.string.lan_sync_pause_device), modifier = Modifier.weight(1f))
-                        Switch(checked = value.paused, onCheckedChange = { value = value.copy(paused = it) })
+                    FormSwitch(stringResource(R.string.lan_sync_pause_device), value.paused) {
+                        value = value.copy(paused = it)
                     }
                 }
                 if (onRemove != null) {

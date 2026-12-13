@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="revision_automatic">Автоправка %1$d/%2$d</string>
+    <string name="revision_manual">Правка по запросу</string>
+    <string name="revision_preserved">Оригинал сохранён</string>
+    <string name="revision_viewing_original">Показан оригинал</string>
+    <string name="revision_compare">Сравнить</string>
+    <string name="revision_pending">Ожидание подтверждения</string>
+    <string name="revision_running">Идёт правка…</string>
+    <string name="revision_incomplete">Не завершена</string>
+    <string name="revision_before">Исходный текст</string>
+    <string name="revision_after">Новый текст</string>
+    <string name="revision_empty">Пока нет текста ответа.</string>
+    <string name="revision_current">Текущая версия</string>
+    <string name="revision_preview">Предпросмотр. Чат не изменён.</string>
+    <string name="revision_use">Выбрать версию</string>
+</resources>

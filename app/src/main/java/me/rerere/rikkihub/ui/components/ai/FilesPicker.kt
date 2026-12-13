@@ -62,9 +62,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,6 +77,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ChartColumn
+import me.rerere.hugeicons.stroke.Bot
+import me.rerere.hugeicons.stroke.DashboardSquare02
+import me.rerere.hugeicons.stroke.TransactionHistory
 import me.rerere.hugeicons.stroke.Voice
 import me.rerere.hugeicons.stroke.Camera01
 import me.rerere.hugeicons.stroke.Codesandbox
@@ -92,13 +93,10 @@ import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Settings02
 import me.rerere.hugeicons.stroke.Video01
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
-import me.rerere.rikkihub.service.ContextUsage
+import me.rerere.rikkihub.service.ContextMeter
 import me.rerere.rikkihub.service.contextUsage
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.utils.formatNumber
@@ -118,8 +116,6 @@ import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.hooks.ChatInputState
 import androidx.compose.material3.CircularProgressIndicator
-import me.rerere.rikkihub.data.model.lastContextTokens
-import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.ai.provider.ModelAbility
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
@@ -127,6 +123,8 @@ import me.rerere.hugeicons.stroke.PaintBoard
 import me.rerere.hugeicons.stroke.Clean
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.rikkihub.ui.components.ui.CompactListItem
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 
 @Composable
 internal fun FilesPicker(
@@ -151,6 +149,18 @@ internal fun FilesPicker(
     onToggleSearch: (() -> Unit)? = null,
     onOpenSearch: (() -> Unit)? = null,
     onOpenContextBreakdown: (() -> Unit)? = null,
+    onOpenContextRecords: (() -> Unit)? = null,
+    onClearContext: (() -> Unit)? = null,
+    canClearContext: Boolean = false,
+    showContextControls: Boolean = conversation.cliSession == null,
+    contextConversation: Conversation = conversation,
+    meter: ContextMeter,
+    isStewardView: Boolean = false,
+    onOpenBoard: (() -> Unit)? = null,
+    onOpenCollaboration: (() -> Unit)? = null,
+    onSendMaterial: (() -> Unit)? = null,
+    boardLoaded: Boolean = true,
+    hasBoard: Boolean = false,
 ) {
     val settings = LocalSettings.current
     val chatModel = settings.getCurrentChatModel()
@@ -174,161 +184,230 @@ internal fun FilesPicker(
     ) {
         // 上传文件在输入栏工具条上已有按钮，这里不再重复
         val searchMode = currentSearchMode(assistant.enableWebSearch, chatModel)
-        val contextTokens = remember(conversation.messageNodes) { conversation.lastContextTokens() }
-        val contextLength = remember(settings.providers, assistant.chatModelId, settings.chatModelId) {
-            settings.findModelById(assistant.chatModelId ?: settings.chatModelId)?.contextLength?.takeIf { it > 0 }
-        }
-        val contextUsage = if (contextTokens != null && contextLength != null) contextTokens.toFloat() / contextLength else null
-        if (!isCliSession && onOpenContextBreakdown != null) {
-            val currentConversation by rememberUpdatedState(conversation)
-            val displayUsage by produceState<ContextUsage?>(
-                initialValue = contextTokens?.let { ContextUsage(it, exact = true) },
-                key1 = conversation.id,
-            ) {
-                snapshotFlow { currentConversation }
-                    .distinctUntilChanged { a, b -> a.messageNodes === b.messageNodes }
-                    .collectLatest { conv ->
-                        val exact = conv.lastContextTokens()
-                        if (exact != null) {
-                            value = ContextUsage(exact, exact = true)
-                        } else {
-                            if (value != null) delay(150L)
-                            value = withContext(Dispatchers.Default) {
-                                conv.contextUsage("")
-                            }
-                        }
-                    }
-            }
-            val usageLabel = remember(displayUsage, contextLength) {
-                buildString {
-                    append(displayUsage?.tokens?.formatNumber() ?: "…")
-                    if (contextLength != null) {
-                        append(" / ")
-                        append(contextLength.formatNumber())
-                    }
+        val contextUsage = meter.used?.let { used -> meter.window?.takeIf { it > 0 }?.let { used.toFloat() / it } }
+        if (showContextControls && onOpenContextBreakdown != null) {
+            val estimate by produceState<Int?>(null, meter, contextConversation.messageNodes) {
+                if (meter.used == null && contextConversation.cliSession == null && !isStewardView) {
+                    value = withContext(Dispatchers.Default) { contextConversation.contextUsage().tokens }
                 }
             }
-            Surface(
-                shape = RoundedCornerShape(CardGroupCorner),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(CardGroupCorner))
-                    .amoledOutline(RoundedCornerShape(CardGroupCorner))
-                    .clickable { onOpenContextBreakdown() }
-                    .testTag("files_picker_context_breakdown"),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+            val displayed = if (meter.used == null && estimate != null) meter.copy(used = estimate, estimated = true) else meter
+            var showContextActionsMenu by remember { mutableStateOf(false) }
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Surface(
+                    shape = RoundedCornerShape(CardGroupCorner),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(CardGroupCorner))
+                        .amoledOutline(RoundedCornerShape(CardGroupCorner))
+                        .clickable { showContextActionsMenu = true }
+                        .testTag("files_picker_context_breakdown"),
                 ) {
-                    Icon(
-                        imageVector = HugeIcons.ChartColumn,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.primary,
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.ChartColumn,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(stringResource(R.string.chat_page_context_breakdown_pill, displayed.usageText()),
+                                    style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                                Text(stringResource(R.string.chat_page_context_menu), style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary)
+                            }
+                            ContextScale(displayed)
+                            Text(displayed.thresholdText(), style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+                DropdownMenu(
+                    expanded = showContextActionsMenu,
+                    onDismissRequest = { showContextActionsMenu = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.chat_page_compress_context)) },
+                        leadingIcon = { Icon(HugeIcons.Package01, null, modifier = Modifier.size(18.dp)) },
+                        onClick = {
+                            showContextActionsMenu = false
+                            onOpenCompressDialog()
+                        },
+                        modifier = Modifier.testTag("menu_compress_context"),
                     )
-                    Text(
-                        text = stringResource(R.string.chat_page_context_breakdown_pill, usageLabel),
-                        style = MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.weight(1f),
+                    if (onOpenContextRecords != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.chat_page_context_records)) },
+                            leadingIcon = { Icon(HugeIcons.TransactionHistory, null, modifier = Modifier.size(18.dp)) },
+                            onClick = {
+                                showContextActionsMenu = false
+                                onOpenContextRecords()
+                            },
+                            modifier = Modifier.testTag("menu_context_records"),
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.chat_page_context_usage_breakdown)) },
+                        leadingIcon = { Icon(HugeIcons.ChartColumn, null, modifier = Modifier.size(18.dp)) },
+                        onClick = {
+                            showContextActionsMenu = false
+                            onOpenContextBreakdown()
+                        },
+                        modifier = Modifier.testTag("menu_context_breakdown"),
                     )
-                    Text(
-                        text = stringResource(R.string.chat_page_context_usage_breakdown),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                    if (onClearContext != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.chat_page_context_clear)) },
+                            leadingIcon = { Icon(HugeIcons.Clean, null, modifier = Modifier.size(18.dp)) },
+                            enabled = canClearContext,
+                            onClick = {
+                                showContextActionsMenu = false
+                                onClearContext()
+                            },
+                            modifier = Modifier.testTag("menu_clear_context"),
+                        )
+                    }
                 }
             }
         }
         AttachmentGrid(
             actions = buildList {
-                add(AttachmentAction(HugeIcons.Camera01, R.string.take_picture, onTakePic))
-                add(AttachmentAction(HugeIcons.Image02, R.string.photo, onPickImage))
-                add(AttachmentAction(HugeIcons.PaintBoard, R.string.sketch, onSketch))
-                add(AttachmentAction(HugeIcons.File02, R.string.notes, onOpenNotes))
-                if (provider != null && provider is ProviderSetting.Google && !isCliSession) {
-                    add(AttachmentAction(HugeIcons.Video01, R.string.video, onPickVideo))
-                    add(AttachmentAction(HugeIcons.MusicNote03, R.string.audio, onPickAudio))
-                }
-                // 网络搜索：点按开关，长按打开搜索设置面板
-                if (onToggleSearch != null) {
-                    add(
-                        AttachmentAction(
-                            icon = if (searchMode == SearchMode.BUILT_IN) HugeIcons.AiSearch02 else HugeIcons.Search01,
-                            label = R.string.use_web_search,
-                            onClick = onToggleSearch,
-                            onLongClick = onOpenSearch,
-                            longClickLabel = R.string.search_picker_title,
-                            checked = searchMode != SearchMode.OFF,
-                            testTag = "chat_more_search",
-                        )
-                    )
-                }
-                if (chatModel?.abilities?.contains(ModelAbility.REASONING) == true && !isCliSession) {
-                    add(AttachmentAction(
-                        HugeIcons.Idea01, R.string.setting_provider_page_reasoning,
-                        { showReasoningPicker = true }, testTag = "chat_more_reasoning",
-                    ))
-                }
-                // 提示词：点按打开当前助手的提示词开关面板，长按进当前助手主页
-                add(AttachmentAction(
-                    icon = HugeIcons.Message02,
-                    label = R.string.assistant_page_tab_prompt,
-                    onClick = { showPromptSheet = true },
-                    onLongClick = {
-                        onDismiss()
-                        navController.navigate(Screen.AssistantDetail(assistant.id.toString()))
-                    },
-                    longClickLabel = R.string.chat_more_open_assistant_settings,
-                    testTag = "chat_more_prompt",
-                ))
-                // 压缩历史：圈出最近一次回复的上下文占用 / 会话模型的上下文窗口（压缩之后、新回复之前取不到）；CLI 对话的上下文在 CLI 自己那里
-                if (!isCliSession) add(AttachmentAction(
-                    icon = HugeIcons.Package01,
-                    label = R.string.chat_page_compress_context,
-                    onClick = onOpenCompressDialog,
-                    onLongClick = onOpenContextBreakdown,
-                    longClickLabel = R.string.chat_page_context_usage_breakdown,
-                    progress = contextUsage,
-                    testTag = "chat_more_compress",
-                ))
-                if (!isCliSession) {
-                    add(AttachmentAction(
-                        icon = HugeIcons.Fire,
-                        label = R.string.setting_page_cache_keep_alive,
-                        onClick = { onToggleCacheKeepAlive(!settings.cacheKeepAliveConfig.enabled) },
-                        onLongClick = {
-                            onDismiss()
-                            navController.navigate(Screen.SettingCacheKeepAlive)
-                        },
-                        longClickLabel = R.string.setting_cache_keep_alive_title,
-                        checked = settings.cacheKeepAliveConfig.enabled,
-                        testTag = "chat_more_cache_keep_alive",
-                    ))
-                    // 去八股：点按开关（全局），长按进去八股设置
-                    add(AttachmentAction(
-                        icon = HugeIcons.Clean,
-                        label = R.string.qubagu_title,
-                        onClick = {
-                            val enabling = !settings.qubagu.enabled
-                            onToggleQubagu(enabling)
-                            if (enabling && !settings.qubagu.hasWork) toaster.show(noQubaguRules)
-                        },
-                        onLongClick = {
-                            onDismiss()
-                            navController.navigate(Screen.SettingQubagu)
-                        },
-                        longClickLabel = R.string.qubagu_title,
-                        checked = settings.qubagu.enabled,
-                        testTag = "chat_more_qubagu",
-                    ))
-                    onStartVoiceMode?.let { start ->
-                        add(AttachmentAction(HugeIcons.Voice, R.string.chat_page_voice_title, start))
+                if (isStewardView) {
+                    if (showContextControls) {
+                        add(AttachmentAction(
+                            icon = HugeIcons.Package01,
+                            label = R.string.chat_page_compress_context,
+                            onClick = onOpenCompressDialog,
+                            onLongClick = onOpenContextBreakdown,
+                            longClickLabel = R.string.chat_page_context_usage_breakdown,
+                            progress = contextUsage,
+                            testTag = "chat_more_compress",
+                        ))
                     }
-                    // 作者注释与变量：会话级的酒馆设置
-                    add(AttachmentAction(HugeIcons.PencilEdit01, R.string.tavern_sheet_title, { showTavernSheet = true }))
+                    onOpenCollaboration?.let {
+                        add(AttachmentAction(HugeIcons.Bot, R.string.collab_title, it, testTag = "chat_more_collaboration"))
+                    }
+                    onSendMaterial?.let {
+                        add(AttachmentAction(HugeIcons.File02, R.string.collab_material, it, testTag = "chat_more_material"))
+                    }
+                    if (onOpenBoard != null && boardLoaded) {
+                        add(AttachmentAction(
+                            icon = HugeIcons.DashboardSquare02,
+                            label = R.string.board_default_name,
+                            onClick = { if (boardLoaded) onOpenBoard() },
+                            checked = hasBoard,
+                            testTag = "chat_more_board",
+                        ))
+                    }
+                } else {
+                    add(AttachmentAction(HugeIcons.Camera01, R.string.take_picture, onTakePic))
+                    add(AttachmentAction(HugeIcons.Image02, R.string.photo, onPickImage))
+                    add(AttachmentAction(HugeIcons.PaintBoard, R.string.sketch, onSketch))
+                    add(AttachmentAction(HugeIcons.File02, R.string.notes, onOpenNotes))
+                    if (provider != null && provider is ProviderSetting.Google && !isCliSession) {
+                        add(AttachmentAction(HugeIcons.Video01, R.string.video, onPickVideo))
+                        add(AttachmentAction(HugeIcons.MusicNote03, R.string.audio, onPickAudio))
+                    }
+                    // 网络搜索：点按开关，长按打开搜索设置面板
+                    if (onToggleSearch != null) {
+                        add(
+                            AttachmentAction(
+                                icon = if (searchMode == SearchMode.BUILT_IN) HugeIcons.AiSearch02 else HugeIcons.Search01,
+                                label = R.string.use_web_search,
+                                onClick = onToggleSearch,
+                                onLongClick = onOpenSearch,
+                                longClickLabel = R.string.search_picker_title,
+                                checked = searchMode != SearchMode.OFF,
+                                testTag = "chat_more_search",
+                            )
+                        )
+                    }
+                    if (chatModel?.abilities?.contains(ModelAbility.REASONING) == true && !isCliSession) {
+                        add(AttachmentAction(
+                            HugeIcons.Idea01, R.string.setting_provider_page_reasoning,
+                            { showReasoningPicker = true }, testTag = "chat_more_reasoning",
+                        ))
+                    }
+                    // 提示词：点按打开当前助手的提示词开关面板，长按进当前助手主页
+                    add(AttachmentAction(
+                        icon = HugeIcons.Message02,
+                        label = R.string.assistant_page_tab_prompt,
+                        onClick = { showPromptSheet = true },
+                        onLongClick = {
+                            onDismiss()
+                            navController.navigate(Screen.AssistantDetail(assistant.id.toString()))
+                        },
+                        longClickLabel = R.string.chat_more_open_assistant_settings,
+                        testTag = "chat_more_prompt",
+                    ))
+                    // 看板：无看板开创建面板，已有看板开看板设置页
+                    onOpenCollaboration?.let {
+                        add(AttachmentAction(HugeIcons.Bot, R.string.collab_title, it, testTag = "chat_more_collaboration"))
+                    }
+                    onSendMaterial?.let {
+                        add(AttachmentAction(HugeIcons.File02, R.string.collab_material, it, testTag = "chat_more_material"))
+                    }
+                    if (onOpenBoard != null && boardLoaded) {
+                        add(AttachmentAction(
+                            icon = HugeIcons.DashboardSquare02,
+                            label = R.string.board_default_name,
+                            onClick = { if (boardLoaded) onOpenBoard() },
+                            checked = hasBoard,
+                            testTag = "chat_more_board",
+                        ))
+                    }
+                    // 压缩历史：圈出最近一次回复的上下文占用 / 会话模型的上下文窗口（压缩之后、新回复之前取不到）；CLI 对话的上下文在 CLI 自己那里
+                    if (showContextControls) add(AttachmentAction(
+                        icon = HugeIcons.Package01,
+                        label = R.string.chat_page_compress_context,
+                        onClick = onOpenCompressDialog,
+                        onLongClick = onOpenContextBreakdown,
+                        longClickLabel = R.string.chat_page_context_usage_breakdown,
+                        progress = contextUsage,
+                        testTag = "chat_more_compress",
+                    ))
+                    if (!isCliSession) {
+                        add(AttachmentAction(
+                            icon = HugeIcons.Fire,
+                            label = R.string.setting_page_cache_keep_alive,
+                            onClick = { onToggleCacheKeepAlive(!settings.cacheKeepAliveConfig.enabled) },
+                            onLongClick = {
+                                onDismiss()
+                                navController.navigate(Screen.SettingCacheKeepAlive)
+                            },
+                            longClickLabel = R.string.setting_cache_keep_alive_title,
+                            checked = settings.cacheKeepAliveConfig.enabled,
+                            testTag = "chat_more_cache_keep_alive",
+                        ))
+                        // 去八股：点按开关（全局），长按进去八股设置
+                        add(AttachmentAction(
+                            icon = HugeIcons.Clean,
+                            label = R.string.qubagu_title,
+                            onClick = {
+                                val enabling = !settings.qubagu.enabled
+                                onToggleQubagu(enabling)
+                                if (enabling && !settings.qubagu.hasWork) toaster.show(noQubaguRules)
+                            },
+                            onLongClick = {
+                                onDismiss()
+                                navController.navigate(Screen.SettingQubagu)
+                            },
+                            longClickLabel = R.string.qubagu_title,
+                            checked = settings.qubagu.enabled,
+                            testTag = "chat_more_qubagu",
+                        ))
+                        onStartVoiceMode?.let { start ->
+                            add(AttachmentAction(HugeIcons.Voice, R.string.chat_page_voice_title, start))
+                        }
+                        // 作者注释与变量：会话级的酒馆设置
+                        add(AttachmentAction(HugeIcons.PencilEdit01, R.string.tavern_sheet_title, { showTavernSheet = true }))
+                    }
                 }
             }
         )
@@ -376,9 +455,9 @@ internal fun FilesPicker(
         val boundWorkspace = remember(workspaces, assistant.workspaceId) {
             workspaces.find { it.id == assistant.workspaceId?.toString() }
         }
-        val showWorkspaceRow = workspaces.isNotEmpty()
-        val showCwdRow = boundWorkspace != null && boundWorkspace.filesReady
-        val showMcpRow = settings.mcpServers.isNotEmpty()
+        val showWorkspaceRow = !isStewardView && workspaces.isNotEmpty()
+        val showCwdRow = !isStewardView && boundWorkspace != null && boundWorkspace.filesReady
+        val showMcpRow = !isStewardView && settings.mcpServers.isNotEmpty()
         if (showWorkspaceRow || showCwdRow || showMcpRow) {
             val groupShape = RoundedCornerShape(CardGroupCorner)
             Column(

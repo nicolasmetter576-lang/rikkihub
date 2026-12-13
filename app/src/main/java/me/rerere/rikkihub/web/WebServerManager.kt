@@ -313,6 +313,7 @@ class WebServerManager(
     private val envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
     private val localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
     private val lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
+    private val modelsDevUpdater: me.rerere.rikkihub.data.ai.ModelsDevUpdater? = null,
 ) {
     companion object {
         @Volatile
@@ -387,6 +388,7 @@ class WebServerManager(
                                 envSetupService = envSetupService,
                                 localConversion = localConversion,
                                 lanSync = lanSync,
+                                modelsDevUpdater = modelsDevUpdater,
                                 localhostOnly = localhostOnly,
                             )
                         }.start(wait = false)

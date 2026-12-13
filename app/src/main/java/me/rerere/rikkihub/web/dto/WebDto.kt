@@ -24,6 +24,7 @@ data class SendMessageRequest(
     val lorebookIds: List<String>? = null,
     val diceIds: List<String>? = null,
     val answer: Boolean = true,
+    val previewToken: String? = null,
 )
 
 @Serializable
@@ -54,7 +55,9 @@ data class ForkConversationRequest(
 
 @Serializable
 data class SelectMessageNodeRequest(
-    val selectIndex: Int
+    val selectIndex: Int,
+    val expectedCurrentId: String? = null,
+    val expectedTargetId: String? = null,
 )
 
 @Serializable
@@ -222,8 +225,14 @@ data class UploadedFileDto(
 
 @Serializable
 data class UploadFilesResponseDto(
-    val files: List<UploadedFileDto>
-)
+    val files: List<UploadedFileDto>,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val rejected: List<Rejected> = emptyList(),
+) {
+    @Serializable
+    data class Rejected(val fileName: String, val reason: String)
+}
 
 @Serializable
 data class ConversationDto(
@@ -250,6 +259,7 @@ data class ConversationDto(
     val isGenerating: Boolean = false,
     val queueSize: Int = 0,
     val queuePaused: Boolean = false,
+    val replyMessageId: String? = null,
 )
 
 @Serializable
@@ -311,6 +321,7 @@ data class MessageDto(
      * 存储里的文字不变；没有这类脚本时为 null。
      */
     val display: Map<Int, String>? = null,
+    val companionRevision: me.rerere.rikkihub.data.board.CompanionRevision? = null,
 )
 
 @Serializable
@@ -369,7 +380,8 @@ data class ConversationNodeUpdateEvent(
     val node: MessageNodeDto,
     val updateAt: Long,
     val isGenerating: Boolean,
-    val serverTime: Long = System.currentTimeMillis()
+    val serverTime: Long = System.currentTimeMillis(),
+    val replyMessageId: String? = null,
 )
 
 @Serializable
@@ -538,4 +550,5 @@ fun UIMessage.toDto() = MessageDto(
     isContextCheckpoint = isContextCheckpoint,
     checkpointMeta = checkpointMeta,
     charts = WebChartProjection.chartsOf(this),
+    companionRevision = me.rerere.rikkihub.data.board.CompanionRevision.of(this),
 )

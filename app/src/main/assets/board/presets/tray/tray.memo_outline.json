@@ -1,0 +1,308 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.tray.memo_outline",
+  "kind": "preset",
+  "name": "写作大纲与伏笔备忘台",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "边聊边写的上滑小画板：顶部章节与目标摘要、可勾选伏笔清单、角色口癖与关键设定速查胶囊，以及底部快捷提醒填入按钮。",
+  "tags": [
+    "小画板",
+    "写作",
+    "大纲",
+    "备忘",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2,
+    "iconPacks": [
+      "core-map-v1"
+    ]
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "tray.memo_outline",
+      "aliases": [
+        "tray.writing_outline"
+      ],
+      "category": "tray",
+      "name": "写作大纲与伏笔备忘台",
+      "description": "集中展示章节目标、可勾选待回收伏笔、角色设定速查胶囊与快捷提醒填入按钮，单手即可核对与填入。",
+      "tags": [
+        "小画板",
+        "大纲",
+        "备忘"
+      ],
+      "requires": {
+        "minRuntimeVersion": 2,
+        "modules": [
+          "builtin.card"
+        ],
+        "iconPacks": [
+          "core-map-v1"
+        ]
+      },
+      "security": {
+        "containsCustomScript": false
+      },
+      "themeDefaults": {
+        "trayHeight": 0.5
+      },
+      "params": {
+        "titleBind": {
+          "type": "string",
+          "default": "outline.title"
+        },
+        "titleFallback": {
+          "type": "string",
+          "default": "${t.titleFallback}"
+        },
+        "stageBind": {
+          "type": "string",
+          "default": "outline.stage"
+        },
+        "goalBind": {
+          "type": "string",
+          "default": "outline.goal"
+        },
+        "goalFallback": {
+          "type": "string",
+          "default": "${t.goalFallback}"
+        },
+        "threadsTitle": {
+          "type": "string",
+          "default": "${t.threadsTitle}"
+        },
+        "threadsBind": {
+          "type": "string",
+          "default": "outline.threads"
+        },
+        "maxThreads": {
+          "type": "integer",
+          "default": 8,
+          "min": 2,
+          "max": 20
+        },
+        "notesTitle": {
+          "type": "string",
+          "default": "${t.notesTitle}"
+        },
+        "notesBind": {
+          "type": "string",
+          "default": "outline.notes"
+        },
+        "remindersTitle": {
+          "type": "string",
+          "default": "${t.remindersTitle}"
+        },
+        "remindersBind": {
+          "type": "string",
+          "default": "outline.reminders"
+        },
+        "maxReminders": {
+          "type": "integer",
+          "default": 6,
+          "min": 2,
+          "max": 10
+        }
+      },
+      "agentGuide": "适合长篇创作、战役提纲与伏笔备忘。维护 state.outline.title（章节/场景标题）、stage（可选阶段标签）、goal（本节目标摘要）、threads（[{ text, tag?, done? }] 可勾选伏笔与待办）、notes（[{ label, fill, icon?, color? }] 角色口癖或关键设定速查胶囊）与 reminders（[{ label, fill, icon?, style? }] 底部快捷提醒填入按钮）。notes 和 reminders 点按后把 fill 填入输入框；想点按即发送就把 fill 换成 send。",
+      "panelDefaults": {
+        "type": "component",
+        "tray": true,
+        "bare": true,
+        "pinned": false,
+        "collapsed": false,
+        "dockOnly": false
+      },
+      "template": {
+        "type": "column",
+        "gap": 10,
+        "children": [
+          {
+            "type": "card",
+            "compact": true,
+            "children": [
+              {
+                "type": "row",
+                "gap": 8,
+                "align": "center",
+                "justify": "between",
+                "wrap": true,
+                "children": [
+                  {
+                    "type": "row",
+                    "gap": 6,
+                    "align": "center",
+                    "grow": 1,
+                    "children": [
+                      {
+                        "type": "icon",
+                        "iconRef": "core-map-v1/obj_book",
+                        "size": 18
+                      },
+                      {
+                        "type": "text",
+                        "bind": "${params.titleBind}",
+                        "fallback": "${params.titleFallback}",
+                        "style": "title",
+                        "ellipsis": true,
+                        "grow": 1
+                      }
+                    ]
+                  },
+                  {
+                    "type": "chip",
+                    "if": "${params.stageBind}",
+                    "bind": "${params.stageBind}",
+                    "dot": true
+                  }
+                ]
+              },
+              {
+                "type": "text",
+                "bind": "${params.goalBind}",
+                "fallback": "${params.goalFallback}",
+                "style": "muted small",
+                "maxLines": 3
+              }
+            ]
+          },
+          {
+            "type": "card",
+            "title": "${params.threadsTitle}",
+            "compact": true,
+            "children": [
+              {
+                "type": "list",
+                "bind": "${params.threadsBind}",
+                "gap": 6,
+                "limit": "${params.maxThreads}",
+                "emptyText": "${t.emptyThreads}",
+                "item": {
+                  "type": "check_item",
+                  "label": "{{item.text}}",
+                  "fallback": "{{item}}",
+                  "checkedBind": "item.done",
+                  "badge": "{{item.tag}}",
+                  "togglePath": "item.done"
+                }
+              }
+            ]
+          },
+          {
+            "type": "column",
+            "gap": 5,
+            "if": "${params.notesBind}",
+            "children": [
+              {
+                "type": "text",
+                "text": "${params.notesTitle}",
+                "style": "muted small"
+              },
+              {
+                "type": "list",
+                "bind": "${params.notesBind}",
+                "scroll": "x",
+                "gap": 6,
+                "limit": 16,
+                "emptyText": "${t.emptyNotes}",
+                "item": {
+                  "type": "chip",
+                  "text": "{{item.label}}",
+                  "fallback": "{{item.text}}",
+                  "iconRef": "{{item.icon}}",
+                  "color": "{{item.color}}",
+                  "dot": true,
+                  "action": {
+                    "fill": "{{item.fill}}{{item.action.fill}}",
+                    "send": "{{item.send}}{{item.action.send}}"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "type": "column",
+            "gap": 5,
+            "if": "${params.remindersBind}",
+            "children": [
+              {
+                "type": "text",
+                "text": "${params.remindersTitle}",
+                "style": "muted small"
+              },
+              {
+                "type": "list",
+                "bind": "${params.remindersBind}",
+                "layout": "grid",
+                "columns": {
+                  "narrow": 2,
+                  "wide": 3
+                },
+                "gap": 8,
+                "limit": "${params.maxReminders}",
+                "emptyText": "${t.emptyReminders}",
+                "item": {
+                  "type": "button",
+                  "label": "{{item.label}}",
+                  "fallback": "{{item.text}}",
+                  "iconRef": "{{item.icon}}",
+                  "style": "{{item.style}}",
+                  "size": "touch",
+                  "fill": "{{item.fill}}{{item.action.fill}}",
+                  "send": "{{item.send}}{{item.action.send}}"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "写作大纲与伏笔备忘台",
+          "description": "集中展示章节目标、可勾选待回收伏笔、角色设定速查胶囊与快捷提醒填入按钮，单手即可核对与填入。",
+          "tags": [
+            "小画板",
+            "大纲",
+            "备忘"
+          ],
+          "strings": {
+            "emptyNotes": "暂无角色口癖或关键设定速查项。",
+            "emptyReminders": "暂无快捷提醒按钮。",
+            "emptyThreads": "暂无待回收伏笔或待办线索。",
+            "goalFallback": "可在此记录当前章节或场景的目标、主要冲突与推进方向。",
+            "notesTitle": "角色口癖与设定速查",
+            "remindersTitle": "快捷提醒填入",
+            "threadsTitle": "伏笔与待填坑",
+            "titleFallback": "大纲与备忘"
+          }
+        },
+        "en": {
+          "name": "Outline & Memo Tray",
+          "description": "Compact writing and campaign tray with chapter goal summary, checkable open threads, character/note quick chips, and reminder fill buttons.",
+          "tags": [
+            "tray",
+            "writing",
+            "general"
+          ],
+          "strings": {
+            "emptyNotes": "No character quirks or key notes yet.",
+            "emptyReminders": "No quick reminder buttons yet.",
+            "emptyThreads": "No open threads or foreshadowing items yet.",
+            "goalFallback": "Track the current chapter or scene goal, key tension, and next beat here.",
+            "notesTitle": "Character Quirks & Key Notes",
+            "remindersTitle": "Quick Reminders",
+            "threadsTitle": "Open Threads & Foreshadowing",
+            "titleFallback": "Outline & Memo"
+          }
+        }
+      }
+    }
+  ]
+}

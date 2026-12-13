@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="material_unsupported">Format nicht unterstützt. Wähle ein Bild, Text, PDF, DOCX, PPTX oder EPUB.</string>
+    <string name="material_empty">Diese Datei ist leer.</string>
+    <string name="material_document_limit">Ein Dokument darf höchstens 20 MB groß sein.</string>
+    <string name="material_missing">Datei nicht verfügbar. Prüfe den Zugriff und wähle sie erneut aus.</string>
+    <string name="material_no_text">Kein lesbarer Text gefunden. Füge Text ein oder sende ein Bild.</string>
+    <string name="material_discard_title">Entwurf verwerfen?</string>
+    <string name="material_discard_body">Anweisungen, Text und Anhänge werden entfernt. Es wird nichts gesendet.</string>
+    <string name="material_discard">Verwerfen</string>
+    <string name="material_close">Schließen</string>
+    <string name="material_no_recipient">Entwurf behalten. Wähle Fusion oder Trine und prüfe das empfangende Modell.</string>
+    <string name="material_changed">Ziel, Modell oder Zusammenarbeit hat sich geändert. Bestätige das neue Ziel.</string>
+    <string name="material_change_to">%1$s auswählen</string>
+    <string name="material_finish_first">Sende oder entferne die separat adressierten Anhänge, bevor du eine Nachricht bearbeitest.</string>
+    <string name="material_saving">Das bearbeitete Bild wird gespeichert. Sende es anschließend.</string>
+</resources>

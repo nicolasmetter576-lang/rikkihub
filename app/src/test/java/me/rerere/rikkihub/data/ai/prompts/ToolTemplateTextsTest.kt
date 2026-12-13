@@ -44,9 +44,10 @@ class ToolTemplateTextsTest {
     fun `every spec text that reaches the model has a key`() {
         val missing = ArrayList<String>()
         for (spec in BuiltinToolCatalog.all) {
-            val reminder = (spec.variantOf ?: spec.id).endsWith("reminder")
+            // A system prompt that is not a tool (the reminders, the board's sessions) only shows its description in settings.
+            val helpOnly = (spec.variantOf ?: spec.id).endsWith("reminder") || (!spec.isTool && spec.variantOf == null)
             val id = if (spec.id in setOf("book_contents", "book_read", "book_search", "book_update")) "book_en.${spec.id}" else spec.id
-            if (!reminder && "tool.$id.description" !in original) missing += "${spec.id}.description"
+            if (!helpOnly && "tool.$id.description" !in original) missing += "${spec.id}.description"
             if (!spec.defaultSystemPrompt.isNullOrEmpty() && "tool.${spec.id}.system_prompt" !in original) missing += "${spec.id}.system_prompt"
         }
         assertTrue(missing.joinToString("\n"), missing.isEmpty())
@@ -78,7 +79,7 @@ class ToolTemplateTextsTest {
     fun `the default template gives the same text as the legacy interpolation`() {
         val placeholders = mapOf("cwd_clause" to " Defaults to 'src'.", "today" to "2026-12-04")
         for (spec in BuiltinToolCatalog.all.filter { it.isTool }) {
-            val out = tool(spec.id).applyBuiltinOverride(emptyMap(), placeholders)
+            val out = tool(spec.id).copy(description = spec.defaultDescription).applyBuiltinOverride(emptyMap(), placeholders)
             assertEquals(spec.id, interpolateToolText(spec.defaultDescription, placeholders), out.description)
         }
     }

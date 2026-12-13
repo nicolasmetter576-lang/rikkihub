@@ -1,0 +1,167 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.dock.goal_progress",
+  "kind": "preset",
+  "name": "目标焦点与完成度条",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "展示当前聚焦目标、下一步待办短标与通栏微进度条，轻量不打扰对话。",
+  "tags": [
+    "状态栏",
+    "目标",
+    "任务",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "dock.goal_progress",
+      "aliases": [
+        "dock.focus_goal"
+      ],
+      "category": "dock",
+      "name": "目标焦点与完成度条",
+      "description": "聚焦展示单一当前目标、下一步短标与完成度细条。",
+      "tags": [
+        "状态栏",
+        "目标",
+        "进度"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "themeDefaults": {
+        "dockStyle": "glass",
+        "dockHeight": 40,
+        "dockInteractive": true
+      },
+      "params": {
+        "titleBind": {
+          "type": "string",
+          "default": "goal.title"
+        },
+        "titleFallback": {
+          "type": "string",
+          "default": "${t.currentGoal}"
+        },
+        "nextStepBind": {
+          "type": "string",
+          "default": "goal.nextStep"
+        },
+        "valueBind": {
+          "type": "string",
+          "default": "goal.done"
+        },
+        "maxBind": {
+          "type": "string",
+          "default": "goal.total"
+        },
+        "unitFormat": {
+          "type": "string",
+          "default": "{value}/{max}"
+        },
+        "accentColor": {
+          "type": "color",
+          "required": false
+        }
+      },
+      "agentGuide": "适合写作、开发、学习或单线任务推进。更新进度时只需 state.merge({goal:{done:..., nextStep:...}})。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": true,
+        "dockOnly": true,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "column",
+        "gap": 4,
+        "compact": true,
+        "children": [
+          {
+            "type": "row",
+            "gap": 6,
+            "align": "center",
+            "justify": "between",
+            "wrap": false,
+            "children": [
+              {
+                "type": "row",
+                "gap": 6,
+                "align": "center",
+                "wrap": false,
+                "grow": 1,
+                "children": [
+                  {
+                    "type": "text",
+                    "bind": "${params.titleBind}",
+                    "fallback": "${params.titleFallback}",
+                    "style": "small",
+                    "ellipsis": true
+                  },
+                  {
+                    "type": "chip",
+                    "if": "${params.nextStepBind}",
+                    "bind": "${params.nextStepBind}",
+                    "dot": false,
+                    "ellipsis": true,
+                    "action": {
+                      "nav": "openTray"
+                    }
+                  }
+                ]
+              },
+              {
+                "type": "text",
+                "text": "{{${params.valueBind}}}/{{${params.maxBind}}}",
+                "fallback": "0/100",
+                "style": "mono small muted"
+              }
+            ]
+          },
+          {
+            "type": "bar",
+            "compact": true,
+            "hideHead": true,
+            "bind": "${params.valueBind}",
+            "maxBind": "${params.maxBind}",
+            "format": "${params.unitFormat}",
+            "color": "${params.accentColor}"
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "目标焦点与完成度条",
+          "description": "聚焦展示单一当前目标、下一步短标与完成度细条。",
+          "tags": [
+            "状态栏",
+            "目标",
+            "进度"
+          ],
+          "strings": {
+            "currentGoal": "当前目标"
+          }
+        },
+        "en": {
+          "name": "Goal Progress Bar",
+          "description": "Current focus goal, next step chip, and thin full-width progress bar.",
+          "tags": [
+            "dock",
+            "general"
+          ],
+          "strings": {
+            "currentGoal": "Current goal"
+          }
+        }
+      }
+    }
+  ]
+}

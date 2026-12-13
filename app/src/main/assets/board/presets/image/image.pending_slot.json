@@ -1,0 +1,191 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.image.pending_slot",
+  "kind": "preset",
+  "name": "待生成图像占位槽",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "面向未来 mediagen 异步生图与手动补图的双态视觉容器：无图时呈精致骨架与构图描述，落盘后自动切换实图。",
+  "tags": [
+    "图像",
+    "占位槽",
+    "mediagen",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "image.pending_slot",
+      "aliases": [
+        "image.asset_slot"
+      ],
+      "category": "image",
+      "name": "待生成图像占位槽",
+      "description": "当画面素材尚未就绪时先以构图比例与描述占位，一旦对应 asset 落盘自动无缝替换为真实图像。",
+      "tags": [
+        "图像",
+        "占位",
+        "异步"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "params": {
+        "slotId": {
+          "type": "string",
+          "required": true,
+          "desc": "对应 state.mediaSlots.<slotId>"
+        },
+        "aspect": {
+          "type": "string",
+          "default": "16:9",
+          "enum": [
+            "1:1",
+            "4:3",
+            "16:9",
+            "3:4"
+          ]
+        },
+        "title": {
+          "type": "string",
+          "default": "${t.title}"
+        },
+        "defaultPrompt": {
+          "type": "string",
+          "default": ""
+        },
+        "styleHint": {
+          "type": "string",
+          "default": ""
+        },
+        "entityId": {
+          "type": "string",
+          "required": false
+        },
+        "fallbackFillPrefix": {
+          "type": "string",
+          "default": "${t.fillPrefix}"
+        }
+      },
+      "agentGuide": "当场景需要配图但当前 board_asset_list 中尚无对应图片时，不要编造不存在的 asset 文件名，改用本预置填入构图描述；后续图片落盘到 state.mediaSlots.<slotId>.src 即可自动替换。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": false,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "column",
+        "gap": 6,
+        "children": [
+          {
+            "type": "media_frame",
+            "frameStyle": "plain",
+            "src": "{{mediaSlots.${params.slotId}.src}}",
+            "aspect": "${params.aspect}",
+            "fit": "cover",
+            "caption": "{{mediaSlots.${params.slotId}.caption}}",
+            "fallbackCaption": "${params.title}",
+            "entityId": "${params.entityId}",
+            "lightbox": true,
+            "placeholder": {
+              "slotId": "${params.slotId}",
+              "title": "${params.title}",
+              "promptBind": "mediaSlots.${params.slotId}.prompt",
+              "defaultPrompt": "${params.defaultPrompt}",
+              "styleHint": "${params.styleHint}",
+              "statusBind": "mediaSlots.${params.slotId}.status",
+              "targetStatePath": "mediaSlots.${params.slotId}.src",
+              "generateAction": {
+                "label": "${t.generate}",
+                "requestMediaGen": {
+                  "slotId": "${params.slotId}",
+                  "aspect": "${params.aspect}",
+                  "prompt": "{{mediaSlots.${params.slotId}.prompt}}",
+                  "fallbackPrompt": "${params.defaultPrompt}",
+                  "styleHint": "${params.styleHint}",
+                  "targetStatePath": "mediaSlots.${params.slotId}.src",
+                  "entityId": "${params.entityId}"
+                }
+              },
+              "fallbackAction": {
+                "label": "${t.fillPrompt}",
+                "fill": "${params.fallbackFillPrefix}{{mediaSlots.${params.slotId}.prompt}}"
+              }
+            }
+          },
+          {
+            "type": "secret_box",
+            "if": "mediaSlots.${params.slotId}.hiddenPrompt",
+            "label": "${t.hiddenNote}",
+            "bind": "mediaSlots.${params.slotId}.hiddenPrompt"
+          }
+        ]
+      },
+      "dockFallback": {
+        "type": "row",
+        "gap": 6,
+        "align": "center",
+        "wrap": false,
+        "compact": true,
+        "children": [
+          {
+            "type": "chip",
+            "text": "{{mediaSlots.${params.slotId}.caption}}",
+            "fallback": "${params.title}",
+            "iconRef": "core-map-v1/obj_camera",
+            "ellipsis": true
+          },
+          {
+            "type": "text",
+            "bind": "mediaSlots.${params.slotId}.status",
+            "fallback": "${t.pending}",
+            "style": "muted small"
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "待生成图像占位槽",
+          "description": "当画面素材尚未就绪时先以构图比例与描述占位，一旦对应 asset 落盘自动无缝替换为真实图像。",
+          "tags": [
+            "图像",
+            "占位",
+            "异步"
+          ],
+          "strings": {
+            "fillPrefix": "请为以下构图生成图像：",
+            "fillPrompt": "填入描述",
+            "generate": "生成图像",
+            "hiddenNote": "内部构图备注",
+            "pending": "待配图",
+            "title": "视觉占位槽"
+          }
+        },
+        "en": {
+          "name": "Pending Image Slot",
+          "description": "Dual-state placeholder frame ready for future image generation or manual upload.",
+          "tags": [
+            "image",
+            "general"
+          ],
+          "strings": {
+            "fillPrefix": "Generate an image for this composition: ",
+            "fillPrompt": "Use description",
+            "generate": "Generate image",
+            "hiddenNote": "Composition notes",
+            "pending": "Image pending",
+            "title": "Image slot"
+          }
+        }
+      }
+    }
+  ]
+}

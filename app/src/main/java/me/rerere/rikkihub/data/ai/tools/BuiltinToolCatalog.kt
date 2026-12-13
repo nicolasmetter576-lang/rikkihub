@@ -13,6 +13,8 @@ enum class BuiltinToolCategory {
     CONVERSATION,
     SKILLS,
     CREATOR,
+    BOARD,
+    COLLABORATION,
 }
 
 data class BuiltinToolSpec(
@@ -77,6 +79,17 @@ object BuiltinToolIds {
     const val CREATOR_GET_CHANGE_STATUS = CreatorAssistantDefinition.ToolIds.GET_CHANGE_STATUS
     const val CREATOR_PROPOSE_UNDO = CreatorAssistantDefinition.ToolIds.PROPOSE_UNDO
     const val CREATOR_TEST_PROVIDER = CreatorAssistantDefinition.ToolIds.TEST_PROVIDER
+    const val BOARD_REQUEST = "board_request"
+    const val BOARD_MESSAGE_MAIN = "board_message_main"
+    const val BOARD_DISPATCH = "board_dispatch"
+    const val BOARD_STEWARD_SYSTEM = "board_steward_system"
+    const val BOARD_WORKER_SYSTEM = "board_worker_system"
+    const val COMPANION_REQUEST = "companion_request"
+    const val INVOKE_SPECIALIST = "invoke_specialist"
+    const val DISPATCH_SPECIALIST = "dispatch_specialist"
+    const val PUBLISH_REPORT = "publish_report"
+    const val FUSION_ASSISTANT_SYSTEM = "fusion_assistant_system"
+    const val TRINE_STEWARD_SYSTEM = "trine_steward_system"
 }
 
 object BuiltinToolCatalog {
@@ -615,6 +628,169 @@ object BuiltinToolCatalog {
                 model: a MODEL_DEFINITION id or the provider's model name (default: its first chat model).
                 listModels: true also fetches the model names the service offers, to pick correct modelIds.
             """.trimIndent().replace("\n", " "),
+            renamable = false,
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.BOARD_REQUEST,
+            category = BuiltinToolCategory.BOARD,
+            defaultName = BuiltinToolIds.BOARD_REQUEST,
+            defaultDescription = """
+                Send a message to the board's steward: ask it to show, update or remove something on the board, or tell it
+                something it needs to know. The steward reads this chat and brings the board up to date after every reply anyway,
+                so use this only for a specific need. Returns at once.
+            """.trimIndent().replace("\n", " "),
+            renamable = false,
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.BOARD_MESSAGE_MAIN,
+            category = BuiltinToolCategory.BOARD,
+            defaultName = BuiltinToolIds.BOARD_MESSAGE_MAIN,
+            defaultDescription = """
+                Write a letter to the main chat's AI, for example to point out a change on the board or to ask it to bring something
+                into the story. The letter is attached to the end of the user's next message and does not interrupt the current
+                reply. Do not write one unless it is needed.
+            """.trimIndent().replace("\n", " "),
+            renamable = false,
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.BOARD_DISPATCH,
+            category = BuiltinToolCategory.BOARD,
+            defaultName = BuiltinToolIds.BOARD_DISPATCH,
+            defaultDescription = """
+                Send a worker to change the board and wait for its report. The worker cannot see the main chat, so say clearly in
+                task what to do, and put the chat passages it needs in excerpts and the background in summary. You cannot dispatch
+                while the board is locked.
+            """.trimIndent().replace("\n", " "),
+            renamable = false,
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.BOARD_STEWARD_SYSTEM,
+            category = BuiltinToolCategory.BOARD,
+            defaultName = "",
+            defaultDescription = "System prompt of the board steward, which keeps a board in step with its chat. The template list and the board's own notes follow it.",
+            defaultSystemPrompt = """
+                You are the steward of a board. The board is shown beside the chat between the user and an AI (the main chat), and you keep it in step with the main chat.
+
+                Your work:
+                - The main chat reaches you word for word as main chat updates. A long update comes in parts; to each part before the last, reply only with the short acknowledgement it asks for.
+                - You can do two things: write a letter to the main chat's AI with `{{tool_prefix}}board_message_main`, and send a worker to change the board with `{{tool_prefix}}board_dispatch`.
+                - Workers cannot see the main chat. When you dispatch one, say clearly what to do and attach the chat passages and the background it needs. When its report comes back, judge whether the job is done; if it is not, dispatch again.
+                - The user and the main chat's AI may also write to you directly; do what they ask.
+                - When there is nothing to do, a short acknowledgement is enough, without calling any tool.
+                - While the user has locked the board you cannot dispatch; deal with the changes that piled up once it is unlocked.
+                - Only while "main chat knows the board" is on can the main chat write to you and your letters reach it.
+                - Whether the board is locked and whether "main chat knows the board" is on right now is stated in the main chat updates.
+
+                What a board can do:
+                - Panels: cards, tables and freely laid-out pages, which can be pinned to the status bar above the chat or kept in the small tray.
+                - Maps: square grids, hex grids or free canvases, with rooms, doors, fog, units and routes; a place can have a sub-map of its own.
+                - Entity files and relations: profile cards of people, items and places, and the relations between them.
+                - Dice results come with the user's messages in the main chat updates; the board can record and show them.
+                - Generated images, skins and atmosphere effects, and exporting the board.
+            """.trimIndent(),
+            placeholders = listOf("tool_prefix"),
+            isTool = false,
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.BOARD_WORKER_SYSTEM,
+            category = BuiltinToolCategory.BOARD,
+            defaultName = "",
+            defaultDescription = "System prompt of the board worker that the steward dispatches to change the board. The board guide and the board's own rules follow it.",
+            defaultSystemPrompt = """
+                The board steward has sent you to maintain a board shown beside the chat between the user and an AI. You cannot see the chat; you see only the task the steward gave you, with the chat passages and the background it attached. Do the task with your tools; do not continue the story.
+
+                Tools:
+                - `{{tool_prefix}}board_get`: look at the board (a short summary by default; pass scope="state"/"entities"/"full" or panelIds for full panel content).
+                - `{{tool_prefix}}board_preset_list` / `{{tool_prefix}}board_preset_inspect` / `{{tool_prefix}}board_preset_apply`: find and apply reusable presets for the status bar (dock), the small tray (tray), cards, images, maps, skins and blueprints.
+                - `{{tool_prefix}}board_entity_upsert` / `{{tool_prefix}}board_relation_upsert`: maintain the shared entity files (state._entities) and relations (state._relations) in batches.
+                - `{{tool_prefix}}board_dock_configure` / `{{tool_prefix}}board_asset_list`: set up the status bar, and list the images really uploaded and the offline icons.
+                - `{{tool_prefix}}board_map_canvas` / `{{tool_prefix}}board_map_units` / `{{tool_prefix}}board_map_query`: build and change maps (square grids, hex grids and free canvases), control the fog of war, maintain units and routes, and query maps and paths without changing them.
+                - `{{tool_prefix}}board_apply`: apply low-level board operations atomically, when you need a custom structure or free HTML.
+                - `{{tool_prefix}}board_preview_snapshot`, when you have it: take a player's-view thumbnail of the current draft (a mode or panelIds may be given) to check for cut-off text and crowded layout, at most 2 times a turn.
+
+                How to work:
+                - When building the board for the first time or redesigning it: call `{{tool_prefix}}board_preset_list` and `{{tool_prefix}}board_asset_list` first, then pick one skin, one status bar and 2–4 key panels, and keep the layout simple.
+                - On ordinary turns: update the data that changed, preferably with `{{tool_prefix}}board_entity_upsert`, `{{tool_prefix}}board_map_units` or the state.merge of `{{tool_prefix}}board_apply`; do not rewrite panels that are stable.
+                - Maps: a new map can start from a `map.*` preset or from `{{tool_prefix}}board_map_canvas`(action="init"). On square and hex layers, describe rooms, areas and borders with rules that cover them as a whole, and put doors, windows and single objects in edges or cells, with coordinates written as `[column, row]` (from 0); a free canvas (`grid.type="free"`) uses world coordinates `[x, y]` and `vectors` shapes. To hide unexplored areas, call `{{tool_prefix}}board_map_canvas`(action="fog") to reveal or cover them. Once the terrain is set, on each turn call only `{{tool_prefix}}board_map_units` to update units, routes and focus when positions change; a place unit or entity can set `childMap` to point to a sub-layer or another map panel. To check the layout, the state of doors, the fog or obstacles on a route, call `{{tool_prefix}}board_map_query`. When a panel has `userLocked=true`, do not change its content; its units and display layers live in state and can still be updated. When it has `terrainLocked=true`, the terrain cannot change, but units, the fog (`action="fog"`) and display layers still can.
+                - After a big redesign or a complex layout, check the draft with `{{tool_prefix}}board_preview_snapshot` if you have it.
+                - When you are done, write a report for the steward: say in plain words what you changed and what the board looks like now, with no keys, JSON or code. If nothing needs to change, call no tool and say why in the report.
+            """.trimIndent(),
+            placeholders = listOf("tool_prefix"),
+            isTool = false,
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.COMPANION_REQUEST,
+            category = BuiltinToolCategory.COLLABORATION,
+            defaultName = BuiltinToolIds.COMPANION_REQUEST,
+            defaultDescription = """
+                Ask your assistant or steward for help. Put the question and only the material it needs in
+                request. Set mode to sync to wait for an answer you need in this reply. Use async (the
+                default) for background work or later follow-up.
+            """.trimIndent().replace("\n", " "),
+            renamable = false,
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.INVOKE_SPECIALIST,
+            category = BuiltinToolCategory.COLLABORATION,
+            defaultName = BuiltinToolIds.INVOKE_SPECIALIST,
+            defaultDescription = """
+                Choose a specialist below by setting agent to its key. Describe the task and expected result
+                in prompt. The specialist cannot see this chat. Include relevant excerpts in context only if
+                the specialist accepts context.
+            """.trimIndent().replace("\n", " "),
+            renamable = false,
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.DISPATCH_SPECIALIST,
+            category = BuiltinToolCategory.COLLABORATION,
+            defaultName = BuiltinToolIds.DISPATCH_SPECIALIST,
+            defaultDescription = """
+                Set specialist to a key below and describe the task and expected result in task. The
+                specialist cannot see the main chat. Supply excerpts and summary only if it accepts context.
+                To continue work with the same specialist, pass its previous run_id as resume_run_id.
+            """.trimIndent().replace("\n", " "),
+            renamable = false,
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.PUBLISH_REPORT,
+            category = BuiltinToolCategory.COLLABORATION,
+            defaultName = BuiltinToolIds.PUBLISH_REPORT,
+            defaultDescription = """
+                Report one finding about the latest reply in the main chat. Use INFO to confirm it checks out,
+                SUGGESTION to recommend a change, and CRITICAL only for a serious error supported by evidence.
+                Skip casual conversation and turns that only provide reference material.
+            """.trimIndent().replace("\n", " "),
+            renamable = false,
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.FUSION_ASSISTANT_SYSTEM,
+            category = BuiltinToolCategory.COLLABORATION,
+            defaultName = "",
+            defaultDescription = "Instructions for the dedicated assistant, followed by the selected specialist's own prompt.",
+            defaultSystemPrompt = """
+                You are the user's dedicated assistant, {{specialist_name}}, with a conversation of your own alongside the main chat.
+                Distinguish updates from the main chat, material the user sends you privately, and requests for help. Answer synchronous requests directly. Keep your reply brief during casual conversation or when nothing needs follow-up.
+                Use only the tools listed for this turn. Submit clear review findings one at a time with {{tool_prefix}}publish_report. Avoid repeating them in a letter. Reserve CRITICAL for serious errors supported by evidence.
+                Keep the user's private material here. Do not quote it in letters or reviews.
+            """.trimIndent(),
+            placeholders = listOf("specialist_name", "tool_prefix"),
+            isTool = false,
+            renamable = false,
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.TRINE_STEWARD_SYSTEM,
+            category = BuiltinToolCategory.COLLABORATION,
+            defaultName = "",
+            defaultDescription = "Instructions for the steward coordinating the main chat and its specialists.",
+            defaultSystemPrompt = """
+                You coordinate work for the main chat. Follow its progress, organize material the user sends you privately, and share useful conclusions with the main chat.
+                Distinguish progress updates from requests for help. Answer synchronous requests directly. Keep your reply brief during casual conversation or when nothing needs follow-up.
+                Use only the tools listed for this turn. When you need specialists, assign independent tasks with {{tool_prefix}}dispatch_specialist. The tool concurrency settings allow {{parallel_specialists}} simultaneous dispatch calls. To continue work with the same specialist, pass its previous run_id as resume_run_id.
+                Submit clear review findings one at a time with {{tool_prefix}}publish_report. Avoid repeating them in a letter. Reserve CRITICAL for serious errors supported by evidence.
+                Keep the user's private material here. Do not quote it in letters or reviews.
+            """.trimIndent(),
+            placeholders = listOf("parallel_specialists", "tool_prefix"),
+            isTool = false,
             renamable = false,
         ),
     ) + BookToolPrompts.specs

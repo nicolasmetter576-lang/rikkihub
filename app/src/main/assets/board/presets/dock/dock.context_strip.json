@@ -1,0 +1,153 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.dock.context_strip",
+  "kind": "preset",
+  "name": "环境上下文摘要条",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "极简单行胶囊条，展示主上下文、次级元数据、状态色点与小画板快捷入口。",
+  "tags": [
+    "状态栏",
+    "上下文",
+    "极简",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "dock.context_strip",
+      "aliases": [
+        "dock.ambient_strip"
+      ],
+      "category": "dock",
+      "name": "环境上下文摘要条",
+      "description": "单行胶囊形态展示核心上下文与状态色点，占用屏幕空间最小。",
+      "tags": [
+        "状态栏",
+        "胶囊",
+        "摘要"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "themeDefaults": {
+        "dockStyle": "pill",
+        "dockHeight": 36,
+        "dockInteractive": true
+      },
+      "params": {
+        "primaryBind": {
+          "type": "string",
+          "default": "context.title"
+        },
+        "primaryFallback": {
+          "type": "string",
+          "default": "${t.current}"
+        },
+        "metaBinds": {
+          "type": "array",
+          "default": [
+            "context.time",
+            "context.detail"
+          ],
+          "maxItems": 3
+        },
+        "statusColorBind": {
+          "type": "string",
+          "default": "context.color"
+        },
+        "showTrayButton": {
+          "type": "boolean",
+          "default": true
+        },
+        "trayButtonLabel": {
+          "type": "string",
+          "default": "${t.expand}"
+        }
+      },
+      "agentGuide": "当只需简洁呈现当前场景、章节、时间或工作区状态而不需进度条时首选此状态栏；配合 theme.header 保持上下一致。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": true,
+        "dockOnly": true,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "row",
+        "gap": 6,
+        "align": "center",
+        "justify": "between",
+        "wrap": false,
+        "compact": true,
+        "children": [
+          {
+            "type": "row",
+            "gap": 6,
+            "align": "center",
+            "wrap": false,
+            "grow": 1,
+            "children": [
+              {
+                "type": "chip",
+                "bind": "${params.primaryBind}",
+                "fallback": "${params.primaryFallback}",
+                "color": "{{${params.statusColorBind}}}",
+                "ellipsis": true
+              },
+              {
+                "type": "text",
+                "style": "muted small",
+                "joinBinds": "${params.metaBinds}",
+                "separator": " · ",
+                "ellipsis": true,
+                "grow": 1
+              }
+            ]
+          },
+          {
+            "type": "button",
+            "if": "${params.showTrayButton}",
+            "label": "${params.trayButtonLabel}",
+            "style": "ghost",
+            "nav": "openTray"
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "环境上下文摘要条",
+          "description": "单行胶囊形态展示核心上下文与状态色点，占用屏幕空间最小。",
+          "tags": [
+            "状态栏",
+            "胶囊",
+            "摘要"
+          ],
+          "strings": {
+            "current": "当前上下文",
+            "expand": "展开"
+          }
+        },
+        "en": {
+          "name": "Context Summary Strip",
+          "description": "Minimal single-row pill showing main context, metadata, dot, and tray button.",
+          "tags": [
+            "dock",
+            "general"
+          ],
+          "strings": {
+            "current": "Current context",
+            "expand": "Expand"
+          }
+        }
+      }
+    }
+  ]
+}

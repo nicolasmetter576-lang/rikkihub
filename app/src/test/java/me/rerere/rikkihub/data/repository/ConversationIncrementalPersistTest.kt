@@ -35,6 +35,8 @@ import me.rerere.rikkihub.data.db.fts.MessageFtsManager
 import me.rerere.rikkihub.data.favorite.NodeFavoriteAdapter
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.FavoriteType
 import me.rerere.rikkihub.data.model.MessageNode
@@ -93,6 +95,22 @@ class ConversationIncrementalPersistTest {
         assertEquals(listOf(n1.id.toString(), n2.id.toString()), env.insertAllNodeIds)
         assertEquals(setOf("hello alpha", "reply beta"), env.ftsDb.textsForConversation(conv.id.toString()))
         assertTrue(env.repo.hasCachedBaselineForTest(conv.id))
+    }
+
+    @Test
+    fun `empty conversation and full saves preserve explicit Solo and distinguish no specialists from inheritance`() = runBlocking {
+        val env = newEnv()
+        val solo = CollaborationConfig(enabledSpecialistIds = emptySet())
+        val blank = Conversation.ofId(Uuid.random()).copy(collaborationOverride = solo)
+        env.repo.insertConversation(blank)
+        val loaded = requireNotNull(env.repo.getConversationById(blank.id))
+        assertEquals(solo, loaded.collaborationOverride)
+        val config = CollaborationConfig(mode = CollaborationMode.TRINE, mainAware = false, instructions = "keep this")
+        env.repo.updateConversation(loaded.copy(collaborationOverride = config))
+        val saved = requireNotNull(env.repo.getConversationById(blank.id))
+        assertEquals(config, saved.collaborationOverride)
+        env.repo.updateConversation(saved.copy(collaborationOverride = null))
+        assertEquals(null, requireNotNull(env.repo.getConversationById(blank.id)).collaborationOverride)
     }
 
     @Test
@@ -687,6 +705,7 @@ class ConversationIncrementalPersistTest {
                             characterId = args[18] as String,
                             cliSession = args[19] as String,
                             compression = args[20] as String,
+                            collaborationOverride = args[21] as String?,
                             revision = current.revision + 1,
                         )
                         conversationsFlow.value = conversationsFlow.value + (id to updated)
@@ -1029,6 +1048,8 @@ class ConversationIncrementalPersistTest {
             override fun characterDao() = error("unused")
             override fun usageRecordDao() = error("unused")
             override fun lanSyncDao() = error("unused")
+            override fun boardDao() = error("unused")
+            override fun boardStewardDao() = error("unused")
         }
 
         val repo: ConversationRepository by lazy {

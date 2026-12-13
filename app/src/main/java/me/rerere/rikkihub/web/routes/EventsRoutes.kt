@@ -25,6 +25,7 @@ import me.rerere.rikkihub.web.dto.ConversationListInvalidateEvent
 import me.rerere.rikkihub.web.dto.FolderListEvent
 import me.rerere.rikkihub.web.dto.toDto
 import kotlin.time.Duration.Companion.seconds
+import kotlin.uuid.Uuid
 
 /**
  * Multiplexed server-sent events stream.
@@ -151,7 +152,14 @@ fun Route.eventsRoutes(
                         )
                     )
                 } else {
+                    var commandRevision = Uuid.random().toString()
+                    var previous = processState.runtime.value
                     processState.runtime.map { runtime ->
+                        if (runtime.commandsReady != previous.commandsReady || runtime.commands != previous.commands ||
+                            runtime.configOptions != previous.configOptions || runtime.models != previous.models ||
+                            runtime.modes != previous.modes
+                        ) commandRevision = Uuid.random().toString()
+                        previous = runtime
                         EventPayload(
                             event = "cli_runtime",
                             json = JsonInstant.encodeToString(
@@ -160,6 +168,8 @@ fun Route.eventsRoutes(
                                     conversationId = processState.conversationId.toString(),
                                     agentId = processState.agentId,
                                     busy = processState.busy,
+                                    commandsReady = runtime.commandsReady,
+                                    commandRevision = commandRevision,
                                     currentModelId = runtime.currentModelId,
                                     currentModeId = runtime.currentModeId,
                                     usedTokens = runtime.usedTokens,
@@ -220,6 +230,8 @@ private data class CliRuntimeSseEvent(
     val conversationId: String? = null,
     val agentId: String? = null,
     val busy: Boolean = false,
+    val commandsReady: Boolean = false,
+    val commandRevision: String? = null,
     val currentModelId: String? = null,
     val currentModeId: String? = null,
     val usedTokens: Long? = null,

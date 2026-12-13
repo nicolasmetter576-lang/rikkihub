@@ -1,6 +1,5 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
-import me.rerere.rikkihub.data.ai.tools.SUBAGENT_MAX_FIELD_CHARS
 import me.rerere.rikkihub.data.ai.tools.SUBAGENT_MAX_STEPS
 import me.rerere.rikkihub.data.ai.tools.subagentPresetDirectory
 import me.rerere.rikkihub.data.ai.tools.SubagentPresetGenerationConfig
@@ -25,13 +24,13 @@ data class WorkspaceSubagentPresetDraft(
         if (!normalized.key.matches(Regex("[a-z][a-z0-9_-]{0,31}")) || normalized.key == "default") {
             return WorkspaceSubagentPresetDraftError.KEY
         }
-        if (normalized.name.isBlank() || normalized.name.length > WorkspaceSubagentPresets.MAX_NAME_CHARS) {
+        if (normalized.name.isBlank() || '\u0000' in normalized.name || normalized.name.length > WorkspaceSubagentPresets.MAX_NAME_CHARS) {
             return WorkspaceSubagentPresetDraftError.NAME
         }
-        if (normalized.description.isBlank() || normalized.description.length > WorkspaceSubagentPresets.MAX_DESCRIPTION_CHARS) {
+        if (normalized.description.isBlank() || '\u0000' in normalized.description || normalized.description.length > WorkspaceSubagentPresets.MAX_DESCRIPTION_CHARS) {
             return WorkspaceSubagentPresetDraftError.DESCRIPTION
         }
-        if (normalized.systemPrompt.isBlank() || normalized.systemPrompt.length > SUBAGENT_MAX_FIELD_CHARS) {
+        if (!WorkspaceSubagentPresets.validPrompt(normalized)) {
             return WorkspaceSubagentPresetDraftError.PROMPT
         }
         if (normalized.modelSelection == SubagentPresetModelSelection.FIXED &&
@@ -116,7 +115,7 @@ fun workspaceSubagentPresetCopyKey(key: String, existingKeys: Set<String>): Stri
 fun workspaceSubagentPresetClone(
     preset: WorkspaceSubagentPreset,
     existingKeys: Set<String>,
-): WorkspaceSubagentPreset = preset.copy(
+): WorkspaceSubagentPreset = WorkspaceSubagentPresets.independentCopy(preset).copy(
     id = Uuid.random().toString(),
     key = workspaceSubagentPresetCopyKey(preset.key, existingKeys),
     version = 1,

@@ -1,0 +1,182 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "preset.dock.step_action",
+  "kind": "preset",
+  "name": "阶段步骤与快捷操作条",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "展示当前步骤编号、活跃主体、离散配额点阵与最多 3 个快捷操作按钮。",
+  "tags": [
+    "状态栏",
+    "流程",
+    "快捷操作",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "presets": [
+    {
+      "id": "dock.step_action",
+      "aliases": [
+        "dock.tactical_turn"
+      ],
+      "category": "dock",
+      "name": "阶段步骤与快捷操作条",
+      "description": "用于分步骤推进或回合交互，集阶段指示、离散点数槽位与快捷动作于一条。",
+      "tags": [
+        "状态栏",
+        "步骤",
+        "操作"
+      ],
+      "security": {
+        "containsCustomScript": false
+      },
+      "themeDefaults": {
+        "dockStyle": "card",
+        "dockHeight": "auto",
+        "dockInteractive": true
+      },
+      "params": {
+        "stepLabel": {
+          "type": "string",
+          "default": "${t.step}"
+        },
+        "stepBind": {
+          "type": "string",
+          "default": "flow.step"
+        },
+        "activeBind": {
+          "type": "string",
+          "default": "flow.active"
+        },
+        "slotsLabel": {
+          "type": "string",
+          "default": "${t.slots}"
+        },
+        "slotsBind": {
+          "type": "string",
+          "default": "flow.points"
+        },
+        "slotsMaxBind": {
+          "type": "string",
+          "default": "flow.maxPoints"
+        },
+        "slotsInteractive": {
+          "type": "boolean",
+          "default": true
+        },
+        "actionsBind": {
+          "type": "string",
+          "default": "flow.actions"
+        },
+        "maxActions": {
+          "type": "integer",
+          "default": 3,
+          "min": 1,
+          "max": 3
+        }
+      },
+      "agentGuide": "适合分阶段流程、多步推演或回合交互。每步只需 state.merge 更新 flow.step、flow.active 与 flow.points，快捷按钮读 flow.actions，每项写 { label, fill, style? }，点按后把 fill 填入输入框；想点按即发送就把 fill 换成 send。",
+      "panelDefaults": {
+        "type": "component",
+        "pinned": true,
+        "dockOnly": true,
+        "collapsed": false,
+        "bare": false
+      },
+      "template": {
+        "type": "row",
+        "gap": 6,
+        "align": "center",
+        "justify": "between",
+        "wrap": true,
+        "compact": true,
+        "children": [
+          {
+            "type": "row",
+            "gap": 6,
+            "align": "center",
+            "wrap": false,
+            "grow": 1,
+            "children": [
+              {
+                "type": "chip",
+                "text": "${params.stepLabel} {{${params.stepBind}}}",
+                "fallback": "${params.stepLabel} 1",
+                "dot": false,
+                "color": "var(--rk-accent)"
+              },
+              {
+                "type": "text",
+                "bind": "${params.activeBind}",
+                "fallback": "${t.notStarted}",
+                "style": "small",
+                "ellipsis": true,
+                "grow": 1
+              },
+              {
+                "type": "slots",
+                "compact": true,
+                "label": "${params.slotsLabel}",
+                "bind": "${params.slotsBind}",
+                "maxBind": "${params.slotsMaxBind}",
+                "max": 4,
+                "shape": "dot",
+                "interactive": "${params.slotsInteractive}"
+              }
+            ]
+          },
+          {
+            "type": "list",
+            "bind": "${params.actionsBind}",
+            "scroll": "x",
+            "gap": 5,
+            "limit": "${params.maxActions}",
+            "item": {
+              "type": "button",
+              "label": "{{item.label}}",
+              "style": "{{item.style}}",
+              "fill": "{{item.fill}}{{item.action.fill}}",
+              "send": "{{item.send}}{{item.action.send}}"
+            }
+          }
+        ]
+      },
+      "i18n": {
+        "zh": {
+          "name": "阶段步骤与快捷操作条",
+          "description": "用于分步骤推进或回合交互，集阶段指示、离散点数槽位与快捷动作于一条。",
+          "tags": [
+            "状态栏",
+            "步骤",
+            "操作"
+          ],
+          "strings": {
+            "notStarted": "待开始",
+            "slots": "配额",
+            "step": "阶段"
+          }
+        },
+        "en": {
+          "name": "Step & Action Bar",
+          "description": "Current step badge, active label, discrete slot dots, and quick action buttons.",
+          "tags": [
+            "dock",
+            "general"
+          ],
+          "strings": {
+            "notStarted": "Not started",
+            "slots": "Points",
+            "step": "Step"
+          }
+        }
+      }
+    }
+  ]
+}

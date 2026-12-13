@@ -40,6 +40,8 @@ internal class GoogleStreamDecoder(
 ) : StreamChunkDecoder {
     private val usageNormalizer = GoogleUsageNormalizer()
     private val streamState = GoogleStreamState()
+    private val recovery = GoogleArrayRecovery()
+    internal val recoveredNullArray: Boolean get() = recovery.active
     private var finishReason: String? = null
     private var sawNonStopFinishReason = false
 
@@ -57,8 +59,11 @@ internal class GoogleStreamDecoder(
 
         val jsonData = try {
             json.parseToJsonElement(event.data).jsonObject
-        } catch (e: Throwable) {
+        } catch (e: IllegalArgumentException) {
             finished = true
+            if (recovery.active) {
+                throw ToolStreamProtocolException("google_invalid_stream_json", "Invalid Google stream JSON")
+            }
             throw e
         }
         val hasError = if (vertexAI) {
@@ -68,14 +73,14 @@ internal class GoogleStreamDecoder(
         }
         if (hasError) {
             finished = true
-            throw upstreamStreamError(jsonData["error"], vertexAI)
+            throw upstreamStreamError(jsonData["error"], vertexAI, recovery.active)
         }
         val blockedReason = jsonData["promptFeedback"]?.jsonObjectOrNull
             ?.get("blockReason")?.jsonPrimitiveOrNull?.contentOrNull
         if (blockedReason != null) {
             // 失败路径不能经 finish() 把 pending 参数 flush 成成功
             finished = true
-            error("Prompt feedback: $blockedReason")
+            error("Google prompt blocked")
         }
 
         val chunks = try {
@@ -118,6 +123,7 @@ internal class GoogleStreamDecoder(
                             )
                         }
                         if (reason.content.isNotBlank() && reason.content != "FINISH_REASON_UNSPECIFIED") {
+                            recovery.observeFinish(reason.content)
                             finishReason = reason.content
                             if (reason.content != "STOP") sawNonStopFinishReason = true
                             if (reason.content == "MALFORMED_FUNCTION_CALL" || reason.content == "UNEXPECTED_TOOL_CALL") {
@@ -133,7 +139,10 @@ internal class GoogleStreamDecoder(
                 } else {
                     candidate["finishReason"]?.jsonPrimitiveOrNull?.contentOrNull
                         ?.takeIf { it.isNotBlank() && it != "FINISH_REASON_UNSPECIFIED" }
-                        ?.let { finishReason = it }
+                        ?.let {
+                            recovery.observeFinish(it)
+                            finishReason = it
+                        }
                 }
                 val content = (if (vertexAI) candidate["content"]?.jsonObject else candidate["content"]?.jsonObjectOrNull)
                     ?: return@buildList
@@ -159,12 +168,12 @@ internal class GoogleStreamDecoder(
             val provider = if (vertexAI) "Vertex" else "Google"
             throw IOException("$provider stream ended without a finish reason")
         }
-        return streamState.finish(finishReason, responseId, model, vertexAI, sawNonStopFinishReason)
+        return streamState.finish(recovery.finish(finishReason), responseId, model, vertexAI, sawNonStopFinishReason)
     }
 
     private fun parseMessage(content: JsonObject, groundingMetadata: JsonObject?): GoogleStreamMessage =
         GoogleStreamMessage(
-            parts = content["parts"]?.jsonArray?.mapIndexed { index, part ->
+            parts = recovery.readParts(content, groundingMetadata)?.mapIndexed { index, part ->
                 parsePart(part.jsonObject, index)
             }.orEmpty(),
             annotations = parseAnnotations(groundingMetadata),
@@ -245,11 +254,11 @@ internal class GoogleStreamDecoder(
                 ))
             }
         }
-        else -> error("unknown message part type: $part")
+        else -> error("Unknown Google message part type")
     }
 
     private fun parseAnnotations(metadata: JsonObject?): List<UIMessageAnnotation> =
-        metadata?.get("groundingChunks")?.jsonArray.orEmpty().mapNotNull { chunk ->
+        metadata?.get("groundingChunks")?.takeUnless { it is JsonNull }?.jsonArray.orEmpty().mapNotNull { chunk ->
             val web = chunk.jsonObject["web"]?.jsonObject ?: return@mapNotNull null
             val url = web["uri"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
             val title = web["title"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
@@ -612,13 +621,14 @@ private val UPSTREAM_STATUS_NAME = Regex("[A-Z_]{1,40}")
  * successful stream); anything else fails the attempt as a protocol error. Only the numeric
  * code and the enum status are kept: the upstream message may echo request content.
  */
-private fun upstreamStreamError(error: JsonElement?, vertexAI: Boolean): Exception {
+private fun upstreamStreamError(error: JsonElement?, vertexAI: Boolean, recovered: Boolean): Exception {
     val provider = if (vertexAI) "Vertex" else "Google"
     val fields = error as? JsonObject
     val code = (fields?.get("code") as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
     val status = (fields?.get("status") as? JsonPrimitive)?.takeIf { it.isString }?.content
         ?.takeIf { UPSTREAM_STATUS_NAME.matches(it) }
-    val label = listOfNotNull(code?.toString(), status).joinToString(" ").ifEmpty { "no code" }
+    val safeStatus = status?.takeIf { !recovered || it in TRANSIENT_UPSTREAM_STATUSES }
+    val label = listOfNotNull(code?.toString(), safeStatus).joinToString(" ").ifEmpty { "no code" }
     return when {
         code == 429 || code == 503 || status == "RESOURCE_EXHAUSTED" || status == "UNAVAILABLE" ->
             UpstreamStreamRateLimitException(

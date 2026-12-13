@@ -1,0 +1,150 @@
+{
+  "format": "rikkihub.board.pack",
+  "schemaVersion": 1,
+  "id": "skin.blueprint_grid",
+  "kind": "skin",
+  "name": "工程蓝图 / 线框",
+  "version": "1.0.0",
+  "author": "rikkihub",
+  "description": "理性工程图纸与线框风格，亮暗态附带纯 CSS 离线微格底纹，制图蓝与信号琥珀清晰醒目。",
+  "tags": [
+    "皮肤",
+    "蓝图",
+    "工程",
+    "线框",
+    "通用"
+  ],
+  "locale": "zh",
+  "requires": {
+    "minRuntimeVersion": 2
+  },
+  "security": {
+    "containsCustomScript": false
+  },
+  "skins": [
+    {
+      "id": "skin.blueprint_grid",
+      "aliases": [
+        "skin.tactical_blueprint"
+      ],
+      "name": "工程蓝图 / 线框",
+      "description": "适合空间导览、系统架构、平面图与策略推演的制图线框视觉皮肤。",
+      "inheritHostColors": false,
+      "recommendedDockStyle": "card",
+      "shared": {
+        "--rk-radius": "6px",
+        "--rk-card-radius": "4px",
+        "--rk-chip-radius": "4px",
+        "--rk-btn-radius": "5px",
+        "--rk-border-width": "1px",
+        "--rk-panel-alpha": "94%",
+        "--rk-font": "system-ui, -apple-system, Segoe UI, Roboto, Noto Sans SC, PingFang SC, sans-serif",
+        "--rk-font-display": "system-ui, -apple-system, Segoe UI, Roboto, Noto Sans SC, PingFang SC, sans-serif",
+        "--rk-mono": "ui-monospace, JetBrains Mono, Roboto Mono, monospace",
+        "--rk-surface-pattern-size": "20px 20px"
+      },
+      "modes": {
+        "light": {
+          "--rk-bg": "#F0F4F8",
+          "--rk-surface-low": "#E8EFF6",
+          "--rk-surface": "#F7FAFD",
+          "--rk-surface-2": "#E3ECF5",
+          "--rk-surface-highest": "#D4E1EE",
+          "--rk-fg": "#122030",
+          "--rk-muted": "#475D75",
+          "--rk-border": "#B7C8DB",
+          "--rk-hairline": "#C7D6E6",
+          "--rk-accent": "#1A5FB4",
+          "--rk-accent-2": "#0E7490",
+          "--rk-accent-3": "#B45309",
+          "--rk-accent-soft": "#D8E7F8",
+          "--rk-on-accent": "#FFFFFF",
+          "--rk-ok": "#157A56",
+          "--rk-warn": "#A85A00",
+          "--rk-info": "#1A5FB4",
+          "--rk-danger": "#C02A33",
+          "--rk-surface-pattern": "repeating-linear-gradient(90deg, rgba(26, 95, 180, 0.05) 0px, rgba(26, 95, 180, 0.05) 1px, transparent 1px, transparent 20px), repeating-linear-gradient(0deg, rgba(26, 95, 180, 0.05) 0px, rgba(26, 95, 180, 0.05) 1px, transparent 1px, transparent 20px)"
+        },
+        "dark": {
+          "--rk-bg": "#0D1520",
+          "--rk-surface-low": "#111C2B",
+          "--rk-surface": "#152233",
+          "--rk-surface-2": "#1C2D42",
+          "--rk-surface-highest": "#253A54",
+          "--rk-fg": "#DCE8F5",
+          "--rk-muted": "#8EA6C2",
+          "--rk-border": "#2C435E",
+          "--rk-hairline": "#243850",
+          "--rk-accent": "#58A6FF",
+          "--rk-accent-2": "#38BDF8",
+          "--rk-accent-3": "#F5B73B",
+          "--rk-accent-soft": "#183554",
+          "--rk-on-accent": "#081424",
+          "--rk-ok": "#34D399",
+          "--rk-warn": "#F5B73B",
+          "--rk-info": "#60B4FF",
+          "--rk-danger": "#F87171",
+          "--rk-surface-pattern": "repeating-linear-gradient(90deg, rgba(88, 166, 255, 0.06) 0px, rgba(88, 166, 255, 0.06) 1px, transparent 1px, transparent 20px), repeating-linear-gradient(0deg, rgba(88, 166, 255, 0.06) 0px, rgba(88, 166, 255, 0.06) 1px, transparent 1px, transparent 20px)"
+        },
+        "amoled": {
+          "--rk-bg": "#000000",
+          "--rk-surface-low": "#050A10",
+          "--rk-surface": "#08101A",
+          "--rk-surface-2": "#0F1A28",
+          "--rk-surface-highest": "#19283B",
+          "--rk-fg": "#D5E0EC",
+          "--rk-muted": "#9AB2CC",
+          "--rk-border": "#355478",
+          "--rk-hairline": "#28405C",
+          "--rk-accent": "#6AB0FF",
+          "--rk-accent-2": "#4CC9F0",
+          "--rk-accent-3": "#F6C150",
+          "--rk-accent-soft": "#0E243B",
+          "--rk-on-accent": "#06111F",
+          "--rk-ok": "#45DCA4",
+          "--rk-warn": "#F6C150",
+          "--rk-info": "#6AB0FF",
+          "--rk-danger": "#FA7E7E",
+          "--rk-surface-pattern": "none"
+        }
+      },
+      "amoledStrongOverrides": {
+        "--rk-bg": "#000000",
+        "--rk-surface-low": "#000000",
+        "--rk-surface": "#000000",
+        "--rk-surface-2": "#000000",
+        "--rk-surface-highest": "#101B28",
+        "--rk-panel-alpha": "100%",
+        "--rk-hairline": "#355478",
+        "--rk-surface-pattern": "none"
+      },
+      "i18n": {
+        "zh": {
+          "name": "工程蓝图 / 线框",
+          "description": "适合空间导览、系统架构、平面图与策略推演的制图线框视觉皮肤。",
+          "tags": [
+            "皮肤",
+            "蓝图",
+            "工程",
+            "线框",
+            "通用"
+          ]
+        },
+        "en": {
+          "name": "Blueprint Grid",
+          "description": "Cool drafting indigo surfaces with pure-CSS fine grid texture and crisp 6px corners.",
+          "tags": [
+            "skin",
+            "blueprint",
+            "grid"
+          ]
+        }
+      },
+      "tags": [
+        "skin",
+        "blueprint",
+        "grid"
+      ]
+    }
+  ]
+}

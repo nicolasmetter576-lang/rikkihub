@@ -29,8 +29,12 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.findProvider
+import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.AssistantPresets
+import me.rerere.rikkihub.data.model.GenericSubagentDefaults
+import me.rerere.rikkihub.data.model.SubagentPolicy
+import me.rerere.rikkihub.data.model.genericDefaultsFor
 import kotlin.uuid.Uuid
 
 /** Preserve legacy/default budgets; the independently configurable ceiling is 120. */
@@ -44,6 +48,10 @@ Finish the task using the available workspace tools, then stop with a concise re
 Do not ask the user questions. You cannot dispatch further subagents.
 """.trimIndent()
 
+internal const val SPECIALIST_WORKER_PREAMBLE =
+    "Complete the delegated task using the supplied material and the tools available to you. " +
+        "Return your findings to the parent assistant. You cannot see the parent conversation or delegate further."
+
 data class WorkspaceSubagentHost(
     val generationHandler: GenerationLoop,
     val settingsStore: SettingsStore,
@@ -55,6 +63,11 @@ data class WorkspaceSubagentHost(
     val cwd: String?,
     /** 父生成的提示词模板：子代理继承它（工具名按子代理自己的默认名）。 */
     val texts: PromptTexts = PromptTexts.ORIGINAL_EN,
+    val allowGeneric: Boolean = true,
+    val allowNamed: Boolean = true,
+    val genericTools: ((GenericSubagentDefaults) -> Map<SpecialistCapability, List<Tool>>)? = null,
+    val conversationId: Uuid? = null,
+    val dispatchCurrent: () -> Boolean = { true },
 )
 
 data class SubagentArgs(
@@ -97,28 +110,38 @@ data class SubagentRunResult(
     val presetKey: String? = null,
     val presetName: String? = null,
     val presetRevision: Long? = null,
+    val runId: String? = null,
+    val resumedFromRunId: String? = null,
+    val capabilities: Set<SpecialistCapability>? = null,
 )
 
 fun subagentParameters(
     allowContext: Boolean,
     presets: List<WorkspaceSubagentPreset> = emptyList(),
+    allowGeneric: Boolean = true,
+    withoutWorkspace: Boolean = false,
 ): InputSchema.Obj {
-    val required = listOf("prompt")
+    val required = if (allowGeneric) listOf("prompt") else listOf("prompt", "agent")
     return InputSchema.Obj(
         properties = buildJsonObject {
             put("agent", buildJsonObject {
                 put("type", "string")
                 put("enum", buildJsonArray {
-                    add(WorkspaceSubagentPresets.DEFAULT_AGENT)
+                    if (allowGeneric) add(WorkspaceSubagentPresets.DEFAULT_AGENT)
                     presets.forEach { add(it.key) }
                 })
-                put("description", "Optional role key from the workspace subagent directory. Omit or use default for the generic worker.")
+                put("description", when {
+                    withoutWorkspace -> "Omit or use default for the general worker."
+                    allowGeneric -> "Optional role key from the workspace subagent directory. Omit or use default for the generic worker."
+                    else -> "Choose an enabled role from the workspace subagent directory."
+                })
             })
             put("prompt", buildJsonObject {
                 put("type", "string")
                 put(
                     "description",
-                    "Self-contained task for the workspace subagent. The worker cannot see the parent conversation unless you also pass context.",
+                    if (withoutWorkspace) "A self-contained task with the material to work on. The worker has no files or chat history."
+                    else "Self-contained task for the workspace subagent. The worker cannot see the parent conversation unless you also pass context.",
                 )
             })
             put("description", buildJsonObject {
@@ -130,7 +153,7 @@ fun subagentParameters(
                     put("type", "string")
                     put(
                         "description",
-                        "Optional extra excerpts the worker should see. Omit unless the workspace allows context.",
+                        "Optional extra excerpts the worker should see. Omit unless needed for the task.",
                     )
                 })
             }
@@ -183,9 +206,9 @@ fun parseSubagentArgs(element: JsonElement, allowContext: Boolean): SubagentPars
     )
 }
 
-fun stripWorkerAssistant(parent: Assistant): Assistant = parent.copy(
+fun stripWorkerAssistant(parent: Assistant, preamble: String = SUBAGENT_WORKER_PREAMBLE): Assistant = parent.copy(
     // 子代理不走酒馆组装的各项功能（世界书、提示词库、助手正则）：预设只有一段 worker 提示词
-    promptPreset = AssistantPresets.withSystemPrompt(SUBAGENT_WORKER_PREAMBLE),
+    promptPreset = AssistantPresets.withSystemPrompt(preamble),
     presetMessages = emptyList(),
     messageTemplate = "{{ message }}",
     customHeaders = emptyList(),
@@ -212,13 +235,15 @@ fun resolveSubagentModel(
     settings: Settings,
     parentModel: Model,
     subagentModelId: String?,
+    requiresTools: Boolean = true,
 ): Model? {
-    if (subagentModelId.isNullOrBlank()) {
-        return parentModel.takeIf(::isToolCapableChatModel)
+    val model = if (subagentModelId.isNullOrBlank()) {
+        parentModel
+    } else {
+        val uuid = runCatching { Uuid.parse(subagentModelId) }.getOrNull() ?: return null
+        settings.findModelById(uuid) ?: return null
     }
-    val uuid = runCatching { Uuid.parse(subagentModelId) }.getOrNull() ?: return null
-    val model = settings.findModelById(uuid) ?: return null
-    return model.takeIf(::isToolCapableChatModel)
+    return model.takeIf { it.type == ModelType.CHAT && (!requiresTools || ModelAbility.TOOL in it.abilities) }
 }
 
 fun toolCapableChatModels(settings: Settings): List<Model> =
@@ -330,6 +355,9 @@ fun encodeSubagentResult(result: SubagentRunResult): JsonObject = buildJsonObjec
     result.presetKey?.let { put("preset_key", it) }
     result.presetName?.let { put("preset_name", it) }
     result.presetRevision?.let { put("preset_revision", it) }
+    result.runId?.let { put("run_id", it) }
+    result.resumedFromRunId?.let { put("resumed_from_run_id", it) }
+    result.capabilities?.let { put("capabilities", it.sorted().map { capability -> capability.name }.toJsonStringArray()) }
 }
 
 /** [SubagentRunResult] 到 [SubagentMetadata] 的映射, tool part 与输出 part 共用。 */
@@ -387,23 +415,49 @@ internal data class SubagentCatalogSnapshot(
     val presets: List<WorkspaceSubagentPreset>?,
     val available: List<WorkspaceSubagentPreset>,
     val providerSnapshot: List<me.rerere.ai.provider.ProviderSetting>,
+    val allowGeneric: Boolean = true,
+    val genericDefaults: GenericSubagentDefaults = GenericSubagentDefaults(workspaceModelId, allowContext),
 ) {
     val implementationId: String get() = WorkspaceSubagentPresets.implementationId(rawJson, workspaceModelId, allowContext)
 }
 
-internal fun captureSubagentCatalog(workspace: me.rerere.rikkihub.data.db.entity.WorkspaceEntity,
-    host: WorkspaceSubagentHost): SubagentCatalogSnapshot {
-    val settings = host.settingsStore.settingsFlow.value
-    val presets = WorkspaceSubagentPresets.tryParse(workspace.subagentPresets)
-    return SubagentCatalogSnapshot(workspace.subagentPresets, workspace.subagentModelId,
-        workspace.subagentAllowContext, presets,
-        presets.orEmpty().filter { it.enabled && availableSubagentPresetModel(settings, host.parentModel,
-            workspace.subagentModelId, it) != null }.sortedWith(compareBy({ it.sortOrder }, { it.key })),
-        settings.providers)
+internal fun WorkspaceSubagentPreset?.allowsWorkspaceTool(stableId: String): Boolean {
+    val read = this == null || SpecialistCapability.WORKSPACE_READ in capabilities
+    val write = read && (this == null || SpecialistCapability.WORKSPACE_WRITE in capabilities)
+    return when (stableId) {
+        BuiltinToolIds.WORKSPACE_READ_FILE, BuiltinToolIds.BOOK_CONTENTS, BuiltinToolIds.BOOK_READ,
+        BuiltinToolIds.BOOK_SEARCH, BuiltinToolIds.STR_REPLACE_EDITOR -> read
+        BuiltinToolIds.WORKSPACE_WRITE_FILE, BuiltinToolIds.WORKSPACE_EDIT_FILE, BuiltinToolIds.BOOK_UPDATE -> write
+        BuiltinToolIds.BASH, BuiltinToolIds.WORKSPACE_SHELL ->
+            write && (this == null || SpecialistCapability.WORKSPACE_SHELL in capabilities)
+        else -> false
+    }
 }
 
-internal fun subagentPresetDirectory(presets: List<WorkspaceSubagentPreset>): String = buildString {
-    append("Workspace subagent directory (agent is optional; omitted or 'default' uses the generic worker):")
+internal fun captureSubagentCatalog(
+    workspace: WorkspaceEntity,
+    host: WorkspaceSubagentHost,
+    includeBookTools: Boolean,
+): SubagentCatalogSnapshot {
+    val settings = host.settingsStore.settingsFlow.value
+    val presets = WorkspaceSubagentPresets.tryParse(workspace.subagentPresets)
+    val policy = host.parentAssistant.subagents.takeIf { it.legacyWorkspaceId == workspace.id }
+        ?: SubagentPolicy(legacyWorkspaceId = workspace.id)
+    val childIds = declaredWorkspaceToolIds(workspace).filter { includeBookTools || it !in WorkspaceToolEnablement.bookToolIds }
+    return SubagentCatalogSnapshot(workspace.subagentPresets, workspace.subagentModelId,
+        workspace.subagentAllowContext, presets,
+        presets.orEmpty().filter { preset ->
+            host.allowNamed && preset.enabled && preset.builtinKind == null && availableSubagentPresetModel(
+                settings, host.parentModel, workspace.subagentModelId, preset,
+                requiresTools = childIds.any(preset::allowsWorkspaceTool),
+            ) != null
+        }.sortedWith(compareBy({ it.sortOrder }, { it.key })),
+        settings.providers, host.allowGeneric, policy.genericDefaultsFor(workspace))
+}
+
+internal fun subagentPresetDirectory(presets: List<WorkspaceSubagentPreset>, allowGeneric: Boolean = true): String = buildString {
+    append(if (allowGeneric) "Workspace subagent directory (agent is optional; omitted or 'default' uses the generic worker):"
+        else "Workspace subagent directory (agent is required):")
     presets.forEach { append("\n- ").append(it.key).append(": ").append(it.name)
         .append(" — ").append(it.description) }
 }
@@ -425,6 +479,22 @@ internal fun presetModelConfigConflict(model: Model, preset: WorkspaceSubagentPr
         body.key.split('.', '/', '[', ']').firstOrNull { it.isNotEmpty() } in roleFields
     }
     if (roleOverride != null) return "Model custom body '${roleOverride.key}' overrides the preset worker role or messages"
+    val toolFields = setOf(
+        "tools", "functions", "toolchoice", "functioncall", "toolconfig", "functioncallingconfig",
+        "allowedfunctionnames", "allowedtools", "paralleltoolcalls", "mcpservers", "requireapproval",
+        "toolapproval", "approvalrequestid", "toolresources", "tooluse", "previousresponseid",
+    )
+    fun overridesTools(key: String, value: JsonElement): Boolean {
+        if (key.split('.', '/', '[', ']').any { it.lowercase().replace("_", "") in toolFields }) return true
+        return when (value) {
+            is JsonObject -> value.any { (field, nested) -> overridesTools(field, nested) }
+            is JsonArray -> value.any { overridesTools("", it) }
+            is JsonPrimitive -> false
+        }
+    }
+    model.customBodies.firstOrNull { overridesTools(it.key, it.value) }?.let {
+        return "Model custom body '${it.key}' overrides the preset worker's tools or approvals"
+    }
     val streamOverride = model.customBodies.firstOrNull { it.key == "stream" && it.value != JsonPrimitive(true) }
     if (streamOverride != null) return "Model custom body 'stream' conflicts with the preset streaming worker"
     if (preset.generationConfig.reasoningLevel != ReasoningLevel.AUTO) {
@@ -445,20 +515,26 @@ internal fun presetModelConfigConflict(model: Model, preset: WorkspaceSubagentPr
 }
 
 internal fun availableSubagentPresetModel(settings: Settings, parentModel: Model,
-    workspaceModelId: String?, preset: WorkspaceSubagentPreset, checkConfig: Boolean = true): Model? {
+    workspaceModelId: String?, preset: WorkspaceSubagentPreset, checkConfig: Boolean = true,
+    requiresTools: Boolean = true): Model? {
     val parent = settings.findModelById(parentModel.id)
     val needsParent = preset.modelSelection == SubagentPresetModelSelection.PARENT ||
         (preset.modelSelection == SubagentPresetModelSelection.WORKSPACE_DEFAULT && workspaceModelId.isNullOrBlank())
     if (needsParent && parent == null) return null
-    return resolveSubagentPresetModel(settings, parent ?: parentModel, workspaceModelId, preset)
+    return resolveSubagentPresetModel(settings, parent ?: parentModel, workspaceModelId, preset, requiresTools)
         ?.takeIf { it.findProvider(settings.providers, checkOverwrite = false)?.enabled == true }
         ?.takeIf { !checkConfig || presetModelConfigConflict(it, preset) == null }
 }
 
-internal fun presetWorkerAssistant(parent: Assistant, model: Model, preset: WorkspaceSubagentPreset): Assistant =
+internal fun presetWorkerAssistant(
+    parent: Assistant,
+    model: Model,
+    preset: WorkspaceSubagentPreset,
+    preamble: String = SUBAGENT_WORKER_PREAMBLE,
+): Assistant =
     stripWorkerAssistant(parent).copy(
         name = preset.name,
-        promptPreset = AssistantPresets.withSystemPrompt(SUBAGENT_WORKER_PREAMBLE + "\n\n" + preset.systemPrompt),
+        promptPreset = AssistantPresets.withSystemPrompt(preamble + "\n\n" + preset.systemPrompt),
         chatModelId = model.id,
         temperature = preset.generationConfig.temperature,
         topP = preset.generationConfig.topP,

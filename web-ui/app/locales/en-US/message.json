@@ -54,7 +54,7 @@
     "checkpoint_hint": "Messages above this line are no longer sent to the model; this summary replaces them. Delete the summary to send the full history again.",
     "checkpoint_cleared_title": "Context cleared",
     "checkpoint_cleared_hint": "Previous messages are kept in chat history only and omitted from model requests.",
-    "usage_open_breakdown": "Context breakdown",
+    "usage_open_breakdown": "Context records for this message",
     "usage_unknown": "Not reported",
     "usage_incomplete": "Reported · incomplete",
     "usage_legacy": "Legacy · completeness unknown",

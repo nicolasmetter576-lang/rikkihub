@@ -9,11 +9,15 @@ import androidx.paging.PagingSource
 import androidx.paging.map
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.datastore.ConversationSortOrder
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore
 import me.rerere.rikkihub.data.db.AppDatabase
@@ -33,7 +37,9 @@ import me.rerere.rikkihub.data.db.entity.MessageNodeEntity
 import me.rerere.rikkihub.data.db.entity.OperationReceiptEntity
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.SubagentPolicy
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.mutation.ConversationVersion
 import me.rerere.rikkihub.data.mutation.MutationConflictException
@@ -595,21 +601,37 @@ class ConversationRepository(
      */
     suspend fun importConversation(conversation: Conversation) {
         val id = conversation.id.toString()
+        // Grants belong to a live turn. Keep the marker so a same-name external tool cannot claim the call.
+        val grantKey = "rk_collaboration_grant"
+        val importedNodes = conversation.messageNodes.map { node ->
+            node.copy(messages = node.messages.map { message ->
+                if (message.getTools().none { !it.isExecuted && it.metadata?.containsKey(grantKey) == true }) message
+                else message.copy(parts = message.parts.map { part ->
+                    val metadata = part.metadata
+                    if (part is UIMessagePart.Tool && !part.isExecuted && metadata != null && grantKey in metadata) {
+                        part.copy(metadata = JsonObject(metadata + (grantKey to JsonPrimitive(""))))
+                    } else part
+                })
+            })
+        }
         val (_, mySeq) = beginBaselineWrite(id)
         var candidateLogs: Set<String> = emptySet()
         var candidateCodemodeLogs: Set<String> = emptySet()
+        var replaced = false
         try {
             database.withTransaction {
                 val existing = conversationDAO.getConversationByIdIncludingDeleted(id)
                 if (existing?.deletedAt != null) {
+                    replaced = true
                     candidateLogs = collectSubagentLogNames(listOf(id))
                     candidateCodemodeLogs = collectCodemodeLogNames(listOf(id))
                     conversationDAO.delete(existing)
                     messageFtsManager.deleteConversationSync(id)
                     favoriteDAO.deleteOrphanNodeFavorites()
                 }
-                insertConversation(conversation)
+                insertConversation(conversation.copy(messageNodes = importedNodes))
             }
+            if (replaced) me.rerere.rikkihub.service.ContextJournal.purgeReplacement(id)
         } finally {
             finishBaselineWrite(id, mySeq, committed = false, nextBaseline = null)
         }
@@ -733,6 +755,7 @@ class ConversationRepository(
                         characterId = entity.characterId,
                         cliSession = entity.cliSession,
                         compression = entity.compression,
+                        collaborationOverride = entity.collaborationOverride,
                     )
                     if (updated == 0) {
                         throw MutationConflictException(
@@ -1009,6 +1032,8 @@ class ConversationRepository(
             dirtyNodeSignatures.remove(id)
         }
         if (!database.inTransaction()) {
+            me.rerere.rikkihub.service.ContextJournal.purge(expiredIds)
+            cleanupCompanionMaterials(expiredIds)
             if (candidateLogs.isNotEmpty()) cleanupOrphanSubagentLogs(candidateLogs)
             if (candidateCodemodeLogs.isNotEmpty()) cleanupOrphanCodemodeLogs(candidateCodemodeLogs)
         }
@@ -1048,8 +1073,22 @@ class ConversationRepository(
         dirtyConversationIds.remove(id)
         dirtyNodeSignatures.remove(id)
         if (!database.inTransaction()) {
+            if (conversationDAO.getConversationByIdIncludingDeleted(id) == null) {
+                me.rerere.rikkihub.service.ContextJournal.purge(listOf(id))
+            }
+            cleanupCompanionMaterials(listOf(id))
             if (candidateLogs.isNotEmpty()) cleanupOrphanSubagentLogs(candidateLogs)
             if (candidateCodemodeLogs.isNotEmpty()) cleanupOrphanCodemodeLogs(candidateCodemodeLogs)
+        }
+    }
+
+    private suspend fun cleanupCompanionMaterials(ids: List<String>) = withContext(Dispatchers.IO) {
+        val materials = me.rerere.rikkihub.data.board.CompanionMaterials(filesManager.filesDir())
+        for (id in ids) {
+            val folder = materials.directory(id)
+            if (folder.exists() && conversationDAO.getConversationByIdIncludingDeleted(id) == null) {
+                me.rerere.workspace.WorkspaceSafeDelete.deleteTreeNoFollow(folder)
+            }
         }
     }
 
@@ -1286,6 +1325,7 @@ class ConversationRepository(
             characterId = conversation.characterId?.toString() ?: "",
             cliSession = conversation.cliSession?.let { JsonInstant.encodeToString(it) }.orEmpty(),
             compression = conversation.compression?.takeUnless { it.isEmpty }?.let { JsonInstant.encodeToString(it) }.orEmpty(),
+            collaborationOverride = encodeCollaboration(conversation.collaborationOverride, conversation.subagents),
         )
     }
 
@@ -1293,6 +1333,7 @@ class ConversationRepository(
         conversationEntity: ConversationEntity,
         messageNodes: List<MessageNode>
     ): Conversation {
+        val collaboration = decodeCollaboration(conversationEntity.collaborationOverride)
         return Conversation(
             id = Uuid.parse(conversationEntity.id),
             title = conversationEntity.title,
@@ -1317,6 +1358,8 @@ class ConversationRepository(
             compression = conversationEntity.compression.ifEmpty { null }?.let {
                 runCatching { JsonInstant.decodeFromString<me.rerere.rikkihub.data.ai.ConversationCompressionOverride>(it) }.getOrNull()
             },
+            collaborationOverride = collaboration.config,
+            subagents = collaboration.subagents,
             revision = conversationEntity.revision,
             generation = conversationEntity.generation,
             deletedAt = conversationEntity.deletedAt,
@@ -1464,9 +1507,36 @@ class ConversationRepository(
         )
     }
 
-    /**
-     * 单列更新会话级 system prompt 覆写，null 表示清除（列内以空串存储）。
-     */
+    // Keep the previous plain config readable. A policy alone must not opt old boards into Trine.
+    @kotlinx.serialization.Serializable
+    private data class StoredCollaboration(val config: CollaborationConfig?, val subagents: SubagentPolicy)
+
+    private fun encodeCollaboration(config: CollaborationConfig?, policy: SubagentPolicy): String? =
+        if (policy == SubagentPolicy() && config?.mainAware != false) config?.let { JsonInstant.encodeToString(it) }
+        else JsonInstant.encodeToString(StoredCollaboration(config, policy))
+
+    private fun decodeCollaboration(raw: String?): StoredCollaboration {
+        if (raw == null) return StoredCollaboration(null, SubagentPolicy())
+        val value = JsonInstant.parseToJsonElement(raw) as JsonObject
+        return if ("subagents" in value) JsonInstant.decodeFromJsonElement(StoredCollaboration.serializer(), value)
+        else {
+            val config = JsonInstant.decodeFromJsonElement(CollaborationConfig.serializer(), value)
+            StoredCollaboration(config, SubagentPolicy(legacySoloOptOut =
+                config.mode == me.rerere.rikkihub.data.model.CollaborationMode.SOLO && !config.mainAware))
+        }
+    }
+
+    suspend fun updateCollaboration(current: Conversation, config: CollaborationConfig?): Long {
+        val updated = conversationDAO.updateCollaboration(
+            id = current.id.toString(),
+            config = encodeCollaboration(config, current.subagents),
+            expectedRevision = current.revision,
+            expectedGeneration = current.generation,
+        )
+        if (updated != 1) throw MutationConflictException("Conversation ${current.id} changed or was deleted")
+        return current.revision + 1
+    }
+
     suspend fun updateCompression(conversationId: Uuid, compression: me.rerere.rikkihub.data.ai.ConversationCompressionOverride?) {
         conversationDAO.updateCompression(
             id = conversationId.toString(),
@@ -1474,6 +1544,7 @@ class ConversationRepository(
         )
     }
 
+    /** 单列更新会话级 system prompt 覆写，null 表示清除（列内以空串存储）。 */
     suspend fun updateCustomSystemPrompt(conversationId: Uuid, customSystemPrompt: String?) {
         conversationDAO.updateCustomSystemPrompt(
             id = conversationId.toString(),
