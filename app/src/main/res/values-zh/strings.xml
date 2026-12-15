@@ -4450,6 +4450,8 @@
     <string name="chat_input_polish_error_too_long">输入太长，无法润色</string>
     <string name="chat_page_search_off">关</string>
     <string name="prompt_polish_title">润色</string>
+    <string name="prompt_polish_enabled">启用润色</string>
+    <string name="prompt_polish_enabled_desc">在聊天输入栏显示润色按钮。</string>
     <string name="prompt_polish_model">润色模型</string>
     <string name="prompt_polish_model_hint">留空则使用当前助手的模型。</string>
     <string name="prompt_polish_model_missing">模型已不存在，将使用助手模型</string>

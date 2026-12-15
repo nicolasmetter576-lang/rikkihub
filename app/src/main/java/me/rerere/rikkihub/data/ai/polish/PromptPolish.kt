@@ -33,6 +33,7 @@ data class PromptPolishConfig(
     val prompt: String? = null,
     val includeContext: Boolean = false,
     val contextMessages: Int = DEFAULT_CONTEXT_MESSAGES,
+    val enabled: Boolean = true,
 ) {
     val effectivePrompt: String get() = prompt?.takeIf { it.isNotBlank() } ?: PromptPolish.DEFAULT_PROMPT
 

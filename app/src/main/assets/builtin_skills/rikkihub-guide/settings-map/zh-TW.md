@@ -151,6 +151,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - 骰子
 - 看板庫
 - 潤色
+  - 啟用潤色 [switch]
   - 帶上對話上下文 [switch]
   - 帶上的訊息條數
 - 全域記憶

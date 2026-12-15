@@ -62,6 +62,7 @@ data class PromptPolishErrorEvent(val code: String, val message: String)
 
 @Serializable
 data class PromptPolishConfigDto(
+    val enabled: Boolean = true,
     val modelId: String? = null,
     /** 指定的模型已不存在，实际用助手模型。 */
     val modelMissing: Boolean = false,
@@ -79,6 +80,7 @@ data class PromptPolishConfigDto(
 internal fun projectPromptPolishConfig(settings: Settings): PromptPolishConfigDto {
     val config = settings.promptPolish
     return PromptPolishConfigDto(
+        enabled = config.enabled,
         modelId = config.modelId?.toString(),
         modelMissing = config.modelId != null && settings.findModelById(config.modelId) == null,
         prompt = config.prompt?.takeIf { it.isNotBlank() },
@@ -103,12 +105,17 @@ internal fun parsePromptPolishRequest(body: PromptPolishHttpRequest): Pair<Strin
     return text to conversationId
 }
 
-private val PROMPT_POLISH_CONFIG_KEYS = setOf("modelId", "prompt", "includeContext", "contextMessages")
+private val PROMPT_POLISH_CONFIG_KEYS = setOf("enabled", "modelId", "prompt", "includeContext", "contextMessages")
 
 internal fun mergePromptPolishConfig(config: PromptPolishConfig, body: JsonObject, settings: Settings): PromptPolishConfig {
     val unknown = body.keys - PROMPT_POLISH_CONFIG_KEYS
     if (unknown.isNotEmpty()) throw BadRequestException("Unknown keys: ${unknown.sorted().joinToString()}")
     var result = config
+    body["enabled"]?.let { value ->
+        val enabled = (value as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+            ?: throw BadRequestException("'enabled' must be a boolean")
+        result = result.copy(enabled = enabled)
+    }
     if ("modelId" in body) {
         result = result.copy(modelId = when (val value = body["modelId"]) {
             null, JsonNull -> null

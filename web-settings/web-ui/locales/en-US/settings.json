@@ -876,6 +876,8 @@
   "prompt_polish": {
     "title": "Polish",
     "description": "The polish button in the chat input: the model below rewrites what you typed so it reads clearer and leaves no room for misreading. The result replaces the input and can be undone. Same settings as Settings → Polish in the app.",
+    "enabled": "Enable polish",
+    "enabled_hint": "Show the polish button in the chat input bar.",
     "model_section": "Model",
     "model": "Polish model",
     "model_assistant": "Assistant model",

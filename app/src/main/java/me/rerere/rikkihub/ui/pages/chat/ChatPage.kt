@@ -1271,17 +1271,7 @@ private fun ChatPageContent(
         }
     }
 
-    val terminalId = when {
-        cliWorkspace?.shellReady == true && (assistant.workspaceId != null || cliEnabled) -> cliWorkspace.id
-        cliEnabled && cliWorkspaceId == WorkspaceRuntimeIds.SHARED_CLI_HOST_ID &&
-            sharedRuntimeSnapshot.ready -> cliWorkspaceId
-        else -> null
-    }
     val inputTools = ChatInputTools(
-        onOpenTerminal = {
-            if (terminalId != null) navController.navigate(Screen.WorkspaceTerminal(terminalId))
-            else navController.navigate(Screen.Workspaces)
-        },
         searchMode = searchMode,
         onSearchClick = {
             if (canToggleSearch) {

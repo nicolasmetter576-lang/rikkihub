@@ -876,6 +876,8 @@
   "prompt_polish": {
     "title": "润色",
     "description": "聊天输入框的润色按钮：用下面的模型把你输入的文字改写得更工整清晰、没有歧义，结果直接覆盖输入框，可撤销。与 App「设置 → 润色」是同一份配置。",
+    "enabled": "启用润色",
+    "enabled_hint": "在聊天输入栏显示润色按钮。",
     "model_section": "模型",
     "model": "润色模型",
     "model_assistant": "助手模型",

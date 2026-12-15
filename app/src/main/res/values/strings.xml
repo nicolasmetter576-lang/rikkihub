@@ -4453,6 +4453,8 @@
     <string name="chat_input_polish_error_too_long">The input is too long to polish</string>
     <string name="chat_page_search_off">Off</string>
     <string name="prompt_polish_title">Polish</string>
+    <string name="prompt_polish_enabled">Enable polish</string>
+    <string name="prompt_polish_enabled_desc">Show the polish button in the chat input bar.</string>
     <string name="prompt_polish_model">Polish model</string>
     <string name="prompt_polish_model_hint">Leave empty to use the current assistant\'s model.</string>
     <string name="prompt_polish_model_missing">The model no longer exists; the assistant\'s model is used</string>

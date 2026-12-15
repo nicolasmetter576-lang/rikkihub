@@ -38,12 +38,14 @@ class PromptPolishTest {
     @Test
     fun `config defaults and old or partial JSON decode`() {
         val defaults = PromptPolishConfig()
+        assertTrue(defaults.enabled)
         assertNull(defaults.modelId)
         assertFalse(defaults.includeContext)
         assertEquals(4, defaults.contextMessages)
         assertEquals(PromptPolish.DEFAULT_PROMPT, defaults.effectivePrompt)
         assertEquals(defaults, JsonInstant.decodeFromString<PromptPolishConfig>("{}"))
-        val decoded = JsonInstant.decodeFromString<PromptPolishConfig>("""{"includeContext":true,"contextMessages":99,"future":1}""")
+        val decoded = JsonInstant.decodeFromString<PromptPolishConfig>("""{"enabled":false,"includeContext":true,"contextMessages":99,"future":1}""")
+        assertFalse(decoded.enabled)
         assertTrue(decoded.includeContext)
         assertEquals(PromptPolishConfig.MAX_CONTEXT_MESSAGES, decoded.effectiveContextMessages)
         assertEquals(PromptPolishConfig.MIN_CONTEXT_MESSAGES, PromptPolishConfig(contextMessages = 0).effectiveContextMessages)

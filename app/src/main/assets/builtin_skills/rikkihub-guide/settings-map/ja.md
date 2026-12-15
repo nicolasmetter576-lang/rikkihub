@@ -151,6 +151,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - ダイス
 - ボードライブラリ
 - プロンプト整形
+  - プロンプト整形を有効にする [switch]
   - 会話のコンテキストを含める [switch]
   - 含めるメッセージ数
 - グローバル記憶

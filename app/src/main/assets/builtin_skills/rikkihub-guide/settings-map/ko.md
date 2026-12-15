@@ -151,6 +151,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 - 주사위
 - 보드 라이브러리
 - 프롬프트 다듬기
+  - 프롬프트 다듬기 사용 [switch]
   - 대화 맥락 포함 [switch]
   - 포함할 메시지 수
 - 전역 기억

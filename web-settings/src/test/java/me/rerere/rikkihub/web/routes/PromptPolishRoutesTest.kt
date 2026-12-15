@@ -55,6 +55,7 @@ class PromptPolishRoutesTest {
     @Test
     fun `config projection reports defaults and a missing model`() {
         val dto = projectPromptPolishConfig(settings)
+        assertTrue(dto.enabled)
         assertNull(dto.modelId)
         assertFalse(dto.modelMissing)
         assertNull(dto.prompt)
@@ -70,12 +71,13 @@ class PromptPolishRoutesTest {
     fun `config merge validates every field`() {
         val base = PromptPolishConfig()
         val merged = mergePromptPolishConfig(base, buildJsonObject {
+            put("enabled", false)
             put("modelId", chat.id.toString())
             put("prompt", "改写：{input}")
             put("includeContext", true)
             put("contextMessages", 6)
         }, settings)
-        assertEquals(PromptPolishConfig(chat.id, "改写：{input}", true, 6), merged)
+        assertEquals(PromptPolishConfig(chat.id, "改写：{input}", true, 6, enabled = false), merged)
         val cleared = mergePromptPolishConfig(merged, buildJsonObject {
             put("modelId", JsonNull)
             put("prompt", "   ")
@@ -83,8 +85,10 @@ class PromptPolishRoutesTest {
         assertNull(cleared.modelId)
         assertNull(cleared.prompt)
         assertTrue(cleared.includeContext)
+        assertFalse(cleared.enabled)
 
         badRequest { mergePromptPolishConfig(base, buildJsonObject { put("unknown", 1) }, settings) }
+        badRequest { mergePromptPolishConfig(base, buildJsonObject { put("enabled", "false") }, settings) }
         badRequest { mergePromptPolishConfig(base, buildJsonObject { put("modelId", Uuid.random().toString()) }, settings) }
         badRequest { mergePromptPolishConfig(base, buildJsonObject { put("modelId", embedding.id.toString()) }, settings) }
         badRequest { mergePromptPolishConfig(base, buildJsonObject { put("modelId", "bad") }, settings) }

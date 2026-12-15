@@ -7,13 +7,18 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -39,7 +44,6 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -56,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -121,31 +126,41 @@ private enum class Editor { SPECIALIST, POOL, INSTRUCTIONS }
 private class SpecialistRepair(val reason: String, val onRepair: () -> Unit)
 
 @Composable
-private fun currentPreview(route: CompanionRoute, includeUnselected: Boolean, refresh: Int): Result<CompanionPreview>? {
+private fun currentPreview(
+    route: CompanionRoute,
+    includeUnselected: Boolean,
+    refresh: Int,
+    active: Boolean = true,
+): Result<CompanionPreview>? {
     val engine: CompanionEngine = koinInject()
     val workspace: WorkspaceRepository = koinInject()
     val workspaceEpochs = route.assistant.workspaceId?.let {
         workspace.runtimeGate.epochsFlow(it.toString()).collectAsStateWithLifecycle().value
     }
-    // The route is recreated during streaming. Only inputs that can change the directory restart this lookup.
-    return key(route.identity, route.legacyBoard, route.board, route.presets, workspaceEpochs, LocalSettings.current, includeUnselected, refresh) {
-        val result by produceState<Result<CompanionPreview>?>(initialValue = null) {
-            val target = if (includeUnselected) {
-                CompanionRoute(
-                    route.conversation.copy(collaborationOverride = route.config.copy(enabledSpecialistIds = null)),
-                    route.assistant, route.board, route.presets, route.settings,
-                )
-            } else route
-            value = try {
-                Result.success(withContext(Dispatchers.IO) { engine.preview(target) })
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Result.failure(e)
-            }
-        }
-        result
+    val settings = LocalSettings.current
+    val fusion = route.mode == CollaborationMode.FUSION
+    var result by remember(route.conversation.id, route.assistant.id, fusion, includeUnselected) {
+        mutableStateOf<Result<CompanionPreview>?>(null)
     }
+    // The route is recreated during streaming. Only inputs that can change the directory restart this lookup,
+    // while retaining the last result in place so toggling switches never collapses the sheet.
+    LaunchedEffect(active, route.identity, route.legacyBoard, route.board, route.presets, workspaceEpochs, settings, includeUnselected, refresh) {
+        if (!active) return@LaunchedEffect
+        val target = if (includeUnselected) {
+            CompanionRoute(
+                route.conversation.copy(collaborationOverride = route.config.copy(enabledSpecialistIds = null)),
+                route.assistant, route.board, route.presets, route.settings,
+            )
+        } else route
+        result = try {
+            Result.success(withContext(Dispatchers.IO) { engine.preview(target) })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+    return result
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -181,27 +196,32 @@ internal fun CollaborationSheet(
     val conversationId = route?.conversation?.id
     val settings = LocalSettings.current
     var refresh by remember { mutableStateOf(0) }
-    val stateResult = if (instructionsOnly) null else key(assistant, conversationId, route?.identity, presets, settings, epochs, refresh) {
-        val loaded by produceState<Result<SubagentState>?>(initialValue = null) {
-            value = try {
-                Result.success(withContext(Dispatchers.IO) { chat.subagentState(assistant.id, conversationId) })
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Result.failure(e)
-            }
+    var stateResult by remember(assistant.id, conversationId, instructionsOnly) {
+        mutableStateOf<Result<SubagentState>?>(null)
+    }
+    LaunchedEffect(instructionsOnly, assistant, conversationId, route?.identity, presets, settings, epochs, refresh) {
+        if (instructionsOnly) {
+            stateResult = null
+            return@LaunchedEffect
         }
-        loaded
+        stateResult = try {
+            Result.success(withContext(Dispatchers.IO) { chat.subagentState(assistant.id, conversationId) })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
     val dispatch = stateResult?.getOrNull()
     val enabled = dispatch?.enabled == true
     val specialistsEnabled = enabled && dispatch.specialistsEnabled
+    val inactiveSolo = mode == CollaborationMode.SOLO && !specialistsEnabled
+    val previewActive = !inactiveSolo && (mode != CollaborationMode.SOLO || route?.dispatchEnabled == true)
     val previewResult = if (!instructionsOnly && route != null && presets != null) {
-        currentPreview(route, includeUnselected = false, refresh = refresh)
+        currentPreview(route, includeUnselected = false, refresh = refresh, active = previewActive)
     } else null
     val preview = previewResult?.getOrNull()
     val reasons = preview?.unavailable.orEmpty()
-    val inactiveSolo = mode == CollaborationMode.SOLO && !specialistsEnabled
     val missingFusion = mode == CollaborationMode.FUSION && (specialist?.enabled != true || specialist.builtinKind != null)
     val nav = LocalNavController.current
     val scope = rememberCoroutineScope()
@@ -210,8 +230,20 @@ internal fun CollaborationSheet(
         if (instructionsOnly) onDismiss() else editor = null
     }
     var busy by remember { mutableStateOf(false) }
+    var showBusyIndicator by remember { mutableStateOf(false) }
+    LaunchedEffect(busy) {
+        if (!busy) {
+            showBusyIndicator = false
+        } else {
+            delay(400)
+            showBusyIndicator = true
+        }
+    }
     var failed by remember { mutableStateOf(false) }
-    val editable = !busy && !generating
+    val editable = !generating
+    fun openEditor(target: Editor) {
+        if (!busy && !generating) editor = target
+    }
     fun submit(edit: suspend () -> Unit) {
         if (busy || generating) return
         busy = true
@@ -240,14 +272,17 @@ internal fun CollaborationSheet(
         }
     }
     fun changeDispatch(edit: SubagentEdit) = submit {
-        chat.editSubagents(assistant.id, conversationId, edit)
+        val updated = chat.editSubagents(assistant.id, conversationId, edit)
+        stateResult = Result.success(updated)
         refresh++
     }
     fun open(screen: Screen) {
+        if (busy) return
         onDismiss()
         nav.navigate(screen) { launchSingleTop = true }
     }
     fun repairModel() {
+        if (busy) return
         if (route?.conversation?.cliSession != null && onOpenCli != null) {
             onDismiss()
             onOpenCli()
@@ -255,6 +290,7 @@ internal fun CollaborationSheet(
     }
     if (!instructionsOnly) ModalBottomSheet(
         onDismissRequest = { if (!busy) onDismiss() },
+        modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
         sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
@@ -267,8 +303,8 @@ internal fun CollaborationSheet(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.collab_title), Modifier.weight(1f), style = MaterialTheme.typography.compactSheetTitle)
-                if (busy) CircularProgressIndicator(Modifier.size(20.dp))
-                TextButton(enabled = !busy, onClick = onDismiss) { Text(stringResource(R.string.collab_done)) }
+                if (showBusyIndicator) CircularProgressIndicator(Modifier.size(20.dp))
+                TextButton(onClick = { if (!busy) onDismiss() }) { Text(stringResource(R.string.collab_done)) }
             }
             Hint(stringResource(when {
                 route == null -> R.string.collab_default_scope
@@ -330,25 +366,25 @@ internal fun CollaborationSheet(
                                 stringResource(R.string.collab_assistant),
                                 specialist?.name ?: specialistId,
                                 editable,
-                            ) { editor = Editor.SPECIALIST }
+                            ) { openEditor(Editor.SPECIALIST) }
                         } else if (specialistsEnabled && legacy) {
                             ActionRow(
                                 stringResource(R.string.collab_preview_activate),
                                 stringResource(R.string.collab_preview_scope),
                                 editable,
-                            ) { editor = Editor.POOL }
+                            ) { openEditor(Editor.POOL) }
                         } else if (specialistsEnabled) {
                             ActionRow(
                                 stringResource(R.string.collab_preview_scope),
                                 stringResource(if (selected == null) R.string.collab_default_pool else R.string.collab_preview_manual,
                                     enabledInLibrary),
                                 editable,
-                            ) { editor = Editor.POOL }
+                            ) { openEditor(Editor.POOL) }
                         }
                         when {
                             missingFusion -> repairs += SpecialistRepair(stringResource(if (specialist?.builtinKind != null)
                                 R.string.collab_preview_board_only else R.string.collab_status_role_missing)) {
-                                editor = Editor.SPECIALIST
+                                openEditor(Editor.SPECIALIST)
                             }
                             route == null || legacy || inactiveSolo -> Unit
                             previewResult == null -> Hint(stringResource(R.string.collab_checking))
@@ -366,7 +402,7 @@ internal fun CollaborationSheet(
                                         repairs += SpecialistRepair(if (names.isBlank()) reason else "$names · $reason") {
                                             val id = roles.singleOrNull()?.id
                                             if (id != null) open(Screen.SettingSubagentPresets(id))
-                                            else editor = if (mode == CollaborationMode.FUSION) Editor.SPECIALIST else Editor.POOL
+                                            else openEditor(if (mode == CollaborationMode.FUSION) Editor.SPECIALIST else Editor.POOL)
                                         }
                                     }
                                 }
@@ -389,11 +425,7 @@ internal fun CollaborationSheet(
                 }
                 val libraryButton: @Composable () -> Unit = {
                     OutlinedButton(
-                        enabled = !busy,
-                        onClick = {
-                            onDismiss()
-                            nav.navigate(Screen.SettingSubagentPresets())
-                        },
+                        onClick = { open(Screen.SettingSubagentPresets()) },
                     ) { Text(stringResource(R.string.subagent_library_page_title)) }
                 }
                 if (repairs.isEmpty()) libraryButton()
@@ -417,7 +449,7 @@ internal fun CollaborationSheet(
                     val modelProblem = reasons["companion"] ?: reasons["agy"] ?: (backend as? CompanionEngine.StewardBackend.Unavailable)?.reason
                     if (invalid || !missingFusion && modelProblem != null && presets != null) {
                         RepairRow(modelProblem ?: stringResource(R.string.collab_status_role_model), editable) {
-                            if (mode == CollaborationMode.FUSION && reasons["companion"] != null && preview?.codes?.get("companion") == "parameters") editor = Editor.SPECIALIST
+                            if (mode == CollaborationMode.FUSION && reasons["companion"] != null && preview?.codes?.get("companion") == "parameters") openEditor(Editor.SPECIALIST)
                             else repairModel()
                         }
                     }
@@ -432,7 +464,7 @@ internal fun CollaborationSheet(
                 }
                 if (mode != CollaborationMode.SOLO) {
                     ActionRow(stringResource(R.string.collab_instructions), config.instructions, editable) {
-                        editor = Editor.INSTRUCTIONS
+                        openEditor(Editor.INSTRUCTIONS)
                     }
                 }
                 if (mode != CollaborationMode.SOLO) {
@@ -476,6 +508,7 @@ internal fun CollaborationSheet(
         var pool by remember(page) { mutableStateOf(selected) }
         ModalBottomSheet(
             onDismissRequest = { if (!busy) closeEditor() },
+            modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
             sheetState = rememberBottomSheetState(
                 initialValue = SheetValue.Hidden,
                 enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),

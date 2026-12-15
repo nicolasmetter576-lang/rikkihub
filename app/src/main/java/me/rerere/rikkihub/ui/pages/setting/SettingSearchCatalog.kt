@@ -168,6 +168,7 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.about_app_version, Screen.SettingAbout),
     SettingSearchItem(R.string.about_open_source_licenses, Screen.SettingAbout),
     // SettingPromptPolishPage
+    SettingSearchItem(R.string.prompt_polish_enabled, Screen.SettingPromptPolish, SettingToggle({ it.promptPolish.enabled }) { s, v -> s.copy(promptPolish = s.promptPolish.copy(enabled = v)) }),
     SettingSearchItem(R.string.prompt_polish_context, Screen.SettingPromptPolish, SettingToggle({ it.promptPolish.includeContext }) { s, v -> s.copy(promptPolish = s.promptPolish.copy(includeContext = v)) }),
     SettingSearchItem(R.string.prompt_polish_context_count, Screen.SettingPromptPolish),
     // SettingMemoryDreamPage

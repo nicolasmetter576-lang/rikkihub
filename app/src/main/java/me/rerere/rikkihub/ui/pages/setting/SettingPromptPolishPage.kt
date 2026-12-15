@@ -60,7 +60,27 @@ fun SettingPromptPolishPage(vm: SettingVM = koinViewModel()) {
             contentPadding = contentPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item("model") {
+            item("enabled") {
+                CardGroup(
+                    modifier = Modifier.padding(horizontal = AppSpacing.xxs),
+                ) {
+                    item(
+                        headlineContent = { Text(stringResource(R.string.prompt_polish_enabled)) },
+                        supportingContent = { Text(stringResource(R.string.prompt_polish_enabled_desc)) },
+                        trailingContent = {
+                            Switch(
+                                contentDescription = stringResource(R.string.prompt_polish_enabled),
+                                checked = config.enabled,
+                                onCheckedChange = { checked -> vm.updatePromptPolish { it.copy(enabled = checked) } },
+                                modifier = Modifier.testTag("prompt-polish-enabled"),
+                            )
+                        },
+                        searchKey = R.string.prompt_polish_enabled,
+                    )
+                }
+            }
+            if (config.enabled) {
+                item("model") {
                 CardGroup(
                     modifier = Modifier.padding(horizontal = AppSpacing.xxs),
                     title = { Text(stringResource(R.string.prompt_polish_model)) },
@@ -155,6 +175,7 @@ fun SettingPromptPolishPage(vm: SettingVM = koinViewModel()) {
                         defaultPrompt = PromptPolish.DEFAULT_PROMPT,
                     )
                 }
+            }
             }
         }
     }

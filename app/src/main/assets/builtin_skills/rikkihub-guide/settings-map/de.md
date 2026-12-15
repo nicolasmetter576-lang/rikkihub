@@ -151,6 +151,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - Würfel
 - Board-Bibliothek
 - Feinschliff
+  - Feinschliff aktivieren [switch]
   - Konversationskontext einbeziehen [switch]
   - Einzubeziehende Nachrichten
 - Globale Erinnerung

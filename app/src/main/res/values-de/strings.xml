@@ -2614,6 +2614,8 @@
   <string name="prompt_polish_prompt">Feinschliff-Prompt</string>
   <string name="prompt_polish_prompt_vars">Variablen: {input} der Text für den Feinschliff; {context} der Konversationskontext (leer, wenn aus)</string>
   <string name="prompt_polish_title">Feinschliff</string>
+  <string name="prompt_polish_enabled">Feinschliff aktivieren</string>
+  <string name="prompt_polish_enabled_desc">Schaltfläche für Feinschliff in der Chat-Eingabeleiste anzeigen.</string>
   <string name="quick_messages_page_add_title">Schnellnachricht hinzufügen</string>
   <string name="quick_messages_page_delete_message">Bist du sicher, dass du \"%s\" löschen möchtest? Diese Aktion kann nicht rückgängig gemacht werden.</string>
   <string name="quick_messages_page_delete_title">Schnellnachricht löschen</string>

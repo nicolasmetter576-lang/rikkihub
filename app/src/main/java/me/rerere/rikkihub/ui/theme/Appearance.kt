@@ -73,7 +73,7 @@ internal class Finishes(
     val control: Brush? = null,
 )
 
-private val square = InterfaceDesign("square", R.string.appearance_square, 8.dp, 9.dp, "line") { colors, dark, black ->
+private val square = InterfaceDesign("square", R.string.appearance_square, 8.dp, 0.dp, "line") { colors, dark, black ->
     val paper = colors.background
     Finishes(
         paper = paper,
@@ -209,6 +209,25 @@ internal fun Modifier.composerSurface(shape: Shape = RectangleShape, blur: Boole
         onDrawBehind {
             drawRect(bevel)
             drawRect(face.rim, topLeft = Offset(0f, size.height - edge), size = Size(size.width, edge))
+        }
+    }
+}
+
+@Composable
+internal fun Modifier.dockedComposerTopSeam(): Modifier {
+    val face = LocalFinishes.current
+    val amoledStrong = LocalAmoledStrong.current
+    val color = when {
+        amoledStrong -> MaterialTheme.colorScheme.outlineVariant
+        face.control == null -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+        else -> return this
+    }
+    val width = if (amoledStrong) 1.dp else 0.65.dp
+    return drawWithCache {
+        val stroke = width.toPx()
+        onDrawWithContent {
+            drawContent()
+            drawRect(color, topLeft = Offset.Zero, size = Size(size.width, stroke))
         }
     }
 }

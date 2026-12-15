@@ -8,6 +8,7 @@ import api, { ApiError } from "~/services/api";
 import { createTranslatorSseParser } from "@overlay/lib/translator";
 
 export interface PromptPolishConfig {
+  enabled: boolean;
   modelId: string | null;
   /** 指定的模型已不存在，实际用助手模型。 */
   modelMissing: boolean;
@@ -23,6 +24,7 @@ export interface PromptPolishConfig {
 }
 
 export interface PromptPolishConfigPatch {
+  enabled?: boolean;
   modelId?: string | null;
   prompt?: string | null;
   includeContext?: boolean;

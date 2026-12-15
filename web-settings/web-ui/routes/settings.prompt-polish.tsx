@@ -38,7 +38,25 @@ export default function SettingsPromptPolishPage() {
   const apply = React.useCallback(
     (patch: PromptPolishConfigPatch) =>
       updatePromptPolishConfig(patch)
-        .then(next => { setConfig(next); return true; })
+        .then(next => {
+          setConfig(next);
+          useSettingsStore.setState(state =>
+            state.settings
+              ? {
+                  settings: {
+                    ...state.settings,
+                    promptPolish: {
+                      ...state.settings.promptPolish,
+                      enabled: next.enabled,
+                      modelId: next.modelId,
+                      includeContext: next.includeContext,
+                    },
+                  },
+                }
+              : state,
+          );
+          return true;
+        })
         .catch(error => { toast.error(extractErrorMessage(error, t("common.save_failed"))); return false; }),
     [t],
   );
@@ -66,6 +84,19 @@ export default function SettingsPromptPolishPage() {
       <SettingsPageHeader title={t("prompt_polish.title")} description={t("prompt_polish.description")} />
 
       <section className="space-y-3 rounded-xl border p-3">
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <p className="text-sm font-medium">{t("prompt_polish.enabled")}</p>
+            <p className="text-xs text-muted-foreground">{t("prompt_polish.enabled_hint")}</p>
+          </div>
+          <Switch checked={config.enabled} data-testid="prompt-polish-enabled"
+            onCheckedChange={enabled => void apply({ enabled })} />
+        </div>
+      </section>
+
+      {config.enabled ? (
+        <>
+          <section className="space-y-3 rounded-xl border p-3">
         <h2 className="text-base font-semibold">{t("prompt_polish.model_section")}</h2>
         <SettingsSelectField
           label={t("prompt_polish.model")}
@@ -125,6 +156,8 @@ export default function SettingsPromptPolishPage() {
           </div>
         </SettingsField>
       </section>
+        </>
+      ) : null}
     </div>
   );
 }

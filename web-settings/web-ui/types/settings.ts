@@ -493,7 +493,7 @@ export interface Settings {
   /** 再造 settings as stored; edited through /api/zaizao/config (recent requirements also by each sent round). */
   zaizao?: { includeAfter?: boolean; defaultType?: string; recentRequirements?: string[]; [key: string]: unknown };
   /** 聊天框润色 settings as stored; edited through /api/prompt-polish/config. */
-  promptPolish?: { modelId?: string | null; includeContext?: boolean; [key: string]: unknown };
+  promptPolish?: { enabled?: boolean; modelId?: string | null; includeContext?: boolean; [key: string]: unknown };
   /** builtin tool id -> 用户覆盖 (名称/描述/prompt)；工作区工具启用区用它显示当前 wire 名 */
   toolOverrides?: Record<string, ToolOverride>;
   [key: string]: unknown;

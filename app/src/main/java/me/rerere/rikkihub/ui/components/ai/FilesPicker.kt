@@ -89,6 +89,7 @@ import me.rerere.hugeicons.stroke.TransactionHistory
 import me.rerere.hugeicons.stroke.Voice
 import me.rerere.hugeicons.stroke.Camera01
 import me.rerere.hugeicons.stroke.Codesandbox
+import me.rerere.hugeicons.stroke.CommandLine
 import me.rerere.hugeicons.stroke.Idea01
 import me.rerere.hugeicons.stroke.Fire
 import me.rerere.hugeicons.stroke.Folder01
@@ -380,6 +381,10 @@ internal fun FilesPicker(
                         workspaces = workspaces,
                         onUpdateAssistant = onUpdateAssistant,
                         onUpdateConversation = onUpdateConversation,
+                        onOpenTerminal = { id ->
+                            onDismiss()
+                            navController.navigate(Screen.WorkspaceTerminal(id))
+                        },
                         onNavigateToDetail = { id ->
                             onDismiss()
                             navController.navigate(Screen.WorkspaceDetail(id))
@@ -485,6 +490,7 @@ private fun WorkspacePickerListItem(
     workspaces: List<WorkspaceEntity>,
     onUpdateAssistant: (Assistant) -> Unit,
     onUpdateConversation: (Conversation) -> Unit,
+    onOpenTerminal: (String) -> Unit,
     onNavigateToDetail: (String) -> Unit,
     onNavigateToManage: () -> Unit,
 ) {
@@ -514,8 +520,24 @@ private fun WorkspacePickerListItem(
         trailingContent = {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 if (boundWorkspace != null) {
+                    IconButton(
+                        onClick = {
+                            if (boundWorkspace.shellReady) onOpenTerminal(boundWorkspace.id)
+                            else onNavigateToDetail(boundWorkspace.id)
+                        },
+                        modifier = Modifier
+                            .size(34.dp)
+                            .testTag("files_picker_workspace_terminal"),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.CommandLine,
+                            contentDescription = stringResource(R.string.workspace_terminal),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                     IconButton(
                         onClick = { onNavigateToDetail(boundWorkspace.id) },
                         modifier = Modifier.size(34.dp),

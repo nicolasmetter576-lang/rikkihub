@@ -4448,6 +4448,8 @@
     <string name="chat_input_polish_error_too_long">入力が長すぎて整形できません</string>
     <string name="chat_page_search_off">オフ</string>
     <string name="prompt_polish_title">プロンプト整形</string>
+    <string name="prompt_polish_enabled">プロンプト整形を有効にする</string>
+    <string name="prompt_polish_enabled_desc">チャット入力欄に整形ボタンを表示します。</string>
     <string name="prompt_polish_model">整形モデル</string>
     <string name="prompt_polish_model_hint">空欄なら現在のアシスタントのモデルを使います。</string>
     <string name="prompt_polish_model_missing">モデルが存在しません。アシスタントのモデルを使います</string>

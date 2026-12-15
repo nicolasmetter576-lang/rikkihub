@@ -1,13 +1,17 @@
 package me.rerere.rikkihub.ui.components.ai
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.content.MediaType
 import androidx.compose.foundation.content.ReceiveContentListener
 import androidx.compose.foundation.content.consume
@@ -22,16 +26,23 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -55,6 +66,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -80,6 +92,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -106,7 +120,6 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.asr.ASRStatus
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
-import me.rerere.hugeicons.stroke.Fullscreen
 import me.rerere.hugeicons.stroke.Undo
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.RouteActivity
@@ -151,6 +164,7 @@ import me.rerere.rikkihub.ui.theme.LocalDesign
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 import me.rerere.rikkihub.ui.theme.composerSurface
+import me.rerere.rikkihub.ui.theme.dockedComposerTopSeam
 import me.rerere.rikkihub.utils.SoundEffectPlayer
 import me.rerere.rikkihub.utils.computeAIIconByName
 import org.koin.compose.koinInject
@@ -167,7 +181,6 @@ private val composerToolSize = DpSize(48.dp, 40.dp)
 private val composerToolIconSize = 26.dp
 
 internal data class ChatInputTools(
-    val onOpenTerminal: () -> Unit,
     val searchMode: SearchMode,
     val onSearchClick: () -> Unit,
     val onLongPressSearch: (() -> Unit)?,
@@ -339,18 +352,26 @@ internal fun ChatInput(
         readOnly = polishing,
         beforePanel = {
             if (cliCapsule == null && modelProvider is ProviderSetting.Siwc) {
-                me.rerere.rikkihub.ui.pages.setting.components.SiwcUsageNotice(modelProvider.enabled)
+                Box(Modifier.padding(horizontal = 8.dp)) {
+                    me.rerere.rikkihub.ui.pages.setting.components.SiwcUsageNotice(modelProvider.enabled)
+                }
             }
             if (codexDialog != null && assistiveConversationId != null) {
-                CodexNotices(assistiveConversationId, codexDialog, modelListState::open)
+                Box(Modifier.padding(horizontal = 8.dp)) {
+                    CodexNotices(assistiveConversationId, codexDialog, modelListState::open)
+                }
             }
-            MessageQueuePanel(
-                state = messageQueue,
-                onRemove = onRemoveQueuedMessage,
-                onBeginEdit = onBeginEditQueuedMessage,
-                onFinishEdit = onFinishEditQueuedMessage,
-                onResume = onResumeMessageQueue,
-            )
+            if (messageQueue.messages.isNotEmpty()) {
+                Box(Modifier.padding(horizontal = 8.dp)) {
+                    MessageQueuePanel(
+                        state = messageQueue,
+                        onRemove = onRemoveQueuedMessage,
+                        onBeginEdit = onBeginEditQueuedMessage,
+                        onFinishEdit = onFinishEditQueuedMessage,
+                        onResume = onResumeMessageQueue,
+                    )
+                }
+            }
         },
         model = {
             if (cliCapsule != null) {
@@ -373,25 +394,30 @@ internal fun ChatInput(
                 QuickMessageButton(quickMessages, state, enabled = !polishing)
             }
         },
-        editor = {
+        editor = { onOpenFullScreen ->
             if (voiceState.phase != VoicePhase.Off) {
-                VoiceModeRow(
-                    state = voiceState,
-                    onStop = onStopVoiceMode,
-                    onRetry = { onStartVoiceMode?.invoke() },
-                )
+                Box(Modifier.padding(horizontal = 7.dp)) {
+                    VoiceModeRow(
+                        state = voiceState,
+                        onStop = onStopVoiceMode,
+                        onRetry = { onStartVoiceMode?.invoke() },
+                    )
+                }
                 androidx.compose.material3.HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 7.dp),
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                 )
             }
             if (state.messageContent.isNotEmpty()) {
-                MediaFileInputRow(
-                    originalAllowed = originalAllowed,
-                    state = state,
-                    materialTarget = materialTarget,
-                    materialRecipient = materialRecipient,
-                    busy = materialBusy,
-                )
+                Box(Modifier.padding(horizontal = 7.dp)) {
+                    MediaFileInputRow(
+                        originalAllowed = originalAllowed,
+                        state = state,
+                        materialTarget = materialTarget,
+                        materialRecipient = materialRecipient,
+                        busy = materialBusy,
+                    )
+                }
             }
 
             TextInputRow(
@@ -400,10 +426,11 @@ internal fun ChatInput(
                 onSendMessage = { if (!polishing) sendMessage() },
                 placeholderText = placeholderText,
                 readOnly = polishing,
+                onOpenFullScreen = onOpenFullScreen,
             )
         },
         actions = {
-            if (cliCapsule == null) PolishButton(
+            if (cliCapsule == null && (settings.promptPolish.enabled || polishing)) PolishButton(
                 modifier = Modifier.weight(1f, fill = false),
                 state = polishState,
                 enabled = !state.textContent.text.isBlank() && !voiceState.isActive && !asrState.isRecording,
@@ -469,7 +496,7 @@ internal fun ChatInputPanel(
     onMoreClick: () -> Unit,
     collaborationButton: @Composable () -> Unit,
     model: @Composable () -> Unit,
-    editor: @Composable () -> Unit,
+    editor: @Composable (onOpenFullScreen: () -> Unit) -> Unit,
     actions: @Composable RowScope.() -> Unit,
     modifier: Modifier = Modifier,
     readOnly: Boolean = false,
@@ -491,7 +518,7 @@ internal fun ChatInputPanel(
         Column(
             modifier = modifier
                 .imePadding()
-                .navigationBarsPadding()
+                .then(if (inset > 0.dp) Modifier.navigationBarsPadding() else Modifier)
                 .padding(horizontal = inset)
                 .padding(bottom = if (inset == 0.dp) 0.dp else 4.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -514,17 +541,26 @@ internal fun ChatInputPanel(
                     ),
                 shape = containerShape,
                 tonalElevation = 0.dp,
-                border = amoledOutlineBorder(),
+                border = if (inset == 0.dp) null else amoledOutlineBorder(),
                 color = Color.Transparent,
             ) {
                 Column(
                     modifier = Modifier
                         .composerSurface(containerShape, blur)
-                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                        .then(if (inset == 0.dp) Modifier.dockedComposerTopSeam() else Modifier)
+                        .then(
+                            if (inset == 0.dp) {
+                                Modifier.windowInsetsPadding(
+                                    WindowInsets.navigationBars.exclude(WindowInsets.ime).only(WindowInsetsSides.Bottom)
+                                )
+                            } else Modifier
+                        )
+                        .padding(vertical = 4.dp),
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .padding(horizontal = 7.dp)
                             .padding(start = AppSpacing.xxs, end = (composerSendSize - headerSize.width) / 2),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -544,28 +580,16 @@ internal fun ChatInputPanel(
                             onLongClick = tools.onLongPressSearch,
                         )
                         collaborationButton()
-                        IconButton(
-                            onClick = { isFullScreen = true },
-                            enabled = !readOnly,
-                            modifier = Modifier.size(headerSize),
-                            shape = MaterialTheme.shapes.small,
-                        ) {
-                            GlyphIcon(
-                                Glyphs.Fullscreen,
-                                contentDescription = stringResource(R.string.text_area_fullscreen_edit),
-                                size = ComposerHeaderIconSize,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
                     }
-                    editor()
+                    editor { if (!readOnly) isFullScreen = true }
                     // Reserve the natural width for recording and send/stop. All other icons share the rest.
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        ToolbarIconButton(tools.onOpenTerminal, Glyphs.Terminal)
                         ToolbarIconButton(tools.onPickImage, Glyphs.Photo)
                         ToolbarIconButton(
                             onClick = tools.onOpenPrompt,
@@ -776,31 +800,95 @@ internal fun ChatComposerField(
     readOnly: Boolean = false,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     onKeyboardAction: KeyboardActionHandler? = null,
+    onOpenFullScreen: (() -> Unit)? = null,
 ) {
-    TextField(
-        state = state,
-        readOnly = readOnly,
-        modifier = modifier.fillMaxWidth().heightIn(min = 44.dp),
-        textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp),
-        contentPadding = PaddingValues(horizontal = AppSpacing.xs, vertical = 10.dp),
-        placeholder = {
-            Text(
-                text = placeholder,
-                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+    var lineCount by remember { mutableIntStateOf(1) }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextField(
+            state = state,
+            readOnly = readOnly,
+            modifier = modifier.weight(1f).heightIn(min = 44.dp),
+            textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp),
+            contentPadding = PaddingValues(
+                start = 15.dp,
+                top = 10.dp,
+                end = if (onOpenFullScreen != null) 2.dp else 15.dp,
+                bottom = 10.dp,
+            ),
+            placeholder = {
+                Text(
+                    text = placeholder,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
+            onTextLayout = { getResult -> lineCount = getResult()?.lineCount ?: 1 },
+            keyboardOptions = keyboardOptions,
+            onKeyboardAction = onKeyboardAction,
+            colors = TextFieldDefaults.colors().copy(
+                unfocusedIndicatorColor = Color.Transparent,
+                focusedIndicatorColor = Color.Transparent,
+                focusedContainerColor = Color.Transparent,
+                unfocusedContainerColor = Color.Transparent,
+            ),
+        )
+        if (onOpenFullScreen != null) {
+            ComposerFullscreenEdgeBar(
+                multiline = lineCount >= 3,
+                enabled = !readOnly,
+                onClick = onOpenFullScreen,
             )
-        },
-        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
-        keyboardOptions = keyboardOptions,
-        onKeyboardAction = onKeyboardAction,
-        colors = TextFieldDefaults.colors().copy(
-            unfocusedIndicatorColor = Color.Transparent,
-            focusedIndicatorColor = Color.Transparent,
-            focusedContainerColor = Color.Transparent,
-            unfocusedContainerColor = Color.Transparent,
-        ),
-    )
+        }
+    }
+}
+
+@Composable
+private fun ComposerFullscreenEdgeBar(
+    multiline: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val label = stringResource(R.string.text_area_fullscreen_edit)
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val barHeight by animateDpAsState(if (multiline) 28.dp else 20.dp)
+    val targetAlpha = when {
+        !enabled -> 0.14f
+        pressed -> 0.56f
+        multiline -> 0.36f
+        else -> 0.24f
+    }
+    val barColor by animateColorAsState(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = targetAlpha))
+    Box(
+        contentAlignment = Alignment.CenterEnd,
+        modifier = modifier
+            .size(width = 20.dp, height = barHeight + 16.dp)
+            .systemGestureExclusion()
+            .testTag("chat_input_fullscreen")
+            .semantics { contentDescription = label }
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                interactionSource = source,
+                indication = null,
+                onClickLabel = label,
+                onClick = onClick,
+            )
+            .padding(end = 3.dp),
+    ) {
+        Box(
+            Modifier
+                .size(width = 3.5.dp, height = barHeight)
+                .clip(CircleShape)
+                .background(barColor),
+        )
+    }
 }
 
 @Composable
@@ -810,6 +898,7 @@ private fun TextInputRow(
     onSendMessage: () -> Unit,
     placeholderText: String?,
     readOnly: Boolean = false,
+    onOpenFullScreen: (() -> Unit)? = null,
 ) {
     val settings = LocalSettings.current
     val filesManager: FilesManager = koinInject()
@@ -821,6 +910,7 @@ private fun TextInputRow(
     ) {
         if (state.isEditing()) {
             Surface(
+                modifier = Modifier.padding(horizontal = 7.dp),
                 shape = MaterialTheme.shapes.medium,
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
             ) {
@@ -925,13 +1015,15 @@ private fun TextInputRow(
         }
 
         completionList?.takeIf { it.items.isNotEmpty() }?.let { list ->
-            CompletionPopup(
-                completionList = list,
-                onItemClick = { item ->
-                    state.applyCompletion(list.replacementRange, item)
-                    completionList = null
-                },
-            )
+            Box(Modifier.padding(horizontal = 7.dp)) {
+                CompletionPopup(
+                    completionList = list,
+                    onItemClick = { item ->
+                        state.applyCompletion(list.replacementRange, item)
+                        completionList = null
+                    },
+                )
+            }
         }
 
         ChatComposerField(
@@ -953,6 +1045,7 @@ private fun TextInputRow(
                     onSendMessage()
                 }
             },
+            onOpenFullScreen = onOpenFullScreen,
         )
         val reasoningState = state.editingReasoning
         if (isEditingReasoning && reasoningState != null) {

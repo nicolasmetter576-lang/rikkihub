@@ -618,11 +618,12 @@ internal fun StewardInputBar(
                 onClick = onOpenModel,
             )
         },
-        editor = {
+        editor = { onOpenFullScreen ->
             ChatComposerField(
                 state = state.textContent,
                 modifier = Modifier.testTag("steward_input_field"),
                 placeholder = placeholder,
+                onOpenFullScreen = onOpenFullScreen,
             )
         },
         actions = {

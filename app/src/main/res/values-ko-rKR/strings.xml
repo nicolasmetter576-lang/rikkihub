@@ -4448,6 +4448,8 @@
     <string name="chat_input_polish_error_too_long">입력이 너무 길어 다듬을 수 없습니다</string>
     <string name="chat_page_search_off">끔</string>
     <string name="prompt_polish_title">프롬프트 다듬기</string>
+    <string name="prompt_polish_enabled">프롬프트 다듬기 사용</string>
+    <string name="prompt_polish_enabled_desc">채팅 입력창에 다듬기 버튼을 표시합니다.</string>
     <string name="prompt_polish_model">다듬기 모델</string>
     <string name="prompt_polish_model_hint">비워 두면 현재 어시스턴트의 모델을 씁니다.</string>
     <string name="prompt_polish_model_missing">모델이 없어 어시스턴트 모델을 씁니다</string>

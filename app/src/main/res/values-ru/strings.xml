@@ -4448,6 +4448,8 @@
     <string name="chat_input_polish_error_too_long">Текст слишком длинный</string>
     <string name="chat_page_search_off">Выкл.</string>
     <string name="prompt_polish_title">Улучшение промпта</string>
+    <string name="prompt_polish_enabled">Включить улучшение промпта</string>
+    <string name="prompt_polish_enabled_desc">Показывать кнопку улучшения в поле ввода чата.</string>
     <string name="prompt_polish_model">Модель</string>
     <string name="prompt_polish_model_hint">Оставьте пустым, чтобы использовать модель текущего ассистента.</string>
     <string name="prompt_polish_model_missing">Модель больше не существует, используется модель ассистента</string>

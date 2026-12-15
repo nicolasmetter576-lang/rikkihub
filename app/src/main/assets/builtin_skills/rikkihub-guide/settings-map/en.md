@@ -151,6 +151,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - Dice
 - Board library
 - Polish
+  - Enable polish [switch]
   - Include conversation context [switch]
   - Messages to include
 - Global Memory

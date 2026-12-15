@@ -1408,7 +1408,7 @@ function ChatInputInner({
                 />
               ) : null}
               <WorkspaceTerminalButton disabled={!ready || disabled} />
-              {!isCliSession ? (
+              {!isCliSession && ((settings?.promptPolish?.enabled ?? true) || polishState.phase === "running") ? (
                 <Button
                   type="button"
                   data-testid="chat-polish-button"

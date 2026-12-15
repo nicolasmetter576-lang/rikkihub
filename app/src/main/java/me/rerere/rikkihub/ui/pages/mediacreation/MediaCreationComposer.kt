@@ -2,6 +2,7 @@ package me.rerere.rikkihub.ui.pages.mediacreation
 
 import androidx.compose.foundation.layout.PaddingValues
 import me.rerere.rikkihub.ui.theme.composerSurface
+import me.rerere.rikkihub.ui.theme.dockedComposerTopSeam
 import me.rerere.rikkihub.ui.components.ui.ChoiceButton
 import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceButtons
 import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceLabel
@@ -33,6 +34,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -207,18 +209,30 @@ internal fun MediaCreationComposer(
     val shape = if (inset == 0.dp) RectangleShape else MaterialTheme.shapes.medium
     Surface(
         modifier = modifier
-            .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars).only(WindowInsetsSides.Bottom))
+            .windowInsetsPadding(
+                if (inset == 0.dp) WindowInsets.ime.only(WindowInsetsSides.Bottom)
+                else WindowInsets.ime.union(WindowInsets.navigationBars).only(WindowInsetsSides.Bottom)
+            )
             .padding(horizontal = inset)
             .padding(bottom = if (inset == 0.dp) 0.dp else 4.dp)
             .fillMaxWidth()
-            .composerSurface(shape),
+            .composerSurface(shape)
+            .then(if (inset == 0.dp) Modifier.dockedComposerTopSeam() else Modifier),
         color = Color.Transparent,
         contentColor = MaterialTheme.colorScheme.onSurface,
         shape = shape,
-        border = amoledOutlineBorder(),
+        border = if (inset == 0.dp) null else amoledOutlineBorder(),
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier
+                .then(
+                    if (inset == 0.dp) {
+                        Modifier.windowInsetsPadding(
+                            WindowInsets.navigationBars.exclude(WindowInsets.ime).only(WindowInsetsSides.Bottom)
+                        )
+                    } else Modifier
+                )
+                .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             if (draft.editingNodeId != null) {
