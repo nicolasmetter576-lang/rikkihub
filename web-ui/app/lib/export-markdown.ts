@@ -1,6 +1,7 @@
 import type { ConversationDto, MessageDto } from "~/types";
 
 import { stripTitleFromParts } from "~/lib/message-title";
+import { normalizeReasoningSegment } from "~/lib/utils";
 
 export function convertMessageToMarkdown(
   message: MessageDto,
@@ -12,12 +13,15 @@ export function convertMessageToMarkdown(
     if (part.type === "text" && part.text.trim()) {
       lines.push(part.text.trim());
       lines.push("");
-    } else if (part.type === "reasoning" && includeReasoning && part.reasoning.trim()) {
-      lines.push("> **Thinking:**");
-      for (const line of part.reasoning.trim().split("\n")) {
-        lines.push(`> ${line}`);
+    } else if (part.type === "reasoning" && includeReasoning) {
+      const cleaned = normalizeReasoningSegment(part.reasoning);
+      if (cleaned) {
+        lines.push("> **Thinking:**");
+        for (const line of cleaned.split("\n")) {
+          lines.push(`> ${line}`);
+        }
+        lines.push("");
       }
-      lines.push("");
     } else if (part.type === "image" && part.url) {
       lines.push(`![image](${part.url})`);
       lines.push("");
@@ -59,12 +63,15 @@ export function convertConversationToMarkdown(
       if (part.type === "text" && part.text.trim()) {
         lines.push(part.text.trim());
         lines.push("");
-      } else if (part.type === "reasoning" && includeReasoning && part.reasoning.trim()) {
-        lines.push("> **Thinking:**");
-        for (const line of part.reasoning.trim().split("\n")) {
-          lines.push(`> ${line}`);
+      } else if (part.type === "reasoning" && includeReasoning) {
+        const cleaned = normalizeReasoningSegment(part.reasoning);
+        if (cleaned) {
+          lines.push("> **Thinking:**");
+          for (const line of cleaned.split("\n")) {
+            lines.push(`> ${line}`);
+          }
+          lines.push("");
         }
-        lines.push("");
       } else if (part.type === "image" && part.url) {
         lines.push(`![image](${part.url})`);
         lines.push("");

@@ -5,6 +5,7 @@ import type { ChartDto, ChartSpecDto, ReasoningPart, ToolPart, UIMessagePart } f
 
 import { applyDisplay } from "@overlay/lib/tavern";
 import { stripTitleFromParts } from "~/lib/message-title";
+import { isCompactSummarySegment, normalizeReasoningSegment } from "~/lib/utils";
 
 import { ChainOfThought } from "./chain-of-thought";
 import { AudioPart } from "./parts/audio-part";
@@ -21,6 +22,9 @@ type ThinkingStep =
   | {
       type: "reasoning";
       reasoning: ReasoningPart;
+      segments: string[];
+      isCompactSummaryList: boolean;
+      partIndex: number;
     }
   | {
       type: "tool";
@@ -50,6 +54,27 @@ function isPseudoRead(part: ToolPart): boolean {
   return marker?.kind === "read";
 }
 
+function pickExtremeTimestamp(
+  values: Array<string | null | undefined>,
+  mode: "min" | "max",
+): string | undefined {
+  let best: string | undefined;
+  let bestMs = mode === "min" ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY;
+  for (const value of values) {
+    if (!value) continue;
+    const parsed = Date.parse(value);
+    if (Number.isNaN(parsed)) {
+      if (best === undefined) best = value;
+      continue;
+    }
+    if ((mode === "min" && parsed < bestMs) || (mode === "max" && parsed > bestMs)) {
+      bestMs = parsed;
+      best = value;
+    }
+  }
+  return best;
+}
+
 export function groupMessageParts(
   parts: UIMessagePart[],
   charts?: ChartDto[] | null,
@@ -57,8 +82,54 @@ export function groupMessageParts(
   const result: MessagePartBlock[] = [];
   const chartByIndex = new Map((charts ?? []).map((chart) => [chart.partIndex, chart.spec]));
   let currentThinkingSteps: ThinkingStep[] = [];
+  let pendingReasoningParts: ReasoningPart[] = [];
+  let pendingReasoningStartIndex = -1;
+
+  const flushReasoningRun = () => {
+    if (pendingReasoningParts.length === 0) return;
+    const segments: string[] = [];
+    for (const part of pendingReasoningParts) {
+      const normalized = normalizeReasoningSegment(part.reasoning);
+      if (normalized) segments.push(normalized);
+    }
+    const mergedText = segments.join("\n\n");
+    const first = pendingReasoningParts[0];
+    let mergedReasoning: ReasoningPart;
+    if (pendingReasoningParts.length === 1 && mergedText === first.reasoning) {
+      mergedReasoning = first;
+    } else {
+      const createdAt = pickExtremeTimestamp(
+        pendingReasoningParts.map((part) => part.createdAt),
+        "min",
+      );
+      const anyOpen = pendingReasoningParts.some((part) => part.finishedAt == null);
+      const finishedAt = anyOpen
+        ? null
+        : (pickExtremeTimestamp(
+            pendingReasoningParts.map((part) => part.finishedAt),
+            "max",
+          ) ?? first.finishedAt);
+      mergedReasoning = {
+        ...first,
+        reasoning: mergedText,
+        createdAt,
+        finishedAt,
+        metadata: null,
+      };
+    }
+    currentThinkingSteps.push({
+      type: "reasoning",
+      reasoning: mergedReasoning,
+      segments,
+      isCompactSummaryList: segments.length >= 2 && segments.every(isCompactSummarySegment),
+      partIndex: pendingReasoningStartIndex,
+    });
+    pendingReasoningParts = [];
+    pendingReasoningStartIndex = -1;
+  };
 
   const flushThinkingSteps = () => {
+    flushReasoningRun();
     if (currentThinkingSteps.length === 0) return;
     result.push({ type: "thinking", steps: currentThinkingSteps });
     currentThinkingSteps = [];
@@ -66,7 +137,10 @@ export function groupMessageParts(
 
   parts.forEach((part, index) => {
     if (part.type === "reasoning") {
-      currentThinkingSteps.push({ type: "reasoning", reasoning: part });
+      if (pendingReasoningParts.length === 0) {
+        pendingReasoningStartIndex = index;
+      }
+      pendingReasoningParts.push(part);
       return;
     }
 
@@ -79,6 +153,7 @@ export function groupMessageParts(
         result.push({ type: "chart", spec, index });
         return;
       }
+      flushReasoningRun();
       currentThinkingSteps.push({ type: "tool", tool: part, partIndex: index });
       return;
     }
@@ -196,11 +271,21 @@ export const MessageParts = React.memo(
                 steps={block.steps}
                 renderStep={(step, stepIndex, { isFirst, isLast }) => {
                   if (step.type === "reasoning") {
-                    const stepKey = step.reasoning.createdAt ?? `${blockIndex}-${stepIndex}`;
+                    const stepKey =
+                      step.partIndex >= 0
+                        ? `reasoning-${step.partIndex}`
+                        : (step.reasoning.createdAt ?? `${blockIndex}-${stepIndex}`);
+                    const isTrailingInLoadingMessage =
+                      loading &&
+                      blockIndex === groupedParts.length - 1 &&
+                      stepIndex === block.steps.length - 1;
                     return (
                       <ReasoningStepPart
                         key={stepKey}
                         reasoning={step.reasoning}
+                        segments={step.segments}
+                        isCompactSummaryList={step.isCompactSummaryList}
+                        keepPreviewWhileTrailing={isTrailingInLoadingMessage}
                         collapsedAdaptiveWidth={enableAdaptiveWidth}
                         isFirst={isFirst}
                         isLast={isLast}

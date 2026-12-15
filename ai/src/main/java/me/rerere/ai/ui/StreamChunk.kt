@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.UsageAccumulator
 import me.rerere.ai.core.UsageUpdate
+import kotlin.time.Instant
 
 /**
  * Provider-independent streaming events.
@@ -41,6 +42,7 @@ sealed class StreamChunk {
         val id: String,
         val metadata: JsonObject? = null,
         val reasoningType: ReasoningType = ReasoningType.REASONING_TEXT,
+        val startedAt: Instant? = null,
     ) : StreamChunk()
 
     @Serializable

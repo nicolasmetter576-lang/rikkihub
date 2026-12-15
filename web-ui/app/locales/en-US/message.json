@@ -4,6 +4,7 @@
     "collapse_thinking": "Collapse thinking",
     "expand_thinking_steps": "Expand {{count}} thinking step(s)",
     "deep_thinking": "Deep Thinking",
+    "deep_thinking_no_summary": "Deep thinking (no visible summary)",
     "thinking_seconds": "Thought for {{seconds}} seconds"
   },
   "server_tool": {

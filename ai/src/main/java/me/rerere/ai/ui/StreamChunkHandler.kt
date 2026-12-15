@@ -271,7 +271,7 @@ class StreamChunkHandler(private val model: Model? = null) {
                     workingParts.add(
                         UIMessagePart.Reasoning(
                             reasoning = "",
-                            createdAt = Clock.System.now(),
+                            createdAt = chunk.startedAt ?: Clock.System.now(),
                             finishedAt = null,
                             metadata = chunk.metadata,
                             reasoningType = chunk.reasoningType,

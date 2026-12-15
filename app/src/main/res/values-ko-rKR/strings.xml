@@ -866,6 +866,7 @@
   <string name="db_migrating">데이터베이스 마이그레이션 중...</string>
   <string name="deep_thinking">심층 사고</string>
   <string name="deep_thinking_seconds">%1$.1f 초 동안 생각했습니다</string>
+  <string name="deep_thinking_no_summary">심층 사고 (표시할 요약 없음)</string>
   <string name="delete">삭제</string>
   <string name="edit">편집</string>
   <string name="editing">편집 중</string>

@@ -614,6 +614,8 @@ internal fun MessagePartsBlock(
                     } else {
                         maxOf(COLLAPSED_VISIBLE_STEPS, block.steps.size - firstPendingIndex)
                     }
+                    val isLastBlock = blockIndex == groupedParts.lastIndex
+                    val lastStep = block.steps.lastOrNull()
                     ChainOfThought(
                         modifier = Modifier.animateContentSize(),
                         steps = block.steps,
@@ -625,7 +627,12 @@ internal fun MessagePartsBlock(
                     ) { step ->
                         when (step) {
                             is ThinkingStep.ReasoningStep -> {
-                                key(step.reasoning.createdAt) {
+                                val stepKey = if (step.partIndex >= 0) {
+                                    "reasoning:${step.partIndex}"
+                                } else {
+                                    "reasoning:${blockIndex}_${step.reasoning.createdAt}"
+                                }
+                                key(stepKey) {
                                     ChatMessageReasoningStep(
                                         reasoning = step.reasoning,
                                         model = model,
@@ -633,6 +640,9 @@ internal fun MessagePartsBlock(
                                         collapsedAdaptiveWidth = isReasoningOnlyBlock,
                                         isCliSession = isCliSession,
                                         parentLoading = loading,
+                                        segments = step.segments,
+                                        isCompactSummaryList = step.isCompactSummaryList,
+                                        keepPreviewWhileTrailing = loading && isLastBlock && step === lastStep,
                                     )
                                 }
                             }

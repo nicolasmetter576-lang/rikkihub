@@ -27,6 +27,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 class ResponseApiStreamDecoderTest {
     private val api = ResponseAPI(OkHttpClient())
@@ -279,6 +281,84 @@ class ResponseApiStreamDecoderTest {
         )
         assertEquals("encrypted", reasoningItem["encrypted_content"]?.jsonPrimitive?.content)
         assertFalse(reasoningItem.containsKey("content"))
+    }
+
+    @Test
+    fun `reasoning item preserves output_item_added start time for metadata-only and delayed summaries`() {
+        var now = Instant.fromEpochMilliseconds(1_700_000_000_000L)
+        val decoder = ResponseApiStreamDecoder(clock = { now })
+
+        val addedChunks = decoder.decode(reasoningItemEvent("response.output_item.added"))
+        assertTrue(addedChunks.isEmpty())
+
+        now += 3.seconds
+        val doneChunks = decoder.decode(reasoningItemEvent("response.output_item.done", "enc_delayed"))
+        val start = doneChunks[0] as StreamChunk.ReasoningStart
+        assertEquals(Instant.fromEpochMilliseconds(1_700_000_000_000L), start.startedAt)
+
+        val handler = StreamChunkHandler(Model(modelId = "test-model"))
+        val messages = doneChunks.fold(listOf(UIMessage.user("hello"))) { acc, chunk ->
+            handler.handle(acc, chunk)
+        }
+        val reasoning = messages.last().parts.single() as UIMessagePart.Reasoning
+        assertEquals(Instant.fromEpochMilliseconds(1_700_000_000_000L), reasoning.createdAt)
+        assertEquals("", reasoning.reasoning)
+        assertEquals("enc_delayed", reasoning.metadataAs<OpenAIReasoningMetadata>()?.encryptedContent)
+
+        val replayed = api.buildMessages(messages).last().jsonObject
+        assertEquals("reasoning", replayed["type"]?.jsonPrimitive?.content)
+        assertEquals("rs_test", replayed["id"]?.jsonPrimitive?.content)
+        assertEquals("enc_delayed", replayed["encrypted_content"]?.jsonPrimitive?.content)
+        assertEquals(0, replayed["summary"]?.jsonArray?.size)
+    }
+
+    @Test
+    fun `multi-summary reasoning item retains every summary_text part for lossless wire replay`() {
+        var now = Instant.fromEpochMilliseconds(1_700_000_000_000L)
+        val decoder = ResponseApiStreamDecoder(clock = { now })
+        val chunks = buildList {
+            addAll(decoder.decode(reasoningItemEvent("response.output_item.added")))
+            now += 1.seconds
+            addAll(decoder.decode(buildJsonObject {
+                put("type", "response.reasoning_summary_part.added")
+                put("item_id", "rs_test")
+                put("summary_index", 0)
+            }))
+            addAll(decoder.decode(buildJsonObject {
+                put("type", "response.reasoning_summary_text.delta")
+                put("item_id", "rs_test")
+                put("summary_index", 0)
+                put("delta", "Exploring a time-themed premise")
+            }))
+            now += 1.seconds
+            addAll(decoder.decode(buildJsonObject {
+                put("type", "response.reasoning_summary_part.added")
+                put("item_id", "rs_test")
+                put("summary_index", 1)
+            }))
+            addAll(decoder.decode(buildJsonObject {
+                put("type", "response.reasoning_summary_text.delta")
+                put("item_id", "rs_test")
+                put("summary_index", 1)
+                put("delta", "我构思守候人设定")
+            }))
+            now += 1.seconds
+            addAll(decoder.decode(reasoningItemEvent("response.output_item.done", "enc_multi")))
+        }
+
+        val handler = StreamChunkHandler(Model(modelId = "test-model"))
+        val messages = chunks.fold(listOf(UIMessage.user("hello"))) { acc, chunk ->
+            handler.handle(acc, chunk)
+        }
+        val reasoningParts = messages.last().parts.filterIsInstance<UIMessagePart.Reasoning>()
+        assertEquals(2, reasoningParts.size)
+        assertEquals(listOf("Exploring a time-themed premise", "我构思守候人设定"), reasoningParts.map { it.reasoning })
+        assertTrue(reasoningParts.all { it.createdAt == Instant.fromEpochMilliseconds(1_700_000_000_000L) })
+
+        val replayed = api.buildMessages(messages).last().jsonObject
+        val summaries = replayed["summary"]!!.jsonArray.map { it.jsonObject["text"]!!.jsonPrimitive.content }
+        assertEquals(listOf("Exploring a time-themed premise", "我构思守候人设定"), summaries)
+        assertEquals("enc_multi", replayed["encrypted_content"]?.jsonPrimitive?.content)
     }
 
     @Test

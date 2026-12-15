@@ -14,6 +14,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.util.encodeBase64
 import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.ui.components.message.normalizeReasoningSegment
 import me.rerere.rikkihub.utils.JsonInstantPretty
 
 // Keep the original public name and first positional argument for fork callers.
@@ -43,8 +44,11 @@ internal fun buildConversationMarkdown(
                 is UIMessagePart.Text -> appendLine(message.displayTextOf(part))
                 is UIMessagePart.Image -> appendLine("![Image](${imageData(part)})")
                 is UIMessagePart.Reasoning -> {
-                    appendMarkdownReasoning(part.reasoning)
-                    appendLine()
+                    val cleaned = normalizeReasoningSegment(part.reasoning)
+                    if (cleaned != null) {
+                        appendMarkdownReasoning(cleaned)
+                        appendLine()
+                    }
                 }
                 is UIMessagePart.Tool -> {
                     val isAcp = AcpParts.isAcpTool(part) || part.toolName.startsWith(AcpParts.TOOL_PREFIX)
@@ -95,7 +99,9 @@ internal fun buildConversationMarkdown(
                                     appendLine("```")
                                 }
                                 is UIMessagePart.Reasoning -> {
-                                    if (options.includeReasoning) appendMarkdownReasoning(output.reasoning)
+                                    if (options.includeReasoning) {
+                                        normalizeReasoningSegment(output.reasoning)?.let { appendMarkdownReasoning(it) }
+                                    }
                                 }
                                 is UIMessagePart.Image -> appendLine("![Tool Image](${imageData(output)})")
                                 is UIMessagePart.Document -> appendLine("[Document: ${output.fileName}](${output.url})")

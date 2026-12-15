@@ -4,6 +4,7 @@
     "collapse_thinking": "收起思考过程",
     "expand_thinking_steps": "展开 {{count}} 条思考步骤",
     "deep_thinking": "深度思考",
+    "deep_thinking_no_summary": "深度思考（无可见摘要）",
     "thinking_seconds": "思考了 {{seconds}} 秒"
   },
   "server_tool": {

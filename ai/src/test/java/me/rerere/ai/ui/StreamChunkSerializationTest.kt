@@ -8,6 +8,7 @@ import me.rerere.ai.util.json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.time.Instant
 
 /**
  * [StreamChunk] sealed 层级的序列化 roundtrip：新增字段（ToolCallStart.
@@ -123,5 +124,22 @@ class StreamChunkSerializationTest {
         )
         assertTrue(startEncoded.contains("tool_call_start"))
         assertTrue(startEncoded.contains("toolCallId"))
+    }
+
+    @Test
+    fun `reasoning start optional startedAt roundtrips and remains backward compatible`() {
+        val started = Instant.fromEpochMilliseconds(1_700_000_000_000L)
+        val withStartedAt = StreamChunk.ReasoningStart(
+            id = "r1",
+            reasoningType = ReasoningType.SUMMARY_TEXT,
+            startedAt = started,
+        )
+        assertEquals(withStartedAt, roundtrip(withStartedAt))
+
+        val legacy = json.decodeFromString<StreamChunk>(
+            """{"type":"reasoning_start","id":"r1"}""",
+        ) as StreamChunk.ReasoningStart
+        assertEquals("r1", legacy.id)
+        assertEquals(null, legacy.startedAt)
     }
 }

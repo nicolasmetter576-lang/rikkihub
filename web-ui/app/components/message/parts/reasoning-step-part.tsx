@@ -5,7 +5,12 @@ import { useTranslation } from "react-i18next";
 import Markdown from "~/components/markdown/markdown";
 import type { ReasoningPart as UIReasoningPart } from "~/types";
 import Think from "~/assets/think.svg?react";
-import { extractThinkingTitle, serverNow } from "~/lib/utils";
+import {
+  extractStreamingThinkingTitle,
+  isCompactSummarySegment,
+  normalizeReasoningSegment,
+  serverNow,
+} from "~/lib/utils";
 
 import { useSettingsStore } from "~/stores";
 
@@ -13,6 +18,9 @@ import { ControlledChainOfThoughtStep } from "../chain-of-thought";
 
 interface ReasoningStepPartProps {
   reasoning: UIReasoningPart;
+  segments?: string[];
+  isCompactSummaryList?: boolean;
+  keepPreviewWhileTrailing?: boolean;
   collapsedAdaptiveWidth?: boolean;
   isFirst?: boolean;
   isLast?: boolean;
@@ -34,7 +42,7 @@ function formatDuration(createdAt?: string, finishedAt?: string | null): number 
   if (Number.isNaN(end)) return null;
 
   const seconds = Math.max((end - start) / 1000, 0);
-  if (seconds <= 0) return null;
+  if (seconds < 0.05) return null;
 
   return Math.round(seconds * 10) / 10;
 }
@@ -67,11 +75,13 @@ function ReasoningStepLabel({
   finishedAt,
   loading,
   thinkingTitle,
+  hasVisibleContent,
 }: {
   createdAt?: string;
   finishedAt?: string | null;
   loading: boolean;
   thinkingTitle: string | null;
+  hasVisibleContent: boolean;
 }) {
   const { t } = useTranslation("message");
   const duration = useReasoningDuration(createdAt, finishedAt, loading);
@@ -81,9 +91,11 @@ function ReasoningStepLabel({
     <span className="text-foreground text-xs font-medium">
       {showThinkingTitle
         ? thinkingTitle
-        : duration !== null
-          ? t("message_parts.thinking_seconds", { seconds: duration.toFixed(1) })
-          : t("message_parts.deep_thinking")}
+        : !loading && !hasVisibleContent
+          ? t("message_parts.deep_thinking_no_summary")
+          : duration !== null
+            ? t("message_parts.thinking_seconds", { seconds: duration.toFixed(1) })
+            : t("message_parts.deep_thinking")}
     </span>
   );
 }
@@ -106,6 +118,9 @@ function ReasoningStepDurationExtra({
 
 export function ReasoningStepPart({
   reasoning,
+  segments: providedSegments,
+  isCompactSummaryList: providedCompact,
+  keepPreviewWhileTrailing = false,
   collapsedAdaptiveWidth = false,
   isFirst,
   isLast,
@@ -116,21 +131,32 @@ export function ReasoningStepPart({
     ReasoningCardState.Collapsed,
   );
   const contentRef = React.useRef<HTMLDivElement>(null);
+  const segments = React.useMemo(() => {
+    if (providedSegments !== undefined) return providedSegments;
+    const normalized = normalizeReasoningSegment(reasoning.reasoning);
+    return normalized ? [normalized] : [];
+  }, [providedSegments, reasoning.reasoning]);
+  const hasVisibleContent = segments.length > 0;
+  const isCompactSummaryList =
+    providedCompact ?? (segments.length >= 2 && segments.every(isCompactSummarySegment));
   const thinkingTitle = React.useMemo(
-    () => extractThinkingTitle(reasoning.reasoning),
-    [reasoning.reasoning],
+    () => (hasVisibleContent ? extractStreamingThinkingTitle(segments, reasoning.reasoning) : null),
+    [hasVisibleContent, segments, reasoning.reasoning],
   );
   const showThinkingTitle = loading && thinkingTitle != null;
+  const showDurationExtra = showThinkingTitle || (!loading && !hasVisibleContent);
 
   React.useEffect(() => {
     if (loading) {
-      if (displaySetting?.showThinkingContent) {
+      if (hasVisibleContent && displaySetting?.showThinkingContent) {
         setExpandState((state) =>
           state === ReasoningCardState.Collapsed ? ReasoningCardState.Preview : state,
         );
       }
       return;
     }
+
+    if (keepPreviewWhileTrailing) return;
 
     setExpandState((state) => {
       if (state === ReasoningCardState.Collapsed) return state;
@@ -140,6 +166,8 @@ export function ReasoningStepPart({
     });
   }, [
     loading,
+    hasVisibleContent,
+    keepPreviewWhileTrailing,
     reasoning.reasoning,
     displaySetting?.showThinkingContent,
     displaySetting?.autoCloseThinking,
@@ -152,6 +180,7 @@ export function ReasoningStepPart({
   }, [loading, expandState, reasoning.reasoning]);
 
   const onExpandedChange = (nextExpanded: boolean) => {
+    if (!hasVisibleContent) return;
     if (loading) {
       setExpandState(nextExpanded ? ReasoningCardState.Expanded : ReasoningCardState.Preview);
       return;
@@ -165,7 +194,7 @@ export function ReasoningStepPart({
   return (
     <div data-part="reasoning" data-reasoning-loading={loading || undefined}>
       <ControlledChainOfThoughtStep
-        expanded={expandState === ReasoningCardState.Expanded}
+        expanded={hasVisibleContent && expandState === ReasoningCardState.Expanded}
         onExpandedChange={onExpandedChange}
         collapsedAdaptiveWidth={collapsedAdaptiveWidth}
         isFirst={isFirst}
@@ -183,26 +212,42 @@ export function ReasoningStepPart({
             finishedAt={reasoning.finishedAt}
             loading={loading}
             thinkingTitle={thinkingTitle}
+            hasVisibleContent={hasVisibleContent}
           />
         }
         extra={
-          showThinkingTitle ? (
+          showDurationExtra ? (
             <ReasoningStepDurationExtra
               createdAt={reasoning.createdAt}
               finishedAt={reasoning.finishedAt}
               loading={loading}
-              show={showThinkingTitle}
+              show={showDurationExtra}
             />
           ) : undefined
         }
-        contentVisible={expandState !== ReasoningCardState.Collapsed}
+        contentVisible={hasVisibleContent && expandState !== ReasoningCardState.Collapsed}
       >
-        <div
-          ref={contentRef}
-          className={preview ? "styled-scrollbar relative max-h-24 overflow-y-auto" : undefined}
-        >
-          <Markdown content={reasoning.reasoning} className="text-xs" isAnimating={loading} />
-        </div>
+        {hasVisibleContent ? (
+          <div
+            ref={contentRef}
+            className={preview ? "styled-scrollbar relative max-h-24 overflow-y-auto" : undefined}
+          >
+            {isCompactSummaryList ? (
+              <ul className="space-y-1 text-xs" data-reasoning-list="compact">
+                {segments.map((segment, index) => (
+                  <li key={`${index}-${segment}`} className="flex items-start gap-2">
+                    <span className="mt-[0.45rem] h-1 w-1 shrink-0 rounded-full bg-muted-foreground/70" />
+                    <div className="min-w-0 flex-1 [&>p]:my-0 [&_.markdown-body>p]:my-0">
+                      <Markdown content={segment} className="text-xs" isAnimating={loading} />
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <Markdown content={reasoning.reasoning} className="text-xs" isAnimating={loading} />
+            )}
+          </div>
+        ) : undefined}
       </ControlledChainOfThoughtStep>
     </div>
   );

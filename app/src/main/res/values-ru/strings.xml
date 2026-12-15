@@ -866,6 +866,7 @@
   <string name="db_migrating">Перенос базы данных…</string>
   <string name="deep_thinking">Глубокое мышление</string>
   <string name="deep_thinking_seconds">Думал %1$.1f секунд</string>
+  <string name="deep_thinking_no_summary">Глубокое мышление (нет видимого резюме)</string>
   <string name="delete">Удалить</string>
   <string name="edit">Редактировать</string>
   <string name="editing">Редактирование</string>

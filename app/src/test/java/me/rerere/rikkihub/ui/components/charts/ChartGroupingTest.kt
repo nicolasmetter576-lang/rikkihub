@@ -39,12 +39,12 @@ class ChartGroupingTest {
         val parts = listOf(r1, regular, server, chart, r2, text)
         val blocks = parts.groupMessageParts()
         assertEquals(4, blocks.size)
-        assertEquals(listOf(ThinkingStep.ReasoningStep(r1), ThinkingStep.ToolStep(regular, partIndex = 1), ThinkingStep.ServerToolStep(server)),
+        assertEquals(listOf(ThinkingStep.ReasoningStep(r1, partIndex = 0), ThinkingStep.ToolStep(regular, partIndex = 1), ThinkingStep.ServerToolStep(server)),
             (blocks[0] as MessagePartBlock.ThinkingBlock).steps)
         val projected = blocks[1] as MessagePartBlock.ChartBlock
         assertEquals(3, projected.index); assertSame(chart, projected.tool)
         assertEquals(ChartSpec.fromTool(chart), projected.spec)
-        assertEquals(listOf(ThinkingStep.ReasoningStep(r2)), (blocks[2] as MessagePartBlock.ThinkingBlock).steps)
+        assertEquals(listOf(ThinkingStep.ReasoningStep(r2, partIndex = 4)), (blocks[2] as MessagePartBlock.ThinkingBlock).steps)
         assertEquals(MessagePartBlock.ContentBlock(text, 5), blocks[3])
         assertSame(chart, parts[3]); assertEquals("before", r1.reasoning)
     }

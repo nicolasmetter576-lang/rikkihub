@@ -100,6 +100,7 @@ import me.rerere.rikkihub.ui.components.message.tools.memoryToolTitle
 import me.rerere.rikkihub.ui.components.message.MessagePartBlock
 import me.rerere.rikkihub.ui.components.message.ThinkingStep
 import me.rerere.rikkihub.ui.components.message.ChatMessageServerToolStep
+import me.rerere.rikkihub.ui.components.message.CompactReasoningSummaryList
 import me.rerere.rikkihub.ui.components.message.groupMessageParts
 import me.rerere.rikkihub.ui.components.richtext.DiffView
 import me.rerere.rikkihub.ui.components.richtext.MarkdownBlock
@@ -117,7 +118,7 @@ import me.rerere.rikkihub.utils.jsonPrimitiveOrNull
 import me.rerere.rikkihub.utils.toLocalString
 import java.io.FileOutputStream
 import java.time.LocalDateTime
-import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.DurationUnit
 import me.rerere.rikkihub.ui.components.ui.CompactListItem
 
@@ -507,7 +508,7 @@ private fun ExportedChatMessage(
                                 when (step) {
                                     is ThinkingStep.ReasoningStep -> {
                                         ExportedReasoningStep(
-                                            reasoning = step.reasoning,
+                                            step = step,
                                             expanded = options.expandReasoning
                                         )
                                     }
@@ -619,15 +620,17 @@ private fun ExportedChatMessage(
 
 @Composable
 private fun ChainOfThoughtScope.ExportedReasoningStep(
-    reasoning: UIMessagePart.Reasoning,
+    step: ThinkingStep.ReasoningStep,
     expanded: Boolean
 ) {
-    val duration = reasoning.finishedAt?.let { endTime ->
+    val reasoning = step.reasoning
+    val duration = (reasoning.finishedAt?.let { endTime ->
         endTime - reasoning.createdAt
-    } ?: (kotlin.time.Clock.System.now() - reasoning.createdAt)
+    } ?: (kotlin.time.Clock.System.now() - reasoning.createdAt)).coerceAtLeast(kotlin.time.Duration.ZERO)
+    val hasContent = step.hasVisibleContent
 
     ControlledChainOfThoughtStep(
-        expanded = expanded,
+        expanded = hasContent && expanded,
         onExpandedChange = {},
         icon = {
             androidx.compose.material3.Icon(
@@ -639,12 +642,14 @@ private fun ChainOfThoughtScope.ExportedReasoningStep(
         },
         label = {
             Text(
-                text = stringResource(R.string.deep_thinking),
+                text = stringResource(
+                    if (hasContent) R.string.deep_thinking else R.string.deep_thinking_no_summary
+                ),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.secondary
             )
         },
-        extra = if (duration > 0.seconds) {
+        extra = if (duration >= 50.milliseconds) {
             {
                 Text(
                     text = duration.toString(DurationUnit.SECONDS, 1),
@@ -655,14 +660,25 @@ private fun ChainOfThoughtScope.ExportedReasoningStep(
         } else {
             null
         },
-        contentVisible = expanded,
-        content = {
-            MarkdownBlock(
-                content = reasoning.reasoning,
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
+        contentVisible = hasContent && expanded,
+        content = if (hasContent) {
+            {
+                if (step.isCompactSummaryList) {
+                    CompactReasoningSummaryList(
+                        segments = step.segments,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                } else {
+                    MarkdownBlock(
+                        content = reasoning.reasoning,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        } else {
+            null
+        },
     )
 }
 

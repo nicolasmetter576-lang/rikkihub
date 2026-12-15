@@ -866,6 +866,7 @@
   <string name="db_migrating">正在移轉資料庫...</string>
   <string name="deep_thinking">深度思考</string>
   <string name="deep_thinking_seconds">思考了 %1$.1f 秒</string>
+  <string name="deep_thinking_no_summary">深度思考（無可見摘要）</string>
   <string name="delete">刪除</string>
   <string name="edit">編輯</string>
   <string name="editing">編輯中</string>

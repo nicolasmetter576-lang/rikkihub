@@ -868,6 +868,7 @@
   <string name="db_migrating">Migrating database...</string>
   <string name="deep_thinking">Deep Thinking</string>
   <string name="deep_thinking_seconds">Thought for %1$.1f seconds</string>
+  <string name="deep_thinking_no_summary">Deep thinking (no visible summary)</string>
   <string name="delete">Delete</string>
   <string name="edit">Edit</string>
   <string name="editing">Editing</string>

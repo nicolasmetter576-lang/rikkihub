@@ -1559,6 +1559,7 @@
   <string name="debug_recovery_title">Fehlende Assistenten wiederherstellen</string>
   <string name="deep_thinking">Tiefes Denken</string>
   <string name="deep_thinking_seconds">%1$.1f Sekunden nachgedacht</string>
+  <string name="deep_thinking_no_summary">Tiefes Denken (keine sichtbare Zusammenfassung)</string>
   <string name="delete">Löschen</string>
   <string name="devin_accounts_count">Konten (%1$d)</string>
   <string name="devin_check_status">Status prüfen</string>

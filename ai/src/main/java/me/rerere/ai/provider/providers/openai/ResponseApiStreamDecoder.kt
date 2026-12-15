@@ -24,9 +24,12 @@ import me.rerere.ai.util.json
 import me.rerere.ai.util.parseErrorDetail
 import me.rerere.common.http.jsonObjectOrNull
 import java.io.IOException
+import kotlin.time.Clock
+import kotlin.time.Instant
 
 class ResponseApiStreamDecoder(
     interruptedFinalAnswer: ((IOException) -> Exception)? = null,
+    private val clock: () -> Instant = { Clock.System.now() },
 ) : StreamChunkDecoder {
     private val state = ResponseStreamState()
     private val completedItems = mutableSetOf<String>()
@@ -148,12 +151,14 @@ class ResponseApiStreamDecoder(
                 payload["delta"]?.jsonPrimitive?.contentOrNull ?: "",
                 state.reasoningMetadata[itemId],
                 ReasoningType.SUMMARY_TEXT,
+                state.reasoningStartedAt[itemId],
             )
             "response.reasoning_text.delta" -> state.reasoningDelta(
                 contentReasoningId ?: error("item_id not found"),
                 payload["delta"]?.jsonPrimitive?.contentOrNull ?: "",
                 state.reasoningMetadata[itemId],
                 ReasoningType.REASONING_TEXT,
+                state.reasoningStartedAt[itemId],
             )
             "response.content_part.added" -> {
                 val part = payload["part"]?.jsonObject ?: return emptyList()
@@ -173,6 +178,7 @@ class ResponseApiStreamDecoder(
                 summaryReasoningId ?: error("item_id not found"),
                 state.reasoningMetadata[itemId],
                 ReasoningType.SUMMARY_TEXT,
+                state.reasoningStartedAt[itemId],
             )
             "response.reasoning_summary_part.done",
             "response.reasoning_summary_text.done",
@@ -183,6 +189,7 @@ class ResponseApiStreamDecoder(
                     key, payload.stringField("text") ?: (payload["part"] as? JsonObject)?.stringField("text"),
                     state.reasoningMetadata[itemId],
                     if (summary) ReasoningType.SUMMARY_TEXT else ReasoningType.REASONING_TEXT,
+                    state.reasoningStartedAt[itemId],
                 )
             }
             "response.output_item.added" -> {
@@ -206,6 +213,7 @@ class ResponseApiStreamDecoder(
                     when (type) {
                         "image_generation_call" -> state.startImage(id)
                         "reasoning" -> {
+                            state.reasoningStartedAt.putIfAbsent(id, clock())
                             state.reasoningMetadata[id] = OpenAIReasoningMetadata(
                                 reasoningId = id,
                                 encryptedContent = item["encrypted_content"]?.jsonPrimitive?.contentOrNull,
@@ -302,6 +310,7 @@ class ResponseApiStreamDecoder(
             encryptedContent = item.stringField("encrypted_content"),
         ).toMetadata()
         state.reasoningMetadata[id] = metadata
+        val startedAt = state.reasoningStartedAt[id]
         return buildList {
             for (field in listOf("summary", "content")) {
                 val summary = field == "summary"
@@ -310,7 +319,7 @@ class ResponseApiStreamDecoder(
                     val part = value as? JsonObject ?: return@forEachIndexed
                     if (part.stringField("type") != if (summary) "summary_text" else "reasoning_text") return@forEachIndexed
                     addAll(state.reasoningSnapshot(
-                        "$id:reasoning:$field:$index", part.stringField("text"), metadata, type,
+                        "$id:reasoning:$field:$index", part.stringField("text"), metadata, type, startedAt,
                     ))
                 }
             }
@@ -419,6 +428,7 @@ class ResponseApiStreamDecoder(
         private val toolLedgersByCallId = linkedMapOf<String, ToolCallLedger>()
         private val toolLedgersByOutputIndex = mutableMapOf<Int, ToolCallLedger>()
         val reasoningMetadata = mutableMapOf<String, JsonObject>()
+        val reasoningStartedAt = mutableMapOf<String, Instant>()
         private val openTextIds = linkedSetOf<String>()
         private val openReasoningIds = linkedSetOf<String>()
         private val openImageIds = linkedSetOf<String>()
@@ -449,13 +459,23 @@ class ResponseApiStreamDecoder(
         fun completeText(id: String, full: String?): List<StreamChunk> =
             (suffix(id, full)?.let { textDelta(id, it) } ?: emptyList()) + endText(id)
 
-        fun reasoningSnapshot(id: String, full: String?, metadata: JsonObject?, type: ReasoningType) =
-            suffix(id, full)?.let { reasoningDelta(id, it, metadata, type) }.orEmpty()
+        fun reasoningSnapshot(
+            id: String,
+            full: String?,
+            metadata: JsonObject?,
+            type: ReasoningType,
+            startedAt: Instant? = null,
+        ) = suffix(id, full)?.let { reasoningDelta(id, it, metadata, type, startedAt) }.orEmpty()
 
         fun endText(id: String) = if (openTextIds.remove(id)) listOf(StreamChunk.TextEnd(id)) else emptyList()
-        fun startReasoning(id: String, metadata: JsonObject?, reasoningType: ReasoningType) =
+        fun startReasoning(
+            id: String,
+            metadata: JsonObject?,
+            reasoningType: ReasoningType,
+            startedAt: Instant? = null,
+        ) =
             if (openReasoningIds.add(id)) {
-                listOf(StreamChunk.ReasoningStart(id, metadata, reasoningType))
+                listOf(StreamChunk.ReasoningStart(id, metadata, reasoningType, startedAt))
             } else {
                 emptyList()
             }
@@ -464,21 +484,23 @@ class ResponseApiStreamDecoder(
             text: String,
             metadata: JsonObject?,
             reasoningType: ReasoningType,
+            startedAt: Instant? = null,
         ): List<StreamChunk> {
             received.getOrPut(id) { StringBuilder() }.append(text)
-            return startReasoning(id, metadata, reasoningType) + StreamChunk.ReasoningDelta(id, text, metadata, reasoningType)
+            return startReasoning(id, metadata, reasoningType, startedAt) + StreamChunk.ReasoningDelta(id, text, metadata, reasoningType)
         }
         fun endReasoning(id: String, metadata: JsonObject?) =
             if (openReasoningIds.remove(id)) listOf(StreamChunk.ReasoningEnd(id, metadata)) else emptyList()
 
         fun endReasoningItem(itemId: String, metadata: JsonObject?): List<StreamChunk> {
             reasoningMetadata.remove(itemId)
+            val startedAt = reasoningStartedAt.remove(itemId)
             val ids = openReasoningIds.filter { it.startsWith("$itemId:reasoning:") }
             if (ids.isNotEmpty()) return ids.flatMap { endReasoning(it, metadata) }
 
             // encrypted_content 可以在 summary 为空时单独出现，仍需物化 metadata-only reasoning part。
             val id = "$itemId:reasoning:metadata:0"
-            return startReasoning(id, metadata, ReasoningType.REASONING_TEXT) + endReasoning(id, metadata)
+            return startReasoning(id, metadata, ReasoningType.REASONING_TEXT, startedAt) + endReasoning(id, metadata)
         }
 
         fun imagesComplete() = openImageIds.isEmpty()
@@ -784,6 +806,7 @@ class ResponseApiStreamDecoder(
                         add(StreamChunk.ToolCallEnd(ledger.callId))
                     }
                 }
+                reasoningStartedAt.clear()
                 openServerToolIds.clear()
                 add(StreamChunk.Finish(finishReason, responseId, model, conversationTitle))
             }

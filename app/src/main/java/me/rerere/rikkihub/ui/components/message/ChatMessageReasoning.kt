@@ -7,13 +7,18 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
@@ -28,15 +33,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.util.fastForEach
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
@@ -51,11 +61,12 @@ import me.rerere.rikkihub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkihub.ui.components.ui.ChainOfThoughtScope
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.modifier.shimmer
-import me.rerere.rikkihub.utils.extractThinkingTitle
 import kotlin.time.Clock
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.DurationUnit
+
+private val MIN_DISPLAYED_REASONING_DURATION = 50.milliseconds
 
 enum class ReasoningCardState(val expanded: Boolean) {
     Collapsed(false),
@@ -89,13 +100,15 @@ internal fun resolveReasoningDuration(
     reasoning: UIMessagePart.Reasoning,
     loading: Boolean,
     now: kotlin.time.Instant = Clock.System.now(),
-): Duration = reasoning.finishedAt?.let { it - reasoning.createdAt }
-    ?: if (loading) (now - reasoning.createdAt) else Duration.ZERO
+): Duration = (reasoning.finishedAt?.let { it - reasoning.createdAt }
+    ?: if (loading) (now - reasoning.createdAt) else Duration.ZERO)
+    .coerceAtLeast(Duration.ZERO)
 
 @Composable
 private fun rememberReasoningState(
     reasoning: UIMessagePart.Reasoning,
     parentLoading: Boolean,
+    keepPreviewWhileTrailing: Boolean,
 ): Pair<ReasoningState, Boolean> {
     val settings = LocalSettings.current
     val loading = isReasoningStepLoading(reasoning, parentLoading)
@@ -108,7 +121,7 @@ private fun rememberReasoningState(
         )
     }
 
-    LaunchedEffect(loading) {
+    LaunchedEffect(loading, keepPreviewWhileTrailing) {
         if (loading) {
             if (!state.expandState.expanded && settings.displaySetting.showThinkingContent) {
                 state.expandState = ReasoningCardState.Preview
@@ -120,7 +133,7 @@ private fun rememberReasoningState(
                         scrollState.scrollTo(max)
                     }
                 }
-        } else {
+        } else if (!keepPreviewWhileTrailing) {
             if (state.expandState.expanded) {
                 state.expandState = if (settings.displaySetting.autoCloseThinking)
                     ReasoningCardState.Collapsed
@@ -133,11 +146,13 @@ private fun rememberReasoningState(
     LaunchedEffect(loading, reasoning.finishedAt) {
         if (loading) {
             while (isActive) {
-                state.duration = (reasoning.finishedAt ?: Clock.System.now()) - reasoning.createdAt
+                state.duration = ((reasoning.finishedAt ?: Clock.System.now()) - reasoning.createdAt)
+                    .coerceAtLeast(Duration.ZERO)
                 delay(100)
             }
         } else {
-            state.duration = reasoning.finishedAt?.let { it - reasoning.createdAt } ?: Duration.ZERO
+            state.duration = (reasoning.finishedAt?.let { it - reasoning.createdAt } ?: Duration.ZERO)
+                .coerceAtLeast(Duration.ZERO)
         }
     }
 
@@ -145,8 +160,52 @@ private fun rememberReasoningState(
 }
 
 @Composable
+internal fun CompactReasoningSummaryList(
+    segments: List<String>,
+    style: TextStyle,
+    loading: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val dotTopPadding = with(LocalDensity.current) {
+        ((style.lineHeight.toDp() - 4.dp) / 2f).coerceAtLeast(0.dp)
+    }
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        segments.fastForEach { segment ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .padding(top = dotTopPadding)
+                        .size(4.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)),
+                )
+                Box(modifier = Modifier.weight(1f)) {
+                    MarkdownBlock(
+                        content = segment,
+                        style = style,
+                        modifier = Modifier.fillMaxWidth(),
+                        isStreaming = loading,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ReasoningContent(
     reasoning: UIMessagePart.Reasoning,
+    segments: List<String>,
+    isCompactSummaryList: Boolean,
     assistant: Assistant?,
     expandState: ReasoningCardState,
     scrollState: ScrollState,
@@ -196,13 +255,29 @@ private fun ReasoningContent(
                 }
             }
     ) {
+        val displayText = rememberRegexedText(
+            reasoning.reasoning,
+            MessageRole.ASSISTANT,
+            LocalSettings.current,
+            assistant,
+            isReasoning = true,
+        )
+        val useCompactBullets = isCompactSummaryList && displayText == reasoning.reasoning
         val reasoningContent = @Composable {
-            MarkdownBlock(
-                content = rememberRegexedText(reasoning.reasoning, MessageRole.ASSISTANT, LocalSettings.current, assistant, isReasoning = true),
-                style = reasoningTextStyle,
-                modifier = Modifier.fillMaxSize(),
-                isStreaming = loading,
-            )
+            if (useCompactBullets) {
+                CompactReasoningSummaryList(
+                    segments = segments,
+                    style = reasoningTextStyle,
+                    loading = loading,
+                )
+            } else {
+                MarkdownBlock(
+                    content = displayText,
+                    style = reasoningTextStyle,
+                    modifier = Modifier.fillMaxSize(),
+                    isStreaming = loading,
+                )
+            }
         }
         // 流式生成期间不启用 SelectionContainer，避免 selectable 列表并发修改导致的
         // ConcurrentModificationException（详见 ChatMessage.kt 文本块同样处理）。
@@ -225,15 +300,24 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
     collapsedAdaptiveWidth: Boolean = false,
     isCliSession: Boolean = LocalIsCliSession.current,
     parentLoading: Boolean = false,
+    segments: List<String> = extractReasoningSegments(listOf(reasoning)),
+    isCompactSummaryList: Boolean = segments.size >= 2 && segments.all(::isCompactSummarySegment),
+    keepPreviewWhileTrailing: Boolean = false,
 ) {
-    val (state, loading) = rememberReasoningState(reasoning, parentLoading)
-    val thinkingTitle = reasoning.reasoning.extractThinkingTitle()
+    val (state, loading) = rememberReasoningState(reasoning, parentLoading, keepPreviewWhileTrailing)
+    val hasVisibleContent = segments.isNotEmpty()
+    val hasMeaningfulDuration = state.duration >= MIN_DISPLAYED_REASONING_DURATION
+    val thinkingTitle = if (hasVisibleContent) {
+        extractStreamingThinkingTitle(segments, reasoning.reasoning)
+    } else {
+        null
+    }
     val showThinkingTitle = loading && thinkingTitle != null
     val chatFontFamily = LocalTextStyle.current.fontFamily
 
     ControlledChainOfThoughtStep(
-        expanded = state.expandState == ReasoningCardState.Expanded,
-        onExpandedChange = { state.onExpandedChange(it, loading) },
+        expanded = hasVisibleContent && state.expandState == ReasoningCardState.Expanded,
+        onExpandedChange = { if (hasVisibleContent) state.onExpandedChange(it, loading) },
         icon = {
             Icon(
                 imageVector = HugeIcons.Idea01,
@@ -244,8 +328,14 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
         },
         label = {
             if (showThinkingTitle) {
-                ReasoningTitle(title = thinkingTitle!!)
-            } else {
+                ReasoningTitle(title = thinkingTitle)
+            } else if (!loading && !hasVisibleContent) {
+                Text(
+                    text = stringResource(R.string.deep_thinking_no_summary),
+                    style = MaterialTheme.typography.titleSmall.copy(fontFamily = chatFontFamily),
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            } else if (hasMeaningfulDuration) {
                 Text(
                     text = stringResource(
                         R.string.deep_thinking_seconds,
@@ -255,10 +345,18 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
                     color = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.shimmer(isLoading = loading),
                 )
+            } else {
+                Text(
+                    text = stringResource(R.string.deep_thinking),
+                    style = MaterialTheme.typography.titleSmall.copy(fontFamily = chatFontFamily),
+                    color = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.shimmer(isLoading = loading),
+                )
             }
         },
         extra = {
-            if (showThinkingTitle && state.duration > 0.seconds) {
+            val showRightDuration = hasMeaningfulDuration && (showThinkingTitle || (!loading && !hasVisibleContent))
+            if (showRightDuration) {
                 Text(
                     text = state.duration.toString(DurationUnit.SECONDS, 1),
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = chatFontFamily),
@@ -268,17 +366,23 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
             }
         },
         collapsedAdaptiveWidth = collapsedAdaptiveWidth,
-        contentVisible = state.expandState != ReasoningCardState.Collapsed,
-        content = {
-            ReasoningContent(
-                reasoning = reasoning,
-                assistant = assistant,
-                expandState = state.expandState,
-                scrollState = state.scrollState,
-                fadeHeight = fadeHeight,
-                loading = loading,
-                isCliSession = isCliSession,
-            )
+        contentVisible = hasVisibleContent && state.expandState != ReasoningCardState.Collapsed,
+        content = if (hasVisibleContent) {
+            {
+                ReasoningContent(
+                    reasoning = reasoning,
+                    segments = segments,
+                    isCompactSummaryList = isCompactSummaryList,
+                    assistant = assistant,
+                    expandState = state.expandState,
+                    scrollState = state.scrollState,
+                    fadeHeight = fadeHeight,
+                    loading = loading,
+                    isCliSession = isCliSession,
+                )
+            }
+        } else {
+            null
         },
     )
 }
