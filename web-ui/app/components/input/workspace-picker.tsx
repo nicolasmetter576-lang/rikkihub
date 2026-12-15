@@ -1,7 +1,8 @@
+import { AppearanceIcon } from "~/components/appearance-icon";
 import * as React from "react";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Codesandbox, Folder, LoaderCircle, Settings2, Terminal } from "lucide-react";
+import { Check, Folder, LoaderCircle, Settings2, Terminal } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 
@@ -68,7 +69,7 @@ export function WorkspaceTerminalButton({ disabled = false }: { disabled?: boole
         tabIndex={disabled ? -1 : undefined}
         onClick={(event) => { if (disabled) event.preventDefault(); }}
       >
-        <Terminal className="size-4" />
+        <AppearanceIcon slot="tool/square_terminal" fallback={Terminal} className="size-4" />
       </Link>
     </Button>
   );
@@ -156,7 +157,7 @@ export function WorkspacePickerButton({
               className,
             )}
           >
-            {busy ? <LoaderCircle className="size-4 animate-spin" /> : <Codesandbox className="size-4" />}
+            {busy ? <LoaderCircle className="size-4 animate-spin" /> : <AppearanceIcon slot="tool/workspace" className="size-4" />}
             {bound ? (
               <span className={cn("hidden truncate text-xs", labelClassName)}>{bound.name}</span>
             ) : null}

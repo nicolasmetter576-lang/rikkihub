@@ -1,3 +1,4 @@
+import { AppearanceIcon } from "~/components/appearance-icon";
 import * as React from "react";
 
 import { useMutation } from "@tanstack/react-query";
@@ -144,7 +145,7 @@ export function McpPickerButton({ disabled = false, className }: McpPickerButton
           {updateMcpMutation.isPending ? (
             <LoaderCircle className="size-3.5 animate-spin" />
           ) : (
-            <Terminal className="size-3.5" />
+            <AppearanceIcon slot="tool/mcp" className="size-4" />
           )}
           {selectedEnabledCount > 0 ? (
             <span className="rounded-full bg-primary/10 px-1 py-0.5 text-[9px] text-primary">

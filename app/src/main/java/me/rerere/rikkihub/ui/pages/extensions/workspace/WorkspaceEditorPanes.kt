@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -9,7 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -41,7 +42,6 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.workspace.WorkspaceStorageArea
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
@@ -206,7 +206,7 @@ internal fun WorkspaceReferenceBrowser(
                 },
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         WorkspaceFilesBrowser(
             workspaceId = workspaceId,

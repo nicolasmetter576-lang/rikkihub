@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import android.content.Context
 import android.graphics.Typeface
 import android.net.Uri
@@ -19,14 +20,14 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
+import me.rerere.rikkihub.ui.components.ui.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -72,8 +73,6 @@ import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.extensions.workspace.DownloadableFontStatus
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.ui.theme.rememberChatFontFamily
 import me.rerere.rikkihub.ui.theme.rememberDownloadedFontFile
 import me.rerere.rikkihub.ui.theme.rememberFileFontFamily
@@ -125,18 +124,16 @@ fun SettingMessageDisplayPage(vm: SettingVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(stringResource(R.string.setting_page_message_display_settings))
                 },
                 navigationIcon = {
                     BackButton()
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor
+        containerColor = LocalFinishes.current.linen
     ) { contentPadding ->
         LazyColumn(
             state = rememberSettingSearchListState(),

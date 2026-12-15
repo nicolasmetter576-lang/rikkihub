@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.repository
 
+import java.util.concurrent.ConcurrentHashMap
 import android.content.Context
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
@@ -82,11 +83,18 @@ class MediaCreationRepository(
 
     suspend fun getLatestSession(): MediaCreationSession? = dao.getLatestSession()?.toSession()
 
-    /**
-     * 返回一个还没有任何记录的会话：已经有空会话时直接复用，避免攒下一堆空会话。
-     */
+    // 输入有防抖，退出时的最后一次保存也可能还在排队。
+    private val editingDrafts = ConcurrentHashMap<Uuid, Uuid>()
+
+    internal fun trackDraft(token: Uuid, sessionId: Uuid?) {
+        if (sessionId == null) editingDrafts.remove(token) else editingDrafts[token] = sessionId
+    }
+
     suspend fun getOrCreateEmptySession(draft: MediaCreationDraft): MediaCreationSession = database.withTransaction {
-        dao.getEmptySession()?.toSession() ?: MediaCreationSession(draft = draft).also {
+        dao.untitledSessionsWithoutRecords().firstOrNull { candidate ->
+            !editingDrafts.containsValue(Uuid.parse(candidate.id)) &&
+                runCatching { json.decodeFromString<MediaCreationDraft>(candidate.draft).isEmpty }.getOrDefault(false)
+        }?.toSession() ?: MediaCreationSession(draft = draft).also {
             dao.insertSession(it.toEntity())
         }
     }
@@ -95,7 +103,15 @@ class MediaCreationRepository(
     suspend fun newSession(): MediaCreationSession =
         getOrCreateEmptySession(MediaCreationDraft(modelId = getLatestSession()?.draft?.modelId))
 
-    suspend fun renameSession(id: Uuid, title: String) = dao.renameSession(id.toString(), title)
+    suspend fun renameSession(id: Uuid, title: String) {
+        val token = Uuid.random()
+        trackDraft(token, id)
+        try {
+            dao.renameSession(id.toString(), title)
+        } finally {
+            trackDraft(token, null)
+        }
+    }
 
     /** 其他窗口可能已经改写过草稿。只返回本次真正从持久草稿释放的素材。 */
     suspend fun saveDraft(id: Uuid, draft: MediaCreationDraft): Set<String> = database.withTransaction {

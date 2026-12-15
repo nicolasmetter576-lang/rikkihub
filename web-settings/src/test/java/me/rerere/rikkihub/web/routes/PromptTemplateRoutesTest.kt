@@ -1,9 +1,13 @@
 package me.rerere.rikkihub.web.routes
 
 import me.rerere.common.prompt.ImportReport
+import me.rerere.common.prompt.PromptParseResult
 import me.rerere.common.prompt.PromptRegistry
 import me.rerere.common.prompt.PromptTemplate
+import me.rerere.common.prompt.PromptTemplateCodec
 import me.rerere.rikkihub.data.ai.prompts.promptImportState
+import me.rerere.rikkihub.data.ai.prompts.promptKnownToolNames
+import me.rerere.rikkihub.data.ai.prompts.promptTexts
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.web.BadRequestException
@@ -72,6 +76,19 @@ class PromptTemplateRoutesTest {
 
     private fun import(settings: Settings, template: PromptTemplate, mode: String) =
         importPromptTemplate(settings, template, mode, settings.promptImportState(template.id))
+
+    @Test
+    fun `the selected assistant can use a coordination description imported from the web`() {
+        val data = PromptRegistry.data
+        val key = "tool.coordinate.description"
+        val edited = mine.copy(entries = mapOf(key to "Check the other tasks."))
+        val exported = PromptTemplateCodec.export(edited, data, full = false)
+        val parsed = PromptTemplateCodec.parse(exported, data, promptKnownToolNames) as PromptParseResult.Ok
+        assertTrue(parsed.report.dropped.isEmpty())
+        val updated = import(settings, parsed.template, "overwrite").copy(promptTemplateId = PromptRegistry.ORIGINAL_EN)
+        assertEquals("Check the other tasks.", updated.promptTexts(assistant).text(key))
+        assertEquals(data.builtins.getValue(PromptRegistry.ORIGINAL_EN).entries.getValue(key), updated.promptTexts().text(key))
+    }
 
     @Test
     fun `import modes follow the id conflict`() {

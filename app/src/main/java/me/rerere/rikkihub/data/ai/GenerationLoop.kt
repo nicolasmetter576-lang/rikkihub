@@ -4,6 +4,9 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Log
+import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.data.cli.CliPrompts
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -95,6 +98,7 @@ import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.ui.TOOL_STEP_START_KEY
 import me.rerere.ai.ui.markedAsStepStart
 import me.rerere.common.prompt.PromptTexts
+import me.rerere.common.prompt.PromptRegistry
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.ChatToolSnapshot
 import me.rerere.rikkihub.data.ai.tools.ToolCategory
@@ -173,14 +177,6 @@ private fun <T> channelFlowDeliveringFailure(block: suspend ProducerScope<T>.() 
     }
 }
 
-/**
- * 开启并行且本轮至少两个工具可并行时追加到工具系统提示的固定文案（内容不随状态变化，
- * 不破坏 prompt cache 的稳定性）。
- */
-internal const val PARALLEL_TOOL_CALLS_PROMPT =
-    "Independent operations can be issued as multiple tool calls in a single response: read-only calls " +
-        "in one response run concurrently, while calls that change files or state run one at a time in " +
-        "the order given."
 /** 限流（429/503）退避重试策略；开关是「限流自动重试」（`NetworkSetting.enableRateLimitRetry`）。 */
 internal data class RateLimitRetryPolicy(
     val maxRetries: Int = 5,
@@ -223,9 +219,6 @@ internal fun requestPromptSection(
     }
 }
 
-internal const val PARALLEL_SUBAGENTS_PROMPT =
-    "Subagents dispatched in the same response also run concurrently and share the workspace, so give " +
-        "each one its own files to change."
 private const val TOOL_OUTPUT_TTL_MILLIS = 7L * 24 * 60 * 60 * 1000
 /**
  * 请求构建后快照时效复查的最大重建次数：isCurrent 复查不过即整份重建，
@@ -764,9 +757,15 @@ class GenerationLoop(
             return replaceLast(last.transformNewParts(newPartsFrom, transform))
         }
 
+        val work = currentCoroutineContext()[WorkRun]
+        val consumedSteps = work?.let { run ->
+            run.ledger.attempts(run.task.id).filter { it.attempt < run.task.attempt }.sumOf { it.steps }
+        } ?: 0
         var endReason: GenerationChunk.GenerationEnd.Reason? = null
         var titleStillNeeded = requestConversationTitle
-        for (stepIndex in 0 until maxSteps) {
+        var continuation: TextContinuation? = null
+        val autoContinue = work?.config?.autoContinue ?: (assistant.collaboration?.autoContinue == true)
+        for (stepIndex in consumedSteps until maxSteps) {
             Log.i(TAG, "streamText: start step #$stepIndex (${model.id})")
 
             // 末尾助手消息里还没执行的调用（审批之后继续）。按下标选取（而不是按
@@ -864,12 +863,17 @@ class GenerationLoop(
                 val newPartsFrom = messages.lastOrNull()
                     ?.takeIf { it.role == MessageRole.ASSISTANT }?.parts?.size ?: 0
                 var lastShownReply: UIMessage? = null
-                val stepOutcome = generateInternal(
+                val continuing = continuation
+                continuation = null
+                val received = generateInternal(
+                    continuation = continuing,
                     assistant = assistant,
                     settings = settings,
                     messages = messages,
                     snapshotProvider = requestSnapshotProvider,
                     onUpdateMessages = { updated, attemptSnapshot, pass ->
+                        // Do not expose the copied anchor or an unverified replacement as a live edit.
+                        if (continuing != null) return@generateInternal
                         // 循环内部保留原始内容（think 标签等要等这一步结束才真正处理），
                         // 发出去的是本步新 part 做过视觉转换的版本
                         messages = updated
@@ -912,6 +916,7 @@ class GenerationLoop(
                     requestConversationTitle = titleStillNeeded,
                     requestObserver = requestObserver,
                     onPreserveInterruptedAttempt = { updated, attemptSnapshot ->
+                        if (continuing != null) return@generateInternal false
                         val settled = updated.last()
                             .settleInterruptedAttempt(newPartsFrom, attemptSnapshot.pseudoIoFor(model), json, attemptSnapshot.texts)
                             ?: return@generateInternal false
@@ -942,6 +947,24 @@ class GenerationLoop(
                         true
                     },
                 )
+                val stepOutcome = if (continuing == null) received else {
+                    val prior = messages.last()
+                    val candidate = received.messages.last()
+                    val parts = candidate.parts.drop(prior.parts.size)
+                    val suffix = if (parts.all { it is UIMessagePart.Text || it is UIMessagePart.Reasoning }) {
+                        continuing.suffix(
+                            parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }, received.finishReason,
+                        )
+                    } else null
+                    if (suffix == null) {
+                        contextRun?.add("status", "续写衔接待核实", "保留原稿，未合并本次输出。", "continuation", failed = true)
+                    }
+                    val verified = candidate.copy(parts = prior.parts + listOfNotNull(suffix?.let { UIMessagePart.Text(it) }))
+                    received.copy(
+                        messages = messages.replaceLast(verified),
+                        finishReason = if (suffix == null) "incomplete:continuation_boundary" else received.finishReason,
+                    )
+                }
                 // Use the statistics frozen after collection, not the last chunk's preview.
                 // Reuse the existing final publication instead of sending another preview.
                 // 本步成功 attempt 的冻结快照：审批判定/后续签发一律查这张表，
@@ -949,7 +972,21 @@ class GenerationLoop(
                 val issuedSnapshot = stepOutcome.toolSnapshot ?: fixedSnapshot
                 lastIssuedSnapshot = issuedSnapshot
                 val settled = stepOutcome.messages.last().withStepStartMarked(newPartsFrom).let { last ->
-                    issuedSnapshot.pseudoIoFor(model)?.let { PseudoIo.settle(last, newPartsFrom, it) }
+                    // An incomplete argument batch is a draft, not a request for another tool round.
+                    val incomplete = classifyProviderFinishReason(stepOutcome.finishReason) == MessageStopReason.MAX_TOKENS &&
+                        last.parts.drop(newPartsFrom).any {
+                            it is UIMessagePart.Tool && !it.isExecuted &&
+                                (it.input.isBlank() || runCatching { json.parseToJsonElement(it.input) }.isFailure)
+                        }
+                    if (incomplete) {
+                        val retained = last.parts.mapIndexed { index, part ->
+                            if (index < newPartsFrom || part !is UIMessagePart.Tool || part.isExecuted) part
+                            else part.copy(output = unavailableToolParts(
+                                json, "OUTPUT_LIMIT_DRAFT", part.toolName, issuedSnapshot.texts,
+                            ))
+                        }
+                        PseudoIo.Settled(last.copy(parts = retained), retry = false)
+                    } else issuedSnapshot.pseudoIoFor(model)?.let { PseudoIo.settle(last, newPartsFrom, it) }
                         ?: PseudoIo.Settled(last, retry = false)
                 }
                 messages = stepOutcome.messages.replaceLast(settled.message).withTransformedStep(newPartsFrom) {
@@ -976,6 +1013,13 @@ class GenerationLoop(
                         turn = turn,
                         history = stepOutcome.messages.dropLast(1),
                     )
+                }
+                if (continuing != null) {
+                    val reply = messages.last()
+                    val original = reply.parts.take(newPartsFrom)
+                    val previous = original.last() as UIMessagePart.Text
+                    val extra = reply.parts.drop(newPartsFrom).filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+                    messages = messages.replaceLast(reply.copy(parts = original.dropLast(1) + previous.copy(text = previous.text + extra)))
                 }
                 messages = messages.replaceLast(
                     messages.last().copy(
@@ -1031,6 +1075,11 @@ class GenerationLoop(
                 if (!stepOutcome.conversationTitle.isNullOrBlank()) {
                     titleStillNeeded = false
                 }
+                if (work != null) {
+                    work.acknowledged()
+                    work.ledger.recordSteps(work.task, stepIndex - consumedSteps + 1)
+                    work.usage(stepOutcome.usage?.totalTokens)
+                }
                 val stepFinished = GenerationChunk.StepFinished(
                     stepIndex = stepIndex,
                     usage = stepOutcome.usage,
@@ -1044,7 +1093,23 @@ class GenerationLoop(
                 if (toolCallRefs.isEmpty()) {
                     // 伪工具读写给模型回了提示或报错：让它看到后再答一次
                     if (settled.retry) continue
-                    // no tool calls, break
+                    if (autoContinue && stepIndex + 1 < maxSteps && work?.waiting != true &&
+                        assistant.customBodies.isEmpty() && model.customBodies.isEmpty() &&
+                        messages.last().parts.all { it is UIMessagePart.Text || it is UIMessagePart.Reasoning }
+                    ) {
+                        val draft = (messages.last().parts.lastOrNull() as? UIMessagePart.Text)?.text
+                        if (draft != null) {
+                            continuation = TextContinuation.plan(
+                                draft, stepOutcome.finishReason, stepOutcome.usage, assistant.maxTokens, model.contextLength.toLong(),
+                            )
+                            if (continuation != null && work?.mayContinueText() != false) {
+                                currentCoroutineContext().ensureActive()
+                                work?.checkpoint(draft)
+                                contextRun?.add("status", "已确认输出长度截断", "仅续接本次正文。", "continuation")
+                                continue
+                            }
+                        }
+                    }
                     endReason = GenerationChunk.GenerationEnd.Reason.COMPLETED
                     break
                 }
@@ -1311,8 +1376,27 @@ class GenerationLoop(
                         runningTools.incrementAndGet()
                         val result = try {
                             withContext(historySource?.let(BookHistory::sourceElement) ?: EmptyCoroutineContext) {
-                                toolDef.executeWithContext?.invoke(args, toolExecutionContext)
+                                suspend fun execute() = toolDef.executeWithContext?.invoke(args, toolExecutionContext)
                                     ?: toolDef.execute(args)
+                                val stable = toolDef.workspaceIdentity?.stableId ?:
+                                    executionSnapshot.builtinToolId(tool.toolName, settings.toolOverrides)
+                                if (work == null || args !is JsonObject) execute() else {
+                                    val operation = "${work.task.attempt}:$ownerMessageId:${ref.partIndex}:${tool.toolCallId}"
+                                    work.operation(operation, tool.toolName, args) {
+                                        if (stable == BuiltinToolIds.SUBAGENT && work.task.role == "main") {
+                                            val identity = checkNotNull(executionSnapshot.collaborationIdentity(tool))
+                                            val agent = args.subagentString("agent") ?: WorkspaceSubagentPresets.DEFAULT_AGENT
+                                            val role = executionSnapshot.workerRoles.getValue(agent)
+                                            work.dispatch(
+                                                role, agent, stable, JsonObject(args - "wait" - "independent"),
+                                                toolExecutionContext, CliPrompts.hash(identity),
+                                                wait = args["wait"] != JsonPrimitive(false),
+                                                independent = args["independent"] == JsonPrimitive(true),
+                                                model = model.id.toString(),
+                                            )
+                                        } else execute()
+                                    }
+                                }
                             }
                         } catch (policyCancelled: WorkspacePolicyCancellationException) {
                             // gate/范围策略取消（typed CE，主 job 仍 active）→ 记
@@ -1497,6 +1581,13 @@ class GenerationLoop(
             }
             messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts)
             send(GenerationChunk.Messages(messages))
+            if (work != null) {
+                val pause = work.pauseAtBoundary()
+                if (pause || work.task.attempt > 1) {
+                    check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(messages)))
+                }
+                if (pause) return@channelFlowDeliveringFailure
+            }
         }
 
         // 每次正常循环退出恰一次终态事件; maxSteps 耗尽时仍有待执行工具才算 STEP_LIMIT,
@@ -1504,6 +1595,9 @@ class GenerationLoop(
         val endEvent = GenerationChunk.GenerationEnd(
             endReason ?: GenerationChunk.GenerationEnd.Reason.STEP_LIMIT
         )
+        if (endEvent.reason == GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL && work != null && work.task.attempt > 1) {
+            check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(messages)))
+        }
         notifyObserver(eventsObserver, endEvent)
         send(endEvent)
 
@@ -1773,6 +1867,7 @@ class GenerationLoop(
     }
 
     private suspend fun generateInternal(
+        continuation: TextContinuation?,
         assistant: Assistant,
         settings: Settings,
         messages: List<UIMessage>,
@@ -1817,8 +1912,25 @@ class GenerationLoop(
             exposeUpload = exposeUpload,
             requestConversationTitle = requestConversationTitle,
         )
-        suspend fun buildCurrentAttempt(allowStreamedToolArguments: Boolean = true): ProviderAttemptRequest =
-            buildCurrentProviderRequest(requestInputs, messages, allowStreamedToolArguments)
+        suspend fun buildCurrentAttempt(allowStreamedToolArguments: Boolean = true): ProviderAttemptRequest {
+            val request = buildCurrentProviderRequest(requestInputs, messages, allowStreamedToolArguments)
+            if (continuation == null) {
+                currentCoroutineContext()[WorkRun]?.beforeSend(request.internalMessages)
+                return request
+            }
+            check(currentCoroutineContext()[WorkRun]?.mayContinueText() != false) {
+                "原任务或授权已变化，已保留续写前的正文。"
+            }
+            val reply = request.internalMessages.lastOrNull { it.id == messages.last().id }
+            check(reply?.toRawText()?.endsWith(continuation.anchor) == true) { "原稿末尾已变化，自动续写已停止。" }
+            val system = UIMessage.system(continuation.instruction).copy(isSynthetic = true)
+            return request.copy(
+                internalMessages = listOf(system) + request.internalMessages,
+                params = request.params.copy(
+                    tools = emptyList(), model = model.copy(tools = emptySet()), requestConversationTitle = false,
+                ),
+            )
+        }
 
         // 本次成功 attempt 的观测结果。重试时在 attempt 开始时重置, 失败 attempt 的
         // 统计被丢弃, 保证“一次成功的 provider 请求恰一次 StepFinished”的口径。
@@ -2039,7 +2151,7 @@ class GenerationLoop(
                             .firstOrNull()
                         if (protocolError != null) {
                             // Vertex MALFORMED_FUNCTION_CALL 单次轻量重试（不留中断分支、不进网络重试额度）
-                            if (protocolError.rawFinishReason == "MALFORMED_FUNCTION_CALL" && malformedToolCallRetries < 1) {
+                            if (continuation == null && protocolError.rawFinishReason == "MALFORMED_FUNCTION_CALL" && malformedToolCallRetries < 1) {
                                 malformedToolCallRetries++
                                 transientMalformedHint = MALFORMED_TOOL_CALL_RETRY_HINT
                                 Log.w(TAG, "generateInternal: Vertex MALFORMED_FUNCTION_CALL on stream; retrying once with formatting hint")
@@ -2167,7 +2279,7 @@ class GenerationLoop(
                             if (switched) processingStatus.value = null
                         }
                     }
-                    if (result.finishReason == "MALFORMED_FUNCTION_CALL" && nonStreamMalformedRetries < 1) {
+                    if (continuation == null && result.finishReason == "MALFORMED_FUNCTION_CALL" && nonStreamMalformedRetries < 1) {
                         nonStreamMalformedRetries++
                         nonStreamMalformedHint = MALFORMED_TOOL_CALL_RETRY_HINT
                         Log.w(TAG, "generateInternal: non-stream MALFORMED_FUNCTION_CALL; retrying once with formatting hint")
@@ -2777,14 +2889,21 @@ private fun ChatToolSnapshot.builtinToolId(wireName: String, overrides: Map<Stri
 private fun ChatToolSnapshot.textsFor(toolId: String?): PromptTexts =
     if (toolId == BuiltinToolIds.SEARCH_WEB || toolId == BuiltinToolIds.SCRAPE_WEB) globalTexts else texts
 
-/** 开启并行且至少两个工具可并行时的提示文案（子代理可并行时追加子代理句）。 */
+/** Preserve user-written parallel instructions, including custom templates with a built-in fallback. */
 internal fun parallelToolCallsPrompt(config: ToolExecutionConfig, tools: List<Tool>, texts: PromptTexts = PromptTexts.ORIGINAL_EN): String? {
     if (config.effectiveLimit() <= 1) return null
     val parallelTools = tools.filter { it.concurrency.mayRunInParallel }
     if (parallelTools.size < 2) return null
-    val subagentParallel = parallelTools.any { it.workspaceIdentity?.stableId == BuiltinToolIds.SUBAGENT }
-    val base = texts.text("prompt.f10")
-    return if (subagentParallel) "$base ${texts.text("prompt.f27")}" else base
+    if (texts.templateId in PromptRegistry.BUILTIN_IDS) return null
+    val keys = buildList {
+        add("prompt.f10")
+        if (parallelTools.any { it.workspaceIdentity?.stableId == BuiltinToolIds.SUBAGENT }) add("prompt.f27")
+    }
+    return keys.mapNotNull { key ->
+        val value = texts.raw(key)
+        if (value.isNullOrBlank() || PromptRegistry.data.builtins.values.any { it.entries[key] == value }) null
+        else texts.text(key)
+    }.joinToString(" ").ifEmpty { null }
 }
 
 /**

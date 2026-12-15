@@ -1,0 +1,586 @@
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
+
+package me.rerere.rikkihub.ui.pages.chat
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.coroutines.withContext
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.board.WorkAttempt
+import me.rerere.rikkihub.data.board.WorkLedger
+import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
+import me.rerere.rikkihub.data.board.WorkOperation
+import me.rerere.rikkihub.data.board.WorkStage
+import me.rerere.rikkihub.data.board.WorkTask
+import me.rerere.rikkihub.data.board.WorkVersion
+import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.data.cli.CliPrompts
+import me.rerere.rikkihub.data.files.FileFolders
+import me.rerere.rikkihub.data.repository.ConversationRepository
+import me.rerere.rikkihub.data.repository.SubagentPresetRepository
+import me.rerere.rikkihub.service.ChatService
+import me.rerere.rikkihub.service.ContextJournal
+import me.rerere.rikkihub.ui.components.message.tools.SubagentLogState
+import me.rerere.rikkihub.ui.components.message.tools.SubagentTimelineItem
+import me.rerere.rikkihub.ui.components.message.tools.readSubagentLogState
+import me.rerere.rikkihub.ui.components.message.tools.subagentTimelineItems
+import me.rerere.rikkihub.service.WorkCoordinator
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.SearchableText
+import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.context.LocalSettings
+import me.rerere.rikkihub.ui.context.LocalToaster
+import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceMarkdownEditor
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
+import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.utils.toLocalDateTime
+import me.rerere.rikkihub.utils.writeClipboardText
+import org.koin.compose.koinInject
+import java.time.Instant
+import kotlin.uuid.Uuid
+
+@Composable
+internal fun SaveWorkDialog(conversationId: String, text: String, onDismiss: () -> Unit) {
+    val work = koinInject<ChatService>().work ?: return
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val toaster = LocalToaster.current
+    val default = stringResource(R.string.work_result)
+    var label by remember { mutableStateOf(text.lineSequence().firstOrNull { it.isNotBlank() }?.take(48) ?: default) }
+    var busy by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text(stringResource(R.string.work_save)) },
+        text = {
+            OutlinedTextField(
+                label = { Text(stringResource(R.string.work_rename)) }, value = label, singleLine = true,
+                onValueChange = { label = it }, enabled = !busy, modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            TextButton(enabled = label.isNotBlank() && !busy, onClick = {
+                busy = true
+                scope.launch {
+                    try {
+                        work.ledger.save(conversationId, label.trim(), text)
+                        toaster.show(context.getString(R.string.work_saved), ToastType.Success)
+                        onDismiss()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        toaster.show(context.getString(R.string.work_error), ToastType.Error)
+                    } finally {
+                        busy = false
+                    }
+                }
+            }, modifier = Modifier.testTag("work_save")) { Text(stringResource(R.string.common_save)) }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+// Recovery snapshots also carry execution metadata. Only render the public text and tool names.
+internal fun readableWorkHistory(raw: String, anchor: String?, user: String, assistant: String, tool: String): String = buildString {
+    for (message in JsonInstant.decodeFromString<List<UIMessage>>(raw)) {
+        val role = when (message.role) {
+            // isSynthetic is transient. A USER container can also carry an internal delivery.
+            MessageRole.USER -> if (message.id.toString() == anchor) user else continue
+            MessageRole.ASSISTANT -> assistant
+            MessageRole.TOOL, MessageRole.SYSTEM -> continue
+        }
+        for (part in message.parts) {
+            when (part) {
+                is UIMessagePart.Text -> {
+                    appendLine(role)
+                    appendLine(part.text)
+                }
+                is UIMessagePart.Tool -> appendLine("$tool · ${part.toolName}")
+                is UIMessagePart.ServerTool -> appendLine("$tool · ${part.toolName}")
+                else -> continue
+            }
+            appendLine()
+        }
+    }
+}
+
+@Composable
+internal fun WorkDocument(work: WorkCoordinator, versionId: String, conversationId: String, onDismiss: () -> Unit) {
+    val ledger = work.ledger
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val toaster = LocalToaster.current
+    var version by remember(versionId) { mutableStateOf<WorkVersion?>(null) }
+    var body by remember(versionId) { mutableStateOf<String?>(null) }
+    var failed by remember(versionId) { mutableStateOf(false) }
+    var query by remember(versionId) { mutableStateOf("") }
+    var edit by remember(versionId) { mutableStateOf<TextFieldState?>(null) }
+    var discard by remember { mutableStateOf(false) }
+    var transfer by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    LaunchedEffect(versionId) {
+        try {
+            val selected = checkNotNull(ledger.version(versionId))
+            version = selected
+            body = if (selected.kind == "HISTORY") withContext(Dispatchers.Default) {
+                val anchor = selected.taskId?.let { ledger.get(it) }?.takeIf { it.role == "main" }?.anchor
+                readableWorkHistory(
+                    ledger.text(versionId), anchor, context.getString(R.string.work_user),
+                    context.getString(R.string.prompt_layout_role_assistant),
+                    context.getString(R.string.chat_message_tool_call_title),
+                ).ifBlank { context.getString(R.string.work_empty) }
+            } else ledger.text(versionId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
+        }
+    }
+    fun save(block: suspend () -> Unit) {
+        busy = true
+        scope.launch {
+            try {
+                block()
+                toaster.show(context.getString(R.string.work_saved), ToastType.Success)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                toaster.show(context.getString(R.string.work_error), ToastType.Error)
+            } finally {
+                busy = false
+            }
+        }
+    }
+    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        val selected = version
+        if (uri != null && selected != null && selected.kind != "HISTORY") save {
+            withContext(Dispatchers.IO) {
+                checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { ledger.copyTo(selected.id, it) }
+            }
+        }
+    }
+    fun back() {
+        when {
+            busy -> Unit
+            transfer -> transfer = false
+            edit != null -> if (edit?.text?.toString() == body) edit = null else discard = true
+            else -> onDismiss()
+        }
+    }
+    ModalBottomSheet(
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
+        onDismissRequest = ::back,
+        sheetGesturesEnabled = false,
+        sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
+    ) {
+        Column(Modifier.fillMaxWidth().imePadding().padding(horizontal = 12.dp).testTag("work_document")) {
+            val current = version
+            val original = body
+            val editor = edit
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(current?.let { "${it.label} · v${it.version}" }.orEmpty(), Modifier.weight(1f),
+                    maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.compactSheetTitle)
+                TextButton(onClick = ::back, enabled = !busy) { Text(stringResource(R.string.back)) }
+            }
+            when {
+                failed -> Hint(stringResource(R.string.work_error), warning = true)
+                current == null || original == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                current.kind == "HISTORY" -> SearchableText(original, query, { query = it }, "work_history")
+                transfer -> TransferDocument(work, current) { transfer = false }
+                editor != null -> {
+                    TextButton(enabled = !busy && editor.text.toString() != original, onClick = {
+                        val next = editor.text.toString()
+                        save {
+                            val result = ledger.save(current.conversationId, current.label, next, previousId = current.id)
+                            version = result
+                            body = next
+                            edit = null
+                        }
+                    }, modifier = Modifier.testTag("work_save_version")) { Text(stringResource(R.string.common_save)) }
+                    WorkspaceMarkdownEditor(editor, markdown = false, modifier = Modifier.weight(1f), readOnly = busy)
+                }
+                else -> {
+                    Hint(Instant.ofEpochMilli(current.createdAt).toLocalDateTime() + " · ${current.bytes} B")
+                    SelectionContainer { Hint("SHA-256 · ${current.sha256}") }
+                    FlowRow {
+                        TextButton(onClick = { context.writeClipboardText(original) }) { Text(stringResource(R.string.copy)) }
+                        TextButton(enabled = !busy, onClick = { exporter.launch("${current.label}-v${current.version}.txt") }) {
+                            Text(stringResource(R.string.common_export))
+                        }
+                        if (current.kind == "DOCUMENT") {
+                            TextButton(enabled = !busy, onClick = { edit = TextFieldState(original) }) { Text(stringResource(R.string.edit)) }
+                            TextButton(enabled = !busy, onClick = { transfer = true }) { Text(stringResource(R.string.work_transfer)) }
+                        } else {
+                            TextButton(enabled = !busy, onClick = {
+                                save {
+                                    version = ledger.save(conversationId, current.label.ifBlank { context.getString(R.string.work_result) }, original)
+                                }
+                            }) { Text(stringResource(R.string.work_save)) }
+                        }
+                    }
+                    SearchableText(original, query, { query = it }, "work_document")
+                }
+            }
+        }
+    }
+    if (discard) AlertDialog(
+        onDismissRequest = { discard = false },
+        title = { Text(stringResource(R.string.work_unsaved)) },
+        confirmButton = { TextButton(onClick = { edit = null; discard = false }) { Text(stringResource(R.string.common_confirm)) } },
+        dismissButton = { TextButton(onClick = { discard = false }) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+@Composable
+private fun ColumnScope.TransferDocument(work: WorkCoordinator, version: WorkVersion, onDone: () -> Unit) {
+    val settings = LocalSettings.current
+    val repository = koinInject<ConversationRepository>()
+    val chatService = koinInject<ChatService>()
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val toaster = LocalToaster.current
+    var assistant by remember { mutableStateOf(settings.assistantId) }
+    val chats by remember(assistant) { repository.getConversationsOfAssistant(assistant) }.collectAsStateWithLifecycle(emptyList())
+    var filter by remember { mutableStateOf("") }
+    var target by remember(assistant) { mutableStateOf<Pair<String, WorkLedger.Recipient>?>(null) }
+    var sending by remember { mutableStateOf(false) }
+    val assistants = settings.assistants.filter { it.enabled && !CreatorAssistantDefinition.isCreator(it.id) }
+    if (assistants.size > 1) {
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            for (choice in assistants) {
+                TextButton(onClick = { assistant = choice.id }, enabled = !sending && assistant != choice.id) {
+                    Text(choice.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) })
+                }
+            }
+        }
+    }
+    OutlinedTextField(value = filter, onValueChange = { filter = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+        placeholder = { Text(stringResource(R.string.workspace_find_hint)) })
+    LazyColumn(Modifier.fillMaxWidth().weight(1f).heightIn(min = 125.dp)) {
+        item {
+            TextButton(enabled = !sending, onClick = {
+                sending = true
+                val id = Uuid.random()
+                scope.launch {
+                    try {
+                        chatService.materializeConversation(id, preferredAssistantId = assistant)
+                        val created = chatService.getConversationIfLoaded(id)
+                        if (created != null && created.assistantId == assistant &&
+                            work.transfer(version.id, id.toString(), WorkLedger.Recipient(created), false, Uuid.random().toString())
+                        ) {
+                            toaster.show(context.getString(R.string.work_queued), ToastType.Success)
+                            onDone()
+                        } else toaster.show(context.getString(R.string.work_conflict), ToastType.Warning)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        toaster.show(context.getString(R.string.work_error), ToastType.Error)
+                    } finally {
+                        sending = false
+                    }
+                }
+            }) { Text(stringResource(R.string.work_new_chat)) }
+        }
+        items(chats.filter { it.title.contains(filter, ignoreCase = true) }, key = { it.id.toString() }) { chat ->
+            val id = chat.id.toString()
+            val recipient = WorkLedger.Recipient(chat)
+            val selected = target == (id to recipient)
+            Column(Modifier.fillMaxWidth().clickable(enabled = !sending) { target = id to recipient }.padding(vertical = 7.dp)) {
+                Text(chat.title.ifBlank { id.take(8) }, style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                if (selected) {
+                    Hint(stringResource(R.string.work_transfer_note))
+                    FlowRow {
+                        for ((label, companion) in listOf(
+                            R.string.work_attach to null, R.string.journal_main to false, R.string.work_recipient to true,
+                        )) {
+                            TextButton(enabled = !sending, onClick = {
+                                sending = true
+                                scope.launch {
+                                    try {
+                                        val ok = if (companion == null) work.ledger.reference(id, version.id, recipient)
+                                            else work.transfer(version.id, id, recipient, companion, Uuid.random().toString())
+                                        if (ok) {
+                                            toaster.show(context.getString(if (companion == null) R.string.work_saved else R.string.work_queued), ToastType.Success)
+                                            onDone()
+                                        } else toaster.show(context.getString(R.string.work_conflict), ToastType.Warning)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        toaster.show(context.getString(R.string.work_error), ToastType.Error)
+                                    } finally {
+                                        sending = false
+                                    }
+                                }
+                            }) { Text(stringResource(label)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ConfirmChatRemoval(
+    targets: List<me.rerere.rikkihub.data.model.Conversation>,
+    alwaysConfirm: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (Boolean) -> Unit,
+) {
+    val work = koinInject<ChatService>().work
+    val owners = remember(targets) { targets.mapTo(hashSetOf()) { it.id.toString() } }
+    var hasDocuments by remember(targets) { mutableStateOf<Boolean?>(null) }
+    var remove by remember(targets) { mutableStateOf(false) }
+    LaunchedEffect(owners, work) {
+        val found = work?.ledger?.versions()?.any { it.conversationId in owners } == true
+        if (!found && !alwaysConfirm) onConfirm(false) else hasDocuments = found
+    }
+    if (hasDocuments == null) return
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.chat_page_delete)) },
+        text = {
+            Column {
+                Text(stringResource(R.string.chat_batch_delete_confirm, targets.size))
+                if (hasDocuments == true) {
+                    me.rerere.rikkihub.ui.components.ui.FormSwitch(stringResource(R.string.work_remove), remove) { remove = it }
+                    if (remove) Hint(stringResource(R.string.work_remove_warning), true)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(remove) }, enabled = targets.isNotEmpty()) {
+                Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+internal fun WorkAttempt.linkedRecords(operations: List<WorkOperation>): List<WorkOperation> = operations.filter {
+    it.taskId == taskId && it.attempt == attempt && it.stage == WorkStage.PROCESSED &&
+        (it.name == "CONTEXT" || it.name == "SUBAGENT_LOG") && Uuid.parseOrNull(it.scope) != null
+}.distinctBy { it.name to it.scope }
+
+private data class AttemptEntry(val kind: Int, val label: String, val body: String)
+
+private val privateFields = listOf(
+    "authorization", "api_key", "apikey", "api-key", "password", "bearer ", "access_token", "refresh_token",
+    "credential", "secret", "signature", "rk_collaboration_grant", "rikkihub.work.", "internal_task_event",
+    "_rk_", "__rk", "rikkihub://", "headers", "\"_meta\"", "\"metadata\"", "\"jsonrpc\"", "\"accepted\":",
+)
+
+private fun MutableList<AttemptEntry>.addVisible(kind: Int, label: String, content: String?) {
+    if (content.isNullOrBlank() || privateFields.any { content.contains(it, true) || label.contains(it, true) }) return
+    add(AttemptEntry(kind, label, content))
+}
+
+private suspend fun loadAttemptEntries(
+    files: java.io.File,
+    task: WorkTask,
+    links: List<WorkOperation>,
+): List<AttemptEntry> = withContext(Dispatchers.IO) {
+    val chat = Uuid.parse(task.conversationId)
+    val entries = mutableListOf<AttemptEntry>()
+    for (link in links) {
+        if (link.name == "SUBAGENT_LOG") {
+            val state = readSubagentLogState(files, "/${FileFolders.SUBAGENT_RUNS}/${link.scope}.json")
+            val log = (state as? SubagentLogState.Parsed)?.log?.takeIf { it.runId == link.scope } ?: continue
+            for (item in subagentTimelineItems(log)) {
+                when (item) {
+                    is SubagentTimelineItem.AssistantText -> entries.addVisible(R.string.prompt_layout_role_assistant, "", item.text)
+                    is SubagentTimelineItem.ToolCall -> {
+                        entries.addVisible(R.string.ctx_call, item.name, item.input)
+                        entries.addVisible(R.string.ctx_result, item.name, item.output)
+                    }
+                    is SubagentTimelineItem.Media, is SubagentTimelineItem.NoteBlock, is SubagentTimelineItem.ReasoningBlock -> Unit
+                }
+            }
+            continue
+        }
+        val page = ContextJournal.page(chat, runId = link.scope)
+        if (!page.preferences.enabled || page.preferences.optedOut) continue
+        val role = when (task.role) {
+            "subagent" -> "expert:${Uuid.NIL}"
+            "board" -> "expert:${SubagentPresetRepository.boardMaintainerId}"
+            else -> task.role
+        }
+        val record = page.records.singleOrNull { it.id == link.scope && it.role == role } ?: continue
+        val policy = ContextJournal.policy(chat, record.role)
+        var native = UIMessage.assistant("")
+        val requests = mutableMapOf<String, String>()
+        for (entry in record.entries) {
+            if (entry.failed || entry.kind !in setOf("prompt", "message", "tool_input", "tool_result", "tool")) continue
+            if (entry.title in policy.disabledTools) continue
+            val text = ContextJournal.read(chat, entry.sequence) ?: continue
+            if (CliPrompts.hash(text) != entry.digest) continue
+            when {
+                entry.kind == "message" && entry.source == task.anchor ->
+                    entries.addVisible(R.string.work_input, "", text)
+                entry.kind == "prompt" -> entries.addVisible(R.string.assistant_page_system_prompt, entry.title, text)
+                entry.kind == "tool_input" -> entries.addVisible(R.string.ctx_call, entry.title, text)
+                entry.kind == "tool_result" -> entries.addVisible(R.string.ctx_result, entry.title, text)
+                entry.source == "tool_call" || entry.source == "tool_call_update" -> {
+                    val update = runCatching { JsonInstant.parseToJsonElement(text) as JsonObject }.getOrNull() ?: continue
+                    native = AcpParts.fold(native, update)
+                }
+                entry.source == "tools/call" -> {
+                    val item = runCatching { JsonInstant.parseToJsonElement(text) as JsonObject }.getOrNull() ?: continue
+                    val id = (item["id"] as? JsonPrimitive)?.content ?: continue
+                    val name = (item["name"] as? JsonPrimitive)?.content
+                    if (name != null) {
+                        if (name in policy.disabledTools) continue
+                        requests[id] = name
+                        val args = item["arguments"] as? JsonObject ?: continue
+                        entries.addVisible(R.string.ctx_call, name, JsonObject(args - "_rk_op").toString())
+                    } else {
+                        val tool = requests.remove(id) ?: continue
+                        val result = item["result"] as? JsonObject ?: continue
+                        val parts = result["content"] as? JsonArray ?: continue
+                        for (part in parts) {
+                            entries.addVisible(R.string.ctx_result, tool, ((part as? JsonObject)?.get("text") as? JsonPrimitive)?.content)
+                        }
+                    }
+                }
+                entry.kind == "tool" && (entry.source == "RikkiHub" || entry.source.startsWith("Antigravity · RikkiHub")) ->
+                    entries.addVisible(R.string.ctx_tools, entry.title, text)
+            }
+        }
+        for (part in native.getTools()) {
+            val name = part.toolName.removePrefix(AcpParts.TOOL_PREFIX)
+            if (name == "call_mcp_tool" || name in policy.disabledTools || "agy:$name" in policy.disabledTools) continue
+            entries.addVisible(R.string.ctx_call, name, part.input)
+            if (!AcpParts.hasPlaceholderOutput(part)) for (item in part.output.filterIsInstance<UIMessagePart.Text>()) {
+                entries.addVisible(R.string.ctx_result, name, item.text)
+            }
+        }
+    }
+    entries
+}
+
+@Composable
+internal fun WorkAttemptSheet(work: WorkCoordinator, task: WorkTask, number: Int, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val repo = koinInject<ConversationRepository>()
+    var entries by remember(task.id, number) { mutableStateOf<List<AttemptEntry>?>(null) }
+    var selected by remember { mutableStateOf<AttemptEntry?>(null) }
+    var query by remember { mutableStateOf("") }
+    var refresh by remember { mutableStateOf(0) }
+    val ledger = work.ledger
+    LaunchedEffect(task.id, number, refresh) {
+        combine(ledger.observeChanges(), ContextJournal.changes) { _, revision -> revision }.conflate().collect {
+            try {
+                val attempt = ledger.attempts(task.id).firstOrNull { it.attempt == number }
+                val links = attempt?.linkedRecords(ledger.operations(task.id)).orEmpty()
+                val current = if (links.isEmpty() || repo.isSoftDeleted(Uuid.parse(task.conversationId))) emptyList()
+                    else loadAttemptEntries(context.filesDir, task, links)
+                if (selected != null && current.none { it == selected }) selected = null
+                entries = current
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                entries = emptyList()
+                selected = null
+            }
+        }
+    }
+    fun back() {
+        if (selected == null) onDismiss() else selected = null
+    }
+    ModalBottomSheet(
+        onDismissRequest = ::back, sheetGesturesEnabled = false,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
+        sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
+    ) {
+        Column(Modifier.fillMaxWidth().imePadding().padding(horizontal = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("${task.label} · ${task.id.take(8)} · #$number", Modifier.weight(1f),
+                    maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.compactSheetTitle)
+                if (selected == null) TextButton(onClick = { refresh++ }) { Text(stringResource(R.string.cli_agy_refresh)) }
+                TextButton(onClick = ::back) { Text(stringResource(R.string.back)) }
+            }
+            val detail = selected
+            val rows = entries
+            when {
+                rows == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                rows.isEmpty() -> Hint(stringResource(R.string.work_segment_gap))
+                detail != null -> {
+                    Text(stringResource(detail.kind) + " " + detail.label, style = MaterialTheme.typography.titleSmall)
+                    SearchableText(detail.body, query, { query = it }, "work_attempt_body")
+                }
+                else -> {
+                    Hint(stringResource(R.string.work_segment_note))
+                    LazyColumn(Modifier.weight(1f, fill = false).testTag("work_attempt_entries")) {
+                        itemsIndexed(rows) { index, row ->
+                            Column(Modifier.fillMaxWidth().clickable {
+                                query = ""
+                                selected = row
+                            }.testTag("work_attempt_item_$index").padding(vertical = 8.dp)) {
+                                Text(stringResource(row.kind) + " " + row.label,
+                                    style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                                Text(row.body.take(220), maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

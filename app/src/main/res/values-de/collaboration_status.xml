@@ -64,7 +64,6 @@
     <string name="collab_status_access_changed">Rolle, Rechte oder Chat geändert. Erneut senden.</string>
     <string name="collab_status_tool_names">Werkzeugname doppelt vergeben. Namen ändern.</string>
     <string name="collab_status_approval">Hintergrundaufgaben können nicht für Sie zustimmen.</string>
-    <string name="collab_status_sync_timeout">Anfrage nach 150 Sekunden abgebrochen.</string>
     <string name="collab_status_busy">Begleitchat aktiv. Später erneut versuchen.</string>
     <string name="collab_status_compress_cli">Das aktuelle agy-Modell und seine Optionen konnten nicht übernommen werden. Keine Zusammenfassung gespeichert.</string>
     <string name="collab_status_no_messages">Keine neuen Nachrichten zum Komprimieren.</string>

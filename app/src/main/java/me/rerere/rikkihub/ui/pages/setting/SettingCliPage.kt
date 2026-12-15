@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -19,11 +20,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -68,8 +69,6 @@ import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
 import me.rerere.rikkihub.ui.components.ui.switchItem
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import me.rerere.workspace.WorkspaceShellStatus
 import org.koin.androidx.compose.koinViewModel
@@ -121,14 +120,12 @@ fun SettingCliPage(vm: SettingVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.cli_title)) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         LazyColumn(

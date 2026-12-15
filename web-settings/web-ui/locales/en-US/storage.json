@@ -23,7 +23,8 @@
     "delete_selected": "Delete selected",
     "select_all": "Select deletable on this page",
     "load_more": "Load more ({{loaded}}/{{total}})",
-    "empty": "No uploaded attachments"
+    "empty": "No uploaded attachments",
+    "no_matches": "No attachments match the current filters."
   },
   "col": {
     "name": "Name",
@@ -56,14 +57,18 @@
   },
   "cleanup": {
     "title": "Clean by age",
-    "description": "Remove attachments older than the chosen window. Every item is re-checked against the latest references (including queued messages and draft leases); protected items are skipped and failures are listed individually.",
+    "description": "Applies to all chat attachments, regardless of the list search and filters.",
     "older_than": "Older than {{days}} days",
-    "confirm_title": "Clean attachments older than {{days}} days?",
-    "confirm_description": "This scans all upload files older than {{days}} days; protected items are skipped automatically.",
-    "confirm_notice": "Each file is re-checked during cleanup; query failures are treated as protected (fail-closed).",
-    "confirm_action": "Start cleanup",
+    "confirm_description": "Permanently delete eligible attachments older than {{days}} days. Protection is checked again, so actual space freed may differ.",
+    "confirm_action": "Permanently delete {{count}} · ~{{size}}",
     "failed": "Cleanup failed",
-    "truncated": "At most 2000 items per run; only {{count}} processed—run again"
+    "truncated": "Reached the limit. Processed {{count}} items in this run.",
+    "estimate": "{{count}} eligible · {{size}}",
+    "protected": "{{count}} protected items will be skipped",
+    "invalid": "{{count}} other items could not be checked safely",
+    "limit": "Only the first 2,000 candidates are included in this estimate and cleanup.",
+    "none": "Nothing to clean",
+    "estimate_failed": "Could not estimate cleanup"
   },
   "result": {
     "title": "Results",
@@ -73,7 +78,15 @@
       "skipped": "Skipped",
       "failed": "Failed"
     },
-    "all_deleted": "All deleted"
+    "error": {
+      "disk_delete_failed": "Could not delete the file from disk",
+      "row_cleanup_pending": "The file is gone, but its record still needs to be removed",
+      "unsafe_path": "The file could not be accessed safely",
+      "unknown_id": "Attachment record not found",
+      "internal_no_outcome": "Could not confirm deletion",
+      "not_found": "Attachment record not found"
+    },
+    "all_deleted": "All deletions completed"
   },
   "draft": {
     "lease_failed": "Draft attachment lease renewal failed; protection may expire after 24 hours"
@@ -82,5 +95,9 @@
     "cancel": "Cancel",
     "close": "Close",
     "confirm_delete": "Delete"
+  },
+  "filter": {
+    "age_all": "All dates",
+    "age_days": "Older than {{days}} days"
   }
 }

@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace.book
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,19 +21,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -65,8 +66,6 @@ import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.workspace.WorkspaceStorageArea
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
@@ -102,7 +101,7 @@ fun ChapterOutlinePage(workspaceId: String, chapterId: String) {
     val running = progress?.running == true
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(state.entry?.title.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = { BackButton() },
                 actions = {
@@ -124,8 +123,6 @@ fun ChapterOutlinePage(workspaceId: String, chapterId: String) {
                         }
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
         bottomBar = {
@@ -157,7 +154,7 @@ fun ChapterOutlinePage(workspaceId: String, chapterId: String) {
                 }
             }
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { padding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(padding)) {
             val wide = maxWidth >= WIDE

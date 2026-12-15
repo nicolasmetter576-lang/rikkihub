@@ -8,6 +8,7 @@ import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.sse.SSE
 import io.ktor.serialization.kotlinx.json.json
 import io.modelcontextprotocol.kotlin.sdk.client.Client
+import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.ImageContent
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import kotlinx.coroutines.CancellationException
@@ -19,11 +20,14 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
 import me.rerere.oauth.OAuthHttpClient
 import me.rerere.oauth.OAuthLoopbackCallbackServer
 import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.files.FilesManager
@@ -42,7 +46,14 @@ data class LiveMcpToolPolicy(
     val serverName: String,
     val tool: McpTool,
     val needsApproval: Boolean,
+    val authorization: String,
 )
+
+internal fun Settings.mcpAuthorization(serverId: Uuid, assistantId: Uuid?): String {
+    val server = mcpRevisions["mcpGrant:$serverId"] ?: 0L
+    val assistant = mcpRevisions["mcpBinding:$assistantId"] ?: 0L
+    return "$readEpoch/$server/$assistant"
+}
 
 data class McpStructuredImage(
     val mimeType: String,
@@ -130,14 +141,17 @@ class McpManager(
 
     fun getStatus(config: McpServerConfig): Flow<McpStatus> = sessionRegistry.getStatus(config.id)
 
-    fun getAllAvailableTools(assistant: Assistant): List<Triple<Uuid, String, McpTool>> {
+    fun getLiveTools(assistant: Assistant): List<LiveMcpToolPolicy> {
         val settings = settingsStore.settingsFlow.value
+        val bound = settings.getAssistantById(assistant.id)?.mcpServers.orEmpty()
         return settings.mcpServers
-            .filter { it.commonOptions.enable && it.id in assistant.mcpServers }
+            .filter { it.commonOptions.enable && it.commonOptions.name.isNotBlank() &&
+                it.id in assistant.mcpServers && it.id in bound }
             .flatMap { server ->
-                server.commonOptions.tools
-                    .filter { tool -> tool.enable }
-                    .map { tool -> Triple(server.id, server.commonOptions.name, tool) }
+                val grant = settings.mcpAuthorization(server.id, assistant.id)
+                server.commonOptions.tools.filter { it.enable }.map { tool ->
+                    LiveMcpToolPolicy(server.id, server.commonOptions.name, tool, tool.needsApproval, grant)
+                }
             }
     }
 
@@ -159,22 +173,24 @@ class McpManager(
             serverName = server.commonOptions.name,
             tool = tool,
             needsApproval = tool.needsApproval,
+            authorization = settings.mcpAuthorization(serverId, assistantId),
         )
     }
 
     suspend fun callToolStructured(
-        serverId: Uuid,
-        toolName: String,
+        issued: LiveMcpToolPolicy,
         args: JsonObject,
-        assistantId: Uuid? = null,
+        assistantId: Uuid?,
     ): McpStructuredToolResult {
-        val live = findLiveToolPolicy(serverId, toolName, assistantId)
+        val serverId = issued.serverId
+        val toolName = issued.tool.name
+        val live = findLiveToolPolicy(serverId, toolName, assistantId)?.takeIf { it == issued }
             ?: return McpStructuredToolResult(
                 isError = true,
                 texts = listOf("MCP tool '$toolName' is currently disabled or unbound."),
             )
         val result = try {
-            sessionRegistry.callTool(live.serverId, live.tool.name, args)
+            sessionRegistry.callTool(live.serverId, live.tool.name, args, assistantId, live.authorization)
         } catch (e: CancellationException) {
             throw e
         } catch (e: McpClientUnavailableException) {
@@ -210,6 +226,9 @@ class McpManager(
                 else -> texts += JsonInstant.encodeToString(content)
             }
         }
+        if (findLiveToolPolicy(serverId, toolName, assistantId) != live) {
+            return McpStructuredToolResult(isError = true, texts = listOf(MCP_REVOKED_RESULT))
+        }
         return McpStructuredToolResult(
             isError = result.isError == true,
             texts = texts,
@@ -219,21 +238,34 @@ class McpManager(
         )
     }
 
-    suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): List<UIMessagePart> {
+    suspend fun callTool(
+        assistantId: Uuid,
+        issued: LiveMcpToolPolicy,
+        args: JsonObject,
+        receiveImage: suspend (ImageContent) -> UIMessagePart.Image = ::convertImageContentToFilePart,
+    ): List<UIMessagePart> {
+        if (findLiveToolPolicy(issued.serverId, issued.tool.name, assistantId) != issued) {
+            return listOf(mcpFailure(MCP_STALE_GRANT))
+        }
         val result = try {
-            sessionRegistry.callTool(serverId, toolName, args)
+            sessionRegistry.callTool(issued.serverId, issued.tool.name, args, assistantId, issued.authorization)
         } catch (e: CancellationException) {
             throw e
         } catch (e: McpClientUnavailableException) {
-            return listOf(UIMessagePart.Text("Failed to execute MCP tool: ${e.message ?: e.javaClass.name}"))
+            return listOf(mcpFailure(e.message ?: e.javaClass.simpleName))
         }
-        return result.content.map { content ->
-            when (content) {
-                is TextContent -> UIMessagePart.Text(content.text)
-                is ImageContent -> convertImageContentToFilePart(content)
-                else -> UIMessagePart.Text(JsonInstant.encodeToString(content))
-            }
-        }
+        val parts = result.toMessageParts(receiveImage)
+        return if (findLiveToolPolicy(issued.serverId, issued.tool.name, assistantId) == issued) parts
+        else listOf(mcpFailure(MCP_REVOKED_RESULT))
+    }
+
+    internal suspend fun callBridgedTool(
+        assistantId: Uuid,
+        issued: LiveMcpToolPolicy,
+        args: JsonObject,
+    ): List<UIMessagePart> = callTool(assistantId, issued, args) { image ->
+        // The receiver cannot resolve Android's private content URIs.
+        UIMessagePart.Image("data:${image.mimeType};base64,${image.data.trim()}")
     }
 
     private fun estimateBase64DecodedBytes(raw: String): Long {
@@ -275,5 +307,40 @@ class McpManager(
             mimeType = image.mimeType,
         )
         return UIMessagePart.Image(url = filesManager.getFile(entity).toUri().toString())
+    }
+}
+
+internal const val MCP_FAILURE = "rk_mcp_error"
+internal const val MCP_STRUCTURE = "rk_mcp_structured"
+
+private fun mcpFailure(detail: String) = UIMessagePart.Text(
+    buildJsonObject { put("isError", true); put("error", detail) }.toString(),
+    buildJsonObject { put(MCP_FAILURE, true) },
+)
+
+internal suspend fun CallToolResult.toMessageParts(
+    receiveImage: suspend (ImageContent) -> UIMessagePart.Image,
+): List<UIMessagePart> = buildList {
+    if (isError == true) {
+        val detail = content.filterIsInstance<TextContent>().joinToString("\n") { it.text }
+        add(mcpFailure(detail.ifBlank { structuredContent?.toString() ?: "The MCP tool failed." }))
+    }
+    for (item in content) when (item) {
+        is TextContent -> if (isError != true) add(UIMessagePart.Text(item.text))
+        is ImageContent -> {
+            if (item.data.length.toLong() * 3 / 4 > MAX_MCP_IMAGE_DECODED_BYTES + 2 ||
+                !item.mimeType.startsWith("image/") || runCatching {
+                    Base64.decode(item.data.trim()).size.toLong() !in 1..MAX_MCP_IMAGE_DECODED_BYTES
+                }.getOrDefault(true)
+            ) add(mcpFailure("Invalid or oversized MCP image."))
+            else add(receiveImage(item))
+        }
+        else -> add(UIMessagePart.Text(JsonInstant.encodeToString(item)))
+    }
+    structuredContent?.let { data ->
+        val text = data.toString()
+        val meta = buildJsonObject { put(MCP_STRUCTURE, data) }
+        val previous = indexOfFirst { it is UIMessagePart.Text && it.text == text }
+        if (previous < 0) add(UIMessagePart.Text(text, meta)) else set(previous, UIMessagePart.Text(text, meta))
     }
 }

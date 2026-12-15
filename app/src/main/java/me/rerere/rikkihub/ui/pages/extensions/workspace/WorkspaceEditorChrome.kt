@@ -1,5 +1,14 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.foundation.shape.RoundedCornerShape
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.components.ui.keySurface
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,7 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
@@ -26,7 +35,6 @@ import androidx.compose.ui.unit.min
 import androidx.compose.ui.unit.sp
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
-import me.rerere.rikkihub.ui.theme.CustomColors
 
 /**
  * Row height of the editor toolbar (and the preview's Undo/Redo row). [id] is what
@@ -68,19 +76,41 @@ internal fun WorkspaceEditorToolbarTextButton(
     // In a row of its own a min height (not a fixed one) replaces the button's 40dp minimum and leaves the
     // touch size free to grow it: STANDARD stays a 40dp button in a 48dp row. A grid cell is the button
     // itself, row tall, with no touch size that would spill into a narrow neighbouring cell.
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val face = LocalFinishes.current
+    val shape = RoundedCornerShape(5.dp)
+    val ink = when {
+        checked -> face.actionInk
+        face.control != null -> MaterialTheme.colorScheme.onSurface
+        else -> MaterialTheme.colorScheme.primary
+    }
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides if (fill) Dp.Unspecified else size.rowHeight) {
         TextButton(
             onClick = onClick,
             modifier = if (fill) Modifier.heightIn(min = size.rowHeight).fillMaxWidth()
             else Modifier.heightIn(min = min(size.rowHeight, 40.dp)).widthIn(min = size.minWidth),
             enabled = enabled,
-            colors = if (checked) ButtonDefaults.textButtonColors(
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            ) else ButtonDefaults.textButtonColors(),
-            contentPadding = PaddingValues(horizontal = if (fill) 2.dp else size.horizontalPadding),
+            colors = ButtonDefaults.textButtonColors(contentColor = ink),
+            shape = shape,
+            interactionSource = source,
+            contentPadding = PaddingValues(0.dp),
         ) {
-            CompositionLocalProvider(LocalTextStyle provides LocalTextStyle.current.copy(fontSize = size.fontSize)) { content() }
+            val height = if (fill) size.rowHeight else min(size.rowHeight, 40.dp)
+            val cell = if (fill) Modifier.fillMaxWidth() else Modifier.widthIn(min = size.minWidth)
+            val key = when {
+                checked -> Modifier.keySurface(face.action, shape, pressed)
+                face.control != null -> Modifier.keySurface(MaterialTheme.colorScheme.surfaceContainerHigh, shape, pressed, face.control)
+                else -> Modifier
+            }
+            Row(
+                modifier = cell.heightIn(min = height).padding(horizontal = 1.dp, vertical = 2.dp)
+                    .then(key).padding(horizontal = if (fill) 1.dp else size.horizontalPadding - 1.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CompositionLocalProvider(LocalTextStyle provides LocalTextStyle.current.copy(fontSize = size.fontSize)) { content() }
+            }
         }
     }
 }
@@ -124,11 +154,10 @@ internal fun WorkspaceEditorTopBar(
     actions: @Composable RowScope.() -> Unit,
     title: @Composable () -> Unit = {},
 ) {
-    TopAppBar(
+    AppTopBar(
         title = title,
         navigationIcon = navigation,
         actions = actions,
         expandedHeight = 48.dp,
-        colors = CustomColors.topBarColors,
     )
 }

@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace.book
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,19 +17,19 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.material3.Button
+import me.rerere.rikkihub.ui.components.ui.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -59,8 +60,6 @@ import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import me.rerere.rikkihub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
 import java.text.NumberFormat
@@ -90,7 +89,7 @@ fun BookOutlinePage(workspaceId: String) {
     val comparable = state.rows.count { it.comparePending }
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.book_outline_title)) },
                 navigationIcon = { BackButton() },
                 actions = {
@@ -110,8 +109,6 @@ fun BookOutlinePage(workspaceId: String) {
                         }
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
         bottomBar = {
@@ -138,7 +135,7 @@ fun BookOutlinePage(workspaceId: String) {
                 }
             }
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { padding ->
         LazyColumn(
             Modifier.fillMaxSize().padding(padding),

@@ -123,6 +123,15 @@ data class Conversation(
             return copy(messageNodes = ReplyNodes(history, tail, nodes.historyPending))
         }
 
+        // A different task may have appended a question since this reply began.
+        if (nodes.size > history.size) {
+            val index = nodes.indexOfLast { node -> node.messages.any { it.id == reply.id } }
+            if (index >= 0) {
+                val node = nodes[index]
+                val updated = node.copy(messages = node.messages.map { if (it.id == reply.id) reply else it })
+                return copy(messageNodes = nodes.toMutableList().apply { set(index, updated) })
+            }
+        }
         // Resolve the first frame and any intervening edit, branch or favourite through the usual id-based merge.
         val merged = updateCurrentMessages(history.map { it.currentMessage } + reply)
         val result = merged.messageNodes

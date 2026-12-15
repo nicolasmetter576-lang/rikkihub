@@ -1,11 +1,11 @@
 package me.rerere.rikkihub.ui.pages.assistant.detail
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
+import me.rerere.rikkihub.ui.components.ui.RadioButton
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,9 +26,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -46,7 +46,6 @@ import me.rerere.rikkihub.ui.components.ui.permission.PermissionInfo
 import me.rerere.rikkihub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkihub.ui.components.ui.permission.rememberPermissionState
 import me.rerere.rikkihub.ui.context.LocalToaster
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.hasUsageStatsPermission
 import me.rerere.rikkihub.utils.openUsageAccessSettings
 import org.koin.androidx.compose.koinViewModel
@@ -64,18 +63,16 @@ fun AssistantLocalToolPage(id: String) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(stringResource(R.string.assistant_page_tab_local_tools))
                 },
                 navigationIcon = {
                     BackButton()
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         AssistantLocalToolContent(
             innerPadding = innerPadding,
@@ -226,6 +223,7 @@ private fun LocalToolSwitches(
             },
             trailingContent = {
                 Switch(
+                    contentDescription = stringResource(R.string.assistant_page_local_tools_javascript_engine_title),
                     checked = assistant.localTools.contains(LocalToolOption.JavascriptEngine),
                     onCheckedChange = { toggleLocalTool(LocalToolOption.JavascriptEngine, it) }
                 )
@@ -240,6 +238,7 @@ private fun LocalToolSwitches(
             },
             trailingContent = {
                 Switch(
+                    contentDescription = stringResource(R.string.assistant_page_local_tools_time_info_title),
                     checked = assistant.localTools.contains(LocalToolOption.TimeInfo),
                     onCheckedChange = { toggleLocalTool(LocalToolOption.TimeInfo, it) }
                 )
@@ -254,6 +253,7 @@ private fun LocalToolSwitches(
             },
             trailingContent = {
                 Switch(
+                    contentDescription = stringResource(R.string.assistant_page_local_tools_clipboard_title),
                     checked = assistant.localTools.contains(LocalToolOption.Clipboard),
                     onCheckedChange = { toggleLocalTool(LocalToolOption.Clipboard, it) }
                 )
@@ -268,6 +268,7 @@ private fun LocalToolSwitches(
             },
             trailingContent = {
                 Switch(
+                    contentDescription = stringResource(R.string.assistant_page_local_tools_tts_title),
                     checked = assistant.localTools.contains(LocalToolOption.Tts),
                     onCheckedChange = { toggleLocalTool(LocalToolOption.Tts, it) }
                 )
@@ -282,6 +283,7 @@ private fun LocalToolSwitches(
             },
             trailingContent = {
                 Switch(
+                    contentDescription = stringResource(R.string.assistant_page_local_tools_ask_user_title),
                     checked = assistant.localTools.contains(LocalToolOption.AskUser),
                     onCheckedChange = { toggleLocalTool(LocalToolOption.AskUser, it) }
                 )
@@ -296,6 +298,7 @@ private fun LocalToolSwitches(
             },
             trailingContent = {
                 Switch(
+                    contentDescription = stringResource(R.string.assistant_page_local_tools_screen_time_title),
                     checked = assistant.localTools.contains(LocalToolOption.ScreenTime),
                     onCheckedChange = { toggleLocalTool(LocalToolOption.ScreenTime, it) }
                 )
@@ -310,6 +313,7 @@ private fun LocalToolSwitches(
             },
             trailingContent = {
                 Switch(
+                    contentDescription = stringResource(R.string.assistant_page_local_tools_calendar_title),
                     checked = assistant.localTools.contains(LocalToolOption.Calendar),
                     onCheckedChange = { toggleLocalTool(LocalToolOption.Calendar, it) }
                 )
@@ -324,6 +328,7 @@ private fun LocalToolSwitches(
             },
             trailingContent = {
                 Switch(
+                    contentDescription = stringResource(R.string.assistant_page_local_tools_chart_display_title),
                     checked = assistant.localTools.contains(LocalToolOption.ChartDisplay),
                     onCheckedChange = { toggleLocalTool(LocalToolOption.ChartDisplay, it) }
                 )
@@ -338,6 +343,7 @@ private fun LocalToolSwitches(
             },
             trailingContent = {
                 Switch(
+                    contentDescription = stringResource(R.string.assistant_page_local_tools_pseudo_io_title),
                     checked = assistant.localTools.contains(LocalToolOption.PseudoIo),
                     onCheckedChange = { toggleLocalTool(LocalToolOption.PseudoIo, it) }
                 )

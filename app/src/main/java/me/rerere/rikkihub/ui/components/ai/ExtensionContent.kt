@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.components.ai
 
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.GlyphIcon
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,10 +11,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -22,8 +24,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import com.composables.icons.lucide.ExternalLink
-import com.composables.icons.lucide.Lucide
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Link01
 import me.rerere.rikkihub.R
@@ -59,9 +59,10 @@ fun PromptLibraryContent(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         items(items, key = { it.first }, contentType = { "injection" }) { (id, entry) ->
+            val title = entry.name.orEmpty().ifBlank { stringResource(R.string.extension_content_unnamed) }
             CompactListItem(
                 headlineContent = {
-                    Text(entry.name.orEmpty().ifBlank { stringResource(R.string.extension_content_unnamed) })
+                    Text(title)
                 },
                 supportingContent = {
                     Text(
@@ -72,6 +73,7 @@ fun PromptLibraryContent(
                 },
                 trailingContent = {
                     Switch(
+                        contentDescription = title,
                         checked = selectedIds.contains(id),
                         onCheckedChange = { checked -> onToggle(id, checked) }
                     )
@@ -117,9 +119,10 @@ fun LorebooksContent(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         items(lorebooks, key = { it.id }, contentType = { "lorebook" }) { lorebook ->
+            val title = lorebook.name.ifBlank { stringResource(R.string.extension_content_unnamed_lorebook) }
             CompactListItem(
                 headlineContent = {
-                    Text(lorebook.name.ifBlank { stringResource(R.string.extension_content_unnamed_lorebook) })
+                    Text(title)
                 },
                 supportingContent = {
                     val detail = buildString {
@@ -136,6 +139,7 @@ fun LorebooksContent(
                 },
                 trailingContent = {
                     Switch(
+                        contentDescription = title,
                         checked = selectedIds.contains(lorebook.id),
                         onCheckedChange = { checked -> onToggle(lorebook.id, checked) }
                     )
@@ -165,8 +169,9 @@ fun DiceContent(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         items(dice, key = { it.id }, contentType = { "dice" }) { die ->
+            val title = die.name.ifBlank { stringResource(R.string.dice_unnamed) }
             CompactListItem(
-                headlineContent = { Text(die.name.ifBlank { stringResource(R.string.dice_unnamed) }) },
+                headlineContent = { Text(title) },
                 supportingContent = {
                     val detail = buildString {
                         append(DiceRules.format(die.roll))
@@ -182,6 +187,7 @@ fun DiceContent(
                 },
                 trailingContent = {
                     Switch(
+                        contentDescription = title,
                         checked = selectedIds.contains(die.id),
                         onCheckedChange = { checked -> onToggle(die.id, checked) }
                     )
@@ -223,6 +229,7 @@ fun SkillsContent(
                 } else null,
                 trailingContent = {
                     Switch(
+                        contentDescription = skill.name,
                         checked = enabledSkills.contains(skill.name),
                         onCheckedChange = { checked -> onToggle(skill.name, checked) }
                     )
@@ -251,9 +258,10 @@ fun QuickMessagesContent(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         items(quickMessages, key = { it.id }, contentType = { "quickMessage" }) { quickMessage ->
+            val title = quickMessage.title.ifBlank { stringResource(R.string.extension_content_unnamed) }
             CompactListItem(
                 headlineContent = {
-                    Text(quickMessage.title.ifBlank { stringResource(R.string.extension_content_unnamed) })
+                    Text(title)
                 },
                 supportingContent = if (quickMessage.content.isNotBlank()) {
                     {
@@ -267,6 +275,7 @@ fun QuickMessagesContent(
                 } else null,
                 trailingContent = {
                     Switch(
+                        contentDescription = title,
                         checked = selectedIds.contains(quickMessage.id),
                         onCheckedChange = { checked -> onToggle(quickMessage.id, checked) }
                     )
@@ -289,7 +298,7 @@ private fun ManageButton(onClick: () -> Unit) {
         horizontalArrangement = Arrangement.End,
     ) {
         TextButton(onClick = onClick) {
-            Icon(Lucide.ExternalLink, contentDescription = null, modifier = Modifier.size(16.dp))
+            GlyphIcon(Glyphs.Manage, null, size = 16.dp)
             Text(
                 text = stringResource(R.string.extension_content_manage),
                 modifier = Modifier.padding(start = 4.dp),

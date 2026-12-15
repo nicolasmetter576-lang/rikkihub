@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.assistant.detail
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -9,7 +10,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -35,8 +36,6 @@ import me.rerere.rikkihub.ui.components.ui.switchItem
 import me.rerere.rikkihub.ui.pages.chat.Hint
 import me.rerere.rikkihub.ui.pages.chat.SubagentModelRow
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import me.rerere.rikkihub.ui.theme.CustomColors
 import org.koin.compose.koinInject
 
 @Composable
@@ -68,14 +67,12 @@ fun AssistantGenericSubagentPage(id: String) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.dispatch_generic)) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { padding ->
         Column(
             Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(AppSpacing.sm),

@@ -1,7 +1,8 @@
+import { AppearanceIcon } from "~/components/appearance-icon";
 import * as React from "react";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { NotebookPen, Plus, Trash2 } from "lucide-react";
+import { Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
@@ -89,7 +90,7 @@ export function TavernPickerButton({ conversationId, disabled = false, className
           className={cn("h-8 rounded-full px-2 text-muted-foreground hover:text-foreground", className)}
           data-tavern-picker
         >
-          <NotebookPen className="size-4" />
+          <AppearanceIcon slot="tool/author_note" className="size-4" />
         </Button>
       </PopoverTrigger>
       <PopoverContent

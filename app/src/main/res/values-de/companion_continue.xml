@@ -4,4 +4,9 @@
     <string name="companion_continue_title">Soll %1$s fortfahren?</string>
     <string name="companion_continue_message">Der bisherige Fortschritt wird geprüft, dann geht die Arbeit weiter. Änderungen an Dateien, am Gedächtnis oder an anderen Daten bleiben bestehen. Der Hauptchat wartet nicht erneut auf die frühere Antwort.</string>
     <string name="companion_continue_unavailable">Fortsetzen nicht möglich. Prüfe, ob sich Aufgabe, Rolle, Board oder Zweig geändert haben, und sende die Aufgabe erneut.</string>
+    <string name="companion_background">Im Hintergrund</string>
+    <string name="companion_in_background">%1$s arbeitet im Hintergrund</string>
+    <string name="companion_wait_task">Auf Ergebnis warten</string>
+    <string name="companion_tool_info">Werkzeugdetails · %1$s</string>
+    <string name="companion_read_result">Langes Ergebnis lesen · Seite %1$d</string>
 </resources>

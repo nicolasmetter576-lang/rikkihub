@@ -4,4 +4,9 @@
     <string name="companion_continue_title">%1$s에게 계속 맡길까요?</string>
     <string name="companion_continue_message">이전 진행 상황을 확인한 뒤 작업을 계속합니다. 이미 변경한 파일이나 메모리 등은 자동으로 복원되지 않습니다. 기본 채팅은 이전 동기 요청의 답변을 다시 기다리지 않습니다.</string>
     <string name="companion_continue_unavailable">계속할 수 없습니다. 작업, 역할, 보드 또는 분기가 바뀌었는지 확인한 후 다시 요청하세요.</string>
+    <string name="companion_background">백그라운드로</string>
+    <string name="companion_in_background">%1$s 백그라운드 작업 중</string>
+    <string name="companion_wait_task">작업 결과 대기</string>
+    <string name="companion_tool_info">도구 설명 · %1$s</string>
+    <string name="companion_read_result">긴 결과 읽기 · %1$d페이지</string>
 </resources>

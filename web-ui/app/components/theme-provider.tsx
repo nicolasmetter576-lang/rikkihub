@@ -30,7 +30,46 @@ export type CustomThemeCss = {
   dark: string;
 };
 
+export const iconPacks = ["line", "physical"] as const;
+type IconPack = typeof iconPacks[number];
+
+export const designIcons = {
+  square: "line",
+  classic: "physical",
+} satisfies Record<string, IconPack>;
+
+export type Appearance = {
+  design: keyof typeof designIcons;
+  icons: "auto" | IconPack;
+  amoled: boolean;
+  replacements: Record<string, string>;
+};
+
+const plain: Appearance = { design: "square", icons: "auto", amoled: false, replacements: {} };
+
+function readAppearance(key: string): Appearance {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) ?? "{}");
+    const replacements = Object.fromEntries(
+      Object.entries(value.replacements ?? {}).filter((pair): pair is [string, string] =>
+        typeof pair[1] === "string" && pair[1].length < 100000 && /^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(pair[1]),
+      ),
+    );
+    return {
+      design: Object.hasOwn(designIcons, value.design) ? value.design : plain.design,
+      icons: iconPacks.includes(value.icons) ? value.icons : "auto",
+      amoled: value.amoled === true,
+      replacements,
+    };
+  } catch {
+    return plain;
+  }
+}
+
 type ThemeProviderState = {
+  appearance: Appearance;
+  iconPack: IconPack;
+  setAppearance: (value: Appearance) => void;
   theme: ThemeMode;
   setTheme: (theme: ThemeMode) => void;
   colorTheme: ColorTheme;
@@ -40,6 +79,9 @@ type ThemeProviderState = {
 };
 
 const initialState: ThemeProviderState = {
+  appearance: plain,
+  iconPack: designIcons[plain.design],
+  setAppearance: () => {},
   theme: "system",
   colorTheme: "default",
   customThemeCss: {
@@ -118,6 +160,21 @@ export function ThemeProvider({
   const colorThemeStorageKey = `${storageKey}${COLOR_THEME_STORAGE_SUFFIX}`;
   const customThemeLightStorageKey = `${storageKey}${CUSTOM_THEME_LIGHT_STORAGE_SUFFIX}`;
   const customThemeDarkStorageKey = `${storageKey}${CUSTOM_THEME_DARK_STORAGE_SUFFIX}`;
+
+  const appearanceKey = storageKey + "-appearance";
+  const [appearance, updateAppearance] = useState(() => readAppearance(appearanceKey));
+  const iconPack = appearance.icons === "auto" ? designIcons[appearance.design] : appearance.icons;
+  const setAppearance = useCallback((value: Appearance) => {
+    localStorage.setItem(appearanceKey, JSON.stringify(value));
+    updateAppearance(value);
+  }, [appearanceKey]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.design = appearance.design;
+    root.dataset.icons = iconPack;
+    root.toggleAttribute("data-amoled", appearance.amoled);
+  }, [appearance, iconPack]);
 
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const stored = localStorage.getItem(storageKey);
@@ -219,6 +276,9 @@ export function ThemeProvider({
 
   const value = useMemo<ThemeProviderState>(
     () => ({
+      appearance,
+      iconPack,
+      setAppearance,
       theme,
       colorTheme,
       customThemeCss,
@@ -226,11 +286,29 @@ export function ThemeProvider({
       setColorTheme: setColorThemeValue,
       setCustomThemeCss: setCustomThemeCssValue,
     }),
-    [colorTheme, customThemeCss, setColorThemeValue, setCustomThemeCssValue, setThemeValue, theme],
+    [appearance, iconPack, setAppearance, colorTheme, customThemeCss, setColorThemeValue, setCustomThemeCssValue, setThemeValue, theme],
   );
 
   return (
     <ThemeProviderContext.Provider {...props} value={value}>
+      {iconPack === "physical" && (
+        <svg className="pointer-events-none absolute size-0" aria-hidden>
+          <defs>
+            {[
+              ["rk-metal-day", "#89979d", "#4e6068", "#364348"],
+              ["rk-metal-night", "#c3cece", "#a7b5b9", "#8e9c9d"],
+              ["rk-metal-cap", "#f5f8f9", "#d8e1e4", "#a8b4b9"],
+            ].map(([id, glint, face, shade]) => (
+              <linearGradient key={id} id={id} gradientUnits="userSpaceOnUse" x1="0" y1="1" x2="0" y2="23">
+                <stop stopColor={glint} />
+                <stop offset="44%" stopColor={face} />
+                <stop offset="54%" stopColor={shade} />
+                <stop offset="94%" stopColor={face} />
+              </linearGradient>
+            ))}
+          </defs>
+        </svg>
+      )}
       {children}
     </ThemeProviderContext.Provider>
   );

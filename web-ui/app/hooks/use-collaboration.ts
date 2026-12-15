@@ -10,6 +10,12 @@ export interface CollaborationConfig {
   stewardModelId: string | null;
   mainAware: boolean;
   autoFollow: boolean;
+  autoWake: boolean;
+  activeWake: boolean;
+  peerMessaging: boolean;
+  allowRedispatch: boolean;
+  companionSubagents: boolean;
+  autoContinue: boolean;
   enabledSpecialistIds: string[] | null;
   instructions: string;
 }

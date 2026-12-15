@@ -35,37 +35,27 @@ export function SpecialistMemoryReviews({ c }: { c: CompanionController }) {
 }
 
 function Reviews({ c, requests }: { c: CompanionController; requests: Review[] }) {
-  const [now, setNow] = React.useState(Date.now);
-  React.useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
   const [selected, setSelected] = React.useState<string>();
-  const elapsed = Math.max(0, now - c.updatedAt);
-  const live = requests.filter((request) => request.remainingMs > elapsed)
-    .sort((a, b) => a.remainingMs - b.remainingMs);
-  const active = live.find((request) => request.id === selected);
-  const item = active ?? live[0];
+  const active = requests.find((request) => request.id === selected);
+  const item = active ?? requests[0];
   if (!item) return null;
   return (
-    <ReviewCard key={item.id} c={c} item={item} requests={live} open={!!active}
-      select={setSelected} seconds={Math.ceil((item.remainingMs - elapsed) / 1000)} />
+    <ReviewCard key={item.id} c={c} item={item} requests={requests} open={!!active}
+      select={setSelected} />
   );
 }
 
-function ReviewCard({ c, item, requests, open, select, seconds }: {
+function ReviewCard({ c, item, requests, open, select }: {
   c: CompanionController;
   item: Review;
   requests: Review[];
   open: boolean;
   select: (id?: string) => void;
-  seconds: number;
 }) {
   const { t } = useTranslation("page");
   const operation = useOperation(item);
   const dispatch = item.operation === "dispatch";
   const title = dispatch ? operation : operation + " · " + t(item.global ? "memoryApproval.global" : "memoryApproval.assistant");
-  const remaining = t("memoryApproval.remaining", { count: seconds });
   return (
     <div className="mx-auto w-full max-w-3xl shrink-0 px-3 py-1">
       <button type="button" aria-haspopup="dialog" onClick={() => select(item.id)}
@@ -77,14 +67,13 @@ function ReviewCard({ c, item, requests, open, select, seconds }: {
         </span>
         <span className="shrink-0 text-right">
           <strong className="block">{t("memoryApproval.review", { count: requests.length })}</strong>
-          <span className="tabular-nums">{remaining}</span>
         </span>
       </button>
       <Dialog open={open} onOpenChange={(show) => select(show ? item.id : undefined)}>
         <DialogContent className="flex max-h-[88dvh] min-w-0 flex-col overflow-hidden sm:max-w-2xl">
           <DialogHeader className="pr-6">
             <DialogTitle>{title}</DialogTitle>
-            <DialogDescription className="break-words">{dispatch ? t("memoryApproval.dispatchHint") : item.name} · {remaining}</DialogDescription>
+            <DialogDescription className="break-words">{dispatch ? t("memoryApproval.dispatchHint") : item.name}</DialogDescription>
           </DialogHeader>
           {requests.length > 1 && (
             <div className="flex shrink-0 gap-2 overflow-x-auto">

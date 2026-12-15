@@ -306,5 +306,6 @@ class ChatboxImporterTest {
         override fun boardDao() = error("unused")
         override fun codexDialogDao(): me.rerere.rikkihub.data.codex.CodexDialogDao = error("unused")
         override fun boardStewardDao() = error("unused")
+        override fun workDao() = error("unused")
     }
 }

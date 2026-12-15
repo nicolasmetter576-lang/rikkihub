@@ -116,25 +116,26 @@
     "delete_remote_confirm": "Delete workspace \"{{name}}\"? Only the phone's connection settings, encrypted credentials, and local mirror cache will be removed; files on your computer will not be touched.",
     "open": "Open",
     "storage_source": "Storage location",
-    "storage_local": "Phone local storage",
+    "storage_local": "On device",
     "storage_local_desc": "Keep workspace files inside the on-device sandbox.",
-    "storage_remote": "Direct PC connection (SSH / SFTP)",
-    "storage_remote_desc": "Connect directly to a folder and shell on your computer over LAN or Tailscale / ZeroTier—no PC daemon needed.",
+    "storage_remote": "Computer SSH",
+    "storage_remote_desc": "Connect directly to a folder and shell over SSH.",
     "next_remote_setup": "Next: configure PC connection",
     "mode": {
       "normal": "Standard",
       "book": "Book",
-      "minimal": "DeepSeek Harness tools"
+      "minimal": "DSH"
     },
     "mode_desc": {
       "normal": "Files, shell and subagent tools in a Linux environment.",
-      "book": "For writing a book: contents, chapters and word counts, with tools and prompts made for prose. Works without Linux.",
-      "minimal": "Hide workspace read/write/edit/shell and expose only persistent bash and str_replace_editor."
+      "book": "Write chapters and track word counts without Linux.",
+      "minimal": "Use persistent Bash and str_replace_editor instead of the built-in file and shell tools."
     },
     "mode_badge": {
       "book": "Book",
       "minimal": "Harness tools"
-    }
+    },
+    "mode_title": "Mode"
   },
   "remote": {
     "card_title": "Direct PC connection (SSH / SFTP)",
@@ -343,6 +344,7 @@
     "terminal": "Terminal",
     "not_found": "Workspace not found",
     "refresh": "Refresh",
+    "refresh_failed": "Could not refresh the workspace. Showing the last loaded data.",
     "subagent": "Advanced · Legacy subagent resources",
     "subagent_desc": "Configure the general subagent on the assistant page and choose specialists in Collaboration mode. Legacy roles, tools and approvals remain here.",
     "subagent_model": "Legacy workspace model",
@@ -393,7 +395,8 @@
     "first_message_snapshot_depth_desc": "1 lists only the working directory; more levels list subfolders indented. At most 200 entries in total; .git and node_modules are not expanded.",
     "first_message_snapshot_depth_value": "{{count}} levels",
     "first_message_snapshot_depth_value_one": "{{count}} level",
-    "first_message_snapshot_depth_value_other": "{{count}} levels"
+    "first_message_snapshot_depth_value_other": "{{count}} levels",
+    "settings": "Settings"
   },
   "files": {
     "upload_folder": "Import folder",
@@ -670,7 +673,7 @@
     "hint": {
       "SOLO": "The main chat calls specialists as needed.",
       "FUSION": "Choose one dedicated assistant for private chats and follow-up.",
-      "TRINE": "A coordinator follows the conversation and assigns specialists."
+      "TRINE": "The main chat delegates only to the coordinator, who assigns specialists."
     },
     "board": {
       "SOLO": "The board specialist handles one update at a time.",
@@ -682,6 +685,17 @@
     "unavailable": "The selected specialist is disabled or missing. Choose another.",
     "model": "Collaboration model",
     "model_chat": "Follow the main chat",
+    "controls": "Delegation, wake and continuation",
+    "autoWake": "Wake when dependencies are met",
+    "activeWake": "Allow agents to request a wake",
+    "peerMessaging": "Allow direct contact between peers",
+    "allowRedispatch": "Allow downstream delegation",
+    "companionSubagents": "Allow temporary agents for the assistant or coordinator",
+    "autoContinue": "Continue confirmed length truncations",
+    "aiWake": "Tasks wake only on an explicit request from an agent or the user.",
+    "manualWake": "Only you can wake a waiting task.",
+    "independent": "Independent reviewers stay isolated until they reach their own conclusions.",
+    "continueHint": "Applies only to confirmed output limits with a verifiable continuation point.",
     "autoFollow": "Follow the main chat automatically",
     "mainAware": "Let the main chat call and receive messages",
     "hidden": "The main chat stops receiving letters and board notes. Existing history is retained.",

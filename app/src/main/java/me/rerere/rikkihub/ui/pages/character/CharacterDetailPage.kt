@@ -1,7 +1,8 @@
 package me.rerere.rikkihub.ui.pages.character
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import androidx.compose.material3.LocalContentColor
 import me.rerere.rikkihub.ui.components.ui.FormSwitch
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -14,21 +15,21 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.DropdownMenu
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.Checkbox
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.RadioButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -65,7 +66,6 @@ import me.rerere.rikkihub.ui.components.prompt.SectionLabel
 import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
-import me.rerere.rikkihub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
 import kotlin.uuid.Uuid
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -134,7 +134,7 @@ fun CharacterDetailPage(id: String, vm: CharacterVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 navigationIcon = { BackButton() },
                 title = { Text(record?.name.orEmpty().ifBlank { stringResource(R.string.character_page_title) }, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 actions = {
@@ -142,7 +142,7 @@ fun CharacterDetailPage(id: String, vm: CharacterVM = koinViewModel()) {
                         IconButton(onClick = { vm.setFavorite(r.id, !r.card.fav) }) {
                             Icon(
                                 HugeIcons.Star, stringResource(R.string.character_favorite),
-                                tint = if (r.card.fav) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                tint = if (r.card.fav) LocalContentColor.current else LocalContentColor.current.copy(alpha = .5f),
                             )
                         }
                         IconButton(onClick = { menu = true }) { Icon(HugeIcons.MoreVertical, null) }
@@ -158,12 +158,10 @@ fun CharacterDetailPage(id: String, vm: CharacterVM = koinViewModel()) {
                     }
                 },
                 scrollBehavior = scrollBehavior,
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         val r = record
         if (r == null) {

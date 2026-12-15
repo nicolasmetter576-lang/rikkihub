@@ -39,6 +39,7 @@ import kotlinx.serialization.json.JsonObject
 
 private const val REMOTE_MODELS_TIMEOUT_MS = 20_000L
 private const val MAX_MODEL_ID_LENGTH = 512
+private val credentialTargetFields = setOf("type", "baseUrl", "customHeaders", "vertexAI", "useServiceAccount", "location")
 
 @Serializable
 data class CredentialRuntimeStatusDto(
@@ -58,6 +59,9 @@ data class CredentialStatusResponse(
 )
 
 @Serializable
+private data class ProviderEnablement(val enabled: Boolean)
+
+@Serializable
 data class ResetCredentialsRequest(
     val credentialId: String? = null,
 )
@@ -71,6 +75,7 @@ data class TestCredentialRequest(
     val serviceAccountEmail: String? = null,
     val privateKey: String? = null,
     val location: String? = null,
+    val expectedTarget: JsonObject? = null,
 )
 
 @Serializable
@@ -139,6 +144,13 @@ fun Route.providerRoutes(
             )
         }
 
+        put("/{id}/enabled") {
+            val id = call.parameters["id"].toUuid("providerId")
+            val request = call.receive<ProviderEnablement>()
+            val saved = updateProvider(settingsStore, id) { it.copyProvider(enabled = request.enabled) }
+            call.respond(HttpStatusCode.OK, ProviderEnablement(saved.enabled))
+        }
+
         put("/{id}") {
             val id = call.parameters["id"].toUuid("providerId")
             val raw = call.receive<JsonObject>()
@@ -199,9 +211,16 @@ fun Route.providerRoutes(
 
         post("/{id}/credentials/test") {
             val id = call.parameters["id"].toUuid("providerId")
+            val req = call.receive<TestCredentialRequest>()
             val provider = settingsStore.settingsFlow.value.providers.find { it.id == id }
                 ?: throw NotFoundException("Provider not found")
-            val req = call.receive<TestCredentialRequest>()
+            // Check the same masked connection fields the editor saw, before sending a draft credential.
+            if (req.expectedTarget != null &&
+                req.expectedTarget != projectProviderForWeb(provider).filterKeys { it in credentialTargetFields }
+            ) {
+                call.respond(HttpStatusCode.OK, TestCredentialResponse(ok = false, error = "TARGET_CHANGED"))
+                return@post
+            }
             val response = when (req.type.lowercase()) {
                 "api_key" -> testSingleApiKey(providerManager, provider, req)
                 "service_account" -> testSingleServiceAccount(providerManager, provider, req)
@@ -326,13 +345,16 @@ private suspend fun testSingleApiKey(
     req: TestCredentialRequest,
 ): TestCredentialResponse {
     val credId = req.credentialId?.trim()?.takeIf { it.isNotEmpty() } ?: "temp"
-    val resolvedKey = req.key?.trim()?.takeIf { it.isNotEmpty() }
-        ?: provider.effectiveApiKeyEntries().find { it.id == credId }?.key
+    val savedKey = provider.effectiveApiKeyEntries().find { it.id == credId }?.key
+    val resolvedKey = (req.key?.trim()?.takeIf { req.expectedTarget != null || it.isNotEmpty() } ?: savedKey)
+        ?.takeIf { it.isNotBlank() }
         ?: return TestCredentialResponse(ok = false, error = "API key not configured")
-    val entry = ApiKeyEntry(id = credId, key = resolvedKey, enabled = true)
+    // The pool tracks errors by id. A replacement key must not cool down the saved one.
+    val temporary = resolvedKey != savedKey
+    val entry = ApiKeyEntry(id = if (temporary) Uuid.random().toString() else credId, key = resolvedKey, enabled = true)
     val isolated: ProviderSetting = when (provider) {
         is ProviderSetting.OpenAI -> provider.copy(apiKey = "", apiKeys = listOf(entry))
-        is ProviderSetting.Google -> provider.copy(apiKey = "", apiKeys = listOf(entry), vertexAI = false, useServiceAccount = false)
+        is ProviderSetting.Google -> provider.copy(apiKey = "", apiKeys = listOf(entry), useServiceAccount = false)
         is ProviderSetting.Claude -> provider.copy(apiKey = "", apiKeys = listOf(entry))
         else -> throw BadRequestException("Provider does not support API keys")
     }
@@ -344,15 +366,17 @@ private suspend fun testSingleApiKey(
         val models = withTimeout(REMOTE_MODELS_TIMEOUT_MS) {
             providerManager.getProviderByType(isolated).listModels(isolated)
         }
-        providerManager.credentialPool.resetCredential(provider.id.toString(), credId)
+        if (!temporary) providerManager.credentialPool.resetCredential(provider.id.toString(), credId)
         TestCredentialResponse(ok = true, modelCount = models.size)
-    } catch (error: CancellationException) {
-        throw error
     } catch (error: TimeoutCancellationException) {
         TestCredentialResponse(ok = false, error = "Timed out after ${REMOTE_MODELS_TIMEOUT_MS / 1000}s")
+    } catch (error: CancellationException) {
+        throw error
     } catch (error: Throwable) {
         val msg = CreatorProviderTester.mask(error.message ?: error.javaClass.simpleName, secrets)
         TestCredentialResponse(ok = false, error = msg.take(400))
+    } finally {
+        if (temporary) providerManager.credentialPool.resetCredential(provider.id.toString(), entry.id)
     }
 }
 
@@ -369,9 +393,10 @@ private suspend fun testSingleServiceAccount(
     val account = VertexServiceAccount(
         id = credId,
         projectId = req.projectId?.trim()?.takeIf { it.isNotEmpty() } ?: existing?.projectId.orEmpty(),
-        serviceAccountEmail = req.serviceAccountEmail?.trim()?.takeIf { it.isNotEmpty() }
+        serviceAccountEmail = req.serviceAccountEmail?.trim()?.takeIf { req.expectedTarget != null || it.isNotEmpty() }
             ?: existing?.serviceAccountEmail.orEmpty(),
-        privateKey = req.privateKey?.trim()?.takeIf { it.isNotEmpty() } ?: existing?.privateKey.orEmpty(),
+        privateKey = req.privateKey?.trim()?.takeIf { req.expectedTarget != null || it.isNotEmpty() }
+            ?: existing?.privateKey.orEmpty(),
         location = req.location?.trim()?.takeIf { it.isNotEmpty() } ?: existing?.location.orEmpty(),
         enabled = true,
     )
@@ -389,12 +414,14 @@ private suspend fun testSingleServiceAccount(
         withTimeout(REMOTE_MODELS_TIMEOUT_MS) {
             googleProvider.verifyServiceAccountToken(account)
         }
-        providerManager.credentialPool.resetCredential(provider.id.toString(), credId)
+        if (existing != null && existing.serviceAccountEmail == account.serviceAccountEmail && existing.privateKey == account.privateKey) {
+            providerManager.credentialPool.resetCredential(provider.id.toString(), credId)
+        }
         TestCredentialResponse(ok = true)
-    } catch (error: CancellationException) {
-        throw error
     } catch (error: TimeoutCancellationException) {
         TestCredentialResponse(ok = false, error = "Timed out after ${REMOTE_MODELS_TIMEOUT_MS / 1000}s")
+    } catch (error: CancellationException) {
+        throw error
     } catch (error: Throwable) {
         val msg = CreatorProviderTester.mask(error.message ?: error.javaClass.simpleName, secrets)
         TestCredentialResponse(ok = false, error = msg.take(400))

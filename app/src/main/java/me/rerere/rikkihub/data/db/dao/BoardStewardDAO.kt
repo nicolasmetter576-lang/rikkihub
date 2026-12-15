@@ -136,10 +136,23 @@ interface BoardStewardDAO {
     }
 
     @Transaction
-    suspend fun completeReply(row: BoardStewardMessageEntity, mail: List<BoardStewardMailEntity>) {
+    suspend fun settleReply(
+        row: BoardStewardMessageEntity,
+        completeTurn: Boolean = false,
+        mail: List<BoardStewardMailEntity> = emptyList(),
+    ) {
+        // A cancellation can arrive while a previous terminal save is committing in NonCancellable.
+        val previous = messagesBefore(row.conversationId, row.seq + 1, 1).singleOrNull() ?: return
+        if (previous.seq != row.seq || previous.turnSeq != row.turnSeq || previous.status != "RUNNING") return
         upsertMessage(row)
-        mail.forEach { upsertMail(it) }
-        getSteward(row.conversationId)?.let { upsertSteward(it.copy(turnComplete = true)) }
+        if (completeTurn) {
+            mail.forEach { upsertMail(it) }
+            getSteward(row.conversationId)?.let { upsertSteward(it.copy(turnComplete = true)) }
+        } else if (row.status != "DONE" && row.status != "WAITING") {
+            getSteward(row.conversationId)?.takeIf { it.cliSession.isNotBlank() }?.let {
+                upsertSteward(it.copy(cliSession = ""))
+            }
+        }
     }
 
     @Transaction

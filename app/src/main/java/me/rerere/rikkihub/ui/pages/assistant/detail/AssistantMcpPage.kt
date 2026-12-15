@@ -1,13 +1,13 @@
 package me.rerere.rikkihub.ui.pages.assistant.detail
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -18,7 +18,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.ai.McpPicker
 import me.rerere.rikkihub.ui.components.nav.BackButton
-import me.rerere.rikkihub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
 
@@ -34,18 +33,16 @@ fun AssistantMcpPage(id: String) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(stringResource(R.string.assistant_page_tab_mcp))
                 },
                 navigationIcon = {
                     BackButton()
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         val layoutDirection = LocalLayoutDirection.current
         McpPicker(

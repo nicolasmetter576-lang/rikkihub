@@ -23,7 +23,8 @@
     "delete_selected": "删除所选",
     "select_all": "全选本页可删项",
     "load_more": "加载更多（{{loaded}}/{{total}}）",
-    "empty": "没有已上传的附件"
+    "empty": "没有已上传的附件",
+    "no_matches": "没有符合当前筛选条件的附件"
   },
   "col": {
     "name": "文件名",
@@ -56,14 +57,18 @@
   },
   "cleanup": {
     "title": "按时间清理",
-    "description": "清理早于指定天数的附件。服务端逐项核对最新引用（含排队消息与草稿租约），受保护项自动跳过，失败项单独列出。",
+    "description": "清理所有聊天附件，列表的搜索与筛选不会缩小清理范围。",
     "older_than": "{{days}} 天前",
-    "confirm_title": "清理 {{days}} 天前的附件？",
-    "confirm_description": "将扫描 upload 目录中早于 {{days}} 天的全部文件，受保护项会被跳过。",
-    "confirm_notice": "清理过程中每个文件都会重新检查引用；查询失败按受保护处理（不会误删）。",
-    "confirm_action": "开始清理",
+    "confirm_description": "将永久删除早于 {{days}} 天的可删附件。执行时重新核对保护状态，实际释放空间可能变化。",
+    "confirm_action": "永久删除 {{count}} 项 · 约 {{size}}",
     "failed": "清理失败",
-    "truncated": "一次最多处理 2000 项，本次仅处理 {{count}} 项，请重跑"
+    "truncated": "已达到上限，本次仅处理 {{count}} 项。",
+    "estimate": "可删 {{count}} 项 · {{size}}",
+    "protected": "预计跳过 {{count}} 项受保护的附件",
+    "invalid": "另有 {{count}} 项无法安全读取",
+    "limit": "符合条件的附件超过上限。本次仅预估和处理前 2000 项。",
+    "none": "无可清理附件",
+    "estimate_failed": "无法预估可清理附件"
   },
   "result": {
     "title": "处理结果",
@@ -73,7 +78,15 @@
       "skipped": "跳过",
       "failed": "失败"
     },
-    "all_deleted": "全部已删除"
+    "error": {
+      "disk_delete_failed": "未能从磁盘删除文件",
+      "row_cleanup_pending": "文件已不在磁盘上，登记记录尚未清理",
+      "unsafe_path": "无法安全访问文件",
+      "unknown_id": "未找到附件记录",
+      "internal_no_outcome": "未能确认删除结果",
+      "not_found": "未找到附件记录"
+    },
+    "all_deleted": "已完成全部删除"
   },
   "draft": {
     "lease_failed": "草稿附件租约续期失败，附件保护可能在 24 小时后失效"
@@ -82,5 +95,9 @@
     "cancel": "取消",
     "close": "关闭",
     "confirm_delete": "确认删除"
+  },
+  "filter": {
+    "age_all": "全部时间",
+    "age_days": "早于 {{days}} 天"
   }
 }

@@ -20,17 +20,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Card
-import androidx.compose.material3.Checkbox
+import me.rerere.rikkihub.ui.components.ui.Card
+import me.rerere.rikkihub.ui.components.ui.Checkbox
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -952,7 +952,7 @@ private fun WorkspaceAreaSelector(
             SegmentedButton(
                 selected = selected == area,
                 onClick = { onSelected(area) },
-                shape = SegmentedButtonDefaults.itemShape(index, areas.size),
+                shape = segmentShape(index, areas.size),
             ) {
                 Text(label)
             }

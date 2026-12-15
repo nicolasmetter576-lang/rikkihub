@@ -286,6 +286,16 @@ class ConversationSession(
     val generationJob: StateFlow<Job?> = _generationJob.asStateFlow()
     val isGenerating: Boolean get() = _generationJob.value?.isActive == true
 
+    // A wake-up can start after a completed assistant message, before its own first chunk.
+    internal fun collaborationBranch(conversation: Conversation): Conversation {
+        if (!isGenerating) return conversation
+        val reply = replyMessageId.value ?: return conversation
+        val last = conversation.messageNodes.lastOrNull()?.currentMessage
+        return if (last?.id == reply && last.role == MessageRole.ASSISTANT) {
+            conversation.copy(messageNodes = conversation.messageNodes.dropLast(1))
+        } else conversation
+    }
+
     /**
      * 会话树（全分支节点）上是否还有待审批工具调用：!isExecuted 且
      * approvalState is Pending。审批等待期间通常没有 job 在跑，但决策
@@ -380,6 +390,14 @@ class ConversationSession(
     fun release(): Int = refCount.decrementAndGet().also {
         Log.d(TAG, "release $id (refs=$it)")
         if (it <= 0) scheduleIdleCheck()
+    }
+
+    @Synchronized
+    internal fun tryResumeWork(job: Job): Boolean {
+        if (getJob() != null || isCompressing || state.value.hasPendingApproval) return false
+        replyMessageId.value = null
+        setJob(job)
+        return true
     }
 
     @Synchronized

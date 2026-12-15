@@ -69,6 +69,14 @@ class ToolExecutionRoutesTest {
     }
 
     @Test
+    fun coordinationCannotBeMadeParallelByImportedSettingsOrWebOverrides() {
+        val id = BuiltinToolIds.COORDINATE
+        val config = ToolExecutionConfig(parallelOverrides = mapOf(id to true))
+        assertTrue(projectToolExecution(settings.copy(toolExecution = config)).builtinTools.none { it.id == id })
+        assertBadRequest(buildJsonObject { put("builtinOverrides", buildJsonObject { put(id, true) }) })
+    }
+
+    @Test
     fun `merge updates global fields and keeps missing keys`() {
         val merged = mergeToolExecution(settings, buildJsonObject { put("maxParallel", 4) })
         assertEquals(ToolExecutionConfig(maxParallel = 4), merged.toolExecution)

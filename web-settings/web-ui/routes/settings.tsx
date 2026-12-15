@@ -1,91 +1,112 @@
-import { NavLink, Outlet, Link } from "react-router";
-import { ArrowLeft } from "lucide-react";
+import * as React from "react";
+import { NavLink, Outlet, Link, useLocation } from "react-router";
+import { ArrowLeft, Menu } from "lucide-react";
+import { AppearanceIcon, settingIcons } from "~/components/appearance-icon";
+import { Sheet, SheetContent, SheetTitle } from "~/components/ui/sheet";
 import { useTranslation } from "react-i18next";
 
+import { useChatInputStore } from "~/stores";
 import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
 
-/** Settings nav pills; a group with a `title` gets a small label in front, like the titled cards on the App settings page. */
-const NAV_GROUPS: ReadonlyArray<{ title?: string; items: ReadonlyArray<{ to: string; key: string }> }> = [
+const NAV_GROUPS = [
   {
+    title: "nav.conversation",
     items: [
-      { to: "/settings/assistants", key: "nav.assistants" },
-      { to: "/settings/providers", key: "nav.providers" },
-      { to: "/settings/extensions", key: "nav.extensions" },
-      { to: "/settings/skills", key: "nav.skills" },
-      { to: "/settings/subagent-presets", key: "nav.subagent_presets" },
-      { to: "/settings/cache-keep-alive", key: "nav.cache_keep_alive" },
-      { to: "/settings/tool-execution", key: "nav.tool_execution" },
-      { to: "/settings/prompt-templates", key: "nav.prompt_templates" },
-      { to: "/settings/prompt-polish", key: "nav.prompt_polish" },
-      { to: "/settings/global-memory", key: "nav.global_memory" },
-      { to: "/settings/compression", key: "nav.compression" },
-      { to: "/settings/stats", key: "nav.stats" },
-      { to: "/settings/lan-sync", key: "nav.lan_sync" },
+      { to: "/settings/assistants", slot: "setting_page_assistant" },
+      { to: "/settings/subagent-presets", slot: "subagent_library_page_title" },
+      { to: "/settings/extensions", slot: "web_extensions" },
+      { to: "/settings/global-memory", slot: "global_memory_title" },
+      { to: "/settings/compression", slot: "setting_compression_title" },
+    ],
+  },
+  {
+    title: "nav.services",
+    items: [
+      { to: "/settings/providers", slot: "setting_page_providers" },
+      { to: "/settings/cache-keep-alive", slot: "setting_page_cache_keep_alive" },
+      { to: "/settings/skills", slot: "extensions_page_agent_skills" },
+      { to: "/settings/tool-execution", slot: "setting_page_tools" },
+      { to: "/settings/prompt-templates", slot: "prompt_tpl_title" },
+      { to: "/settings/stats", slot: "web_stats" },
+      { to: "/settings/lan-sync", slot: "lan_sync_title" },
     ],
   },
   {
     title: "nav.tavern",
     items: [
-      { to: "/settings/characters", key: "nav.characters" },
-      { to: "/settings/persona", key: "nav.persona" },
+      { to: "/settings/characters", slot: "character_page_title" },
+      { to: "/settings/persona", slot: "persona_page_title" },
     ],
   },
   {
     title: "nav.writing",
     items: [
-      { to: "/settings/tuiqiao", key: "nav.tuiqiao" },
-      { to: "/settings/zaizao", key: "nav.zaizao" },
-      { to: "/settings/qubagu", key: "nav.qubagu" },
-      { to: "/settings/book", key: "nav.book" },
+      { to: "/settings/prompt-polish", slot: "prompt_polish_title" },
+      { to: "/settings/tuiqiao", slot: "tuiqiao_title" },
+      { to: "/settings/zaizao", slot: "zaizao_title" },
+      { to: "/settings/qubagu", slot: "qubagu_title" },
+      { to: "/settings/book", slot: "book_settings_title" },
     ],
   },
-];
+] as const;
 
 export default function SettingsLayout() {
+  const chatPath = useChatInputStore(state => state.chatPath);
   const { t } = useTranslation("settings");
 
-  return (
-    <div className="flex min-h-svh flex-col bg-background">
-      <header className="sticky top-0 z-20 border-b bg-background/90 backdrop-blur">
-        <div className="mx-auto flex w-full max-w-5xl items-center gap-3 px-4 py-3">
-          <Button variant="ghost" size="sm" asChild>
-            <Link to="/">
-              <ArrowLeft className="size-4" />
-              {t("nav.back_to_chat")}
-            </Link>
-          </Button>
-          <h1 className="text-sm font-semibold">{t("nav.title")}</h1>
-        </div>
-        <nav className="mx-auto flex w-full max-w-5xl gap-1 overflow-x-auto px-4 pb-3">
-          {NAV_GROUPS.map((group) => (
-            <div key={group.title ?? "main"} className="flex shrink-0 items-center gap-1">
-              {group.title ? (
-                <span className="ml-2 border-l pl-3 text-xs whitespace-nowrap text-muted-foreground">{t(group.title)}</span>
-              ) : null}
-              {group.items.map((item) => (
-                <NavLink
-                  key={item.to}
-                  to={item.to}
-                  className={({ isActive }) =>
-                    cn(
-                      "rounded-full px-3 py-1 text-sm whitespace-nowrap transition",
-                      isActive
-                        ? "bg-primary text-primary-foreground"
-                        : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                    )
-                  }
-                >
-                  {t(item.key)}
-                </NavLink>
-              ))}
-            </div>
+  const [open, setOpen] = React.useState(false);
+  const { pathname } = useLocation();
+  const navigation = (
+    <nav className="rk-settings-nav" aria-label={t("nav.title")}>
+      {NAV_GROUPS.map(group => (
+        <section key={group.title}>
+          <h2 className="mb-1 px-2 text-xs font-medium text-muted-foreground">{t(group.title)}</h2>
+          {group.items.map(item => (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              onClick={() => setOpen(false)}
+              className={({ isActive }) => cn(
+                "flex items-center gap-2 rounded-md px-2 text-sm transition-colors",
+                isActive ? "bg-accent font-semibold text-accent-foreground" : "hover:bg-accent/60",
+              )}
+            >
+              <AppearanceIcon slot={`settings/${item.slot}`} className="size-5 shrink-0" />
+              {t(`nav.${settingIcons[item.slot][0]}`)}
+            </NavLink>
           ))}
-        </nav>
+        </section>
+      ))}
+    </nav>
+  );
+  const current = NAV_GROUPS.map(group => group.items).flat()
+    .find(item => pathname === item.to || pathname.startsWith(item.to + "/"));
+  return (
+    <div className="rk-management min-h-svh">
+      <header className="rk-tool-bar sticky top-0 z-20">
+        <div className="mx-auto flex h-12 w-full max-w-[1580px] items-center gap-3 px-3">
+          <Button variant="ghost" size="sm" asChild>
+            <Link to={chatPath}><ArrowLeft className="size-4" />{t("nav.back_to_chat")}</Link>
+          </Button>
+          <h1 className="hidden text-sm font-semibold md:block">{t("nav.title")}</h1>
+          <Button variant="ghost" size="sm" className="ml-auto md:hidden" onClick={() => setOpen(true)}>
+            <Menu /> {t(current ? `nav.${settingIcons[current.slot][0]}` : "nav.title")}
+          </Button>
+        </div>
       </header>
-      <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6">
-        <Outlet />
-      </main>
+      <div className="mx-auto grid max-w-[1580px] md:grid-cols-[12.5rem_minmax(0,1fr)]">
+        <aside className="sticky top-12 hidden h-[calc(100svh-3rem)] overflow-y-auto px-3 py-3 md:block">
+          {navigation}
+        </aside>
+        <main className="min-w-0 px-4 py-4 lg:px-6"><Outlet /></main>
+      </div>
+      <Sheet open={open} onOpenChange={setOpen}>
+        <SheetContent side="left" className="w-64 overflow-y-auto px-4 py-5">
+          <SheetTitle>{t("nav.title")}</SheetTitle>
+          {navigation}
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

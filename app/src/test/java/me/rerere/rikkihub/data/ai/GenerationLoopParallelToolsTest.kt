@@ -19,6 +19,9 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.common.prompt.PromptRegistry
+import me.rerere.common.prompt.PromptTemplate
+import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.ai.tools.ToolExecutionConfig
 import me.rerere.rikkihub.data.datastore.Settings
 import org.junit.Assert.assertEquals
@@ -294,23 +297,23 @@ class GenerationLoopParallelToolsTest {
     }
 
     @Test
-    fun `parallel prompt is added only with two parallel tools`() = runBlocking {
+    fun `parallel execution adds no built-in advice and respects user-written text`() = runBlocking {
         val a = tool("a", ToolConcurrency.Parallel)
         val b = tool("b", ToolConcurrency.Parallel)
-        val w = tool("w", ToolConcurrency.Exclusive)
-        val withTwo = Harness(listOf(textStepScript("done")))
-        withTwo.run(listOf(a, b))
-        val system = withTwo.provider.streamMessages.single().first().toText()
-        assertTrue(system.contains(PARALLEL_TOOL_CALLS_PROMPT))
-        assertFalse(system.contains(PARALLEL_SUBAGENTS_PROMPT))
-
-        val withOne = Harness(listOf(textStepScript("done")))
-        withOne.run(listOf(a, w))
-        assertFalse(withOne.provider.streamMessages.single().first().toText().contains(PARALLEL_TOOL_CALLS_PROMPT))
-
-        val off = Harness(listOf(textStepScript("done")), execution = ToolExecutionConfig(parallel = false))
-        off.run(listOf(a, b))
-        assertFalse(off.provider.streamMessages.single().first().toText().contains(PARALLEL_TOOL_CALLS_PROMPT))
+        val pair = listOf(a, b)
+        val harness = Harness(listOf(textStepScript("done")))
+        harness.run(pair)
+        val request = harness.provider.streamMessages.single().joinToString { it.toText() }
+        val data = PromptRegistry.data
+        for (builtin in data.builtins.values) {
+            val texts = PromptTexts.of(builtin, data, "reader")
+            assertFalse(request.contains(texts.text("prompt.f10")))
+            assertEquals(null, parallelToolCallsPrompt(harness.settings.toolExecution, pair, texts))
+        }
+        val custom = PromptTemplate("custom", "custom", entries = mapOf("prompt.f10" to "Review each source."))
+        val texts = PromptTexts.of(custom, data, "reader")
+        assertEquals("Review each source.", parallelToolCallsPrompt(harness.settings.toolExecution, pair, texts))
+        assertEquals(null, parallelToolCallsPrompt(ToolExecutionConfig(parallel = false), pair, texts))
     }
 
     @Test

@@ -1,38 +1,54 @@
 package me.rerere.rikkihub.ui.pages.backup
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SecondaryScrollableTabRow
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.GlyphIcon
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Tick02
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
-import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.components.nav.BackButton
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
+import me.rerere.rikkihub.ui.components.ui.ChoiceButton
+import me.rerere.rikkihub.ui.components.ui.PageTabs
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.backup.components.BackupDialog
 import me.rerere.rikkihub.ui.pages.backup.components.BackupPasswordPromptDialog
@@ -43,8 +59,8 @@ import me.rerere.rikkihub.ui.pages.backup.tabs.LocalSnapshotsTab
 import me.rerere.rikkihub.ui.pages.backup.tabs.ReminderTab
 import me.rerere.rikkihub.ui.pages.backup.tabs.S3Tab
 import me.rerere.rikkihub.ui.pages.backup.tabs.WebDavTab
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import me.rerere.rikkihub.ui.theme.CustomColors
+import me.rerere.rikkihub.ui.theme.AppIcon
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 
@@ -58,55 +74,34 @@ fun BackupPage(vm: BackupVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(stringResource(R.string.backup_page_title))
                 },
                 navigationIcon = {
                     BackButton()
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor
+        containerColor = LocalFinishes.current.linen
     ) { contentPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(contentPadding)
         ) {
-            SecondaryScrollableTabRow(
-                selectedTabIndex = pagerState.currentPage,
-                containerColor = CustomColors.topBarColors.containerColor,
-                edgePadding = 4.dp,
-            ) {
-                Tab(
-                    selected = pagerState.currentPage == 0,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(0) } },
-                    text = { Text(stringResource(R.string.backup_page_import_export)) }
-                )
-                Tab(
-                    selected = pagerState.currentPage == 1,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
-                    text = { Text(stringResource(R.string.backup_page_local_snapshots)) }
-                )
-                Tab(
-                    selected = pagerState.currentPage == 2,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(2) } },
-                    text = { Text(stringResource(R.string.backup_page_webdav_backup)) }
-                )
-                Tab(
-                    selected = pagerState.currentPage == 3,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(3) } },
-                    text = { Text(stringResource(R.string.backup_page_s3_backup)) }
-                )
-                Tab(
-                    selected = pagerState.currentPage == 4,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(4) } },
-                    text = { Text(stringResource(R.string.backup_page_reminder)) }
-                )
-            }
+            val labels = listOf(
+                stringResource(R.string.backup_page_import_export),
+                stringResource(R.string.backup_page_local_snapshots),
+                "WebDAV", "S3",
+                stringResource(R.string.backup_page_reminder),
+            )
+            PageTabs(
+                labels = labels,
+                lineLimit = { if (it == "WebDAV" || it == "S3") 1 else 2 },
+                selectedIndex = pagerState.currentPage,
+                onSelect = { index -> scope.launch { pagerState.animateScrollToPage(index) } },
+            )
 
             HorizontalPager(
                 state = pagerState,
@@ -175,6 +170,46 @@ fun BackupPage(vm: BackupVM = koinViewModel()) {
 }
 
 @Composable
+internal fun <T> BackupItemChoices(
+    records: T,
+    attachments: T,
+    selected: Collection<T>,
+    onChange: (T, Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).height(IntrinsicSize.Min),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        listOf(records to R.string.backup_page_chat_records, attachments to R.string.backup_page_attachments)
+            .forEach { (item, title) ->
+                val checked = item in selected
+                ChoiceButton(
+                    selected = checked,
+                    onClick = { onChange(item, !checked) },
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    role = Role.Checkbox,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(5.dp),
+                    height = 40.dp,
+                    contentPadding = PaddingValues(horizontal = 5.dp, vertical = 6.dp),
+                ) {
+                    if (checked) {
+                        AppIcon(HugeIcons.Tick02, null, Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(
+                        text = stringResource(title),
+                        textAlign = TextAlign.Center,
+                        style = MaterialTheme.typography.labelLarge,
+                        autoSize = TextAutoSize.StepBased(11.sp, 14.sp, .5.sp),
+                        maxLines = 2,
+                    )
+                }
+            }
+    }
+}
+
+@Composable
 internal fun WorkspaceBackupNotice() {
     val repository = koinInject<WorkspaceRepository>()
     val count by remember(repository) {
@@ -183,15 +218,20 @@ internal fun WorkspaceBackupNotice() {
     if (count == 0) return
 
     val nav = LocalNavController.current
-    Text(
-        text = stringResource(R.string.backup_page_workspaces_excluded, count),
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { nav.navigate(Screen.Workspaces) }
+            .clickable(role = Role.Button) { nav.navigate(Screen.Workspaces) }
             .padding(vertical = 4.dp),
-        color = MaterialTheme.colorScheme.primary,
-        autoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = 12.sp),
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-    )
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.backup_page_workspaces_excluded, count),
+            modifier = Modifier.weight(1f),
+            color = MaterialTheme.colorScheme.primary,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        GlyphIcon(Glyphs.Forward, null, size = 15.dp, tint = MaterialTheme.colorScheme.primary)
+    }
 }

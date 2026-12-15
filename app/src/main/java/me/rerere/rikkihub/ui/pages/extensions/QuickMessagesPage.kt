@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.pages.extensions
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,15 +13,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import androidx.compose.material3.Card
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.Card
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -64,19 +64,17 @@ fun QuickMessagesPage(vm: QuickMessagesVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.assistant_page_quick_messages)) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { showAddDialog = true }) {
-                Icon(HugeIcons.Add01, contentDescription = null)
+            Button(onClick = { showAddDialog = true }, modifier = Modifier.size(48.dp), contentPadding = PaddingValues(0.dp)) {
+                Icon(HugeIcons.Add01, contentDescription = stringResource(R.string.quick_messages_page_add_title))
             }
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize(),

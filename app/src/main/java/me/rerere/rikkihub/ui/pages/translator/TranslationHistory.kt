@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.pages.translator
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.finish
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,7 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
@@ -48,7 +50,7 @@ fun TranslationHistoryHeader(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 8.dp, top = 12.dp),
+            .padding(start = 4.dp, top = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -109,7 +111,7 @@ fun TranslationHistoryItem(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.errorContainer, MaterialTheme.shapes.large)
+                    .background(MaterialTheme.colorScheme.errorContainer, MaterialTheme.shapes.medium)
                     .padding(horizontal = 20.dp),
                 contentAlignment = Alignment.CenterEnd,
             ) {
@@ -123,12 +125,16 @@ fun TranslationHistoryItem(
     ) {
         Surface(
             onClick = onClick,
-            shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = MaterialTheme.shapes.medium,
+            color = LocalFinishes.current.paper,
+            contentColor = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.fillMaxWidth(),
         ) {
+            val face = LocalFinishes.current
             Column(
-                modifier = Modifier.padding(16.dp),
+                modifier = Modifier.fillMaxWidth()
+                    .finish(face.group, MaterialTheme.shapes.medium, rim = face.rim, light = face.light)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(

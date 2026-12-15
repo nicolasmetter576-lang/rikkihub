@@ -11,5 +11,5 @@ object AppSpacing {
     val lg = 20.dp
 }
 
-/** 顶栏高度：Kelivo（Flutter 默认）56dp，M3 默认 64dp */
+val AppCompactTopBarHeight = 44.dp
 val AppTopBarHeight = 56.dp

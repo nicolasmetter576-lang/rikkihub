@@ -5,26 +5,30 @@ import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.data.cli.str
 import me.rerere.rikkihub.utils.JsonInstant
 
 /** The same call arrives as a provider tool or a native tool inside the managed ACP bridge. */
 internal fun UIMessagePart.Tool.isSynchronousCompanionRequest(): Boolean {
     if (isExecuted || isPending) return false
-    val acp = AcpParts.isAcpTool(this)
-    if (!acp && toolName != "companion_request") return false
-    val raw = runCatching { JsonInstant.parseToJsonElement(input) as? JsonObject }.getOrNull() ?: return false
-    fun JsonObject.string(key: String) = (get(key) as? JsonPrimitive)?.content
-    val args = if (acp) {
-        val server = raw.string("ServerName") ?: raw.string("serverName") ?: raw.string("server_name")
-        if (server != null && server != AcpLocalBridge.SERVER_NAME) return false
-        val name = raw.string("ToolName") ?: raw.string("toolName") ?: raw.string("tool_name")
-            ?: toolName.removePrefix(AcpParts.TOOL_PREFIX)
-        if (name != AcpLocalBridge.NATIVE_PREFIX + "companion_request") return false
-        when (val arguments = raw["Arguments"] ?: raw["arguments"]) {
-            is JsonObject -> arguments
-            is JsonPrimitive -> runCatching { JsonInstant.parseToJsonElement(arguments.content) as? JsonObject }.getOrNull()
-            else -> raw
-        }
-    } else raw
-    return args?.string("mode") == "sync"
+    val args = when {
+        AcpParts.isAcpTool(this) -> bridgeArguments(AcpLocalBridge.NATIVE_PREFIX + "companion_request")
+        toolName == "companion_request" -> inputAsJson() as? JsonObject
+        else -> null
+    }
+    return args?.str("mode") == "sync"
+}
+
+private fun UIMessagePart.Tool.bridgeArguments(expected: String): JsonObject? {
+    val raw = inputAsJson() as? JsonObject ?: return null
+    val server = raw.str("ServerName") ?: raw.str("serverName") ?: raw.str("server_name")
+    if (server != null && server != AcpLocalBridge.SERVER_NAME) return null
+    val name = raw.str("ToolName") ?: raw.str("toolName") ?: raw.str("tool_name")
+        ?: toolName.removePrefix(AcpParts.TOOL_PREFIX)
+    if (name != expected) return null
+    return when (val arguments = raw["Arguments"] ?: raw["arguments"]) {
+        is JsonObject -> arguments
+        is JsonPrimitive -> runCatching { JsonInstant.parseToJsonElement(arguments.content) as? JsonObject }.getOrNull()
+        else -> raw
+    }
 }

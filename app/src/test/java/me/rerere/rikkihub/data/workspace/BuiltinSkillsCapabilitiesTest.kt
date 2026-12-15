@@ -4,7 +4,9 @@ import me.rerere.workspace.LocalWorkspaceBackend
 import java.io.File
 import java.lang.reflect.Proxy
 import kotlinx.coroutines.runBlocking
+import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolCaller
+import me.rerere.rikkihub.data.ai.tools.withWorkspaceSubagentTools
 import me.rerere.rikkihub.data.ai.tools.createWorkspaceToolSnapshot
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
@@ -44,21 +46,25 @@ class BuiltinSkillsCapabilitiesTest {
             row = row.copy(harnessMinimal = minimal, exposeSkills = exposed)
             val targets = repository.executionMountTargets(row.id)
             assertEquals(if (exposed) setOf("/skills", "/builtin_skills") else emptySet<String>(), targets)
-            for (caller in listOf(WorkspaceToolCaller.PARENT, WorkspaceToolCaller.SUBAGENT_CHILD)) {
-                val slice = createWorkspaceToolSnapshot(row, repository, cwd = "/workspace/project", caller = caller,
-                    includeSubagent = caller == WorkspaceToolCaller.PARENT, loadWorkspace = { row }, exposedTargets = targets)
+            val parent = createWorkspaceToolSnapshot(
+                row, repository, cwd = "/workspace/project", caller = WorkspaceToolCaller.PARENT,
+                includeSubagent = true, loadWorkspace = { row }, exposedTargets = targets,
+            )
+            val child = withWorkspaceSubagentTools(
+                row.id, repository, cwd = "/workspace/project", filesScope = null,
+                persistentBashSessionManager = null, bookStore = null, runner = null,
+                texts = PromptTexts.ORIGINAL_EN, preset = null, loadWorkspace = { row },
+            ) { snapshot -> snapshot() }
+            for (slice in listOf(parent, child)) {
                 assertEquals(targets, slice.capabilities.exposedTargets)
                 assertTrue(slice.tools.isEmpty())
                 assertTrue(slice.capabilities.instructionsEligible)
                 assertEquals("/workspace/project", slice.capabilities.instructionsCwd)
             }
         }
-        // Both actual production snapshot entry points pass this repository table,
-        // rather than silently reverting to the entity's old /skills-only desired set.
+        // The parent factory must use the same paired table as the subagent entry point.
         fun source(path: String) = sequenceOf(File(path), File("../$path")).first { it.isFile }.readText()
         assertTrue(source("app/src/main/java/me/rerere/rikkihub/data/ai/tools/ChatToolFactory.kt")
             .contains("workspaceRepository.executionMountTargets(entity, filesScope)"))
-        assertTrue(source("app/src/main/java/me/rerere/rikkihub/data/ai/tools/ControlledWorkspaceSubagent.kt")
-            .contains("exposedTargets = repository.executionMountTargets(latest, filesScope)"))
     }
 }

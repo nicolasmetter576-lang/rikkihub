@@ -4,9 +4,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -38,7 +38,7 @@ fun ProviderConfigure(
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 ProviderSetting.Types.forEachIndexed { index, type ->
                     SegmentedButton(
-                        shape = SegmentedButtonDefaults.itemShape(
+                        shape = segmentShape(
                             index = index,
                             count = ProviderSetting.Types.size
                         ),
@@ -326,7 +326,7 @@ private fun ProviderConfigureClaude(
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
             ClaudePromptCacheTtl.entries.forEachIndexed { index, ttl ->
                 SegmentedButton(
-                    shape = SegmentedButtonDefaults.itemShape(
+                    shape = segmentShape(
                         index = index,
                         count = ClaudePromptCacheTtl.entries.size
                     ),

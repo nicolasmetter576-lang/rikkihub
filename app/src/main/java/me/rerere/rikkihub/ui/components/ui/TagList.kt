@@ -11,10 +11,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import androidx.compose.material3.Icon
-import androidx.compose.material3.InputChip
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,9 +55,9 @@ fun TagsInput(
     ) {
         // 显示已选择的tags
         selectedTags.fastForEach { tag ->
-            InputChip(onClick = {}, label = {
+            AssistChip(onClick = {}, label = {
                 Text(tag.name)
-            }, selected = false, trailingIcon = {
+            }, trailingIcon = {
                 Icon(
                     imageVector = HugeIcons.Cancel01,
                     contentDescription = null,
@@ -125,13 +123,13 @@ fun TagsInput(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         unselectedTags.forEach { tag ->
-                            InputChip(
+                            AssistChip(
                                 onClick = {
                                     onValueChange(value + tag.id, tags)
                                     showAddDialog = false
                                     tagName = ""
                                     showError = false
-                                }, label = { Text(tag.name) }, selected = false
+                                }, label = { Text(tag.name) }
                             )
                         }
                     }

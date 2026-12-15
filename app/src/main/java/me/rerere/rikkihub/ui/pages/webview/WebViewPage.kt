@@ -1,6 +1,5 @@
 package me.rerere.rikkihub.ui.pages.webview
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Bug01
@@ -17,13 +16,13 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
@@ -84,7 +83,7 @@ fun WebViewPage(url: String, contentId: String) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(
                         text = state.pageTitle?.takeIf { it.isNotEmpty() } ?: state.currentUrl
@@ -141,7 +140,6 @@ fun WebViewPage(url: String, contentId: String) {
                         }
                     }
                 },
-                expandedHeight = AppTopBarHeight,
             )
         }
     ) {

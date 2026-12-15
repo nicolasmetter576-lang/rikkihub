@@ -28,13 +28,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.ContainedLoadingIndicator
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
 import me.rerere.rikkihub.ui.components.ui.FilledTonalIconButton
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -157,15 +157,13 @@ internal fun MediaCreationRecordItem(
                     Modifier
                 }
             ),
-        // 内容离边 16dp，里面的小块圆角 12dp，和外圈同心
-        shape = MaterialTheme.shapes.extraLarge,
+        shape = MaterialTheme.shapes.medium,
         colors = CustomColors.cardColors,
         border = if (selected ?: editing) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
     ) {
         Box {
             Column(
-                // 最后一行按钮自带 8dp 的点击留白，底部补 8dp 后看起来和其它三边一样是 16dp
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 8.dp),
+                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 RecordInput(
@@ -360,7 +358,7 @@ private fun RecordProgress(record: MediaCreationRecord, preview: BitmapPainter?)
     }
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.small,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
@@ -393,7 +391,7 @@ private fun RecordFailure(record: MediaCreationRecord) {
         } else {
             MaterialTheme.colorScheme.onErrorContainer
         },
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.small,
         modifier = Modifier.fillMaxWidth(),
     ) {
         SelectionContainer {
@@ -807,8 +805,6 @@ private fun ActionChip(text: String, icon: ImageVector, onClick: () -> Unit) {
     val height = ButtonDefaults.ExtraSmallContainerHeight
     FilledTonalButton(
         onClick = onClick,
-        // 按下时圆角收紧
-        shapes = ButtonDefaults.shapesFor(height),
         modifier = Modifier.heightIn(min = height),
         colors = ButtonDefaults.filledTonalButtonColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
@@ -835,8 +831,6 @@ private fun ActionIcon(
         Tooltip(tooltip = { Text(text) }) {
             FilledTonalIconButton(
                 onClick = onClick,
-                // 按下时圆角收紧
-                shapes = IconButtonDefaults.shapes(),
                 modifier = Modifier.size(
                     IconButtonDefaults.extraSmallContainerSize(IconButtonDefaults.IconButtonWidthOption.Wide)
                 ),

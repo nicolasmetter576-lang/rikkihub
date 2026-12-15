@@ -344,7 +344,7 @@ class AgyPreviewAndTraceRegressionTest {
             writeToDisk = false,
         )
         assertTrue(prepared.preview.systemPromptText.contains("SCOPED_AGENT_BODY_OK"))
-        assertTrue(prepared.preview.generatedAgentFrontmatter.contains("name: editor"))
+        assertTrue(prepared.preview.generatedAgentFrontmatter.contains("name: rikkihub-ws-editor"))
     }
 
     @Test

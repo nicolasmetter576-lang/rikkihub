@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.datastore
 
+import me.rerere.rikkihub.ui.theme.Appearance
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -40,6 +41,7 @@ internal object SettingsFieldMerge {
             return incoming.copy(readRevision = latest.readRevision, readEpoch = latest.readEpoch)
         }
 
+        val sameAppearance = base.appearance == next.appearance
         val sameLorebooks = base.lorebooks === next.lorebooks || base.lorebooks == next.lorebooks
         val sameProviders = base.providers === next.providers || base.providers == next.providers
         val samePromptLibrary = base.promptLibrary === next.promptLibrary || base.promptLibrary == next.promptLibrary
@@ -47,10 +49,11 @@ internal object SettingsFieldMerge {
         val samePromptTemplates = base.promptTemplates === next.promptTemplates || base.promptTemplates == next.promptTemplates
 
         fun stripUnchangedHeavyFields(s: Settings): Settings {
-            if (!sameLorebooks && !sameProviders && !sameAssistants && !samePromptLibrary && !sameTavern && !samePromptTemplates) {
+            if (!sameAppearance && !sameLorebooks && !sameProviders && !sameAssistants && !samePromptLibrary && !sameTavern && !samePromptTemplates) {
                 return s
             }
             return s.copy(
+                appearance = if (sameAppearance) Appearance() else s.appearance,
                 promptTemplates = if (samePromptTemplates) emptyList() else s.promptTemplates,
                 lorebooks = if (sameLorebooks) emptyList() else s.lorebooks,
                 providers = if (sameProviders) emptyList() else s.providers,
@@ -80,6 +83,7 @@ internal object SettingsFieldMerge {
         }
         val merged = JsonInstant.decodeFromJsonElement(Settings.serializer(), JsonObject(result))
         return merged.copy(
+            appearance = if (sameAppearance) latest.appearance else merged.appearance,
             lorebooks = if (sameLorebooks) latest.lorebooks else merged.lorebooks,
             providers = if (sameProviders) latest.providers else merged.providers,
             assistants = if (sameAssistants) latest.assistants else merged.assistants,

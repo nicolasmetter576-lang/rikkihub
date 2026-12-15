@@ -138,7 +138,7 @@ export default defineConfig({
   },
   server: {
     fs: {
-      allow: [projectRoot, overlayDir],
+      allow: [projectRoot, overlayDir, path.resolve(projectRoot, "../app/src/main/res/drawable-nodpi")],
     },
     proxy: {
       // Dev-only /api proxy (pnpm dev → local Ktor). The app web server

@@ -4,4 +4,9 @@
     <string name="companion_continue_title">「%1$s」に処理を再開させますか？</string>
     <string name="companion_continue_message">前回の進捗を確認してから作業を続けます。ファイルやメモリなどへの変更は自動では元に戻りません。メインのチャットが前回の同期リクエストの返答を再び待つことはありません。</string>
     <string name="companion_continue_unavailable">再開できません。タスク、役割、ボード、分岐に変更がないか確認し、もう一度依頼してください。</string>
+    <string name="companion_background">バックグラウンドへ</string>
+    <string name="companion_in_background">%1$s がバックグラウンドで処理中</string>
+    <string name="companion_wait_task">タスクの結果を待つ</string>
+    <string name="companion_tool_info">ツールの詳細 · %1$s</string>
+    <string name="companion_read_result">長い結果の読み取り · %1$d ページ目</string>
 </resources>

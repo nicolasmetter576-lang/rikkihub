@@ -25,6 +25,8 @@ data class SendMessageRequest(
     val diceIds: List<String>? = null,
     val answer: Boolean = true,
     val previewToken: String? = null,
+    val initialTitle: String? = null,
+    val expectedAssistantId: String? = null,
 )
 
 @Serializable
@@ -45,7 +47,8 @@ data class ToolApprovalRequest(
 
 @Serializable
 data class EditMessageRequest(
-    val parts: List<UIMessagePart>
+    val parts: List<UIMessagePart>,
+    val revokeAffectedCheckpoints: Boolean = false,
 )
 
 @Serializable
@@ -188,6 +191,8 @@ data class TranslateMessageRequest(
 @Serializable
 data class ConversationListDto(
     val id: String,
+    val generation: Long,
+    val revision: Long,
     val assistantId: String,
     val title: String,
     val isPinned: Boolean,
@@ -452,6 +457,8 @@ data class WorkspaceUpdateEvent(
 
 fun Conversation.toListDto(isGenerating: Boolean = false) = ConversationListDto(
     id = id.toString(),
+    generation = generation,
+    revision = revision,
     assistantId = assistantId.toString(),
     title = title,
     isPinned = isPinned,

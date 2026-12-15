@@ -13,8 +13,8 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.FilterChip
+import me.rerere.rikkihub.ui.components.ui.Checkbox
+import me.rerere.rikkihub.ui.components.ui.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
@@ -25,7 +25,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -36,7 +35,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlinx.coroutines.delay
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.tools.MemoryToolNames
 import me.rerere.rikkihub.data.ai.tools.SpecialistApprovals
@@ -51,19 +49,12 @@ internal fun SpecialistMemoryReviews(conversationId: String) {
     val approvals = koinInject<SpecialistApprovals>()
     val pending by approvals.pending.collectAsStateWithLifecycle()
     val requests = remember(conversationId, pending) {
-        pending.filter { it.conversationId == conversationId }.sortedBy { it.expiresAt }
+        pending.filter { it.conversationId == conversationId }
     }
     if (requests.isEmpty()) return
-    val now by produceState(System.currentTimeMillis(), conversationId) {
-        while (true) {
-            value = System.currentTimeMillis()
-            delay(1000)
-        }
-    }
-    val live = requests.filter { it.expiresAt > now }
-    val first = live.firstOrNull() ?: return
+    val first = requests.firstOrNull() ?: return
     var selected by remember(conversationId) { mutableStateOf<String?>(null) }
-    val review = live.singleOrNull { it.id == selected }
+    val review = requests.singleOrNull { it.id == selected }
     val item = review ?: first
     val dispatch = item.operation == "dispatch"
     val title = if (dispatch) stringResource(R.string.dispatch_confirm_model, item.name) else {
@@ -76,7 +67,6 @@ internal fun SpecialistMemoryReviews(conversationId: String) {
         val target = stringResource(if (item.global) R.string.specialist_memory_global else R.string.specialist_memory_current)
         "$operation · $target"
     }
-    val remaining = stringResource(R.string.specialist_memory_time, (item.expiresAt - now + 999) / 1000)
     val destructive = !dispatch && (item.operation == MemoryToolNames.DELETE || item.before != null && item.after.isNullOrBlank())
     Surface(
         Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
@@ -94,8 +84,7 @@ internal fun SpecialistMemoryReviews(conversationId: String) {
                     style = MaterialTheme.typography.bodySmall)
             }
             Column(horizontalAlignment = Alignment.End) {
-                Text(stringResource(R.string.specialist_memory_review, live.size), style = MaterialTheme.typography.labelLarge)
-                Text(remaining, style = MaterialTheme.typography.labelSmall)
+                Text(stringResource(R.string.specialist_memory_review, requests.size), style = MaterialTheme.typography.labelLarge)
             }
         }
     }
@@ -117,9 +106,9 @@ internal fun SpecialistMemoryReviews(conversationId: String) {
             Modifier.fillMaxWidth().heightIn(max = 600.dp).padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (live.size > 1) {
+            if (requests.size > 1) {
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    live.forEachIndexed { index, request ->
+                    requests.forEachIndexed { index, request ->
                         FilterChip(
                             selected = request.id == item.id,
                             onClick = { selected = request.id },
@@ -130,7 +119,6 @@ internal fun SpecialistMemoryReviews(conversationId: String) {
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                Text(remaining, style = MaterialTheme.typography.labelMedium)
             }
             key(item.id) {
                 var confirmed by remember { mutableStateOf(false) }

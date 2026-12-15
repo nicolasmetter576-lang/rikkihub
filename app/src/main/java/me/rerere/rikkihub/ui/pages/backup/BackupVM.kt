@@ -42,6 +42,7 @@ import me.rerere.rikkihub.data.sync.RestoreReceipt
 import me.rerere.rikkihub.data.sync.RestoreSource
 import me.rerere.rikkihub.data.sync.S3BackupItem
 import me.rerere.rikkihub.data.sync.S3Sync
+import me.rerere.rikkihub.data.sync.s3.S3Config
 import me.rerere.rikkihub.data.sync.UnsupportedBackupEncryptionVersionException
 import me.rerere.rikkihub.data.sync.importer.ChatboxImporter
 import me.rerere.rikkihub.data.sync.importer.CherryStudioProviderImporter
@@ -109,6 +110,14 @@ class BackupVM(
     val webDavBackupItems = MutableStateFlow<UiState<List<WebDavBackupItem>>>(UiState.Idle)
     val s3BackupItems = MutableStateFlow<UiState<List<S3BackupItem>>>(UiState.Idle)
     val localBackupItems = MutableStateFlow(WebDavConfig.BackupItem.entries.toList())
+
+    // File picker results can outlive the activity. Keep the selection and password in memory only.
+    internal class LocalExport(val items: List<WebDavConfig.BackupItem>, val password: String?) {
+        val encrypted = !password.isNullOrEmpty()
+    }
+
+    internal var pendingLocalExport: LocalExport? = null
+    internal var pendingRestoreItems: List<WebDavConfig.BackupItem>? = null
 
     private val _snapshots = MutableStateFlow<List<LocalSnapshotEntry>>(emptyList())
     val snapshots: StateFlow<List<LocalSnapshotEntry>> = _snapshots.asStateFlow()
@@ -252,7 +261,7 @@ class BackupVM(
         }
     }
 
-    suspend fun startLocalRestoreFromUri(uri: Uri, displayName: String) {
+    suspend fun startLocalRestoreFromUri(uri: Uri, displayName: String, items: List<WebDavConfig.BackupItem>) {
         ensureNoPendingRestore()
         val tempFile = withContext(Dispatchers.IO) {
             val tmp = File.createTempFile("local_restore_", ".tmp", BackupManager.backupTempDir(context))
@@ -271,8 +280,8 @@ class BackupVM(
         val session = RestoreSession(
             source = RestoreSource.LOCAL,
             displayName = displayName,
-            includeDatabase = WebDavConfig.BackupItem.DATABASE in localBackupItems.value,
-            includeFiles = WebDavConfig.BackupItem.FILES in localBackupItems.value,
+            includeDatabase = WebDavConfig.BackupItem.DATABASE in items,
+            includeFiles = WebDavConfig.BackupItem.FILES in items,
             archiveFile = tempFile,
             ownsArchiveFile = true,
         )
@@ -578,11 +587,11 @@ class BackupVM(
 
     // ---------- 导出与第三方导入 ----------
 
-    suspend fun exportToUri(targetUri: Uri, encryptPassword: String?) {
+    internal suspend fun exportToUri(targetUri: Uri, request: LocalExport) {
         val exportFile = backupManager.createBackup(
-            includeDatabase = WebDavConfig.BackupItem.DATABASE in localBackupItems.value,
-            includeFiles = WebDavConfig.BackupItem.FILES in localBackupItems.value,
-            encryptPassword = encryptPassword,
+            includeDatabase = WebDavConfig.BackupItem.DATABASE in request.items,
+            includeFiles = WebDavConfig.BackupItem.FILES in request.items,
+            encryptPassword = request.password,
         )
         try {
             withContext(Dispatchers.IO) {
@@ -710,8 +719,8 @@ class BackupVM(
         webDavSync.testConnection(settings.value.webDavConfig)
     }
 
-    suspend fun backup(encryptPassword: String? = null) {
-        webDavSync.backup(settings.value.webDavConfig, encryptPassword)
+    suspend fun backup(config: WebDavConfig, encryptPassword: String?) {
+        webDavSync.backup(config, encryptPassword)
         recordBackupTime()
     }
 
@@ -740,8 +749,8 @@ class BackupVM(
         s3Sync.testS3(settings.value.s3Config)
     }
 
-    suspend fun backupToS3(encryptPassword: String? = null) {
-        s3Sync.backupToS3(settings.value.s3Config, encryptPassword)
+    suspend fun backupToS3(config: S3Config, encryptPassword: String?) {
+        s3Sync.backupToS3(config, encryptPassword)
         recordBackupTime()
     }
 

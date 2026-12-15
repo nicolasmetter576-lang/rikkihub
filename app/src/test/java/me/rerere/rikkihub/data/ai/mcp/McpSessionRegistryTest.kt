@@ -704,4 +704,41 @@ class McpSessionRegistryTest {
             assertEquals("tool-done", output)
         }
     }
+
+    @Test
+    fun revokedThenReenabledToolDoesNotDeliverAnOldResponse() = runTest {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        withRegistryFixture(transportFactory = {
+            InMemoryMcpTransport(
+                toolsProvider = { listOf(sampleTool()) },
+                onCallTool = {
+                    entered.complete(Unit)
+                    release.await()
+                    CallToolResult(content = listOf(TextContent("private result")))
+                },
+            )
+        }) { settings, _, registry, _, _ ->
+            val server = McpServerConfig.StreamableHTTPServer(
+                commonOptions = McpCommonOptions(name = "shared"),
+                url = "https://worker.example.com/mcp",
+            )
+            settings.update { it.copy(mcpServers = listOf(server)) }
+            registry.reconcile(settings.settingsFlow.value.mcpServers)
+            runCurrent()
+            val registered = settings.settingsFlow.value.mcpServers.single()
+            val request = CompletableDeferred<Result<CallToolResult>>()
+            launch { request.complete(runCatching { registry.callTool(server.id, "search", buildJsonObject {}) }) }
+            runCurrent()
+            assertTrue(entered.isCompleted)
+            val disabled = registered.clone(commonOptions = registered.commonOptions.copy(
+                tools = registered.commonOptions.tools.map { it.copy(enable = false) },
+            ))
+            settings.update { it.copy(mcpServers = listOf(disabled)) }
+            settings.update { it.copy(mcpServers = listOf(registered)) }
+            release.complete(Unit)
+            runCurrent()
+            assertTrue(request.await().exceptionOrNull() is McpClientUnavailableException)
+        }
+    }
 }

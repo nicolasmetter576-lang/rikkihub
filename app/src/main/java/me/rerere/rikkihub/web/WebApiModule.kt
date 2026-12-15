@@ -274,7 +274,7 @@ private fun Route.installApiRoutes(
         filesManager = filesManager,
         workspaceRepository = workspaceRepository,
     )
-    collaborationRoutes(chatService, settingsStore, conversationRepo, workspaceRepository)
+    collaborationRoutes(chatService, settingsStore, conversationRepo, workspaceRepository, authConfigProvider)
     companionRoutes(chatService, settingsStore, conversationRepo, filesManager, authConfigProvider, workspaceRepository)
     workspaceAgyGuardRoutes(
         workspaceRepository = workspaceRepository,
@@ -286,7 +286,7 @@ private fun Route.installApiRoutes(
     folderRoutes(chatService, folderRepo, settingsStore)
     eventsRoutes(chatService, conversationRepo, folderRepo, settingsStore, workspaceRepository, subagentPresetRepository = subagentPresetRepository,
         creatorProposalChanges = managementRuntime?.proposalChanges,
-        acpSessionManager = acpSessionManager)
+        acpSessionManager = acpSessionManager, authConfigProvider = authConfigProvider)
     settingsRoutes(settingsStore, workspaceRepository = workspaceRepository, authConfigProvider = authConfigProvider)
     installWebSettingsRoutes(
         settingsStore,

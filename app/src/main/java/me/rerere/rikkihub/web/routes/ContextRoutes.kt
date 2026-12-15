@@ -33,7 +33,12 @@ import kotlin.uuid.Uuid
 private data class PreviewDraft(val role: String, val parts: List<UIMessagePart> = emptyList())
 
 @Serializable
-private data class RecordSearch(val query: String = "", val anchor: String? = null, val offset: Int = 0)
+private data class RecordSearch(
+    val query: String = "",
+    val anchor: String? = null,
+    val offset: Int = 0,
+    val runId: String? = null,
+)
 
 @Serializable
 private data class RecordSettings(
@@ -146,7 +151,10 @@ internal fun Route.contextRoutes(
             val id = call.contextId()
             val search = call.receive<RecordSearch>()
             if (search.offset < 0) throw BadRequestException("Invalid offset")
-            call.respond(ContextJournal.page(id, search.query, search.anchor, search.offset))
+            if (search.runId != null && (search.query.isNotEmpty() || search.anchor != null || search.offset != 0)) {
+                throw BadRequestException("An exact run lookup cannot be combined with a group search")
+            }
+            call.respond(ContextJournal.page(id, search.query, search.anchor, search.offset, search.runId))
         }
 
         get("/related/{messageId}") {

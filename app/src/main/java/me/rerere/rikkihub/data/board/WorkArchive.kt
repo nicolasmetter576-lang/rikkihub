@@ -1,0 +1,170 @@
+package me.rerere.rikkihub.data.board
+
+import androidx.room.withTransaction
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import me.rerere.rikkihub.data.db.AppDatabase
+import java.io.OutputStream
+import java.security.MessageDigest
+import kotlin.uuid.Uuid
+
+/** The manifest pins its blocks before staging. Only the publishing transaction makes it readable. */
+internal class WorkArchive(private val db: AppDatabase) {
+    private val dao = db.workDao()
+
+    suspend fun fingerprint(text: String): Pair<String, Long> = withContext(Dispatchers.Default) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var size = 0L
+        encode(text) { _, bytes ->
+            digest.update(bytes)
+            size += bytes.size
+        }
+        digest.digest().toHexString() to size
+    }
+
+    suspend fun stage(
+        conversationId: String,
+        taskId: String?,
+        label: String,
+        text: String,
+        fingerprint: Pair<String, Long>? = null,
+    ): WorkVersion = withContext(Dispatchers.Default) {
+        val (hash, size) = fingerprint ?: fingerprint(text)
+        val id = Uuid.random().toString()
+        val staged = WorkVersion(
+            id = id, documentId = id, version = 1, conversationId = conversationId,
+            taskId = taskId, label = label, createdAt = System.currentTimeMillis(),
+            kind = "STAGING", sha256 = hash, bytes = size,
+        )
+        dao.insert(staged)
+        encode(text) { position, bytes -> dao.insert(WorkBlock(staged.sha256, position, bytes)) }
+        read(staged) {}
+        staged
+    }
+
+    /** Bound individual SQLite rows and keep code points intact for incremental rendering. */
+    private inline fun encode(text: String, consume: (Int, ByteArray) -> Unit) {
+        var start = 0
+        var index = 0
+        while (start < text.length) {
+            var end = start + minOf(32 * 1024, text.length - start)
+            if (end < text.length && text[end - 1].isHighSurrogate()) end--
+            consume(index++, text.encodeToByteArray(start, end, throwOnInvalidSequence = true))
+            start = end
+        }
+    }
+
+    suspend fun publish(staged: WorkVersion, kind: String, previousId: String? = null): WorkVersion {
+        val version = if (previousId == null) staged.copy(kind = kind) else {
+            val previous = checkNotNull(dao.version(previousId))
+            check(previous.kind == "DOCUMENT")
+            check(previous.conversationId == staged.conversationId || dao.accessible(staged.conversationId, previousId))
+            staged.copy(
+                kind = kind,
+                previousId = previous.id,
+                documentId = previous.documentId,
+                version = checkNotNull(dao.latest(previous.documentId)) + 1,
+            )
+        }
+        check(dao.update(version) == 1) { "Missing staged content" }
+        return version
+    }
+
+    suspend fun discard(version: WorkVersion) {
+        dao.removeVersion(version.id)
+        dao.release(version.sha256)
+    }
+
+    suspend fun forget(conversationId: String, deleteVersions: Boolean) = db.withTransaction {
+        dao.deleteTasks(conversationId)
+        dao.clearReferences(conversationId)
+        for (version in dao.ownedVersions(conversationId)) {
+            val owner = when {
+                version.kind != "DOCUMENT" -> null
+                !deleteVersions -> ""
+                else -> dao.firstRecipient(version.id)
+            }
+            // A later import can re-use the deleted conversation id.
+            if (owner == null) discard(version) else dao.update(version.copy(conversationId = owner))
+        }
+    }
+
+    /** Runs inside the message deletion transaction. A direct inbox item can share the chat anchor. */
+    suspend fun forgetMessages(conversationId: String, deleted: Set<Uuid>): Set<WorkTask> {
+        val tasks = dao.list(conversationId).associateBy { it.id }
+        if (tasks.isEmpty()) return emptySet()
+        val anchors = deleted.mapTo(hashSetOf()) { it.toString() }
+        val children = tasks.values.groupBy { it.parentId }
+        val queue = ArrayDeque(children[null].orEmpty().filter { it.role == "main" && it.anchor in anchors })
+        val removed = mutableSetOf<String>()
+        while (queue.isNotEmpty()) {
+            val task = queue.removeFirst()
+            removed += task.id
+            queue.addAll(children[task.id].orEmpty())
+        }
+        for (id in removed) dao.deleteTask(id)
+
+        val invalidated = mutableSetOf<WorkTask>()
+        val ids = anchors.map { "\"id\":\"$it\"" }
+        for (version in dao.ownedVersions(conversationId)) {
+            if (version.kind == "DOCUMENT") continue
+            if (version.taskId in removed) {
+                discard(version)
+            } else if (version.kind == "HISTORY") {
+                // Later turns can retain earlier messages. Match serialized UUIDs even across block boundaries.
+                var suffix = ""
+                var found = false
+                read(version) { bytes ->
+                    if (!found) {
+                        val block = suffix + bytes.decodeToString()
+                        found = ids.any(block::contains)
+                        suffix = block.takeLast(ids.first().length - 1)
+                    }
+                }
+                if (!found) continue
+                val owner = tasks[version.taskId]
+                if (owner != null) {
+                    for (attempt in dao.attempts(owner.id)) {
+                        if (attempt.historyId == version.id) dao.update(attempt.copy(historyId = null))
+                    }
+                    invalidated += owner
+                }
+                discard(version)
+            }
+        }
+        return invalidated
+    }
+
+    suspend fun verifyContents() {
+        for (version in dao.storedContents()) read(version) {}
+    }
+
+    suspend fun text(id: String): String = withContext(Dispatchers.Default) {
+        val value = StringBuilder()
+        read(checkNotNull(dao.version(id))) { value.append(it.decodeToString(throwOnInvalidSequence = true)) }
+        value.toString()
+    }
+
+    suspend fun copyTo(id: String, output: OutputStream) = withContext(Dispatchers.IO) {
+        val version = checkNotNull(dao.version(id))
+        // Reject a damaged version before exposing any bytes to an export or another chat.
+        read(version) {}
+        read(version) { output.write(it) }
+    }
+
+    private suspend inline fun read(version: WorkVersion, consume: (ByteArray) -> Unit) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var size = 0L
+        var position = 0
+        while (size < version.bytes) {
+            val bytes = checkNotNull(dao.block(version.sha256, position)) { "Missing work block at byte $size" }
+            digest.update(bytes)
+            consume(bytes)
+            size += bytes.size
+            position++
+        }
+        check(size == version.bytes && digest.digest().toHexString() == version.sha256) {
+            "Invalid work content for ${version.id}"
+        }
+    }
+}

@@ -11,13 +11,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.ElevatedCard
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.Card
+import me.rerere.rikkihub.ui.components.ui.FilterChip
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -83,7 +83,7 @@ fun RegexScriptCard(
     showDragHandle: Boolean = true,
 ) {
     var expanded by rememberSaveable(script.id) { mutableStateOf(false) }
-    ElevatedCard(modifier = modifier.fillMaxWidth()) {
+    Card(modifier = modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier
                 .padding(12.dp)
@@ -96,8 +96,9 @@ fun RegexScriptCard(
                         Icon(HugeIcons.DragDropVertical, contentDescription = stringResource(R.string.prompt_layout_drag))
                     }
                 }
+                val name = script.scriptName.ifBlank { stringResource(R.string.regex_script_unnamed) }
                 Text(
-                    text = script.scriptName.ifBlank { stringResource(R.string.regex_script_unnamed) },
+                    text = name,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
@@ -106,6 +107,7 @@ fun RegexScriptCard(
                 )
                 Switch(
                     checked = !script.disabled,
+                    contentDescription = name,
                     onCheckedChange = { enabled -> onChange(script.copy(disabled = !enabled)) },
                     modifier = Modifier.padding(start = 8.dp),
                 )
@@ -282,7 +284,7 @@ private fun ToggleRow(title: Int, description: Int, checked: Boolean, onCheckedC
             Text(stringResource(title), style = MaterialTheme.typography.bodyMedium)
             Hint(description)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = onCheckedChange, contentDescription = stringResource(title))
     }
 }
 

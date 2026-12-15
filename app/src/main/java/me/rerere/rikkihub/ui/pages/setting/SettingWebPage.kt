@@ -1,20 +1,27 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
+import androidx.compose.material3.ButtonDefaults
+import androidx.annotation.StringRes
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.Spacer
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import android.content.Intent
 import android.os.Build
 import androidx.core.content.FileProvider
 import java.io.File
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.View
 import me.rerere.hugeicons.stroke.ViewOff
 import me.rerere.hugeicons.stroke.Play
-import me.rerere.hugeicons.stroke.StopCircle
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,18 +30,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,7 +46,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -56,6 +58,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.stroke.Stop
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.service.WebServerController
 import me.rerere.rikkihub.ui.components.nav.BackButton
@@ -66,10 +69,22 @@ import me.rerere.rikkihub.ui.components.ui.permission.PermissionNotification
 import me.rerere.rikkihub.ui.components.ui.permission.rememberPermissionState
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalToaster
-import me.rerere.rikkihub.ui.theme.CustomColors
-import me.rerere.rikkihub.utils.plus
 import me.rerere.rikkihub.web.WebServerManager
+import me.rerere.rikkihub.web.WebServerState
 import org.koin.compose.koinInject
+
+internal fun Settings.webControlEnabled(
+    @StringRes key: Int?,
+    server: WebServerState,
+    password: String = webServerAccessPassword,
+): Boolean = when (key) {
+    R.string.setting_page_web_server_port,
+    R.string.setting_page_web_server_localhost_only,
+    R.string.setting_page_web_server_https -> !server.isRunning && !server.isLoading
+    R.string.setting_page_web_server_mdns_enabled -> !webServerLocalhostOnly
+    R.string.setting_page_web_server_jwt_enable -> webServerJwtEnabled || password.isNotBlank()
+    else -> true
+}
 
 @Composable
 fun SettingWebPage() {
@@ -148,63 +163,56 @@ fun SettingWebPage() {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.setting_page_web_server)) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = {
-                    if (serverState.isLoading) return@ExtendedFloatingActionButton
-                    if (!serverState.isRunning) {
-                        if (permissionState.allPermissionsGranted) {
+        bottomBar = {
+            Row(
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                val face = LocalFinishes.current
+                Button(
+                    onClick = {
+                        if (serverState.isRunning) {
+                            scope.launch { serverController.stop() }
+                        } else if (permissionState.allPermissionsGranted) {
                             startWebServer()
                         } else {
                             pendingStart = true
                             permissionState.requestPermissions()
                         }
-                    } else {
-                        scope.launch { serverController.stop() }
-                    }
-                },
-                icon = {
+                    },
+                    enabled = !serverState.isLoading,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (serverState.isRunning) MaterialTheme.colorScheme.errorContainer else face.action,
+                        contentColor = if (serverState.isRunning) MaterialTheme.colorScheme.onErrorContainer else face.actionInk,
+                    ),
+                ) {
                     if (serverState.isLoading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(24.dp),
-                            strokeWidth = 3.dp,
-                        )
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     } else {
                         Icon(
                             imageVector = if (serverState.isRunning) HugeIcons.Stop else HugeIcons.Play,
                             contentDescription = null,
+                            modifier = Modifier.size(18.dp),
                         )
                     }
-                },
-                text = {
-                    Text(
-                        if (serverState.isRunning) {
-                            stringResource(R.string.setting_page_web_server_stop)
-                        } else {
-                            stringResource(R.string.setting_page_web_server_start)
-                        }
-                    )
-                },
-                containerColor = if (serverState.isRunning) {
-                    MaterialTheme.colorScheme.errorContainer
-                } else {
-                    MaterialTheme.colorScheme.primaryContainer
-                },
-            )
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(if (serverState.isRunning) R.string.setting_page_web_server_stop
+                        else R.string.setting_page_web_server_start))
+                }
+            }
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         LazyColumn(
             state = rememberSettingSearchListState(),
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = innerPadding + PaddingValues(8.dp),
+            modifier = Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding),
+            contentPadding = PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             item {
@@ -217,7 +225,7 @@ fun SettingWebPage() {
                         headlineContent = { Text(stringResource(R.string.setting_page_web_server_port)) },
                         supportingContent = { Text(stringResource(R.string.setting_page_web_server_port_desc)) },
                         trailingContent = {
-                            TextField(
+                            OutlinedTextField(
                                 value = portText,
                                 onValueChange = { value ->
                                     portText = value.filter { it.isDigit() }
@@ -232,14 +240,7 @@ fun SettingWebPage() {
                                 singleLine = true,
                                 isError = portText.toIntOrNull()?.let { it !in 1024..65535 } ?: true,
                                 modifier = Modifier.width(100.dp),
-                                enabled = !serverState.isRunning,
-                                shape = CircleShape,
-                                colors = TextFieldDefaults.colors(
-                                    focusedIndicatorColor = Color.Transparent,
-                                    unfocusedIndicatorColor = Color.Transparent,
-                                    errorIndicatorColor = Color.Transparent,
-                                    disabledIndicatorColor = Color.Transparent
-                                )
+                                enabled = settings.webControlEnabled(R.string.setting_page_web_server_port, serverState),
                             )
                         },
                         searchKey = R.string.setting_page_web_server_port,
@@ -249,6 +250,7 @@ fun SettingWebPage() {
                         supportingContent = { Text(stringResource(R.string.setting_page_web_server_localhost_only_desc)) },
                         trailingContent = {
                             Switch(
+                                contentDescription = stringResource(R.string.setting_page_web_server_localhost_only),
                                 checked = settings.webServerLocalhostOnly,
                                 onCheckedChange = { checked ->
                                     scope.launch {
@@ -258,7 +260,7 @@ fun SettingWebPage() {
                                     }
                                 },
                                 // 运行中不允许切换 需重启服务生效
-                                enabled = !serverState.isRunning,
+                                enabled = settings.webControlEnabled(R.string.setting_page_web_server_localhost_only, serverState),
                             )
                         },
                         searchKey = R.string.setting_page_web_server_localhost_only,
@@ -268,6 +270,7 @@ fun SettingWebPage() {
                         supportingContent = { Text(stringResource(R.string.setting_page_web_server_mdns_enabled_desc)) },
                         trailingContent = {
                             Switch(
+                                contentDescription = stringResource(R.string.setting_page_web_server_mdns_enabled),
                                 checked = settings.webServerMdnsEnabled,
                                 onCheckedChange = { checked ->
                                     scope.launch {
@@ -276,7 +279,7 @@ fun SettingWebPage() {
                                         }
                                     }
                                 },
-                                enabled = !settings.webServerLocalhostOnly,
+                                enabled = settings.webControlEnabled(R.string.setting_page_web_server_mdns_enabled, serverState),
                             )
                         },
                         searchKey = R.string.setting_page_web_server_mdns_enabled,
@@ -286,6 +289,7 @@ fun SettingWebPage() {
                         supportingContent = { Text(stringResource(R.string.setting_page_web_server_https_desc)) },
                         trailingContent = {
                             Switch(
+                                contentDescription = stringResource(R.string.setting_page_web_server_https),
                                 checked = settings.webServerHttpsEnabled,
                                 onCheckedChange = { checked ->
                                     scope.launch {
@@ -295,7 +299,7 @@ fun SettingWebPage() {
                                     }
                                 },
                                 // 运行中不允许切换 需重启服务生效
-                                enabled = !serverState.isRunning,
+                                enabled = settings.webControlEnabled(R.string.setting_page_web_server_https, serverState),
                             )
                         },
                         searchKey = R.string.setting_page_web_server_https,
@@ -305,6 +309,7 @@ fun SettingWebPage() {
                         supportingContent = { Text(stringResource(R.string.setting_page_web_server_jwt_enable_desc)) },
                         trailingContent = {
                             Switch(
+                                contentDescription = stringResource(R.string.setting_page_web_server_jwt_enable),
                                 checked = settings.webServerJwtEnabled,
                                 onCheckedChange = { checked ->
                                     scope.launch {
@@ -313,56 +318,50 @@ fun SettingWebPage() {
                                         }
                                     }
                                 },
-                                enabled = settings.webServerJwtEnabled || accessPasswordText.isNotBlank(),
+                                enabled = settings.webControlEnabled(R.string.setting_page_web_server_jwt_enable, serverState, accessPasswordText),
                             )
                         },
                         searchKey = R.string.setting_page_web_server_jwt_enable,
                     )
-                    item(
+                    formItem(
                         headlineContent = { Text(stringResource(R.string.setting_page_web_server_password)) },
                         supportingContent = { Text(stringResource(R.string.setting_page_web_server_password_desc)) },
-                        trailingContent = {
-                            TextField(
-                                value = accessPasswordText,
-                                onValueChange = { value ->
-                                    accessPasswordText = value
-                                    scope.launch {
-                                        settingsStore.tryUpdate {
-                                            it.copy(
-                                                webServerAccessPassword = value,
-                                                webServerJwtEnabled = it.webServerJwtEnabled && value.isNotBlank()
-                                            )
-                                        }
-                                    }
-                                },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                                visualTransformation = if (passwordVisible) {
-                                    VisualTransformation.None
-                                } else {
-                                    PasswordVisualTransformation()
-                                },
-                                trailingIcon = {
-                                    IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                                        Icon(
-                                            imageVector = if (passwordVisible) HugeIcons.ViewOff else HugeIcons.View,
-                                            contentDescription = null
+                        searchKey = R.string.setting_page_web_server_password,
+                    ) {
+                        OutlinedTextField(
+                            value = accessPasswordText,
+                            onValueChange = { value ->
+                                accessPasswordText = value
+                                scope.launch {
+                                    settingsStore.tryUpdate {
+                                        it.copy(
+                                            webServerAccessPassword = value,
+                                            webServerJwtEnabled = it.webServerJwtEnabled && value.isNotBlank()
                                         )
                                     }
-                                },
-                                singleLine = true,
-                                isError = settings.webServerJwtEnabled && accessPasswordText.isBlank(),
-                                modifier = Modifier.width(180.dp),
-                                shape = CircleShape,
-                                colors = TextFieldDefaults.colors(
-                                    focusedIndicatorColor = Color.Transparent,
-                                    unfocusedIndicatorColor = Color.Transparent,
-                                    errorIndicatorColor = Color.Transparent,
-                                    disabledIndicatorColor = Color.Transparent
-                                )
-                            )
-                        },
-                        searchKey = R.string.setting_page_web_server_password,
-                    )
+                                }
+                            },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            visualTransformation = if (passwordVisible) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                                    Icon(
+                                        imageVector = if (passwordVisible) HugeIcons.ViewOff else HugeIcons.View,
+                                        contentDescription = stringResource(
+                                            if (passwordVisible) R.string.hide_password else R.string.show_password
+                                        ),
+                                    )
+                                }
+                            },
+                            singleLine = true,
+                            isError = settings.webServerJwtEnabled && accessPasswordText.isBlank(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                     if (serverState.isRunning) {
                         val port = serverState.port
                         val scheme = if (serverState.secure) "https" else "http"

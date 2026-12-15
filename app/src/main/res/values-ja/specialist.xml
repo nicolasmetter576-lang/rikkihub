@@ -61,7 +61,6 @@
     <string name="specialist_preview_off">今回はメインチャットから直接呼べる専門家がいません</string>
     <string name="specialist_preview_no_request">今回はメインチャットから応援を依頼できません</string>
     <string name="specialist_memory_review">確認（%1$d）</string>
-    <string name="specialist_memory_time">残り %1$d 秒</string>
     <string name="specialist_memory_current">現在のアシスタントのメモリ</string>
     <string name="specialist_memory_global">共有メモリ</string>
     <string name="specialist_memory_shared">共有メモリを使う全アシスタントに影響します。</string>

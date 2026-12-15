@@ -7,7 +7,6 @@ import me.rerere.rikkihub.ui.components.richtext.FindHighlight
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.mutableIntStateOf
 import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
-import me.rerere.rikkihub.ui.theme.amoledOutline
 import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -29,7 +28,6 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -51,11 +49,12 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.Card
+import androidx.compose.material3.CardDefaults
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -75,7 +74,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.graphics.Color
@@ -369,10 +367,13 @@ private fun ChatListNormal(
     var shareAnchor by remember(conversation.id) { mutableStateOf<Uuid?>(null) }
     var selecting by remember(conversation.id) { mutableStateOf(false) }
     var exportMessages by remember(conversation.id) { mutableStateOf(emptyList<UIMessage>()) }
-    BackHandler(enabled = selecting) {
+    fun exitSelection() {
         selecting = false
+        shareAnchor = null
         selectedItems.clear()
+        exportMessages = emptyList()
     }
+    BackHandler(enabled = selecting && exportMessages.isEmpty(), onBack = ::exitSelection)
 
     // 自动跟随键盘滚动
     ImeLazyListAutoScroller(lazyListState = state)
@@ -616,7 +617,11 @@ private fun ChatListNormal(
                         CompanionReviews(
                             conversation, node, replyMessageId, byReply[node.currentMessage.id.toString()].orEmpty(),
                             loading, acceptsCompanionReport, onOpenCompanion, companion,
-                            companionActivity[conversation.id.toString()]?.takeIf { it.anchor == node.currentMessage.id.toString() },
+                            companionActivity[conversation.id.toString()]?.takeIf { it.taskId == null }?.takeIf {
+                                it.anchor == node.currentMessage.id.toString() ||
+                                    it.synchronous && it.ownerReplyId == node.currentMessage.id.toString() &&
+                                    isMessageNodeLoading(loading, replyMessageId, node)
+                            },
                         )
                     }
                     val notices = lockNotices[node.currentMessage.id.toString()].orEmpty()
@@ -725,7 +730,7 @@ private fun ChatListNormal(
 
             // 完成选择
             AnimatedVisibility(
-                visible = selecting,
+                visible = selecting && exportMessages.isEmpty(),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .offset(y = -(48).dp),
@@ -736,7 +741,7 @@ private fun ChatListNormal(
                     targetOffsetY = { it * 2 },
                 ),
             ) {
-                Surface(shape = RoundedCornerShape(24.dp), tonalElevation = 6.dp, shadowElevation = 4.dp) {
+                Surface(shape = MaterialTheme.shapes.medium, tonalElevation = 6.dp, shadowElevation = 4.dp) {
                     val nodes = conversation.messageNodes
                     val anchor = nodes.indexOfFirst { it.id == shareAnchor }
                     val selected = selectedItems.toHashSet()
@@ -746,10 +751,7 @@ private fun ChatListNormal(
                         contentPadding = PaddingValues(horizontal = 4.dp),
                     ) {
                         item {
-                            IconButton(onClick = {
-                                selecting = false
-                                selectedItems.clear()
-                            }, modifier = Modifier.size(36.dp)) {
+                            IconButton(onClick = ::exitSelection, modifier = Modifier.size(36.dp)) {
                                 Icon(HugeIcons.Cancel01, stringResource(R.string.cancel))
                             }
                         }
@@ -774,7 +776,6 @@ private fun ChatListNormal(
                         }
                         item {
                             ShareAction(R.string.export_title, enabled = messages.isNotEmpty()) {
-                                selecting = false
                                 exportMessages = messages
                             }
                         }
@@ -785,10 +786,8 @@ private fun ChatListNormal(
             // 导出对话框
             ChatExportSheet(
                 visible = exportMessages.isNotEmpty(),
-                onDismissRequest = {
-                    exportMessages = emptyList()
-                    selectedItems.clear()
-                },
+                onDismissRequest = { exportMessages = emptyList() },
+                onExported = ::exitSelection,
                 conversation = conversation,
                 selectedMessages = exportMessages
             )
@@ -963,7 +962,7 @@ private fun ChatListPreview(
                 }
             },
             singleLine = true,
-            shape = CircleShape,
+            shape = MaterialTheme.shapes.small,
             maxLines = 1,
         )
 
@@ -1058,7 +1057,7 @@ private fun FindBar(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        shape = RoundedCornerShape(50),
+        shape = MaterialTheme.shapes.small,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         tonalElevation = 2.dp,
         shadowElevation = 2.dp,
@@ -1111,22 +1110,17 @@ private fun ChatSuggestionsRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         items(conversation.chatSuggestions) { suggestion ->
-            Box(
-                modifier = Modifier
-                    // AMOLED 强劲模式下不叠色调，纯黑加细描边
-                    .amoledOutline(RoundedCornerShape(50))
-                    .clip(RoundedCornerShape(50))
-                    .clickable {
-                        onClickSuggestion(suggestion)
-                    }
-                    .background(
-                        if (LocalAmoledStrong.current) MaterialTheme.colorScheme.surface
-                        else MaterialTheme.colorScheme.surfaceColorAtElevation(2.dp)
-                    )
-                    .padding(vertical = 4.dp, horizontal = 8.dp),
+            Card(
+                onClick = { onClickSuggestion(suggestion) },
+                shape = MaterialTheme.shapes.small,
+                colors = CardDefaults.cardColors(
+                    containerColor = if (LocalAmoledStrong.current) MaterialTheme.colorScheme.surface
+                    else MaterialTheme.colorScheme.surfaceContainerHigh,
+                ),
             ) {
                 Text(
                     text = suggestion,
+                    modifier = Modifier.padding(vertical = 5.dp, horizontal = 9.dp),
                     style = MaterialTheme.typography.bodySmall
                 )
             }

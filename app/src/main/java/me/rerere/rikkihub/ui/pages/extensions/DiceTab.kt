@@ -1,13 +1,13 @@
 package me.rerere.rikkihub.ui.pages.extensions
 
-import androidx.compose.animation.AnimatedVisibility
+import me.rerere.rikkihub.ui.components.ui.FilledTonalIconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
@@ -16,19 +16,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.FilledIconButton
+import me.rerere.rikkihub.ui.components.ui.Checkbox
 import androidx.compose.material3.FloatingToolbarDefaults.ScreenOffset
 import androidx.compose.material3.FloatingToolbarDefaults.floatingToolbarVerticalNestedScroll
-import androidx.compose.material3.HorizontalFloatingToolbar
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.AppFloatingAction
+import me.rerere.rikkihub.ui.components.ui.AppFloatingToolbar
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberSwipeToDismissBoxState
@@ -41,7 +40,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -154,7 +152,7 @@ internal fun DiceTab(
             }
         }
 
-        HorizontalFloatingToolbar(
+        AppFloatingToolbar(
             expanded = expanded,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -168,24 +166,16 @@ internal fun DiceTab(
                 }
             },
         ) {
-            Button(
+            AppFloatingAction(
+                expanded = expanded,
+                icon = HugeIcons.Add01,
+                label = stringResource(R.string.dice_add),
                 onClick = {
                     val die = Dice()
                     onUpdate { it + die }
                     onOpen(die)
                 },
-                shape = MaterialTheme.shapes.medium,
-            ) {
-                Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                    Icon(HugeIcons.Add01, null)
-                    AnimatedVisibility(expanded) {
-                        Row {
-                            Spacer(modifier = Modifier.size(8.dp))
-                            Text(stringResource(R.string.dice_add))
-                        }
-                    }
-                }
-            }
+            )
         }
     }
 
@@ -231,7 +221,7 @@ private fun DiceCard(
                 IconButton(onClick = { scope.launch { swipeState.reset() } }) {
                     Icon(HugeIcons.Cancel01, null)
                 }
-                FilledIconButton(onClick = {
+                FilledTonalIconButton(colors = IconButtonDefaults.filledIconButtonColors(), onClick = {
                     scope.launch {
                         onDelete()
                         swipeState.reset()
@@ -273,7 +263,7 @@ private fun DiceCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Switch(checked = die.enabled, onCheckedChange = onToggleEnabled, modifier = Modifier.scale(0.86f))
+                Switch(checked = die.enabled, onCheckedChange = onToggleEnabled)
                 dragHandle(Modifier)
             }
         }

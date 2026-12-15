@@ -12,12 +12,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -99,7 +98,7 @@ private fun <T> OptionalRow(
                             .toggleable(active, role = Role.Switch) { onChange(if (it) default else null) },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Switch(checked = active, onCheckedChange = null, modifier = Modifier.scale(0.86f))
+                        Switch(checked = active, onCheckedChange = null)
                     }
                 },
             )

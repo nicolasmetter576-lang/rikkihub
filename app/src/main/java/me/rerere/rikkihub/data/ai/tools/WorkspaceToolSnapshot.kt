@@ -94,6 +94,7 @@ data class ChatToolSnapshot(
     val globalTexts: PromptTexts = PromptTexts.ORIGINAL_EN,
     /** Wire name to the destination frozen when the request was assembled. A null result rejects the arguments. */
     val collaborationIdentities: Map<String, (JsonElement) -> String?> = emptyMap(),
+    val workerRoles: Map<String, String> = emptyMap(),
 )
 
 /**

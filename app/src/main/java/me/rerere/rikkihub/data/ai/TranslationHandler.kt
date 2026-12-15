@@ -35,6 +35,16 @@ import java.io.ByteArrayOutputStream
 import java.util.Locale
 import kotlin.uuid.Uuid
 
+internal fun Model.supportsTextTranslation(owner: ProviderSetting): Boolean =
+    type == ModelType.CHAT && owner !is ProviderSetting.Siwc && providerOverwrite !is ProviderSetting.Siwc
+
+internal fun Settings.translationModel(): Model? {
+    val model = providers.findModelById(translateModeId) ?: return null
+    // 停用只隐藏选择器中的提供商，不影响之前选定的模型和自定义网关。
+    val owner = model.findProvider(providers, checkOverwrite = false) ?: return null
+    return model.takeIf { it.supportsTextTranslation(owner) }
+}
+
 fun Model.supportsScreenshotVision(provider: ProviderSetting): Boolean =
     provider.enabled &&
         type == ModelType.CHAT &&

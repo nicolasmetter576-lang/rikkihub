@@ -43,6 +43,8 @@ class TranslatorVM(
     val inputText: StateFlow<String> = _inputText
 
     // 翻译结果
+    private val _emptyResult = MutableStateFlow(false)
+    val emptyResult: StateFlow<Boolean> = _emptyResult
     private val _translatedText = MutableStateFlow("")
     val translatedText: StateFlow<String> = _translatedText
 
@@ -71,6 +73,7 @@ class TranslatorVM(
     }
 
     fun updateInputText(text: String) {
+        _emptyResult.value = false
         _inputText.value = text
     }
 
@@ -87,6 +90,7 @@ class TranslatorVM(
 
     fun restoreHistory(entry: TranslationHistoryEntity) {
         cancelTranslation()
+        _emptyResult.value = false
         _inputText.value = entry.sourceText
         _translatedText.value = entry.translatedText
         updateSettings { it.copy(translateTargetLanguage = entry.targetLanguage) }
@@ -105,6 +109,7 @@ class TranslatorVM(
         if (inputText.isBlank()) return
 
         // 设置翻译中状态
+        _emptyResult.value = false
         _translating.value = true
         _translatedText.value = ""
 
@@ -119,6 +124,7 @@ class TranslatorVM(
                     },
                     beforeCommit = { finalText ->
                         if (currentJob === activeJob) {
+                            _emptyResult.value = finalText.isBlank()
                             _translatedText.value = finalText
                             _translating.value = false
                             currentJob = null

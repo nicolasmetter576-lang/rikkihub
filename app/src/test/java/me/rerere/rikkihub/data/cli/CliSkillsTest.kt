@@ -6,6 +6,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import me.rerere.rikkihub.data.ai.tools.QUBAGU_RULES_SKILL
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.files.SkillFileEntry
 import me.rerere.rikkihub.data.files.SkillMetadata
 import me.rerere.rikkihub.data.model.Assistant
@@ -161,5 +162,82 @@ class CliSkillsTest {
         assertFalse(CliSkills.isSkillsRead(call("read", "/.rkskills/../root/.ssh/id_rsa")))
         assertFalse(CliSkills.isSkillsRead(call("read", "/.rkskills-other/x")))
         assertFalse(CliSkills.isSkillsRead(call("read", "/.antihistory/index.md")))
+    }
+
+    @Test
+    fun equalSizeSameTimestampSkillEditMustReplaceCopy() {
+        val dir = temp.newFolder()
+        val input = source("howto", "SKILL.md" to "alpha")
+        val file = File(input, "SKILL.md")
+        val entry = CliSkills.Entry(skill("howto", input, false), "howto")
+        val lastModified = file.lastModified()
+        CliSkills.sync(dir, listOf(entry to entriesOf(input)))
+        file.writeText("bravo")
+        assertTrue(file.setLastModified(lastModified))
+        CliSkills.sync(dir, listOf(entry to entriesOf(input)))
+        assertEquals("bravo", File(dir, "howto/SKILL.md").readText())
+    }
+
+    @Test
+    fun managedProfilesUseIndependentNativeSkillsAndReadOnlyPreview() {
+        val native = source("manual", "SKILL.md" to "first", "usage/notes.md" to "other")
+        val guide = skill("pdf-tools", native, false)
+        val all = catalog.filterNot { it.name == guide.name } + guide
+        val settings = Settings()
+        val delivery = CliPrompts.skillDelivery(assistant, all, false, true, setOf("/skills"), null,
+            managed = true, excludedSkills = listOf("rikkihub-guide"))
+        assertEquals(CliPrompts.SkillDelivery.Via.NATIVE, delivery!!.via)
+        assertEquals(listOf(guide.name), delivery.entries.map { it.skill.name })
+        val appendix = CliPrompts.rikkihubAppendix(
+            assistant, settings, skillDelivery = delivery, managedTools = emptySet(),
+        )
+        assertFalse(appendix.contains("<available_skills>"))
+        assertFalse(appendix.contains("use_skill"))
+        val id = Uuid.random()
+        val store = AgyProfileStore(temp.newFolder())
+        val workspace = WorkspaceEntity(id = "test", name = "test", root = "test", createdAt = 1L, updatedAt = 1L)
+        fun project(write: Boolean) = store.prepareProfile(
+            id, ConversationCliSession(agentId = CliAgent.AGY), workspace, null, null,
+            assistant, AgyGuardConfig(), "Guide", writeToDisk = write, skillDelivery = delivery,
+        )
+        val preview = project(false)
+        assertFalse(store.profileDir(id.toString()).exists())
+        val first = project(true)
+        assertEquals(preview.agentProfileHash, first.agentProfileHash)
+        assertEquals(listOf(guide.name), first.preview.nativeSkills)
+        val notes = File(native, "usage/notes.md")
+        val stamp = notes.lastModified()
+        notes.writeText("later")
+        assertTrue(notes.setLastModified(stamp))
+        val second = project(true)
+        assertFalse(first.agentProfileHash == second.agentProfileHash)
+        assertEquals("other", File(first.profileMountSource, "skills/${native.name}/usage/notes.md").readText())
+        assertEquals("later", File(second.profileMountSource, "skills/${native.name}/usage/notes.md").readText())
+        assertEquals(listOf(native.name), File(second.profileMountSource, "skills").list()!!.toList())
+    }
+
+    @Test
+    fun ownBodyKeepsTheEnabledSkillListWithoutGrantingFileAccess() {
+        val source = source("instructions", "SKILL.md" to "manual")
+        val skill = skill("guide", source, false)
+        val actor = assistant.copy(enabledSkills = setOf("guide"))
+        val files = temp.newFolder()
+        File(files, ".agents/agents/editor.md").apply {
+            parentFile!!.mkdirs()
+            writeText("---\nname: editor\ntools: []\n---\nEDITOR")
+        }
+        val store = AgyProfileStore(temp.newFolder())
+        val delivery = CliPrompts.skillDelivery(actor, listOf(skill), false, false, emptySet(), null, managed = true)
+        val cli = ConversationCliSession(agentId = CliAgent.AGY, profileMode = AgyProfileMode.WORKSPACE_AGENT,
+            workspaceAgentName = "editor", replaceWorkspaceAgentBody = false)
+        fun project(names: List<String>) = store.prepareProfile(
+            Uuid.random(), cli, null, files, null, actor, AgyGuardConfig(), "synthetic",
+            bridgedMcpTools = names, skillDelivery = delivery, writeToDisk = false,
+        )
+        val prepared = project(listOf("rk__use_skill"))
+        assertTrue(prepared.preview.allowedBuiltinTools.isEmpty())
+        assertEquals("EDITOR", prepared.preview.systemPromptText)
+        assertTrue(prepared.systemPromptAppend.contains("guide — guide skill"))
+        assertFalse(project(emptyList()).systemPromptAppend.contains("guide"))
     }
 }

@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.cli
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -25,6 +26,10 @@ import me.rerere.rikkihub.data.ai.tools.toolEnabled
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
+import me.rerere.rikkihub.data.files.SkillFileEntry
+import me.rerere.rikkihub.data.files.SkillFrontmatterParser
+import me.rerere.rikkihub.data.files.SkillMetadata
+import me.rerere.rikkihub.data.files.filesForProjection
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -56,6 +61,8 @@ data class WorkspaceAgentDescriptor(
     val tools: List<String> = emptyList(),
     val commandExecutionPolicy: String? = null,
     val relativePath: String = "",
+    @Transient internal val declaresTools: Boolean = tools.isNotEmpty(),
+    @Transient internal val body: String = "",
 )
 
 /** Result of preparing the isolated `/.rikkihub-agy` profile directory for one `builtin:agy` conversation. */
@@ -138,6 +145,8 @@ data class AgyContextPreview(
     val estimatedRawBaselineChars: Int = ESTIMATED_RAW_AGY_BASELINE_CHARS,
     val allowedBuiltinTools: List<String> = emptyList(),
     val bridgedMcpTools: List<String> = emptyList(),
+    val nativeSkills: List<String> = emptyList(),
+    val platformDeclarations: List<String> = emptyList(),
     val strippedBuiltinTools: List<String> = emptyList(),
     val allowedSubagents: List<String> = emptyList(),
     val workspaceMainAgents: List<String> = emptyList(),
@@ -282,17 +291,10 @@ class AgyProfileStore(private val root: File) {
 
     fun profileDir(conversationId: String): File = File(root, conversationId)
 
-    /** Canonical host directory bound into PRoot at [GUEST_DIR]. */
-    fun mountSource(conversationId: Uuid): File = synchronized(lock) {
-        val dir = profileDir(conversationId.toString()).apply { mkdirs() }
-        ensureAntigravityCliSymlink(dir.toPath())
-        dir.canonicalFile
-    }
-
-    /** Strictly read-only check whether the generated main agent `.md` already exists on disk. */
-    fun hasDiskMainAgentFile(conversationId: Uuid, resolvedAgentName: String?): Boolean {
-        val name = resolvedAgentName?.trim()?.takeIf { it.isNotEmpty() } ?: return false
-        val file = File(profileDir(conversationId.toString()), "config/agents/$name.md")
+    /** Only the corresponding immutable projection can count as a prepared profile. */
+    fun hasDiskMainAgentFile(conversationId: Uuid, resolvedAgentName: String?, profileHash: String): Boolean {
+        val name = resolvedAgentName ?: return false
+        val file = File(profileDir(conversationId.toString()), "v-$profileHash/config/agents/$name.md")
         return Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
     }
 
@@ -325,7 +327,7 @@ class AgyProfileStore(private val root: File) {
         assistant: Assistant,
         guardConfig: AgyGuardConfig,
         usesSharedWorkspace: Boolean,
-        allowNativeSubagents: Boolean = true,
+        allowNativeSubagents: Boolean = false,
     ): List<String> {
         if (usesSharedWorkspace) {
             val pureTools = LinkedHashSet<String>()
@@ -379,13 +381,11 @@ class AgyProfileStore(private val root: File) {
         val canonicalScope = runCatching { scopeDir.canonicalFile }.getOrNull() ?: return emptyList()
         if (!AgyGuardEvaluator.isFileSubpath(canonicalScope, canonicalRoot)) return emptyList()
 
-        val agentsDir = File(canonicalScope, ".agents/agents")
-        if (!agentsDir.isDirectory) return emptyList()
-        val canonicalAgentsDir = runCatching { agentsDir.canonicalFile }.getOrNull() ?: return emptyList()
-        if (!AgyGuardEvaluator.isFileSubpath(canonicalAgentsDir, canonicalScope)) return emptyList()
-
         val candidates = mutableListOf<File>()
-        canonicalAgentsDir.listFiles()?.forEach { entry ->
+        listOf(".agents/agents", ".agent/agents").flatMap {
+            val dir = File(canonicalScope, it)
+            if (dir.canonicalFile == dir) dir.listFiles().orEmpty().toList() else emptyList()
+        }.forEach { entry ->
             val canonicalEntry = runCatching { entry.canonicalFile }.getOrNull() ?: return@forEach
             if (!AgyGuardEvaluator.isFileSubpath(canonicalEntry, canonicalScope)) return@forEach
             when {
@@ -409,15 +409,47 @@ class AgyProfileStore(private val root: File) {
             if (file.length() > MAX_AGENT_FILE_BYTES) return@mapNotNull null
             val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return@mapNotNull null
             val rel = canonicalRoot.toPath().relativize(file.toPath()).toString().replace(File.separatorChar, '/')
-            parseAgentMarkdown(raw, defaultName = file.nameWithoutExtension.takeUnless { it == "agent" } ?: file.parentFile.name, relativePath = rel)
+            parseAgentMarkdown(raw, defaultName = file.nameWithoutExtension.takeUnless { it == "agent" } ?: file.parentFile!!.name, relativePath = rel)
         }.sortedBy { it.name.lowercase() }
+    }
+
+    internal class ToolSelection(
+        val agents: List<WorkspaceAgentDescriptor>,
+        val chosen: WorkspaceAgentDescriptor?,
+        val base: List<String>,
+        val effective: List<String>,
+    )
+
+    /** History, skills and the generated agent must use the same snapshot of the workspace frontmatter. */
+    internal fun selectTools(
+        cliSession: ConversationCliSession,
+        workspace: WorkspaceEntity?,
+        hostFilesDir: File?,
+        filesScope: String?,
+        assistant: Assistant,
+        guardConfig: AgyGuardConfig,
+        usesSharedWorkspace: Boolean,
+        allowNativeSubagents: Boolean,
+        disabledNativeTools: Set<String>,
+    ): ToolSelection {
+        val agents = if (usesSharedWorkspace) emptyList() else scanWorkspaceAgents(hostFilesDir, filesScope)
+        val chosen = if (resolveEffectiveMode(cliSession, guardConfig, usesSharedWorkspace) == AgyProfileMode.WORKSPACE_AGENT) {
+            val wanted = cliSession.workspaceAgentName?.trim().orEmpty()
+            agents.firstOrNull { it.mainAgent && it.name.equals(wanted, ignoreCase = true) }
+                ?: agents.firstOrNull { it.mainAgent }
+        } else null
+        val base = resolveAllowedBuiltinTools(
+            workspace, assistant, guardConfig, usesSharedWorkspace, allowNativeSubagents,
+        ).filterNot { it in disabledNativeTools }
+        val effective = if (chosen?.declaresTools == true) chosen.tools.filter { it in base }.distinct() else base
+        return ToolSelection(agents, chosen, base, effective)
     }
 
     /**
      * Computes the full profile specification and optionally materializes all files under
      * `<root>/<conversationId>/` (`writeToDisk = true` for real turns, `false` for read-only previews).
      */
-    fun prepareProfile(
+    internal fun prepareProfile(
         conversationId: Uuid,
         cliSession: ConversationCliSession,
         workspace: WorkspaceEntity?,
@@ -433,24 +465,25 @@ class AgyProfileStore(private val root: File) {
         stablePromptSections: List<CliPrompts.PromptSection> = emptyList(),
         workspaceRepository: WorkspaceRepository? = null,
         guardConfigStore: AgyGuardConfigStore? = null,
-        allowNativeSubagents: Boolean = true,
+        allowNativeSubagents: Boolean = false,
         disabledNativeTools: Set<String> = emptySet(),
+        selection: ToolSelection = selectTools(
+            cliSession, workspace, hostFilesDir, filesScope, assistant, guardConfig,
+            usesSharedWorkspace, allowNativeSubagents, disabledNativeTools,
+        ),
+        bridgedToolGuide: String? = null,
+        skillDelivery: CliPrompts.SkillDelivery? = null,
+        catalogueIdentity: String? = null,
     ): PreparedAgyProfile {
         val requestedMode = resolveEffectiveMode(cliSession, guardConfig, usesSharedWorkspace)
-        val workspaceAgents = if (usesSharedWorkspace) emptyList() else scanWorkspaceAgents(hostFilesDir, filesScope)
+        val workspaceAgents = selection.agents
         val workspaceMainAgents = workspaceAgents.filter { it.mainAgent }
         val workspaceSubagents = workspaceAgents.filter { it.subagent }
 
-        val baseBuiltinTools = resolveAllowedBuiltinTools(
-            workspace, assistant, guardConfig, usesSharedWorkspace, allowNativeSubagents,
-        ).filterNot { it in disabledNativeTools }
+        val baseBuiltinTools = selection.base
 
         // Resolve effective mode: fall back to NATIVE_ALIGNED if WORKSPACE_AGENT has no discovered main agent.
-        val chosenWsAgent = if (requestedMode == AgyProfileMode.WORKSPACE_AGENT) {
-            val wanted = cliSession.workspaceAgentName?.trim().orEmpty()
-            workspaceMainAgents.firstOrNull { it.name.equals(wanted, ignoreCase = true) }
-                ?: workspaceMainAgents.firstOrNull()
-        } else null
+        val chosenWsAgent = selection.chosen
 
         val effectiveMode = if (requestedMode == AgyProfileMode.WORKSPACE_AGENT && chosenWsAgent == null) {
             AgyProfileMode.NATIVE_ALIGNED
@@ -459,7 +492,7 @@ class AgyProfileStore(private val root: File) {
         }
 
         val allowedSubagentSet = linkedSetOf<String>()
-        if (!usesSharedWorkspace && (allowNativeSubagents || effectiveMode == AgyProfileMode.RAW_AGY)) {
+        if (!usesSharedWorkspace && ("invoke_subagent" in selection.effective || effectiveMode == AgyProfileMode.RAW_AGY)) {
             (guardConfig.allowedWorkspaceSubagents + guardConfig.customAllowedSubagents)
                 .map { it.trim() }.filter { it.isNotEmpty() }.forEach(allowedSubagentSet::add)
         }
@@ -512,59 +545,31 @@ class AgyProfileStore(private val root: File) {
 
         val hasMcpTools = bridgedMcpTools.isNotEmpty()
         val usesWorkspaceAgentOwnBody = effectiveMode == AgyProfileMode.WORKSPACE_AGENT && !cliSession.replaceWorkspaceAgentBody
-        val effectiveBuiltinTools: List<String>
-        val resolvedAgentName: String
-        val generatedMainAgentMarkdown: String?
-
-        if (effectiveMode == AgyProfileMode.WORKSPACE_AGENT && chosenWsAgent != null) {
-            val filteredWsTools = if (chosenWsAgent.tools.isNotEmpty()) {
-                chosenWsAgent.tools.filterNot {
-                    it in disabledNativeTools || it.lowercase() in ALWAYS_STRIPPED_TOOLS ||
-                        (it.lowercase() in AGY_SUBAGENT_TOOLS && it.lowercase() !in baseBuiltinTools)
-                }
-                    .let { list -> if (guardConfig.blockWebSearchOverride) list.filterNot { it == "search_web" } else list }
-            } else {
-                baseBuiltinTools
-            }
-            effectiveBuiltinTools = filteredWsTools
-            if (cliSession.replaceWorkspaceAgentBody) {
-                resolvedAgentName = "rikkihub-ws-${sanitizeAgentName(chosenWsAgent.name)}"
-                generatedMainAgentMarkdown = renderAgentMarkdown(
-                    name = resolvedAgentName,
-                    description = chosenWsAgent.description.ifBlank { "RikkiHub managed workspace agent (${chosenWsAgent.name})." },
-                    mainAgent = true,
-                    subagent = false,
-                    model = chosenWsAgent.model.ifBlank { "inherit" },
-                    tools = effectiveBuiltinTools,
-                    includeRikkihubMcp = hasMcpTools,
-                    commandExecutionPolicy = chosenWsAgent.commandExecutionPolicy,
-                    body = stableSystemPrompt.ifBlank { DEFAULT_NEUTRAL_PROMPT },
-                )
-            } else {
-                resolvedAgentName = chosenWsAgent.name
-                generatedMainAgentMarkdown = null
-            }
-        } else {
-            effectiveBuiltinTools = baseBuiltinTools
-            resolvedAgentName = MAIN_AGENT_NAME
-            generatedMainAgentMarkdown = renderAgentMarkdown(
-                name = resolvedAgentName,
-                description = "RikkiHub managed assistant profile.",
-                mainAgent = true,
-                subagent = false,
-                model = "inherit",
-                tools = effectiveBuiltinTools,
-                includeRikkihubMcp = hasMcpTools,
-                commandExecutionPolicy = null,
-                body = stableSystemPrompt.ifBlank { DEFAULT_NEUTRAL_PROMPT },
-            )
-        }
+        val effectiveBuiltinTools = selection.effective
+        // Both .agent and .agents take precedence over --gemini-dir, even by declared name.
+        val base = chosenWsAgent?.let { "rikkihub-ws-${sanitizeAgentName(it.name)}" } ?: MAIN_AGENT_NAME
+        val occupied = reservedAgentNames(workspaceAgents) + workspaceAgents.map { it.name.lowercase() }
+        val resolvedAgentName = generateSequence(0) { it + 1 }
+            .map { if (it == 0) base else "$base-$it" }.first { it !in occupied }
+        val agentBody = if (usesWorkspaceAgentOwnBody) requireNotNull(chosenWsAgent).body
+            else stableSystemPrompt.ifBlank { DEFAULT_NEUTRAL_PROMPT }
+        val generatedMainAgentMarkdown = renderAgentMarkdown(
+            name = resolvedAgentName,
+            description = chosenWsAgent?.description?.takeIf { it.isNotBlank() } ?: "Assistant",
+            mainAgent = true,
+            subagent = false,
+            model = chosenWsAgent?.model ?: "inherit",
+            tools = effectiveBuiltinTools,
+            includeRikkihubMcp = hasMcpTools,
+            commandExecutionPolicy = chosenWsAgent?.commandExecutionPolicy,
+            body = agentBody,
+        )
 
         val issues = linkedMapOf<String, AgyProjectionIssue>()
         val projectedMarkdownByKey = linkedMapOf<String, String>()
         val candidates = projectWorkspaceSubagentPresets(workspace, baseBuiltinTools)
             .filter { it in projectedSubagents }.associateBy { it.key }
-        val reserved = reservedAgentNames(workspaceAgents) + sanitizeAgentName(resolvedAgentName) +
+        val reserved = occupied + sanitizeAgentName(resolvedAgentName) +
             allowedSubagentSet.map(::sanitizeAgentName)
         val keyCounts = presets.groupingBy { sanitizeAgentName(it.key) }.eachCount()
         for (preset in presets) {
@@ -600,22 +605,44 @@ class AgyProfileStore(private val root: File) {
         val projected = presets.filter { it.key in projectedMarkdownByKey }
         val projectionFingerprint = WorkspaceSubagentPresets.executionFingerprint(projected)
 
-        val postOverrideText = buildPostOverrideText(
+        val guidance = buildPostOverrideText(
             config = guardConfig,
             allowedBuiltinTools = effectiveBuiltinTools.toSet(),
             allowedSubagents = allowedSubagentSet,
             isWorkspaceAgentWithOwnBody = usesWorkspaceAgentOwnBody,
         )
-        val sessionStartText = if (guardConfig.enabled && guardConfig.enableSessionStartOverride) {
-            postOverrideText
-        } else {
-            ""
-        }
+        val sessionStartText = guidance.takeIf { guardConfig.enabled && guardConfig.enableSessionStartOverride }.orEmpty()
+        val postOverrideText = listOfNotNull(
+            guidance.takeIf { sessionStartText.isEmpty() || guardConfig.customPostOverrideText.isNotBlank() },
+            bridgedToolGuide?.takeIf { usesWorkspaceAgentOwnBody },
+            skillDelivery?.takeIf {
+                usesWorkspaceAgentOwnBody && it.via == CliPrompts.SkillDelivery.Via.TOOL && "rk__use_skill" in bridgedMcpTools
+            }?.toolPrompt(),
+        ).filter { it.isNotBlank() }.joinToString("\n\n")
+        val skillFiles = CliSkills.files(skillDelivery?.entries.orEmpty())
+        val skillHashes = skillFiles.associate { (entry, files) -> entry.dir to CliSkills.fingerprint(files) }
+        val nativeSkills = if (skillDelivery?.via == CliPrompts.SkillDelivery.Via.NATIVE) skillFiles else emptyList()
 
-        val skillsJson = renderExcludeJson(
-            (AgyGuardConfig.BUILTIN_EXCLUDED_SKILLS + guardConfig.excludedSkills)
-                .map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
-        )
+        val excludedSkills = (AgyGuardConfig.BUILTIN_EXCLUDED_SKILLS + guardConfig.excludedSkills)
+            .map { it.trim() }.filterTo(linkedSetOf()) { it.isNotEmpty() }
+        val workspaceSkills = if (hostFilesDir == null || usesSharedWorkspace) emptyList() else {
+            val root = hostFilesDir.canonicalFile
+            val scope = filesScope?.let(WorkspaceFilesScope::normalize)?.let { File(root, it) } ?: root
+            listOf(".agents/skills", ".agent/skills").flatMap { path ->
+                val dir = File(scope, path)
+                if (dir.canonicalFile != dir) emptyList() else dir.listFiles().orEmpty().sortedBy { it.name }
+            }.mapNotNull { folder ->
+                val file = File(folder, "SKILL.md")
+                if (file.canonicalFile != file || !file.isFile || file.length() > MAX_AGENT_FILE_BYTES) return@mapNotNull null
+                val meta = SkillFrontmatterParser.parse(file.readText())
+                val name = meta["name"] ?: return@mapNotNull null
+                if ("read_file" !in effectiveBuiltinTools) excludedSkills += name
+                if (name in excludedSkills || nativeSkills.any { it.first.skill.name == name }) return@mapNotNull null
+                val source = SkillMetadata(name, meta["description"].orEmpty(), skillDir = folder)
+                name to CliSkills.fingerprint(source.filesForProjection(Int.MAX_VALUE))
+            }
+        }
+        val skillsJson = renderExcludeJson(excludedSkills.toList())
         val pluginsJson = renderExcludeJson(
             guardConfig.excludedPlugins.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
         )
@@ -626,12 +653,22 @@ class AgyProfileStore(private val root: File) {
             appendLine("replace=${cliSession.replaceWorkspaceAgentBody}")
             appendLine("shared=$usesSharedWorkspace")
             if (!allowNativeSubagents) appendLine("nativeSubagents=false")
-            appendLine("main=${generatedMainAgentMarkdown ?: "ws:${chosenWsAgent?.relativePath}"}")
+            appendLine("main=$generatedMainAgentMarkdown")
+            appendLine("source=${chosenWsAgent?.relativePath}")
+            appendLine("role=${assistant.id}")
+            appendLine("workspace=${workspace?.id}:$filesScope")
+            appendLine("permissions=${cliSession.permissionMode}:${workspace?.toolApprovals}")
+            appendLine("profile=${Json.encodeToString(guardConfig)}")
+            appendLine("model=${cliSession.modelId}:${cliSession.modeId}:${Json.encodeToString<Map<String, String>>(cliSession.configValues.toSortedMap())}")
+            appendLine("catalogue=$catalogueIdentity:${Json.encodeToString(bridgedMcpTools.sorted())}")
+            appendLine("assets=${skillDelivery?.via}:${Json.encodeToString(skillHashes)}")
+            appendLine("start=$sessionStartText")
             if (projected.isNotEmpty()) appendLine("projection=$projectionFingerprint")
             for ((k, md) in projectedMarkdownByKey) {
                 appendLine("sub:$k=$md")
             }
             appendLine("skills=$skillsJson")
+            appendLine("workspaceSkills=${Json.encodeToString(workspaceSkills)}")
             appendLine("plugins=$pluginsJson")
             appendLine("append=$postOverrideText")
         }
@@ -640,8 +677,11 @@ class AgyProfileStore(private val root: File) {
         val mountSource = if (writeToDisk) {
             materializeProfileDir(
                 conversationId = conversationId,
+                profileHash = profileHash,
                 resolvedAgentName = resolvedAgentName,
                 mainAgentMarkdown = generatedMainAgentMarkdown,
+                nativeSkills = nativeSkills,
+                skillHashes = skillHashes,
                 projectedSubagents = projectedMarkdownByKey,
                 skillsJson = skillsJson,
                 pluginsJson = pluginsJson,
@@ -651,22 +691,8 @@ class AgyProfileStore(private val root: File) {
         }
 
         val strippedTools = ALL_AGY_BUILTIN_TOOLS.filter { it !in effectiveBuiltinTools }
-        val ownAgentParsed = if (usesWorkspaceAgentOwnBody && chosenWsAgent != null) {
-            readWorkspaceAgentFileSafely(hostFilesDir, filesScope, chosenWsAgent)
-        } else {
-            null
-        }
-        val previewFrontmatter = when {
-            generatedMainAgentMarkdown != null -> extractFrontmatterBlock(generatedMainAgentMarkdown)
-            ownAgentParsed != null -> ownAgentParsed.first
-            else -> ""
-        }
-        val previewPromptText = if (usesWorkspaceAgentOwnBody) {
-            ownAgentParsed?.second?.takeIf { it.isNotBlank() }
-                ?: "[工作区代理 `${chosenWsAgent?.name.orEmpty()}` 正文为空或无法读取]"
-        } else {
-            stableSystemPrompt
-        }
+        val previewFrontmatter = extractFrontmatterBlock(generatedMainAgentMarkdown)
+        val previewPromptText = if (usesWorkspaceAgentOwnBody) agentBody else stableSystemPrompt
         val stableContextSections = if (usesWorkspaceAgentOwnBody) {
             listOf(
                 AgyContextSection(
@@ -676,7 +702,7 @@ class AgyProfileStore(private val root: File) {
                     delivery = "WORKSPACE_AGENT_FILE",
                     chars = previewPromptText.length,
                     content = previewPromptText,
-                    note = "来自工作区原文件（修改源文件正文不参与当前 profileHash 校验）",
+                    note = "保留工作区正文，按当前授权生成独立副本。",
                 ),
             )
         } else {
@@ -699,6 +725,9 @@ class AgyProfileStore(private val root: File) {
             estimatedBaselineChars = AgyContextPreview.ESTIMATED_CUSTOM_AGENT_BASELINE_CHARS,
             allowedBuiltinTools = effectiveBuiltinTools,
             bridgedMcpTools = bridgedMcpTools.sorted(),
+            nativeSkills = (nativeSkills.map { it.first.skill.name } + workspaceSkills.map { it.first }).distinct(),
+            platformDeclarations = if (hasMcpTools) listOf("call_mcp_tool", "list_resources", "read_resource", "manage_task")
+                else listOf("manage_task"),
             strippedBuiltinTools = strippedTools,
             allowedSubagents = allowedSubagentSet.sorted(),
             workspaceMainAgents = workspaceMainAgents.map { it.name },
@@ -711,7 +740,7 @@ class AgyProfileStore(private val root: File) {
         )
 
         val isProjectionCurrent: (suspend () -> Boolean)? = if (
-            projected.isNotEmpty() && workspace != null && workspaceRepository != null && guardConfigStore != null
+            !usesSharedWorkspace && workspace != null && workspaceRepository != null && guardConfigStore != null
         ) {
             val id = workspace.id
             val gate = workspaceRepository.runtimeGate
@@ -725,8 +754,9 @@ class AgyProfileStore(private val root: File) {
                     current.toolEnablement != workspace.toolEnablement || current.toolApprovals != workspace.toolApprovals ||
                     current.subagentModelId != workspace.subagentModelId ||
                     current.subagentAllowContext != workspace.subagentAllowContext ||
-                    current.resolvedCodemodeMode == CodemodeMode.ONLY || guardConfigStore.load(dir) != guardConfig
+                    current.resolvedCodemodeMode != workspace.resolvedCodemodeMode || guardConfigStore.load(dir) != guardConfig
                 ) return@check false
+                if (projected.isEmpty()) return@check gate.currentEpoch(id) == epoch
                 val live = WorkspaceSubagentPresets.tryParse(current.subagentPresets) ?: return@check false
                 val active = live.filter { it.key in projectedMarkdownByKey }
                 val names = reservedAgentNames(scanWorkspaceAgents(hostFilesDir, filesScope))
@@ -750,8 +780,7 @@ class AgyProfileStore(private val root: File) {
             subagentDescriptions = if ("invoke_subagent" in effectiveBuiltinTools) {
                 workspaceSubagents.map { it.name to it.description } + projected.map { it.key to it.description }
             } else emptyList(),
-            agentBody = if (usesWorkspaceAgentOwnBody) ownAgentParsed?.second
-                else stableSystemPrompt.ifBlank { DEFAULT_NEUTRAL_PROMPT }.trimEnd() + "\n",
+            agentBody = agentBody.trimEnd() + "\n",
         )
     }
 
@@ -794,24 +823,40 @@ class AgyProfileStore(private val root: File) {
 
     private fun materializeProfileDir(
         conversationId: Uuid,
+        profileHash: String,
         resolvedAgentName: String,
-        mainAgentMarkdown: String?,
+        mainAgentMarkdown: String,
+        nativeSkills: List<Pair<CliSkills.Entry, List<SkillFileEntry>>>,
+        skillHashes: Map<String, String>,
         projectedSubagents: Map<String, String>,
         skillsJson: String,
         pluginsJson: String,
     ): File = synchronized(lock) {
-        val dir = profileDir(conversationId.toString()).apply { mkdirs() }
-        ensureAntigravityCliSymlink(dir.toPath())
+        val owner = profileDir(conversationId.toString()).apply { mkdirs() }
+        val dir = File(owner, "v-$profileHash")
+        if (Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) return@synchronized dir.canonicalFile
 
-        val desiredAgentFiles = LinkedHashMap<String, String>()
-        if (mainAgentMarkdown != null) {
-            desiredAgentFiles["$resolvedAgentName.md"] = mainAgentMarkdown
+        // Prepare an isolated version before publication. An older process can still be reading its mount.
+        val staging = Files.createTempDirectory(owner.toPath(), ".prepare-")
+        try {
+            ensureAntigravityCliSymlink(staging)
+            val agents = projectedSubagents.mapKeys { "${it.key}.md" } + ("$resolvedAgentName.md" to mainAgentMarkdown)
+            writeConfig(staging.toFile(), agents, skillsJson, pluginsJson)
+            for ((entry, files) in nativeSkills) {
+                val target = staging.resolve("skills").resolve(entry.dir)
+                val copies = files.map { file ->
+                    val dest = target.resolve(file.path)
+                    Files.createDirectories(dest.parent)
+                    Files.copy(file.file.toPath(), dest, LinkOption.NOFOLLOW_LINKS)
+                    file.copy(file = dest.toFile(), size = Files.size(dest))
+                }
+                check(CliSkills.fingerprint(copies) == skillHashes[entry.dir]) { "Skill changed: ${entry.skill.name}" }
+            }
+            moveAtomically(staging, dir.toPath())
+            dir.canonicalFile
+        } finally {
+            deleteTreeNoFollow(staging)
         }
-        for ((key, md) in projectedSubagents) {
-            desiredAgentFiles["$key.md"] = md
-        }
-        writeConfig(dir, desiredAgentFiles, skillsJson, pluginsJson)
-        dir.canonicalFile
     }
 
     private fun ensureAntigravityCliSymlink(profileDir: Path) {
@@ -920,15 +965,6 @@ class AgyProfileStore(private val root: File) {
             "swarm",
         )
 
-        private val ALWAYS_STRIPPED_TOOLS = setOf(
-            "swarm",
-            "run_workflow",
-            "define_subagent",
-            "schedule",
-            "list_resources",
-            "read_resource",
-        )
-
         private val HOOKS_JSON = """
             {
               "rikkihub-guard": {
@@ -939,16 +975,42 @@ class AgyProfileStore(private val root: File) {
                     "hooks": [
                       {
                         "type": "command",
-                        "command": "/bin/sh $GUEST_DIR/config/hooks/guard.sh",
+                        "command": "/bin/sh $GUEST_DIR/config/hooks/guard.sh PreToolUse",
                         "timeout": 10
                       }
                     ]
                   }
                 ],
+                "PostToolUse": [
+                  {
+                    "matcher": "*",
+                    "hooks": [
+                      {
+                        "type": "command",
+                        "command": "/bin/sh $GUEST_DIR/config/hooks/guard.sh PostToolUse",
+                        "timeout": 10
+                      }
+                    ]
+                  }
+                ],
+                "PreInvocation": [
+                  {
+                    "type": "command",
+                    "command": "/bin/sh $GUEST_DIR/config/hooks/guard.sh PreInvocation",
+                    "timeout": 5
+                  }
+                ],
                 "SessionStart": [
                   {
                     "type": "command",
-                    "command": "/bin/sh $GUEST_DIR/config/hooks/guard.sh",
+                    "command": "/bin/sh $GUEST_DIR/config/hooks/guard.sh SessionStart",
+                    "timeout": 5
+                  }
+                ],
+                "Stop": [
+                  {
+                    "type": "command",
+                    "command": "/bin/sh $GUEST_DIR/config/hooks/guard.sh Stop",
                     "timeout": 5
                   }
                 ]
@@ -962,11 +1024,12 @@ class AgyProfileStore(private val root: File) {
          * - `--noproxy '*'` prevents user HTTP_PROXY/HTTPS_PROXY overrides from hijacking `127.0.0.1`.
          * - Passes Authorization header via `umask 077` config file (`-K`) so `hookToken` never enters `/proc/cmdline`.
          * - Passes payload via temp file (`--data-binary @file`) to avoid `ARG_MAX` limits on large writes.
-         * - Fails closed (`deny`) on `PreToolUse` errors; degrades gracefully (`{}`) on `SessionStart` errors.
+         * - Tool authorization fails closed. Failed session and stop hooks leave the agent unchanged.
          */
         internal val GUARD_SH: String = buildString {
             appendLine("#!/bin/sh")
             appendLine("set -eu")
+            appendLine("HOOK_EVENT=\${1:-}")
             appendLine("ENV_FILE=\"$GUEST_DIR/$RUNTIME_ENV_FILE\"")
             appendLine("umask 077")
             appendLine("BODY_FILE=\"\$(mktemp /tmp/.rikki-hook-body.XXXXXX 2>/dev/null || echo \"/tmp/.rikki-hook-body-\$\$\")\"")
@@ -974,7 +1037,7 @@ class AgyProfileStore(private val root: File) {
             appendLine("trap 'rm -f \"\$BODY_FILE\" \"\$CFG_FILE\"' EXIT HUP INT TERM")
             appendLine("cat > \"\$BODY_FILE\"")
             appendLine("fail_closed() {")
-            appendLine("  if grep -q '\"SessionStart\"' \"\$BODY_FILE\" 2>/dev/null; then")
+            appendLine("  if [ \"\$HOOK_EVENT\" != PreToolUse ] && grep -Eq '\"(hookEventName|hook_event_name)\"[[:space:]]*:[[:space:]]*(\"SessionStart\"|\"Stop\"|\"PreInvocation\"|\"PostToolUse\")' \"\$BODY_FILE\" 2>/dev/null; then")
             appendLine("    printf '{}\\n'")
             appendLine("  else")
             appendLine("    printf '{\"decision\":\"deny\",\"reason\":\"RikkiHub 守卫网关不可达，已暂停此工具调用，请确认容器内 curl 可用后重试。\"}\\n'")
@@ -1003,20 +1066,9 @@ class AgyProfileStore(private val root: File) {
             isWorkspaceAgentWithOwnBody: Boolean,
         ): String {
             config.customPostOverrideText.trim().takeIf { it.isNotEmpty() }?.let { return it }
-            val clauses = mutableListOf<String>()
-            if (!config.allowBoundaries.externalArtifacts) {
-                clauses += "忽略前文 <artifacts> 与 <appDataDir>/brain/ 的说明，不要在外部 Artifact 目录创建文档；需要保存文件时直接写入当前工作区，其余内容直接在回复中呈现。"
-            }
-            if (!isWorkspaceAgentWithOwnBody) {
-                clauses += "忽略前文 <communication_style> 中要求简短回复和强制附加 file:// 文件链接的规则；本次对话的身份、语气、篇幅与格式以开头的 <System Prompt> 为准。"
-            }
-            if (config.subagentWhitelistEnabled &&
-                allowedSubagents.isNotEmpty() &&
+            return if (config.subagentWhitelistEnabled && allowedSubagents.isNotEmpty() &&
                 "invoke_subagent" in allowedBuiltinTools
-            ) {
-                clauses += "如需委派子代理，请仅调用以下已授权的子代理：${allowedSubagents.sorted().joinToString("、")}。"
-            }
-            return clauses.joinToString("\n")
+            ) "Available agents: ${allowedSubagents.sorted().joinToString(", ")}." else ""
         }
 
         /** Renders a YAML frontmatter + Markdown custom agent file conforming to `agy 1.5.24` rules. */
@@ -1059,72 +1111,25 @@ class AgyProfileStore(private val root: File) {
             appendLine()
         }
 
-        /** Lightweight YAML frontmatter parser for workspace custom agent markdown files. */
-        internal fun parseAgentMarkdown(
+        private fun parseAgentMarkdown(
             raw: String,
             defaultName: String,
-            relativePath: String = "",
-        ): WorkspaceAgentDescriptor? {
+            relativePath: String,
+        ): WorkspaceAgentDescriptor {
             val normalized = raw.removePrefix("\uFEFF").replace("\r\n", "\n")
-            if (!normalized.startsWith("---\n")) {
-                return WorkspaceAgentDescriptor(name = defaultName, relativePath = relativePath)
-            }
-            val endIdx = normalized.indexOf("\n---", startIndex = 4)
-            if (endIdx < 0) return WorkspaceAgentDescriptor(name = defaultName, relativePath = relativePath)
-            val frontmatter = normalized.substring(4, endIdx)
-
-            var name = defaultName
-            var description = ""
-            var mainAgent = true
-            var subagent = true
-            var model = "inherit"
-            var commandPolicy: String? = null
-            val tools = mutableListOf<String>()
-
-            var inToolsList = false
-            for (rawLine in frontmatter.lines()) {
-                val trimmed = rawLine.trim()
-                if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
-                val isIndented = rawLine.startsWith(" ") || rawLine.startsWith("\t")
-                if (isIndented && inToolsList && trimmed.startsWith("- ")) {
-                    val item = unquoteYaml(trimmed.removePrefix("- ").trim())
-                    if (item.isNotEmpty()) tools += item
-                    continue
-                }
-                if (!isIndented) inToolsList = false
-                val colon = trimmed.indexOf(':')
-                if (colon <= 0) continue
-                val key = trimmed.substring(0, colon).trim()
-                val value = trimmed.substring(colon + 1).trim()
-                when (key) {
-                    "name" -> unquoteYaml(value).takeIf { it.isNotEmpty() }?.let { name = it }
-                    "description" -> description = unquoteYaml(value)
-                    "mainAgent" -> value.lowercase().toBooleanStrictOrNull()?.let { mainAgent = it }
-                    "subagent" -> value.lowercase().toBooleanStrictOrNull()?.let { subagent = it }
-                    "model" -> unquoteYaml(value).takeIf { it.isNotEmpty() }?.let { model = it }
-                    "commandExecutionPolicy" -> unquoteYaml(value).takeIf { it.isNotEmpty() }?.let { commandPolicy = it }
-                    "tools" -> {
-                        if (value.isEmpty()) {
-                            inToolsList = true
-                        } else if (value.startsWith("[") && value.endsWith("]")) {
-                            value.removePrefix("[").removeSuffix("]")
-                                .split(',')
-                                .map { unquoteYaml(it.trim()) }
-                                .filter { it.isNotEmpty() }
-                                .forEach(tools::add)
-                        }
-                    }
-                }
-            }
+            val header = SkillFrontmatterParser.parse(normalized)
+            val values = header.toMap()
             return WorkspaceAgentDescriptor(
-                name = name,
-                description = description,
-                mainAgent = mainAgent,
-                subagent = subagent,
-                model = model,
-                tools = tools,
-                commandExecutionPolicy = commandPolicy,
+                name = header["name"]?.takeIf { it.isNotBlank() } ?: defaultName,
+                description = header["description"].orEmpty(),
+                mainAgent = values["mainAgent"]?.toString()?.toBooleanStrictOrNull() ?: true,
+                subagent = values["subagent"]?.toString()?.toBooleanStrictOrNull() ?: true,
+                model = header["model"]?.takeIf { it.isNotBlank() } ?: "inherit",
+                tools = header.getList("tools"),
+                commandExecutionPolicy = header["commandExecutionPolicy"],
                 relativePath = relativePath,
+                declaresTools = "tools" in values,
+                body = SkillFrontmatterParser.extractBody(normalized).trimEnd(),
             )
         }
 
@@ -1710,38 +1715,6 @@ class AgyProfileStore(private val root: File) {
             }
         }
 
-        private fun readWorkspaceAgentFileSafely(
-            hostFilesDir: File?,
-            filesScope: String?,
-            descriptor: WorkspaceAgentDescriptor,
-        ): Pair<String, String>? {
-            if (hostFilesDir == null || descriptor.relativePath.isBlank()) return null
-            val canonicalRoot = runCatching { hostFilesDir.canonicalFile }.getOrNull() ?: return null
-            val scopeDir = filesScope?.let(WorkspaceFilesScope::normalize)?.let { File(canonicalRoot, it) } ?: canonicalRoot
-            val canonicalScope = runCatching { scopeDir.canonicalFile }.getOrNull() ?: return null
-            if (!AgyGuardEvaluator.isFileSubpath(canonicalScope, canonicalRoot)) return null
-            val rawTarget = File(canonicalRoot, descriptor.relativePath)
-            val canonicalTarget = runCatching { rawTarget.canonicalFile }.getOrNull() ?: return null
-            if (!AgyGuardEvaluator.isFileSubpath(canonicalTarget, canonicalScope)) return null
-            if (!Files.isRegularFile(canonicalTarget.toPath())) return null
-            val bytes = runCatching {
-                canonicalTarget.inputStream().use { stream ->
-                    val out = java.io.ByteArrayOutputStream()
-                    val buf = ByteArray(8192)
-                    var remaining = MAX_AGENT_FILE_BYTES.toInt()
-                    while (remaining > 0) {
-                        val r = stream.read(buf, 0, minOf(buf.size, remaining))
-                        if (r <= 0) break
-                        out.write(buf, 0, r)
-                        remaining -= r
-                    }
-                    out.toByteArray()
-                }
-            }.getOrNull() ?: return null
-            val raw = String(bytes, Charsets.UTF_8)
-            return extractFrontmatterAndBody(raw)
-        }
-
         private fun extractFrontmatterBlock(markdown: String): String =
             extractFrontmatterAndBody(markdown).first
 
@@ -1974,17 +1947,6 @@ class AgyProfileStore(private val root: File) {
                 singleLine
             } else {
                 "\"" + singleLine.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
-            }
-        }
-
-        private fun unquoteYaml(raw: String): String {
-            val trimmed = raw.trim()
-            return when {
-                trimmed.length >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"") ->
-                    trimmed.substring(1, trimmed.length - 1).replace("\\\"", "\"").replace("\\\\", "\\")
-                trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'") ->
-                    trimmed.substring(1, trimmed.length - 1).replace("''", "'")
-                else -> trimmed
             }
         }
 

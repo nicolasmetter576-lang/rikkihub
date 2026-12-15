@@ -45,7 +45,11 @@ data class MediaCreationDraft(
     val editingNodeId: Uuid? = null,
     /** 同一素材可供多个版本使用，删除时仍按填回草稿的那条记录处理。 */
     val inputRecordId: Uuid? = null,
-)
+) {
+    val isEmpty: Boolean
+        get() = prompt.isEmpty() && assets.isEmpty() && editingNodeId == null &&
+            inputRecordId == null && params == MediaCreationParams()
+}
 
 @Serializable
 enum class MediaCreationAssetType {

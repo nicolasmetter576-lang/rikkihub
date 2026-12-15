@@ -35,18 +35,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Slider
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.RadioButton
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -619,7 +619,7 @@ private fun <T> Choice(options: List<Pair<T, String>>, selected: T, onSelect: (T
             SegmentedButton(
                 selected = value == selected,
                 onClick = { onSelect(value) },
-                shape = SegmentedButtonDefaults.itemShape(index, options.size),
+                shape = segmentShape(index, options.size),
             ) { Text(label, fontSize = 12.sp, maxLines = 1) }
         }
     }

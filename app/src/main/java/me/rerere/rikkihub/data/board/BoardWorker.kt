@@ -5,10 +5,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.descriptors.PrimitiveKind
@@ -308,8 +308,8 @@ class BoardWorker(
             messages = withCollaborationContext(conversationId, role, job.pathMessageIds, target != null, inboxItems) { record ->
                 record?.add("prompt", "看板维护", system, job.runId)
                 record?.add("history", "任务", prompt, job.runId)
-                withTimeout(TIMEOUT_MS) {
-                    if (target != null) runOnAgy(target, job, system, prompt, tools)
+                suspend fun execute() =
+                    if (target != null) runOnAgy(target, job, system, prompt, tools, prepared.policy)
                     else agent.run(
                         settings = appSettings,
                         assistant = assistant,
@@ -320,7 +320,7 @@ class BoardWorker(
                         prompt = prompt,
                         tools = tools,
                     )
-                }
+                execute()
             }
             val notes = draft.accepted.filterIsInstance<BoardOp.Note>().map { it.text.trim() }
             val report = (listOf(lastAssistantText(messages)) + notes).filter { it.isNotBlank() }.joinToString("\n\n")
@@ -449,7 +449,7 @@ class BoardWorker(
      * route of its own; the session is closed afterwards and its files go with the next sweep. Inside a steward turn's
      * lease this is the same lease.
      */
-    private suspend fun runOnAgy(target: BoardAgyHost.Target, job: Job, system: String, prompt: String, available: List<Tool>): List<UIMessage> =
+    private suspend fun runOnAgy(target: BoardAgyHost.Target, job: Job, system: String, prompt: String, available: List<Tool>, policy: ContextPolicy): List<UIMessage> =
         checkNotNull(agyHost).lease(target) { lease ->
             val gate = Mutex()
             var closed = false
@@ -461,14 +461,14 @@ class BoardWorker(
                     }
                 })
             }
-            val tools = AcpLocalBridge.buildExposedTools(nativeTools = bridgeTools)
+            val tools = AcpLocalBridge.withManagedTools(AcpLocalBridge.buildExposedTools(nativeTools = bridgeTools), policy.disabledTools)
             val session = lease.open(null, "rikkihub-board-${job.runId.take(8)}", system, tools) { emptyList() }
             try {
                 applyCliChoices(session.channel, target.cli)
                 check(current(job)) { collaborationStatus.boardStale }
                 val lock = Any()
                 val reply = AcpParts.Transcript()
-                val result = session.prompt(prompt) { update -> synchronized(lock) { reply.ingest(update) } }
+                val result = session.prompt(prompt, collaborationStatus.agyLimit) { update -> synchronized(lock) { reply.ingest(update) } }
                 result.tokenUsage()?.let { usage ->
                     usageRecorder?.recordCliUsage(
                         agentId = target.agent.id,
@@ -544,7 +544,6 @@ class BoardWorker(
         private const val WORKER_REPORT_CHARS = 600
         private const val LOG_KEEP = 30
         private const val LOG_OUTPUT_CHARS = 64 * 1024
-        const val TIMEOUT_MS = 5 * 60_000L
 
         /**
          * Commits a worker's [ops] on the conversation's branch. When the branch moved meanwhile, the `userLocked` and

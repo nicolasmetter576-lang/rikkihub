@@ -1,15 +1,35 @@
 package me.rerere.rikkihub.ui.pages.translator
 
+import me.rerere.rikkihub.ui.components.ui.inputSurface
+import me.rerere.rikkihub.ui.theme.composerSurface
+import me.rerere.rikkihub.ui.theme.TitleGlyph
+import me.rerere.rikkihub.ui.components.ui.keySurface
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.graphics.SolidColor
+import me.rerere.rikkihub.data.ai.supportsTextTranslation
+import me.rerere.ai.provider.Model
+import androidx.compose.ui.text.style.TextOverflow
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
+import me.rerere.rikkihub.data.ai.translationModel
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.components.ai.rememberModelListState
+import me.rerere.rikkihub.ui.components.ai.ModelListSheet
+import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.heightIn
+import me.rerere.rikkihub.ui.components.ui.Button
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.height
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import android.content.ClipData
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDataTransferVertical
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Clipboard
-import me.rerere.hugeicons.stroke.LanguageCircle
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,27 +40,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.BottomAppBar
-import androidx.compose.material3.BottomAppBarDefaults
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExposedDropdownMenu
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.FloatingActionButtonDefaults
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearWavyProgressIndicator
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
+import me.rerere.rikkihub.ui.components.ui.LoadingTrack
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -60,7 +71,6 @@ import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.ui.components.ai.ModelSelector
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import androidx.compose.ui.platform.LocalContext
 import me.rerere.rikkihub.ui.context.LocalToaster
@@ -81,6 +91,12 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
     val translatedText by vm.translatedText.collectAsStateWithLifecycle()
     val targetLanguage by vm.targetLanguage.collectAsStateWithLifecycle()
     val translating by vm.translating.collectAsStateWithLifecycle()
+    val model = remember(settings.providers, settings.translateModeId) { settings.translationModel() }
+    val picker = rememberModelListState(settings.translateModeId, settings.providers, ModelType.CHAT, Model::supportsTextTranslation)
+    val emptyResult by vm.emptyResult.collectAsStateWithLifecycle()
+    ModelListSheet(state = picker, onSelect = { selected ->
+        vm.updateSettings { latest -> latest.copy(translateModeId = selected.id) }
+    })
     val history = vm.history.collectAsLazyPagingItems()
     val clipboard = LocalClipboard.current
     val toaster = LocalToaster.current
@@ -94,9 +110,12 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
         }
     }
 
+    val face = LocalFinishes.current
+    val bodyStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp, lineHeight = 25.sp)
     Scaffold(
+        containerColor = face.paper,
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(stringResource(R.string.translator_page_title))
                 },
@@ -104,33 +123,40 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                     BackButton()
                 },
                 actions = {
-                    ModelSelector(
-                        modelId = settings.translateModeId,
-                        onSelect = {
-                            vm.updateSettings { latest -> latest.copy(translateModeId = it.id) }
-                        },
-                        providers = settings.providers,
-                        type = ModelType.CHAT,
-                        onlyIcon = true,
-                    )
+                    IconButton(onClick = picker::open) {
+                        if (model == null) TitleGlyph(Glyphs.Translate, stringResource(R.string.model_list_select_model))
+                        else AutoAIIcon(model.modelId, Modifier.size(28.dp), color = Color.Transparent)
+                    }
                 },
-                expandedHeight = AppTopBarHeight,
             )
         },
         bottomBar = {
-            BottomBar(
-                translating = translating,
-                onTranslate = {
-                    vm.translate()
-                },
-                onCancelTranslation = {
-                    vm.cancelTranslation()
-                },
-                onLanguageSelected = {
-                    vm.updateTargetLanguage(it)
-                },
-                targetLanguage = targetLanguage
-            )
+            Row(
+                Modifier.fillMaxWidth().imePadding()
+                    .composerSurface()
+                    .navigationBarsPadding().padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.weight(1f)) { LanguageSelector(targetLanguage, vm::updateTargetLanguage) }
+                Button(
+                    enabled = translating || model == null || inputText.isNotBlank(),
+                    onClick = {
+                        when {
+                            translating -> vm.cancelTranslation()
+                            model == null -> picker.open()
+                            else -> vm.translate()
+                        }
+                    },
+                    shape = MaterialTheme.shapes.small,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(stringResource(when {
+                        translating -> R.string.translator_page_cancel
+                        model == null -> R.string.model_list_select_model
+                        else -> R.string.translator_page_translate
+                    }))
+                }
+            }
         }
     ) { paddingValues ->
         LazyColumn(
@@ -138,23 +164,28 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                 .padding(paddingValues)
                 .fillMaxSize(),
             contentPadding = PaddingValues(AppSpacing.sm),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             // 输入区域
             item(key = "input") {
                 Column {
-                    OutlinedTextField(
+                    BasicTextField(
                         value = inputText,
-                        onValueChange = { vm.updateInputText(it) },
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text(stringResource(R.string.translator_page_input_placeholder)) },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Color.Transparent,
-                            unfocusedBorderColor = Color.Transparent,
-                            disabledBorderColor = Color.Transparent
-                        ),
+                        onValueChange = vm::updateInputText,
+                        modifier = Modifier.fillMaxWidth().then(if (face.control == null) Modifier else Modifier.inputSurface()),
                         maxLines = 10,
-                        textStyle = MaterialTheme.typography.headlineSmall,
+                        textStyle = bodyStyle.copy(color = MaterialTheme.colorScheme.onSurface),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        decorationBox = { input ->
+                            Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = if (face.control == null) 4.dp else 10.dp, vertical = 10.dp)) {
+                                if (inputText.isEmpty()) Text(
+                                    stringResource(R.string.translator_page_input_placeholder),
+                                    style = bodyStyle,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                input()
+                            }
+                        },
                     )
 
                     Row(
@@ -162,6 +193,8 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         FilledTonalButton(
+                            modifier = Modifier.height(36.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp),
                             onClick = {
                                 scope.launch {
                                     clipboard.getClipEntry()?.clipData?.getText()?.let {
@@ -170,11 +203,11 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                                 }
                             }
                         ) {
-                            Icon(HugeIcons.Clipboard, null)
+                            Icon(HugeIcons.Clipboard, null, Modifier.size(18.dp))
                             Text(stringResource(R.string.translator_page_paste), modifier = Modifier.padding(start = 4.dp))
                         }
                         AnimatedVisibility(inputText.isNotEmpty()) {
-                            IconButton(onClick = { vm.updateInputText("") }) {
+                            IconButton(modifier = Modifier.size(36.dp), onClick = { vm.updateInputText("") }) {
                                 Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.translator_page_clear_input))
                             }
                         }
@@ -191,61 +224,47 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                 }
             }
 
-            // 翻译进度条
-            item(key = "progress") {
-                Crossfade(translating) { isTranslating ->
-                    if (isTranslating) {
-                        LinearWavyProgressIndicator(
-                            modifier = Modifier
-                                .padding(8.dp)
-                                .fillMaxWidth()
-                        )
-                    } else {
-                        HorizontalDivider()
-                    }
-                }
+            if (translating) item(key = "progress") {
+                LoadingTrack(Modifier.padding(8.dp).fillMaxWidth())
             }
-
-            // 翻译结果
-            item(key = "result") {
-                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            if (emptyResult) item(key = "empty") {
+                Text(stringResource(R.string.floating_translate_empty_result), Modifier.padding(8.dp))
+            }
+            if (translatedText.isNotBlank()) item(key = "result") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SelectionContainer {
                         Text(
-                            text = translatedText.ifEmpty {
-                                stringResource(R.string.translator_page_result_placeholder)
-                            },
-                            style = MaterialTheme.typography.headlineSmall,
+                            text = translatedText,
+                            style = bodyStyle,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(8.dp)
+                                .padding(horizontal = 4.dp, vertical = 8.dp)
                         )
                     }
 
-                    AnimatedVisibility(translatedText.isNotBlank()) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(
-                                onClick = {
-                                    scope.launch {
-                                        clipboard.setClipEntry(
-                                            ClipEntry(
-                                                ClipData.newPlainText(
-                                                    null, translatedText
-                                                )
+                    androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = {
+                                scope.launch {
+                                    clipboard.setClipEntry(
+                                        ClipEntry(
+                                            ClipData.newPlainText(
+                                                null, translatedText
                                             )
                                         )
-                                    }
+                                    )
                                 }
-                            ) {
-                                Icon(HugeIcons.Clipboard, null)
-                                Text(stringResource(R.string.copy), modifier = Modifier.padding(start = 4.dp))
                             }
-                            OutlinedButton(onClick = vm::useResultAsInput, shape = MaterialTheme.shapes.medium) {
-                                Icon(HugeIcons.ArrowDataTransferVertical, null)
-                                Text(
-                                    stringResource(R.string.translator_page_use_as_input),
-                                    modifier = Modifier.padding(start = 4.dp)
-                                )
-                            }
+                        ) {
+                            GlyphIcon(Glyphs.Copy, null, size = 18.dp)
+                            Text(stringResource(R.string.copy), modifier = Modifier.padding(start = 4.dp))
+                        }
+                        OutlinedButton(onClick = vm::useResultAsInput, shape = MaterialTheme.shapes.medium) {
+                            Icon(HugeIcons.ArrowDataTransferVertical, null)
+                            Text(
+                                stringResource(R.string.translator_page_use_as_input),
+                                modifier = Modifier.padding(start = 4.dp)
+                            )
                         }
                     }
                 }
@@ -281,26 +300,33 @@ private fun LanguageSelector(
     var expanded by remember { mutableStateOf(false) }
 
     Box(
-        modifier = Modifier.padding(horizontal = 4.dp)
+        modifier = Modifier.padding(end = 8.dp)
     ) {
         ExposedDropdownMenuBox(
             expanded = expanded,
             onExpandedChange = { expanded = it }
         ) {
-            OutlinedTextField(
-                value = translationLanguageName(targetLanguage),
-                onValueChange = {},
-                readOnly = true,
-                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-                modifier = Modifier
-                    .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryEditable)
-                    .fillMaxWidth(),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = Color.Transparent,
-                    unfocusedBorderColor = Color.Transparent,
-                    disabledBorderColor = Color.Transparent
+            Row(
+                Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
+                    .fillMaxWidth().heightIn(min = 40.dp)
+                    .keySurface(
+                        MaterialTheme.colorScheme.surfaceContainerHigh,
+                        MaterialTheme.shapes.small,
+                        pressed = expanded,
+                        surface = LocalFinishes.current.control,
+                    )
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    translationLanguageName(targetLanguage),
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
-            )
+                GlyphIcon(if (expanded) Glyphs.Collapse else Glyphs.Expand, size = 16.dp)
+            }
 
             ExposedDropdownMenu(
                 expanded = expanded,
@@ -318,56 +344,4 @@ private fun LanguageSelector(
             }
         }
     }
-}
-
-@Composable
-private fun BottomBar(
-    targetLanguage: Locale,
-    onLanguageSelected: (Locale) -> Unit,
-    translating: Boolean,
-    onTranslate: () -> Unit,
-    onCancelTranslation: () -> Unit
-) {
-    BottomAppBar(
-        actions = {
-            // 目标语言选择
-            LanguageSelector(
-                targetLanguage = targetLanguage,
-                onLanguageSelected = { onLanguageSelected(it) }
-            )
-        },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = {
-                    if (translating) {
-                        onCancelTranslation()
-                    } else {
-                        onTranslate()
-                    }
-                },
-                containerColor = BottomAppBarDefaults.bottomAppBarFabColor,
-                elevation = FloatingActionButtonDefaults.bottomAppBarFabElevation()
-            ) {
-                if (!translating) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 8.dp)
-                    ) {
-                        Icon(
-                            HugeIcons.LanguageCircle,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Text(
-                            stringResource(R.string.translator_page_translate),
-                            modifier = Modifier.padding(start = 4.dp)
-                        )
-                    }
-                } else {
-                    Text(stringResource(R.string.translator_page_cancel))
-                }
-            }
-        }
-    )
 }

@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.theme.composerSurface
 import androidx.annotation.StringRes
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
@@ -12,7 +13,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -141,7 +142,7 @@ internal fun WorkspaceEditorToolbar(state: TextFieldState, actions: WorkspaceEdi
         .filter { it.availableFor(actions) }
     val size = WorkspaceEditorToolbarSize.of(display.workspaceEditorToolbarSize)
     if (!display.workspaceEditorToolbarDoubleRow) {
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+        Row(Modifier.fillMaxWidth().composerSurface().horizontalScroll(rememberScrollState())) {
             items.forEach { item -> WorkspaceEditorToolbarButton(state, item, actions, size, fill = false, onEdited) }
         }
         return
@@ -150,7 +151,7 @@ internal fun WorkspaceEditorToolbar(state: TextFieldState, actions: WorkspaceEdi
     // A short last row leaves its remaining cells empty; fewer buttons than a row holds share the row.
     val rows = workspaceEditorToolbarRows(items, multiRow = true, display.workspaceEditorToolbarPerRow)
     val columns = rows.maxOfOrNull { it.size } ?: return
-    Column(Modifier.fillMaxWidth()) {
+    Column(Modifier.fillMaxWidth().composerSurface()) {
         rows.forEach { row ->
             Row(Modifier.fillMaxWidth()) {
                 row.forEach { item ->

@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.pages.chat.board
 
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -23,7 +25,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
@@ -52,12 +54,6 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert01
-import me.rerere.hugeicons.stroke.ArrowDown01
-import me.rerere.hugeicons.stroke.ArrowUp01
-import me.rerere.hugeicons.stroke.Bot
-import me.rerere.hugeicons.stroke.Brain02
-import me.rerere.hugeicons.stroke.CommandLine
-import me.rerere.hugeicons.stroke.Copy01
 import coil3.compose.AsyncImage
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.ui.ImagePreviewDialog
@@ -205,8 +201,8 @@ internal fun StewardPane(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(
-                            imageVector = HugeIcons.Bot,
+                        GlyphIcon(
+                            icon = Glyphs.Companion,
                             contentDescription = null,
                             modifier = Modifier.size(28.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
@@ -348,8 +344,8 @@ private fun StewardFeedRow(text: String, onCopy: (String) -> Unit, roleChange: B
                 } else {
                     Spacer(Modifier.weight(1f))
                 }
-                Icon(
-                    imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                GlyphIcon(
+                    icon = if (expanded) Glyphs.Collapse else Glyphs.Expand,
                     contentDescription = null,
                     modifier = Modifier.size(15.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -373,8 +369,8 @@ private fun StewardFeedRow(text: String, onCopy: (String) -> Unit, roleChange: B
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         IconButton(onClick = { onCopy(text) }, modifier = Modifier.size(28.dp)) {
-                            Icon(
-                                imageVector = HugeIcons.Copy01,
+                            GlyphIcon(
+                                icon = Glyphs.Copy,
                                 contentDescription = stringResource(R.string.copy),
                                 modifier = Modifier.size(15.dp),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -401,6 +397,7 @@ private fun StewardUserRow(
     val sourceLabel = when (source) {
         CompanionEngine.Source.DIRECT_ROUTE.name -> stringResource(R.string.collab_material_tag)
         CompanionEngine.Source.MAIN_TOOL.name -> stringResource(R.string.board_steward_source_main)
+        CompanionEngine.Source.MAIN_SYNC.name -> stringResource(R.string.companion_source_sync)
         CompanionEngine.Source.BUTTON.name -> stringResource(R.string.board_steward_source_button)
         else -> stringResource(R.string.board_steward_source_user)
     }
@@ -466,8 +463,8 @@ private fun StewardUserRow(
         }
         if (text.isNotBlank()) {
             IconButton(onClick = { onCopy(text) }, modifier = Modifier.size(26.dp)) {
-                Icon(
-                    imageVector = HugeIcons.Copy01,
+                GlyphIcon(
+                    icon = Glyphs.Copy,
                     contentDescription = stringResource(R.string.copy),
                     modifier = Modifier.size(14.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -493,6 +490,7 @@ private fun StewardReplyRow(
         CompanionEngine.STATUS_INTERRUPTED -> stringResource(R.string.board_steward_status_interrupted) to true
         CompanionEngine.STATUS_FAILED -> stringResource(R.string.board_steward_status_failed) to true
         CompanionEngine.STATUS_STOPPED -> stringResource(R.string.board_steward_status_stopped) to false
+        CompanionEngine.STATUS_PARTIAL -> stringResource(R.string.companion_partial_reply) to false
         else -> null
     }
     Column(
@@ -504,15 +502,15 @@ private fun StewardReplyRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Icon(
-                imageVector = HugeIcons.Bot,
+            GlyphIcon(
+                icon = Glyphs.Companion,
                 contentDescription = null,
                 modifier = Modifier.size(15.dp),
                 tint = MaterialTheme.colorScheme.primary,
             )
             Text(
                 text = if (loading) companionTitle else CompanionEngine.companionName(item.message)
-                    ?: stringResource(R.string.board_steward_title),
+                    ?: stringResource(if (item.message.parts.isEmpty()) R.string.companion_history_reply else R.string.board_steward_title),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
@@ -552,8 +550,8 @@ private fun StewardReplyRow(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (copyable.isNotEmpty()) {
                     IconButton(onClick = { onCopy(copyable) }, modifier = Modifier.size(28.dp)) {
-                        Icon(
-                            imageVector = HugeIcons.Copy01,
+                        GlyphIcon(
+                            icon = Glyphs.Copy,
                             contentDescription = stringResource(R.string.copy),
                             modifier = Modifier.size(15.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -589,11 +587,13 @@ internal fun StewardInputBar(
     collaborationButton: @Composable () -> Unit,
     onSendClick: () -> Unit,
     onStopClick: () -> Unit,
+    onLongStopClick: (() -> Unit)? = null,
     tools: ChatInputTools,
     hazeState: HazeState,
     modifier: Modifier = Modifier,
     companionTitle: String = stringResource(R.string.board_steward_title),
     modelLabel: String? = null,
+    modelId: String? = null,
     onOpenModel: (() -> Unit)? = null,
     sending: Boolean = false,
 ) {
@@ -613,15 +613,10 @@ internal fun StewardInputBar(
         collaborationButton = collaborationButton,
         model = {
             ChatModelButton(
+                modelId = modelId,
                 label = modelLabel?.takeIf { it.isNotBlank() } ?: companionTitle,
                 onClick = onOpenModel,
-            ) {
-                Icon(
-                    imageVector = if (isAgy) HugeIcons.CommandLine else HugeIcons.Brain02,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
+            )
         },
         editor = {
             ChatComposerField(
@@ -637,6 +632,7 @@ internal fun StewardInputBar(
                     enabled = true,
                     tag = "steward_stop_button",
                     onClick = onStopClick,
+                    onLongClick = onLongStopClick,
                 )
             }
             if (!running || hasText) {

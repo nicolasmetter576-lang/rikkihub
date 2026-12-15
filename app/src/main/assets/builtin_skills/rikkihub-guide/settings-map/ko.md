@@ -6,6 +6,9 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 ## 외관 및 상호작용
 
 - 테마
+  - 인터페이스
+  - 아이콘 팩
+  - 아이콘 맞춤설정
   - 색상 모드
   - 동적 색상 [switch]
   - AMOLED 다크 모드
@@ -181,6 +184,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 - 도구
   - 도구 호출 병렬 실행
   - 전담 도우미나 관리자에게 도움 요청
+  - 작업 조율 및 메시지 송수신
   - 전문가 호출
   - 전문가에게 작업 배정
   - 검토 보고서 제출
@@ -216,7 +220,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 ## 데이터 설정
 
 - 데이터 백업
-- 저장 공간 관리
+- 채팅 첨부파일
 - LAN 동기화
   - LAN 동기화 사용
   - 백그라운드에서 계속 동기화

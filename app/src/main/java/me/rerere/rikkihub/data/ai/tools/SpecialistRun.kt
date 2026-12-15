@@ -117,7 +117,7 @@ internal class SpecialistRun(
             .takeLastWhile {
                 it !is UIMessagePart.ServerTool && (it !is UIMessagePart.Tool || it.toolName == AcpParts.PLAN_TOOL)
             }
-            .filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }.trim()
+            .filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
         check(unfinished.get() == 0 && report.isNotBlank())
         val status = CollaborationStatus(context)
         val result = board.finish(success = true)

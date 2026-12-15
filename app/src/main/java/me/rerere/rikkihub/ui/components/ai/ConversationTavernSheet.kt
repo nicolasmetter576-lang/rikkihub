@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.components.ai
 
+import me.rerere.rikkihub.ui.components.ui.PageTabs
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -14,15 +15,13 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SecondaryTabRow
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.SheetValue
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
@@ -39,7 +38,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import me.rerere.hugeicons.HugeIcons
@@ -125,21 +123,14 @@ internal fun ConversationTavernSheet(
                 .fillMaxHeight(0.85f)
                 .padding(horizontal = 12.dp),
         ) {
-            SecondaryTabRow(selectedTabIndex = pagerState.currentPage) {
-                listOf(R.string.tavern_sheet_note to 0, R.string.tavern_sheet_variables to 1).forEach { (label, page) ->
-                    Tab(
-                        selected = pagerState.currentPage == page,
-                        onClick = { scope.launch { pagerState.animateScrollToPage(page) } },
-                        modifier = Modifier.heightIn(min = 38.dp),
-                        text = {
-                            Text(
-                                stringResource(label),
-                                style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp, lineHeight = 16.sp),
-                            )
-                        },
-                    )
-                }
-            }
+            PageTabs(
+                labels = listOf(
+                    stringResource(R.string.tavern_sheet_note),
+                    stringResource(R.string.tavern_sheet_variables),
+                ),
+                selectedIndex = pagerState.currentPage,
+                onSelect = { index -> scope.launch { pagerState.animateScrollToPage(index) } },
+            )
             HorizontalPager(state = pagerState, modifier = Modifier.weight(1f), userScrollEnabled = false) { page ->
                 when (page) {
                     0 -> AuthorsNotePage(

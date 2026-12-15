@@ -1,7 +1,6 @@
 package me.rerere.rikkihub.ui.pages.setting
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import androidx.compose.material3.MaterialTheme
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -14,7 +13,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,15 +24,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.material3.Button
 import androidx.compose.material3.FloatingToolbarDefaults.ScreenOffset
 import androidx.compose.material3.FloatingToolbarDefaults.floatingToolbarVerticalNestedScroll
-import androidx.compose.material3.HorizontalFloatingToolbar
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.AppFloatingAction
+import me.rerere.rikkihub.ui.components.ui.AppFloatingToolbar
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,7 +64,6 @@ import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.setting.components.MediaGenerationProviderBasicConfigure
 import me.rerere.rikkihub.ui.pages.setting.components.MediaGenerationProviderModelsConfigure
 import me.rerere.rikkihub.ui.pages.setting.components.typeName
-import me.rerere.rikkihub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
 import kotlin.uuid.Uuid
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -122,13 +119,12 @@ fun SettingMediaProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
     val name = provider.name.ifEmpty { provider.typeName }
 
     Scaffold(
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 navigationIcon = {
                     BackButton()
                 },
-                colors = CustomColors.topBarColors,
                 title = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -138,7 +134,6 @@ fun SettingMediaProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                         Text(text = name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 },
-                expandedHeight = AppTopBarHeight,
             )
         },
     ) { innerPadding ->
@@ -193,7 +188,7 @@ fun SettingMediaProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                 enter = fadeIn() + scaleIn(initialScale = 0.8f),
                 exit = fadeOut() + scaleOut(targetScale = 0.8f),
             ) {
-                HorizontalFloatingToolbar(
+                AppFloatingToolbar(
                     expanded = expanded,
                     leadingContent = {
                         IconButton(onClick = { showDeleteDialog = true }) {
@@ -201,20 +196,12 @@ fun SettingMediaProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                         }
                     },
                 ) {
-                    Button(onClick = onSave, shape = MaterialTheme.shapes.medium) {
-                        Row(
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(HugeIcons.FloppyDisk, contentDescription = stringResource(R.string.chat_page_save))
-                            AnimatedVisibility(expanded) {
-                                Row {
-                                    Spacer(modifier = Modifier.size(8.dp))
-                                    Text(stringResource(R.string.chat_page_save))
-                                }
-                            }
-                        }
-                    }
+                    AppFloatingAction(
+                        expanded = expanded,
+                        icon = HugeIcons.FloppyDisk,
+                        label = stringResource(R.string.chat_page_save),
+                        onClick = onSave,
+                    )
                 }
             }
         }

@@ -116,7 +116,7 @@ export function WorkspaceTerminal({
     };
 
     void connect();
-    const onResize = () => fit.fit();
+    const onResize = () => { if (host.clientWidth > 0 && host.clientHeight > 0) fit.fit(); };
     window.addEventListener("resize", onResize);
     const observer = new ResizeObserver(onResize);
     observer.observe(host);

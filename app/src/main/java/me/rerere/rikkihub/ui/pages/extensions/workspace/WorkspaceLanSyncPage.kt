@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import android.text.format.DateUtils
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -10,19 +11,19 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.Checkbox
+import me.rerere.rikkihub.ui.components.ui.FilterChip
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -57,8 +58,6 @@ import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.switchItem
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import me.rerere.workspace.LanSyncVersions
 import me.rerere.workspace.WorkspaceStorageArea
@@ -110,14 +109,12 @@ fun WorkspaceLanSyncPage(workspaceId: String) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.lan_sync_title)) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         val groupModifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)
         LazyColumn(
@@ -243,7 +240,7 @@ fun WorkspaceLanSyncPage(workspaceId: String) {
                                 SegmentedButton(
                                     selected = folder.type == id,
                                     onClick = { update { it.copy(type = id) } },
-                                    shape = SegmentedButtonDefaults.itemShape(index, types.size),
+                                    shape = segmentShape(index, types.size),
                                 ) { Text(stringResource(label)) }
                             }
                         }
@@ -269,7 +266,7 @@ fun WorkspaceLanSyncPage(workspaceId: String) {
                                 SegmentedButton(
                                     selected = folder.syncMode == mode.id,
                                     onClick = { update { it.copy(syncMode = mode.id) } },
-                                    shape = SegmentedButtonDefaults.itemShape(index, modes.size),
+                                    shape = segmentShape(index, modes.size),
                                 ) { Text(stringResource(label)) }
                             }
                         }

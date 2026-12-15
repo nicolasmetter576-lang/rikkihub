@@ -257,7 +257,7 @@ export function CompanionReports({ messageId, generating }: { messageId: string;
   if (!c?.data) return null;
   return (
     <>
-      {!c.open && c.data.activity?.state.anchor === messageId && <CompanionProgress c={c} activity={c.data.activity} />}
+      {!c.open && !c.data.activity?.state.taskId && c.data.activity?.state.anchor === messageId && <CompanionProgress c={c} activity={c.data.activity} />}
       {c.reportsByAnchor.get(messageId)?.map((report) => (
         <ReportCard key={report.id} report={report} c={c} generating={generating} />
       ))}
@@ -278,19 +278,22 @@ function CompanionProgress({ c, activity }: {
   const { state } = activity;
   const elapsed = Math.floor((activity.elapsedMs + Math.max(0, now - c.updatedAt)) / 1000);
   const role = state.name || c.role;
-  const label = activity.waiting ? t("companion.waiting", { role })
+  const label = state.background ? t("companion.runningInBackground", { role })
+    : activity.waiting ? t("companion.waiting", { role })
     : state.active?.length ? t("companion.delegating", { role, names: state.active.join(" · ") })
     : t("companion.working", { role });
   const count = state.queued ?? 0;
+  const task = { startedAt: state.startedAt, anchor: state.anchor ?? undefined, taskId: state.taskId ?? undefined };
   return (
-    <div className="my-1 flex min-h-10 shrink-0 items-center gap-2 rounded-lg bg-primary/5 px-2 py-1 text-xs">
+    <div className="my-1 flex min-h-10 shrink-0 flex-wrap items-center gap-x-2 rounded-lg bg-primary/5 px-2 py-1 text-xs">
       <LoaderCircle className="size-4 shrink-0 animate-spin text-primary" />
-      <span role="status" className="min-w-0 flex-1 break-words">
-        {label}{count > 0 && ` · ${t("companion.queuedCount", { count })}`}
+      <span role="status" className="min-w-20 flex-1 break-words">
+        {label}{state.background && !!state.active?.length && ` · ${state.active.join(" · ")}`}
+        {count > 0 && ` · ${t("companion.queuedCount", { count })}`}
       </span>
       <span className="tabular-nums text-muted-foreground">{elapsed}s</span>
       <Button type="button" variant="ghost" size="sm" disabled={c.busy} className="h-7 shrink-0 px-2"
-        onClick={() => void c.submit({ action: "stop", startedAt: state.startedAt, anchor: state.anchor ?? undefined })}>
+        onClick={() => void c.submit({ action: "stop", ...task, synchronous: state.synchronous })}>
         <Square className="size-3" />{t("companion.stop")}
       </Button>
     </div>
@@ -425,12 +428,16 @@ function HistoryRow({ message: m, c, inspect }: { message: Message; c: Companion
   return (
     <article className={cn("min-w-0 rounded-xl p-3 text-sm", m.kind === "USER" ? "ml-6 bg-muted" : "border bg-card")}>
       <header className="mb-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <strong>{m.kind === "USER" ? t("companion.request") : t("companion.reply")}</strong>
+        <strong>{m.kind === "USER"
+          ? t(`companion.sources.${m.source}`, { defaultValue: t("companion.request") })
+          : m.name || t("companion.reply")}</strong>
         <time dateTime={new Date(m.createdAt).toISOString()}>{new Date(m.createdAt).toLocaleString()}</time>
         {m.status && m.status !== "DONE" && <span>{t(`companion.state.${m.status}`, { defaultValue: m.status })}</span>}
         {m.kind === "STEWARD" && <Button size="xs" variant="ghost" onClick={() => inspect(m.id)}>{t("context.records")}</Button>}
       </header>
       {m.text && <p className="whitespace-pre-wrap break-words">{m.text}</p>}
+      {!m.text && !!m.toolCount && !m.tasks.length &&
+        <p className="text-muted-foreground">{t("companion.toolCount", { count: m.toolCount })}</p>}
       {m.images > 0 && (
         <div className="mt-2 flex flex-wrap gap-2">
           {Array.from({ length: m.images }, (_, index) => {

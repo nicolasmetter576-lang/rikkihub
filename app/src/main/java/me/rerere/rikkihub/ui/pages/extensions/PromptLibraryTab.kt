@@ -1,35 +1,33 @@
 package me.rerere.rikkihub.ui.pages.extensions
 
+import me.rerere.rikkihub.ui.components.ui.FilledTonalIconButton
+import androidx.compose.material3.IconButtonDefaults
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FloatingToolbarDefaults.ScreenOffset
 import androidx.compose.material3.FloatingToolbarDefaults.floatingToolbarVerticalNestedScroll
-import androidx.compose.material3.HorizontalFloatingToolbar
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.AppFloatingAction
+import me.rerere.rikkihub.ui.components.ui.AppFloatingToolbar
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SheetValue
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -176,35 +174,27 @@ internal fun PromptLibraryTab(
             }
         }
 
-        HorizontalFloatingToolbar(
+        AppFloatingToolbar(
             expanded = expanded,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .offset(y = -ScreenOffset),
             leadingContent = {
                 IconButton(onClick = { importer.importFromFile() }) {
-                    Icon(HugeIcons.FileImport, null)
+                    Icon(HugeIcons.FileImport, stringResource(R.string.text_area_import_from_file))
                 }
             },
         ) {
-            Button(
+            AppFloatingAction(
+                expanded = expanded,
+                icon = HugeIcons.Add01,
+                label = stringResource(R.string.prompt_page_add_mode_injection),
                 onClick = {
                     val entry = newLibraryEntry(newEntryName)
                     onUpdate { it + entry }
                     editingId = entry.identifier
                 },
-                shape = MaterialTheme.shapes.medium,
-            ) {
-                Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                    Icon(HugeIcons.Add01, null)
-                    AnimatedVisibility(expanded) {
-                        Row {
-                            Spacer(modifier = Modifier.size(8.dp))
-                            Text(stringResource(R.string.prompt_page_add_mode_injection))
-                        }
-                    }
-                }
-            }
+            )
         }
     }
 
@@ -246,7 +236,7 @@ private fun PromptLibraryCard(
                 IconButton(onClick = { scope.launch { swipeState.reset() } }) {
                     Icon(HugeIcons.Cancel01, null)
                 }
-                FilledIconButton(onClick = {
+                FilledTonalIconButton(colors = IconButtonDefaults.filledIconButtonColors(), onClick = {
                     scope.launch {
                         onDelete()
                         swipeState.reset()
@@ -368,6 +358,7 @@ private fun PromptLibraryEditSheet(
                     label = { Text(stringResource(R.string.prompt_page_enabled)) },
                     tail = {
                         Switch(
+                            contentDescription = stringResource(R.string.prompt_page_enabled),
                             checked = entry.libraryEnabled,
                             onCheckedChange = { on -> onChange { it.withLibraryMeta(enabled = on) } },
                         )

@@ -1,6 +1,7 @@
 import type { Settings, UIMessagePart } from "~/types";
 
 export interface Draft {
+  title?: string;
   text: string;
   parts: UIMessagePart[];
   modeInjectionIds?: string[];
@@ -15,6 +16,19 @@ export interface SettingsSlice {
 
 export interface ChatInputSlice {
   drafts: Record<string, Draft>;
+  homeDraftKeys: Record<string, string>;
+  firstSends: Record<string, { assistantId: string; draft: Draft }>;
+  chatPath: string;
+  chatFolder: { assistantId: string; folderId: string } | null;
+  search: {
+    query: string;
+    scope: "current" | "all";
+    sort: "RELEVANCE" | "NEWEST_FIRST" | "OLDEST_FIRST";
+    scrollTop: number;
+  } | null;
+  jump: { id: string; nodeId: string; messageId?: string; query?: string } | null;
+  readingPosition: { conversationId: string; anchorId: string; offset: number } | null;
+  setDraftTitle: (key: string, title: string) => void;
   setText: (conversationId: string, text: string) => void;
   addParts: (conversationId: string, parts: UIMessagePart[]) => void;
   removePartAt: (conversationId: string, index: number) => void;

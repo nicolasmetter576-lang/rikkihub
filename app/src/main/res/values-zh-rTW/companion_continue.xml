@@ -4,4 +4,9 @@
     <string name="companion_continue_title">讓「%1$s」繼續處理？</string>
     <string name="companion_continue_message">會先查看上次的進度，再接著處理。對檔案、記憶等已做的變更不會自動復原。主對話不會重新等待上次同步求助的答覆。</string>
     <string name="companion_continue_unavailable">無法繼續，任務、角色、看板或分支可能已變更。請核對後重新提交任務。</string>
+    <string name="companion_background">轉至背景</string>
+    <string name="companion_in_background">%1$s 正在背景處理</string>
+    <string name="companion_wait_task">等待工作結果</string>
+    <string name="companion_tool_info">工具說明 · %1$s</string>
+    <string name="companion_read_result">讀取長結果 · 第 %1$d 頁</string>
 </resources>

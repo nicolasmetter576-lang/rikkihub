@@ -1,11 +1,11 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.semantics.Role
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.Clean
@@ -29,18 +29,18 @@ import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.rememberScrollState
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import androidx.compose.material3.Button
+import me.rerere.rikkihub.ui.components.ui.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.FilterChip
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.RadioButton
+import me.rerere.rikkihub.ui.components.ui.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
@@ -282,14 +282,14 @@ fun SettingFilesPage(
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Column {
                         Text(stringResource(R.string.setting_files_page_title), maxLines = 1)
                         Text(
                             stringResource(R.string.setting_files_total, files.size, totalSize),
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = LocalFinishes.current.barInk.copy(alpha = .8f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -307,11 +307,9 @@ fun SettingFilesPage(
                         )
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor
+        containerColor = LocalFinishes.current.linen
     ) { innerPadding ->
         val layoutDirection = LocalLayoutDirection.current
         Column(

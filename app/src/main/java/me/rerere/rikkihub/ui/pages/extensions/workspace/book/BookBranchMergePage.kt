@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace.book
 
+import me.rerere.rikkihub.ui.components.ui.AppBarAction
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,17 +22,17 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.Checkbox
+import me.rerere.rikkihub.ui.components.ui.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.FilterChip
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -70,7 +72,6 @@ import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import me.rerere.rikkihub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
@@ -118,11 +119,12 @@ fun BookBranchMergePage(workspaceId: String, branchId: String) {
     Scaffold(
         topBar = {
             Column {
-                TopAppBar(
+                AppTopBar(
+                    expandedHeight = AppTopBarHeight,
                     title = { Text(stringResource(R.string.book_branch_merge_title), maxLines = 2) },
                     navigationIcon = { BackButton(onClick = ::leave) },
                     actions = {
-                        TextButton(
+                        AppBarAction(
                             onClick = {
                                 if (state.removesLockedPassage) confirmMerge = true else vm.applyMerge()
                             },
@@ -143,8 +145,6 @@ fun BookBranchMergePage(workspaceId: String, branchId: String) {
                             )
                         }
                     },
-                    colors = CustomColors.topBarColors,
-                    expandedHeight = AppTopBarHeight,
                 )
                 if (merge != null) Text(
                     stringResource(R.string.book_branch_merge_subtitle, merge.chapterTitle, merge.branchName),
@@ -154,7 +154,7 @@ fun BookBranchMergePage(workspaceId: String, branchId: String) {
                 )
             }
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             val error = state.error

@@ -23,7 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SheetValue
@@ -252,7 +252,8 @@ fun ContextRecordsSheet(
             onDismissRequest = { showClearConfirm = false },
             title = { Text(stringResource(R.string.chat_page_context_clear_confirm_title)) },
             text = {
-                Text(stringResource(if (agy) R.string.context_acy_clear_detail else R.string.chat_page_context_clear_confirm_message))
+                Text(stringResource(if (agy) R.string.context_acy_clear_detail else R.string.chat_page_context_clear_confirm_message) +
+                    "\n" + stringResource(R.string.work_rebuild))
             },
             confirmButton = {
                 TextButton(

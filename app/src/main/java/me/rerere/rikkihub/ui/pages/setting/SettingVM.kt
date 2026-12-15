@@ -1,25 +1,27 @@
 package me.rerere.rikkihub.ui.pages.setting
 
-import me.rerere.rikkihub.data.assistive.AssistiveBallConfig
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.AppScope
-import me.rerere.rikkihub.data.ai.MemoryDreamConfig
 import me.rerere.rikkihub.data.ai.CompressionConfig
-import me.rerere.rikkihub.data.ai.polish.PromptPolishConfig
-import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoConfig
-import me.rerere.rikkihub.data.ai.qubagu.QubaguConfig
+import me.rerere.rikkihub.data.ai.MemoryDreamConfig
 import me.rerere.rikkihub.data.ai.book.BookConfig
-import me.rerere.rikkihub.data.ai.zaizao.ZaizaoConfig
-import me.rerere.rikkihub.data.datastore.Settings
-import me.rerere.rikkihub.data.datastore.DisplaySetting
-import me.rerere.rikkihub.data.datastore.applyDisplaySettingsPatch
-import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.ai.mcp.McpManager
+import me.rerere.rikkihub.data.ai.polish.PromptPolishConfig
+import me.rerere.rikkihub.data.ai.qubagu.QubaguConfig
+import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoConfig
+import me.rerere.rikkihub.data.ai.zaizao.ZaizaoConfig
+import me.rerere.rikkihub.data.assistive.AssistiveBallConfig
+import me.rerere.rikkihub.data.datastore.DisplaySetting
+import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.datastore.applyDisplaySettingsPatch
 
 class SettingVM(
     private val settingsStore: SettingsStore,
@@ -29,6 +31,14 @@ class SettingVM(
     ViewModel() {
     val settings: StateFlow<Settings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Lazily, Settings(init = true, providers = emptyList()))
+
+    internal fun updateIcon(id: String, encoded: String?): Deferred<Boolean> = appScope.async {
+        settingsStore.tryUpdate { latest ->
+            val current = latest.appearance.replacements
+            val next = if (encoded == null) current - id else current + (id to encoded)
+            latest.copy(appearance = latest.appearance.copy(replacements = next))
+        }
+    }
 
     fun updateAssistiveBall(transform: (AssistiveBallConfig) -> AssistiveBallConfig) {
         appScope.launch {

@@ -1,12 +1,16 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.components.ui.FilledTonalIconButton
+import androidx.compose.material3.IconButtonDefaults
+import me.rerere.rikkihub.ui.components.ui.PageTabs
+import me.rerere.rikkihub.ui.components.ui.BottomTabs
+import me.rerere.rikkihub.ui.components.ui.BottomTab
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import android.util.Log
 import me.rerere.ai.provider.ModelPricing
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Package01
-import me.rerere.hugeicons.stroke.Connect
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Refresh01
@@ -27,7 +31,6 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -43,34 +46,30 @@ import androidx.compose.foundation.verticalScroll
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.FilledIconButton
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.FloatingToolbarDefaults.ScreenOffset
 import androidx.compose.material3.FloatingToolbarDefaults.floatingToolbarVerticalNestedScroll
-import androidx.compose.material3.HorizontalFloatingToolbar
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.AppFloatingAction
+import me.rerere.rikkihub.ui.components.ui.AppFloatingToolbar
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearWavyProgressIndicator
+import me.rerere.rikkihub.ui.components.ui.LoadingTrack
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.MultiChoiceSegmentedButtonRow
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.OutlinedCard
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.MultiChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.OutlinedCard
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SecondaryTabRow
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Tab
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
@@ -85,7 +84,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -95,7 +93,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import me.rerere.ai.ccdisguise.ClaudeCodeDisguiseSwitch
 import me.rerere.ai.provider.BuiltInTools
@@ -105,15 +102,12 @@ import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
-import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.filterByKeywords
 import me.rerere.ai.registry.ModelRegistry
-import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.ModelsDevUpdater
 import me.rerere.rikkihub.ui.components.ai.ModelAbilityTag
 import me.rerere.rikkihub.ui.components.ai.ModelModalityTag
-import me.rerere.rikkihub.ui.components.ai.ModelSelector
 import me.rerere.rikkihub.ui.components.ai.ModelTypeTag
 import me.rerere.rikkihub.ui.components.ai.ProviderBalanceText
 import me.rerere.rikkihub.ui.components.nav.BackButton
@@ -141,8 +135,6 @@ import me.rerere.rikkihub.ui.pages.setting.components.withProviderReferencePrice
 import me.rerere.rikkihub.ui.pages.setting.components.withRefreshedOAuthModels
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
-import me.rerere.rikkihub.ui.theme.extendColors
-import me.rerere.rikkihub.utils.UiState
 import me.rerere.rikkihub.utils.plus
 import me.rerere.rikkihub.utils.replaceByKey
 import org.koin.androidx.compose.koinViewModel
@@ -185,13 +177,12 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
     }
 
     Scaffold(
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 navigationIcon = {
                     BackButton()
                 },
-                colors = CustomColors.topBarColors,
                 title = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -216,14 +207,11 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
                         }
                     }
                 },
-                expandedHeight = AppTopBarHeight,
             )
         },
         bottomBar = {
-            NavigationBar(
-                containerColor = CustomColors.cardColorsOnSurfaceContainer.containerColor
-            ) {
-                NavigationBarItem(
+            BottomTabs {
+                BottomTab(
                     selected = pager.currentPage == 0,
                     label = { Text(stringResource(id = R.string.setting_provider_page_configuration)) },
                     icon = { Icon(HugeIcons.Tools, null) },
@@ -233,7 +221,7 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
                         }
                     }
                 )
-                NavigationBarItem(
+                BottomTab(
                     selected = pager.currentPage == 1,
                     label = { Text(stringResource(id = R.string.setting_provider_page_models)) },
                     icon = { Icon(HugeIcons.Package01, null) },
@@ -576,7 +564,7 @@ private fun ModelList(
                 }
             }
         }
-        HorizontalFloatingToolbar(
+        AppFloatingToolbar(
             expanded = expanded,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -619,38 +607,15 @@ private fun ModelSettingsForm(
     }
 
     Column {
-        SecondaryTabRow(
-            selectedTabIndex = pagerState.currentPage,
-            containerColor = Color.Transparent,
-        ) {
-            Tab(
-                selected = pagerState.currentPage == 0,
-                onClick = {
-                    scope.launch {
-                        pagerState.animateScrollToPage(0)
-                    }
-                },
-                text = { Text(stringResource(R.string.setting_provider_page_basic_settings)) }
-            )
-            Tab(
-                selected = pagerState.currentPage == 1,
-                onClick = {
-                    scope.launch {
-                        pagerState.animateScrollToPage(1)
-                    }
-                },
-                text = { Text(stringResource(R.string.setting_provider_page_advanced_settings)) }
-            )
-            Tab(
-                selected = pagerState.currentPage == 2,
-                onClick = {
-                    scope.launch {
-                        pagerState.animateScrollToPage(2)
-                    }
-                },
-                text = { Text(stringResource(R.string.setting_page_built_in_tools)) }
-            )
-        }
+        PageTabs(
+            labels = listOf(
+                stringResource(R.string.setting_provider_page_basic_settings),
+                stringResource(R.string.setting_provider_page_advanced_settings),
+                stringResource(R.string.setting_page_built_in_tools),
+            ),
+            selectedIndex = pagerState.currentPage,
+            onSelect = { index -> scope.launch { pagerState.animateScrollToPage(index) } },
+        )
 
         HorizontalPager(
             state = pagerState,
@@ -879,30 +844,13 @@ private fun AddModelButton(
             }
         )
 
-        Button(
-            onClick = {
-                dialogState.open(Model())
-            },
-            shape = MaterialTheme.shapes.medium,
-        ) {
-            Row(
-                modifier = Modifier,
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    HugeIcons.Add01,
-                    contentDescription = stringResource(R.string.setting_provider_page_add_model)
-                )
-                AnimatedVisibility(expanded) {
-                    Spacer(modifier = Modifier.size(8.dp))
-                    Text(
-                        stringResource(R.string.setting_provider_page_add_new_model),
-                        style = MaterialTheme.typography.bodyLarge
-                    )
-                }
-            }
-        }
+        AppFloatingAction(
+            expanded = expanded,
+            icon = HugeIcons.Add01,
+            label = stringResource(R.string.setting_provider_page_add_new_model),
+            collapsedLabel = stringResource(R.string.setting_provider_page_add_model),
+            onClick = { dialogState.open(Model()) },
+        )
     }
 
     if (dialogState.isEditing) {
@@ -1052,7 +1000,7 @@ private fun ModelPicker(
                 }
 
                 if (remoteModels.loading) {
-                    LinearWavyProgressIndicator(
+                    LoadingTrack(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp)
@@ -1176,7 +1124,7 @@ private fun ModelPicker(
                 showModal = true
             }
         ) {
-            Icon(HugeIcons.Package01, null)
+            Icon(HugeIcons.Package01, stringResource(R.string.setting_provider_page_avaliable_models))
         }
     }
 }
@@ -1195,7 +1143,7 @@ private fun ModelTypeSelector(
     ) {
         ModelType.entries.forEachIndexed { index, type ->
             SegmentedButton(
-                shape = SegmentedButtonDefaults.itemShape(index, ModelType.entries.size),
+                shape = segmentShape(index, ModelType.entries.size),
                 label = {
                     Text(
                         text = stringResource(
@@ -1233,7 +1181,7 @@ private fun ModelModalitySelector(
             Modality.entries.forEachIndexed { index, modality ->
                 SegmentedButton(
                     checked = modality in inputModalities,
-                    shape = SegmentedButtonDefaults.itemShape(index, Modality.entries.size),
+                    shape = segmentShape(index, Modality.entries.size),
                     onCheckedChange = {
                         if (it) {
                             onUpdateInputModalities(inputModalities + modality)
@@ -1264,7 +1212,7 @@ private fun ModelModalitySelector(
             Modality.entries.forEachIndexed { index, modality ->
                 SegmentedButton(
                     checked = modality in outputModalities,
-                    shape = SegmentedButtonDefaults.itemShape(index, Modality.entries.size),
+                    shape = segmentShape(index, Modality.entries.size),
                     onCheckedChange = {
                         if (it) {
                             onUpdateOutputModalities(outputModalities + modality)
@@ -1302,7 +1250,7 @@ fun ModalAbilitySelector(
         ModelAbility.entries.forEachIndexed { index, ability ->
             SegmentedButton(
                 checked = ability in abilities,
-                shape = SegmentedButtonDefaults.itemShape(index, ModelAbility.entries.size),
+                shape = segmentShape(index, ModelAbility.entries.size),
                 onCheckedChange = {
                     if (it) {
                         onUpdateAbilities(abilities + ability)
@@ -1361,7 +1309,7 @@ private fun ModelContextLengthSelector(
                         onUpdateContextLength(preset)
                     }
                 },
-                shape = SegmentedButtonDefaults.itemShape(index, options.size),
+                shape = segmentShape(index, options.size),
                 label = {
                     Text(preset?.formatNumber() ?: stringResource(R.string.setting_provider_page_context_length_custom))
                 },
@@ -1582,7 +1530,8 @@ private fun ModelCard(
                 ) {
                     Icon(HugeIcons.Cancel01, null)
                 }
-                FilledIconButton(
+                FilledTonalIconButton(
+                    colors = IconButtonDefaults.filledIconButtonColors(),
                     onClick = {
                         scope.launch {
                             onDelete()

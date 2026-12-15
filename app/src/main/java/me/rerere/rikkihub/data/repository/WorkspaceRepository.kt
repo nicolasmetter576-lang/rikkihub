@@ -26,6 +26,7 @@ import me.rerere.rikkihub.data.workspace.formatWorkspaceFileTree
 import me.rerere.rikkihub.data.workspace.WorkspaceChangeSpec
 import me.rerere.rikkihub.data.workspace.WorkspaceLegacySessionInvalidation
 import me.rerere.rikkihub.data.workspace.WorkspaceDeviceDirectoryService
+import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
@@ -1385,7 +1386,9 @@ class WorkspaceRepository(
             overwrite = overwrite,
             mounts = agentMounts(workspace, filesScope),
             createMissingParents = createMissingParents,
-        )
+        ).also { entry ->
+            currentCoroutineContext()[WorkRun]?.files?.written(id, path, text, filesScope, entry)
+        }
     }
 
     /** Deletes a single file via guest-path resolution (honoring per-workspace `/tmp` isolation). */

@@ -42,15 +42,9 @@ const val SUBAGENT_DEFAULT_STEPS = 24
 const val SUBAGENT_MAX_STEPS = 120
 const val SUBAGENT_MAX_FIELD_CHARS = 32_768
 
-val SUBAGENT_WORKER_PREAMBLE = """
-You are a workspace subagent executing a delegated task for a parent assistant.
-Finish the task using the available workspace tools, then stop with a concise report of what you did and which files you changed.
-Do not ask the user questions. You cannot dispatch further subagents.
-""".trimIndent()
-
+const val SUBAGENT_WORKER_PREAMBLE = "You are a workspace worker assigned to this task."
 internal const val SPECIALIST_WORKER_PREAMBLE =
-    "Complete the delegated task using the supplied material and the tools available to you. " +
-        "Return your findings to the parent assistant. You cannot see the parent conversation or delegate further."
+    "You are working on a delegated task. Only the supplied conversation material is available."
 
 data class WorkspaceSubagentHost(
     val generationHandler: GenerationLoop,
@@ -65,10 +59,16 @@ data class WorkspaceSubagentHost(
     val texts: PromptTexts = PromptTexts.ORIGINAL_EN,
     val allowGeneric: Boolean = true,
     val allowNamed: Boolean = true,
+    val allowedPresetIds: Set<String>? = null,
+    val workerTools: (suspend (Model) -> List<Tool>)? = null,
     val genericTools: ((GenericSubagentDefaults) -> Map<SpecialistCapability, List<Tool>>)? = null,
     val conversationId: Uuid? = null,
     val dispatchCurrent: () -> Boolean = { true },
 )
+
+/** A workspace copy of a library role keeps that role's permission and context identity. */
+internal fun WorkspaceSubagentPreset?.workerRole(): String =
+    if (this == null || id == GENERIC_EXPERT_ID) "subagent" else "expert:${libraryPresetId ?: id}"
 
 data class SubagentArgs(
     val prompt: String,
@@ -120,10 +120,12 @@ fun subagentParameters(
     presets: List<WorkspaceSubagentPreset> = emptyList(),
     allowGeneric: Boolean = true,
     withoutWorkspace: Boolean = false,
+    managed: Boolean = false,
 ): InputSchema.Obj {
     val required = if (allowGeneric) listOf("prompt") else listOf("prompt", "agent")
     return InputSchema.Obj(
         properties = buildJsonObject {
+            if (managed) addDispatchOptions()
             put("agent", buildJsonObject {
                 put("type", "string")
                 put("enum", buildJsonArray {
@@ -146,7 +148,7 @@ fun subagentParameters(
             })
             put("description", buildJsonObject {
                 put("type", "string")
-                put("description", "Optional 3-10 word title shown on the subagent card. Not sent to the worker.")
+                put("description", "Optional title shown on the subagent card.")
             })
             if (allowContext) {
                 put("context", buildJsonObject {
@@ -160,6 +162,19 @@ fun subagentParameters(
         },
         required = required,
     )
+}
+
+internal fun kotlinx.serialization.json.JsonObjectBuilder.addDispatchOptions() {
+    put("wait", buildJsonObject {
+        put("type", "boolean")
+        put("description", "Wait for this result. False starts work in the background.")
+        put("default", true)
+    })
+    put("independent", buildJsonObject {
+        put("type", "boolean")
+        put("description", "Independent review of the supplied material, isolated from peer discussions and shared drafts.")
+        put("default", false)
+    })
 }
 
 fun parseSubagentArgs(element: JsonElement, allowContext: Boolean): SubagentParseResult {
@@ -178,8 +193,8 @@ fun parseSubagentArgs(element: JsonElement, allowContext: Boolean): SubagentPars
     }
     val agent = obj.subagentString("agent") ?: WorkspaceSubagentPresets.DEFAULT_AGENT
     if (agent.isBlank()) return SubagentParseResult.Fail("unavailable", "agent is unavailable")
-    val prompt = obj.subagentString("prompt")?.trim().orEmpty()
-    if (prompt.isEmpty()) {
+    val prompt = obj.subagentString("prompt").orEmpty()
+    if (prompt.isBlank()) {
         return SubagentParseResult.Fail("error", "prompt is required")
     }
     if (prompt.length > SUBAGENT_MAX_FIELD_CHARS) {
@@ -189,7 +204,7 @@ fun parseSubagentArgs(element: JsonElement, allowContext: Boolean): SubagentPars
         )
     }
     val description = obj.subagentString("description")?.trim()?.takeIf { it.isNotEmpty() }
-    val context = if (allowContext) obj.subagentString("context")?.trim()?.takeIf { it.isNotEmpty() } else null
+    val context = if (allowContext) obj.subagentString("context")?.takeIf { it.isNotBlank() } else null
     if (context != null && context.length > SUBAGENT_MAX_FIELD_CHARS) {
         return SubagentParseResult.Fail(
             "context_too_long",
@@ -284,9 +299,7 @@ fun collectSubagentStats(
 
 fun lastAssistantText(messages: List<UIMessage>): String =
     messages.lastOrNull { it.role == MessageRole.ASSISTANT }
-        ?.toText()
-        ?.trim()
-        .orEmpty()
+        ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.text }.orEmpty()
 
 /**
  * 子代理运行期间新生成的 assistant turn。
@@ -447,7 +460,8 @@ internal fun captureSubagentCatalog(
     return SubagentCatalogSnapshot(workspace.subagentPresets, workspace.subagentModelId,
         workspace.subagentAllowContext, presets,
         presets.orEmpty().filter { preset ->
-            host.allowNamed && preset.enabled && preset.builtinKind == null && availableSubagentPresetModel(
+            host.allowNamed && (host.allowedPresetIds == null || (preset.libraryPresetId ?: preset.id) in host.allowedPresetIds) &&
+                preset.enabled && preset.builtinKind == null && availableSubagentPresetModel(
                 settings, host.parentModel, workspace.subagentModelId, preset,
                 requiresTools = childIds.any(preset::allowsWorkspaceTool),
             ) != null

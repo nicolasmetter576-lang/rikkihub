@@ -3,6 +3,8 @@ package me.rerere.rikkihub.web.routes
 import android.content.Context
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.response.respond
 import io.ktor.server.response.header
 import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondText
@@ -38,6 +40,10 @@ fun Route.aiIconRoutes(context: Context) {
             }
 
             call.response.header(HttpHeaders.CacheControl, "public, max-age=3600")
+            if (call.request.queryParameters["fallback"] == "none") {
+                call.respond(HttpStatusCode.NoContent)
+                return@get
+            }
             call.respondText(
                 text = buildFallbackSvg(name),
                 contentType = ContentType.Image.SVG,

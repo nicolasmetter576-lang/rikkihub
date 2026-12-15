@@ -1,6 +1,22 @@
 package me.rerere.rikkihub.ui.pages.notes
 
-import android.content.Context
+import me.rerere.rikkihub.ui.components.ui.inputSurface
+import me.rerere.rikkihub.ui.theme.TitleGlyph
+import me.rerere.rikkihub.ui.theme.composerSurface
+import me.rerere.rikkihub.ui.components.ui.AppBarAction
+import me.rerere.rikkihub.ui.components.ui.CardGroupDivider
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.finish
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.lazy.LazyListState
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.pages.setting.SettingSearchField
+import me.rerere.hugeicons.stroke.Cancel01
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -19,13 +35,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.Checkbox
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -49,7 +64,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowLeft01
@@ -57,6 +77,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.assistive.AssistiveNotePasteMode
 import me.rerere.rikkihub.data.db.entity.NoteEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.repository.NoteRepository
 import me.rerere.rikkihub.data.repository.NoteTitle
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -79,25 +100,39 @@ import me.rerere.workspace.WorkspaceFileRevisionConflictException
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 
-internal class NoteEditorState(note: NoteEntity) {
-    val id = note.id
-    val textState = TextFieldState(note.content)
+internal class NoteEditorState(private val repository: NoteRepository, note: NoteEntity? = null) {
+    val id = note?.id ?: Uuid.random().toString()
+    val textState = TextFieldState(note?.content.orEmpty())
     val flushController = WorkspaceEditorFlushController()
+    private var savedText = note?.content
+    val storedId get() = id.takeIf { savedText != null }
+
+    fun save(text: String) {
+        if (text == savedText || savedText == null && text.isBlank()) return
+        val first = savedText == null
+        repository.save(id, text, insert = first)
+        savedText = text
+        if (first) repository.editorOpened(this, id)
+    }
+
     val content: String
         get() {
-            flushController.flushNow()
+            flush()
             return textState.text.toString()
         }
+
     var actionsOpen by mutableStateOf(false)
     var appendOpen by mutableStateOf(false)
     var confirmDelete by mutableStateOf(false)
 
     fun flush() {
         flushController.flushNow()
+        // 快速退出时最后一次输入可能还没传到编辑器的 snapshotFlow。
+        save(textState.text.toString())
     }
 
     fun dismissAction(): Boolean {
-        flushController.flushNow()
+        flush()
         when {
             appendOpen -> appendOpen = false
             confirmDelete -> confirmDelete = false
@@ -110,33 +145,57 @@ internal class NoteEditorState(note: NoteEntity) {
 
 internal sealed interface NotePaste {
     data class Text(val text: String) : NotePaste
-    data class Files(val notes: List<NoteEntity>) : NotePaste
+    data class Files(val documents: List<UIMessagePart.Document>) : NotePaste
 }
 
 @Composable
 internal fun NotePage(repository: NoteRepository = koinInject()) {
     val nav = LocalNavController.current
+    val list = remember { NoteListState() }
     var editor by remember { mutableStateOf<NoteEditorState?>(null) }
-    BackHandler(editor != null) {
-        if (editor?.dismissAction() != true) {
-            editor?.flush()
-            editor = null
+    val back = {
+        val current = editor
+        if (current != null) {
+            if (!current.dismissAction()) editor = null
+        } else if (!list.dismissAction()) {
+            nav.popBackStack()
         }
     }
-    Scaffold { padding ->
-        NotePanel(
-            repository = repository,
-            editor = editor,
-            onEdit = { editor = it },
-            onClose = { nav.popBackStack() },
-            onSendToAi = { navigateToChatPage(nav, Uuid.random(), initText = it.base64Encode()) },
-            modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
-        )
+    BackHandler(editor != null || list.searching || list.confirmFile, onBack = back)
+    Scaffold(
+        topBar = {
+            AppTopBar(
+                navigationIcon = { IconButton(onClick = back) { TitleGlyph(Glyphs.Back) } },
+                title = { NoteTitleField(editor, list) },
+                actions = { NoteActions(editor, list) { editor = NoteEditorState(repository) } },
+            )
+        },
+        containerColor = LocalFinishes.current.paper,
+    ) { padding ->
+        Column(
+            Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)
+                .imePadding().padding(horizontal = 12.dp, vertical = 4.dp)
+        ) {
+            NoteContents(
+                repository = repository,
+                editor = editor,
+                list = list,
+                onEdit = { editor = it },
+                onSendToAi = { navigateToChatPage(nav, Uuid.random(), initText = it.base64Encode()) },
+                onPaste = null,
+            )
+        }
     }
 }
 
 @Composable
-private fun NoteHeaderTitle(editor: NoteEditorState?, modifier: Modifier = Modifier) {
+private fun NoteTitleField(editor: NoteEditorState?, list: NoteListState, modifier: Modifier = Modifier) {
+    if (editor == null && list.searching) {
+        Box(modifier) {
+            SettingSearchField(list.search, { list.search = it }, stringResource(R.string.note_search), autoFocus = list.focusSearch)
+        }
+        return
+    }
     val text = if (editor == null) {
         stringResource(R.string.notes)
     } else {
@@ -158,113 +217,231 @@ private fun NoteHeaderTitle(editor: NoteEditorState?, modifier: Modifier = Modif
 internal fun NotePanel(
     repository: NoteRepository,
     editor: NoteEditorState?,
+    list: NoteListState,
     onEdit: (NoteEditorState?) -> Unit,
     onClose: () -> Unit,
     onSendToAi: (String) -> Unit,
-    modifier: Modifier = Modifier,
-    onPaste: ((NotePaste) -> Unit)? = null,
+    onPaste: (suspend (NotePaste) -> Boolean)?,
 ) {
-    val scope = rememberCoroutineScope()
-    val focus = LocalFocusManager.current
-    val keyboard = LocalSoftwareKeyboardController.current
-    Column(modifier.padding(12.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = {
-                if (editor == null) onClose()
-                else if (!editor.dismissAction()) {
-                    editor.flush()
-                    onEdit(null)
-                }
-            }) { Icon(HugeIcons.ArrowLeft01, stringResource(R.string.back)) }
-            NoteHeaderTitle(editor, Modifier.weight(1f))
-            if (editor == null) {
-                val newNote = stringResource(R.string.note_new)
-                IconButton(onClick = { scope.launch { onEdit(NoteEditorState(repository.create())) } }) {
-                    Icon(HugeIcons.Add01, newNote)
-                }
-            } else if (!editor.appendOpen) {
-                TextButton(onClick = {
-                    editor.flush()
-                    focus.clearFocus()
-                    keyboard?.hide()
-                    editor.actionsOpen = true
-                }) { Text(stringResource(R.string.note_actions)) }
+    val face = LocalFinishes.current
+    Column(Modifier.background(face.paper)) {
+        CompositionLocalProvider(LocalContentColor provides face.barInk) {
+            Row(
+                Modifier.fillMaxWidth().finish(face.bar, grain = face.grain, light = face.light),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = {
+                    if (editor != null) {
+                        if (!editor.dismissAction()) onEdit(null)
+                    } else if (!list.dismissAction()) onClose()
+                }) { TitleGlyph(Glyphs.Back) }
+                NoteTitleField(editor, list, Modifier.weight(1f))
+                NoteActions(editor, list) { onEdit(NoteEditorState(repository)) }
             }
         }
-        if (editor == null) {
-            NoteList(
-                repository = repository,
-                onOpen = { id -> scope.launch { repository.getById(id)?.let { onEdit(NoteEditorState(it)) } } },
-                onPaste = onPaste,
-            )
-        } else {
-            NoteEditor(repository, editor, onClose = { onEdit(null) }, onSendToAi = onSendToAi)
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+            NoteContents(repository, editor, list, onEdit, onSendToAi, onPaste)
         }
     }
 }
 
-private enum class PastePrompt { MODE, TOO_LONG }
+@Composable
+private fun NoteContents(
+    repository: NoteRepository,
+    editor: NoteEditorState?,
+    list: NoteListState,
+    onEdit: (NoteEditorState?) -> Unit,
+    onSendToAi: (String) -> Unit,
+    onPaste: (suspend (NotePaste) -> Boolean)?,
+) {
+    val notes by remember(repository) { repository.observeAll() }.collectAsStateWithLifecycle(initialValue = null)
+    if (editor != null) {
+        NoteEditor(repository, editor, onClose = { onEdit(null) }, onSendToAi = onSendToAi)
+    } else notes?.let { available ->
+        key(list) {
+            val scope = rememberCoroutineScope()
+            NoteRows(
+                repository = repository,
+                list = list,
+                notes = available,
+                onOpen = { id ->
+                    scope.launch {
+                        repository.getById(id)?.let {
+                            list.focusSearch = false
+                            onEdit(NoteEditorState(repository, it))
+                        }
+                    }
+                },
+                onPaste = onPaste,
+            )
+        }
+    }
+}
+
+internal class NoteListState {
+    var searching by mutableStateOf(false)
+    var focusSearch = false
+    var search by mutableStateOf("")
+    val selected = mutableStateListOf<String>()
+    val scroll = LazyListState()
+    var confirmFile by mutableStateOf(false)
+
+    fun dismissAction(): Boolean {
+        when {
+            confirmFile -> confirmFile = false
+            searching -> {
+                search = ""
+                searching = false
+            }
+            else -> return false
+        }
+        return true
+    }
+}
 
 @Composable
-internal fun NoteList(
+private fun NoteActions(editor: NoteEditorState?, list: NoteListState, onNew: (() -> Unit)? = null) {
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    if (editor == null) {
+        if (list.searching) {
+            IconButton(onClick = { list.dismissAction() }) {
+                Icon(HugeIcons.Cancel01, stringResource(R.string.setting_page_search_clear))
+            }
+        } else {
+            IconButton(onClick = {
+                list.focusSearch = true
+                list.searching = true
+            }) {
+                TitleGlyph(Glyphs.Find, stringResource(R.string.note_search))
+            }
+        }
+        if (onNew != null) IconButton(onClick = {
+            list.focusSearch = false
+            onNew()
+        }) { Icon(HugeIcons.Add01, stringResource(R.string.note_new)) }
+    } else if (!editor.appendOpen) {
+        AppBarAction(onClick = {
+            editor.flush()
+            focus.clearFocus()
+            keyboard?.hide()
+            editor.actionsOpen = true
+        }) { Text(stringResource(R.string.note_actions)) }
+    }
+}
+
+@Composable
+internal fun NoteList(repository: NoteRepository, onPaste: suspend (NotePaste) -> Boolean) {
+    val notes by remember(repository) { repository.observeAll() }.collectAsStateWithLifecycle(initialValue = null)
+    val list = remember { NoteListState() }
+    BackHandler(list.searching || list.confirmFile) { list.dismissAction() }
+    Column {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            NoteTitleField(null, list, Modifier.weight(1f))
+            NoteActions(null, list)
+        }
+        notes?.let { NoteRows(repository, list, it, onOpen = null, onPaste = onPaste) }
+    }
+}
+
+@Composable
+private fun NoteRows(
     repository: NoteRepository,
-    onOpen: ((String) -> Unit)? = null,
-    onPaste: ((NotePaste) -> Unit)? = null,
+    list: NoteListState,
+    notes: List<NoteEntity>,
+    onOpen: ((String) -> Unit)?,
+    onPaste: (suspend (NotePaste) -> Boolean)?,
 ) {
-    val notes by remember(repository) { repository.observeAll() }.collectAsStateWithLifecycle(initialValue = emptyList())
     val settings = LocalSettings.current
+    val files = koinInject<FilesManager>()
     val context = LocalContext.current
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     val scope = rememberCoroutineScope()
-    var search by remember { mutableStateOf("") }
-    var selected by remember { mutableStateOf(emptyList<String>()) }
-    var pasteNotes by remember { mutableStateOf(emptyList<NoteEntity>()) }
-    var prompt by remember { mutableStateOf<PastePrompt?>(null) }
+    val search = list.search
+    val selected = list.selected
+    LaunchedEffect(notes) {
+        if (selected.isNotEmpty()) {
+            val ids = notes.mapTo(hashSetOf()) { it.id }
+            selected.removeAll { it !in ids }
+            if (selected.isEmpty()) list.confirmFile = false
+        }
+    }
     var preparing by remember { mutableStateOf(false) }
     val visibleNotes = remember(notes, search) {
         val query = search.trim()
         if (query.isEmpty()) notes else notes.filter { it.content.contains(query, ignoreCase = true) }
     }
 
-    fun paste(paste: NotePaste) {
-        prompt = null
-        selected = emptyList()
-        onPaste?.invoke(paste)
-    }
-
-    fun pasteText() {
-        val text = joinedNoteText(pasteNotes)
-        if (noteTextExceedsLimit(text, settings.displaySetting.pasteLongTextThreshold)) {
-            prompt = PastePrompt.TOO_LONG
-        } else paste(NotePaste.Text(text))
+    fun prepare(mode: AssistiveNotePasteMode) {
+        val paste = onPaste ?: return
+        if (preparing || selected.isEmpty()) return
+        val ids = selected.toList()
+        val converting = list.confirmFile
+        focus.clearFocus()
+        keyboard?.hide()
+        preparing = true
+        scope.launch {
+            var attachments = emptyList<FilesManager.LocalAttachment>()
+            var accepted = false
+            try {
+                val current = ids.mapNotNull { repository.getById(it) }
+                if (current.isEmpty()) return@launch
+                val payload = if (mode == AssistiveNotePasteMode.AS_TEXT) {
+                    val text = joinedNoteText(current)
+                    if (noteTextExceedsLimit(text, settings.displaySetting.pasteLongTextThreshold)) {
+                        list.confirmFile = true
+                        return@launch
+                    }
+                    NotePaste.Text(text)
+                } else {
+                    val contents = current.map { it.content }
+                    attachments = files.createChatMarkdownAttachments(NoteTitle.attachmentNames(contents).zip(contents))
+                    NotePaste.Files(attachments.map { it.part as UIMessagePart.Document })
+                }
+                currentCoroutineContext().ensureActive()
+                if ((converting && !list.confirmFile) || selected.toList() != ids) return@launch
+                accepted = paste(payload)
+                if (!accepted) return@launch
+                list.confirmFile = false
+                selected.clear()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Toast.makeText(context, R.string.note_paste_failed, Toast.LENGTH_SHORT).show()
+            } finally {
+                // Until the destination accepts the files, a dismissed picker still owns them.
+                if (!accepted && attachments.isNotEmpty()) withContext(NonCancellable) {
+                    for (attachment in attachments) {
+                        runCatching { files.deleteManagedUpload(attachment.file.id) }
+                    }
+                }
+                preparing = false
+            }
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedTextField(
-                value = search,
-                onValueChange = { search = it },
-                label = { Text(stringResource(R.string.note_search)) },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-            )
-            LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
+            LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list.scroll) {
                 if (visibleNotes.isEmpty()) {
-                    item { Text(stringResource(R.string.note_empty), Modifier.padding(vertical = 12.dp)) }
+                    item {
+                        Text(stringResource(R.string.note_empty), Modifier.fillMaxWidth().padding(8.dp),
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
                 items(visibleNotes, key = { it.id }) { note ->
                     val checked = note.id in selected
                     fun toggle() {
-                        selected = if (checked) selected - note.id else selected + note.id
+                        if (!selected.remove(note.id)) selected.add(note.id)
                     }
                     Row(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
+                        Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(enabled = !preparing) {
                             if (onOpen != null) onOpen(note.id) else toggle()
                         },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (onPaste != null) Checkbox(checked, onCheckedChange = { toggle() })
+                        if (onPaste != null) Checkbox(checked, onCheckedChange = { toggle() }, enabled = !preparing)
                         Text(
                             noteTitle(note.content), Modifier.weight(1f).padding(vertical = 8.dp),
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -275,50 +452,29 @@ internal fun NoteList(
                             }
                         }
                     }
-                    HorizontalDivider()
+                    CardGroupDivider()
                 }
             }
-            if (onPaste != null) {
-                Button(
-                    enabled = !preparing && selected.isNotEmpty(),
-                    modifier = Modifier.align(Alignment.End),
-                    onClick = {
-                        val ids = selected
-                        focus.clearFocus()
-                        keyboard?.hide()
-                        preparing = true
-                        scope.launch {
-                            try {
-                                pasteNotes = ids.mapNotNull { repository.getById(it) }
-                                if (pasteNotes.isEmpty()) return@launch
-                                when (settings.assistiveBall.notePasteMode) {
-                                    AssistiveNotePasteMode.ASK_EVERY_TIME -> prompt = PastePrompt.MODE
-                                    AssistiveNotePasteMode.AS_TEXT -> pasteText()
-                                    AssistiveNotePasteMode.AS_FILE -> paste(NotePaste.Files(pasteNotes))
-                                }
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (_: Exception) {
-                                val message = context.getString(R.string.note_paste_failed)
-                                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-                            } finally {
-                                preparing = false
-                            }
-                        }
-                    },
-                ) { Text(stringResource(R.string.note_paste)) }
+            if (onPaste != null && selected.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().composerSurface(MaterialTheme.shapes.medium).padding(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val mode = settings.assistiveBall.notePasteMode
+                    if (mode != AssistiveNotePasteMode.AS_FILE) {
+                        Button({ prepare(AssistiveNotePasteMode.AS_TEXT) }, Modifier.weight(1f),
+                            enabled = !preparing, shape = MaterialTheme.shapes.small) { Text(stringResource(R.string.note_paste_text)) }
+                    }
+                    if (mode != AssistiveNotePasteMode.AS_TEXT) {
+                        Button({ prepare(AssistiveNotePasteMode.AS_FILE) }, Modifier.weight(1f),
+                            enabled = !preparing, shape = MaterialTheme.shapes.small) { Text(stringResource(R.string.note_paste_file)) }
+                    }
+                }
             }
         }
-        when (prompt) {
-            PastePrompt.MODE -> NotePrompt(stringResource(R.string.note_paste_mode), onDismiss = { prompt = null }) {
-                TextButton(onClick = ::pasteText) { Text(stringResource(R.string.note_paste_text)) }
-                Button(onClick = { paste(NotePaste.Files(pasteNotes)) }) { Text(stringResource(R.string.note_paste_file)) }
-            }
-            PastePrompt.TOO_LONG -> NotePrompt(stringResource(R.string.note_paste_too_long)) {
-                TextButton(onClick = { prompt = null }) { Text(stringResource(R.string.note_paste_discard)) }
-                Button(onClick = { paste(NotePaste.Files(pasteNotes)) }) { Text(stringResource(R.string.note_paste_convert)) }
-            }
-            null -> Unit
+        if (list.confirmFile) NotePrompt(stringResource(R.string.note_paste_too_long), onDismiss = { list.confirmFile = false }) {
+            TextButton(onClick = { list.confirmFile = false }) { Text(stringResource(R.string.note_paste_discard)) }
+            Button(onClick = { prepare(AssistiveNotePasteMode.AS_FILE) }, enabled = !preparing) { Text(stringResource(R.string.note_paste_convert)) }
         }
     }
 }
@@ -332,12 +488,11 @@ private fun NoteEditor(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val owner = remember(state.id) { Any() }
-    DisposableEffect(repository, state, owner) {
-        repository.editorOpened(owner, state.id)
+    DisposableEffect(repository, state) {
+        repository.editorOpened(state, state.storedId)
         onDispose {
             state.flush()
-            repository.editorClosed(owner)
+            repository.editorClosed(state)
         }
     }
     if (state.appendOpen) {
@@ -352,9 +507,12 @@ private fun NoteEditor(
                 showToolbar = false,
                 formatKind = WorkspaceFormatKind.MARKDOWN,
                 placeholder = { Text(stringResource(R.string.note_markdown)) },
-                onSourceChange = { repository.save(state.id, it) },
+                onSourceChange = state::save,
                 flushController = state.flushController,
-                modifier = Modifier.fillMaxWidth().weight(1f),
+                modifier = Modifier.fillMaxWidth().weight(1f).then(
+                    if (LocalFinishes.current.control == null) Modifier.clip(MaterialTheme.shapes.medium)
+                    else Modifier.inputSurface().padding(3.dp)
+                ),
             )
         }
         if (state.actionsOpen) {
@@ -394,6 +552,7 @@ private fun NoteEditor(
                     state.flush()
                     state.confirmDelete = false
                     scope.launch {
+                        repository.flush(state.id)
                         repository.delete(state.id)
                         onClose()
                     }

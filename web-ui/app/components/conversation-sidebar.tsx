@@ -56,13 +56,13 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
+import { Input } from "~/components/ui/input";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import {
   Sidebar,
   SidebarContent,
   SidebarFooter,
   SidebarGroup,
-  SidebarGroupLabel,
   SidebarMenu,
   SidebarMenuAction,
   SidebarMenuButton,
@@ -79,13 +79,14 @@ import {
 } from "~/components/theme-provider";
 import { CharacterPickerButton, FavoriteCharacterStrip } from "~/components/character-picker";
 import { ConversationFavoritesButton } from "~/components/conversation-favorites-button";
-import { ConversationSearchButton } from "~/components/conversation-search-button";
+import { ConversationSearchButton, formatRelativeTime } from "~/components/conversation-search-button";
 import {
   SIDEBAR_ICON_MODE_BUTTON_CLASS,
   SIDEBAR_ICON_MODE_HIDDEN_CLASS,
   SidebarIconTooltip,
 } from "~/components/sidebar-icon-mode";
 import { ConversationRail } from "~/components/conversation-rail";
+import { AppearanceDialog } from "~/components/appearance-dialog";
 import { CustomThemeDialog } from "~/components/custom-theme-dialog";
 import { getAssistantDisplayName } from "~/lib/display";
 import { cn } from "~/lib/utils";
@@ -160,26 +161,10 @@ type ConversationListItem =
   | { type: "date-header"; date: string; label: string }
   | { type: "item"; conversation: ConversationListDto };
 
-function getDateLabel(date: dayjs.Dayjs, t: TFunction): string {
-  const today = dayjs().startOf("day");
-  const yesterday = today.subtract(1, "day");
-
-  if (date.isSame(today, "day")) return t("conversation_sidebar.today");
-  if (date.isSame(yesterday, "day")) return t("conversation_sidebar.yesterday");
-
-  const native = date.toDate();
-  const sameYear = date.year() === today.year();
-  const formatter = new Intl.DateTimeFormat(undefined, {
-    month: "short",
-    day: "numeric",
-    ...(sameYear ? {} : { year: "numeric" }),
-  });
-  return formatter.format(native);
-}
-
 function groupConversations(
   conversations: ConversationListDto[],
   t: TFunction,
+  locale: string,
 ): ConversationListItem[] {
   const items: ConversationListItem[] = [];
   const pinned = conversations.filter((c) => c.isPinned);
@@ -197,7 +182,7 @@ function groupConversations(
     const date = dayjs(c.updateAt).startOf("day");
     const dateKey = date.format("YYYY-MM-DD");
     if (dateKey !== lastDate) {
-      items.push({ type: "date-header", date: dateKey, label: getDateLabel(date, t) });
+      items.push({ type: "date-header", date: dateKey, label: formatRelativeTime(c.updateAt, t, locale) });
       lastDate = dateKey;
     }
     items.push({ type: "item", conversation: c });
@@ -218,7 +203,7 @@ export interface ConversationSidebarProps {
   assistants: AssistantProfile[];
   assistantTags: AssistantTag[];
   currentAssistantId: string | null;
-  onSelect: (id: string, nodeId?: string) => void;
+  onSelect: (id: string, nodeId?: string, messageId?: string, query?: string) => void;
   onAssistantChange: (assistantId: string) => Promise<void>;
   onPin?: (id: string) => Promise<void>;
   onRegenerateTitle?: (id: string) => Promise<void>;
@@ -607,12 +592,13 @@ export const CONVERSATION_SIDEBAR_STYLE = {
 
 interface DisplayMenuProps {
   webAuthEnabled: boolean;
+  onAppearance: () => void;
   onEditCustomCss: () => void;
   onWebLogout: () => void;
 }
 
 // 明暗、配色、语言、退出 Web 会话合在一个菜单里，底部才排得下一行
-function DisplayMenu({ webAuthEnabled, onEditCustomCss, onWebLogout }: DisplayMenuProps) {
+function DisplayMenu({ webAuthEnabled, onAppearance, onEditCustomCss, onWebLogout }: DisplayMenuProps) {
   const { t, i18n } = useTranslation();
   const { theme, setTheme, colorTheme, setColorTheme } = useTheme();
   const { state } = useSidebar();
@@ -644,6 +630,9 @@ function DisplayMenu({ webAuthEnabled, onEditCustomCss, onWebLogout }: DisplayMe
         side={state === "collapsed" ? "right" : "top"}
         align="end"
       >
+        <DropdownMenuItem onClick={onAppearance}>
+          <Palette className="size-4" />{t("appearance.title")}
+        </DropdownMenuItem>
         <DropdownMenuLabel>{t("conversation_sidebar.theme_mode")}</DropdownMenuLabel>
         {THEME_OPTIONS.map((option) => {
           const selected = option.value === theme;
@@ -816,9 +805,10 @@ function FolderBar({
   );
 
   return (
-    <div className="flex items-center gap-1.5 overflow-x-auto px-1 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+    <div className="rk-folder-strip flex items-center gap-1.5 overflow-x-auto px-1 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       <button
         type="button"
+        aria-pressed={selectedFolderId === null}
         onClick={() => onSelect(null)}
         className={cn(
           "inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-1 text-xs font-medium transition",
@@ -837,6 +827,7 @@ function FolderBar({
             <div
               role="button"
               tabIndex={0}
+              aria-pressed={selected}
               onClick={() => onSelect(folder.id)}
               onKeyDown={(event) => {
                 if (event.key === "Enter" || event.key === " ") {
@@ -935,9 +926,11 @@ export const ConversationSidebar = React.memo(
   }: ConversationSidebarProps) => {
     const { t, i18n } = useTranslation();
     const { setColorTheme, customThemeCss, setCustomThemeCss } = useTheme();
-    const { state: sidebarState, isMobile } = useSidebar();
+    const { state: sidebarState, isMobile, setOpenMobile } = useSidebar();
 
     const [pickerOpen, setPickerOpen] = React.useState(false);
+    const [assistantQuery, setAssistantQuery] = React.useState("");
+    const [appearanceOpen, setAppearanceOpen] = React.useState(false);
     const [customThemeOpen, setCustomThemeOpen] = React.useState(false);
     const [selectedTagIds, setSelectedTagIds] = React.useState<string[]>([]);
     const [switchingAssistantId, setSwitchingAssistantId] = React.useState<string | null>(null);
@@ -969,20 +962,23 @@ export const ConversationSidebar = React.memo(
         : t("conversation_sidebar.collapse_sidebar");
 
     const groupedItems = React.useMemo(
-      () => groupConversations(conversations, t),
-      [conversations, i18n.resolvedLanguage, t],
+      () => groupConversations(conversations, t, i18n.language),
+      [conversations, i18n.language, t],
     );
 
+    const keyword = assistantQuery.trim().toLocaleLowerCase();
     // Disabled assistants are not offered (the current one stays listed), then the tag filter applies
     const filteredAssistants = React.useMemo(
       () =>
         assistants.filter(
           (assistant) =>
             (assistant.enabled !== false || assistant.id === currentAssistantId) &&
+            (!keyword || getAssistantDisplayName(assistant.name).toLocaleLowerCase().includes(keyword) ||
+              assistant.cardNote?.toLocaleLowerCase().includes(keyword)) &&
             (selectedTagIds.length === 0 ||
               assistant.tags.some((tagId) => selectedTagIds.includes(tagId))),
         ),
-      [assistants, currentAssistantId, selectedTagIds],
+      [assistants, currentAssistantId, selectedTagIds, keyword],
     );
 
     const toggleTag = React.useCallback((tagId: string) => {
@@ -1055,16 +1051,19 @@ export const ConversationSidebar = React.memo(
 
     return (
       <Sidebar collapsible="icon" variant="sidebar" mobileWidth={CONVERSATION_SIDEBAR_WIDTH}>
-        <SidebarContent className="min-h-0">
-          <SidebarGroup>
-            <div className="space-y-1">
+        <SidebarContent className="rk-chat-nav min-h-0 gap-0">
+          <SidebarGroup className="pb-1">
+            <div className="rk-chat-actions grid grid-cols-2 gap-1 group-data-[collapsible=icon]:grid-cols-1">
               <SidebarIconTooltip label={t("conversation_sidebar.new_conversation")} collapsedOnly>
                 <Button
                   variant="ghost"
                   size="sm"
                   className={cn("w-full justify-start", SIDEBAR_ICON_MODE_BUTTON_CLASS)}
                   aria-label={t("conversation_sidebar.new_conversation")}
-                  onClick={onCreateConversation}
+                  onClick={() => {
+                    if (isMobile) setOpenMobile(false);
+                    onCreateConversation?.();
+                  }}
                 >
                   <Plus className="size-4" />
                   <span className={SIDEBAR_ICON_MODE_HIDDEN_CLASS}>
@@ -1076,15 +1075,13 @@ export const ConversationSidebar = React.memo(
               <ConversationSearchButton onSelect={onSelect} assistantId={currentAssistantId} />
               <ConversationFavoritesButton onSelect={onSelect} />
               {onStartCharacterChat ? (
-                <>
-                  <CharacterPickerButton
-                    onStarted={onStartCharacterChat}
-                    assistantName={currentAssistant ? getAssistantDisplayName(currentAssistant.name) : ""}
-                  />
-                  <FavoriteCharacterStrip onStarted={onStartCharacterChat} />
-                </>
+                <CharacterPickerButton
+                  onStarted={onStartCharacterChat}
+                  assistantName={currentAssistant ? getAssistantDisplayName(currentAssistant.name) : ""}
+                />
               ) : null}
             </div>
+            {onStartCharacterChat && <FavoriteCharacterStrip onStarted={onStartCharacterChat} />}
           </SidebarGroup>
 
           {/* 收成图标栏时：会话只显示标题首字，停留一秒浮出完整标题 */}
@@ -1101,7 +1098,6 @@ export const ConversationSidebar = React.memo(
           <SidebarGroup
             className={cn("flex min-h-0 flex-1 flex-col", SIDEBAR_ICON_MODE_HIDDEN_CLASS)}
           >
-            <SidebarGroupLabel>{t("conversation_sidebar.conversations")}</SidebarGroupLabel>
             {onSelectFolder && (
               <FolderBar
                 folders={folders}
@@ -1202,6 +1198,7 @@ export const ConversationSidebar = React.memo(
               setPickerOpen(open);
               if (!open) {
                 setSwitchError(null);
+                setAssistantQuery("");
               }
             }}
           >
@@ -1230,11 +1227,23 @@ export const ConversationSidebar = React.memo(
                 </Button>
               </DialogTrigger>
             </SidebarIconTooltip>
-            <DialogContent className="max-h-[80svh] max-w-xl overflow-hidden p-0">
-              <DialogHeader className="border-b px-6 py-4">
-                <DialogTitle>{t("conversation_sidebar.select_assistant")}</DialogTitle>
+            <DialogContent className="rk-assistant-picker flex max-h-[80svh] max-w-xl flex-col gap-2 overflow-hidden p-0">
+              <DialogHeader className="px-3 pt-3 pr-11">
+                <DialogTitle className="sr-only">{t("conversation_sidebar.select_assistant")}</DialogTitle>
+                <div className="flex items-center gap-1">
+                  <Input className="min-w-0 flex-1" value={assistantQuery} autoFocus
+                    aria-label={t("conversation_sidebar.assistant_search")}
+                    placeholder={t("conversation_sidebar.assistant_search")}
+                    onChange={event => setAssistantQuery(event.target.value)} />
+                  <Button asChild variant="ghost" size="sm">
+                    <Link to="/settings/assistants?new=1"><Plus />{t("settings:common.create")}</Link>
+                  </Button>
+                  <Button asChild variant="ghost" size="sm">
+                    <Link to="/settings/assistants">{t("conversation_sidebar.manage_assistants")}</Link>
+                  </Button>
+                </div>
               </DialogHeader>
-              <div className="space-y-4 px-6 py-4">
+              <div className="min-h-0 space-y-2 overflow-y-auto px-3 pb-3">
                 {assistantTags.length > 0 && (
                   <div className="flex flex-wrap gap-2">
                     {assistantTags.map((tag) => {
@@ -1260,8 +1269,8 @@ export const ConversationSidebar = React.memo(
                   </div>
                 )}
 
-                <ScrollArea className="h-[380px]">
-                  <div className="space-y-2">
+                <ScrollArea className="h-[min(380px,50svh)]">
+                  <div className="space-y-0.5">
                     {filteredAssistants.map((assistant) => {
                       const selected = assistant.id === currentAssistantId;
                       const switching = switchingAssistantId === assistant.id;
@@ -1270,12 +1279,16 @@ export const ConversationSidebar = React.memo(
                         <button
                           key={assistant.id}
                           type="button"
-                          className="flex w-full items-center gap-3 rounded-lg border px-3 py-2 text-left transition hover:bg-muted"
+                          aria-pressed={selected}
+                          className="flex w-full items-center gap-3 rounded-md px-2 py-1.5 text-left transition hover:bg-muted"
                           onClick={() => void handleAssistantSelect(assistant.id)}
                           disabled={switchingAssistantId !== null}
                         >
                           <UIAvatar size="sm" name={displayName} avatar={assistant.avatar} />
-                          <span className="min-w-0 flex-1 truncate text-sm">{displayName}</span>
+                          <span className="min-w-0 flex-1 text-sm">
+                            <span className="block truncate">{displayName}</span>
+                            {assistant.cardNote && <span className="block truncate text-xs text-muted-foreground">{assistant.cardNote}</span>}
+                          </span>
                           {selected && !switching && (
                             <Badge variant="secondary" className="gap-1">
                               <Check className="size-3" />
@@ -1301,6 +1314,7 @@ export const ConversationSidebar = React.memo(
             </DialogContent>
           </Dialog>
 
+          <AppearanceDialog open={appearanceOpen} onOpenChange={setAppearanceOpen} />
           <CustomThemeDialog
             open={customThemeOpen}
             onOpenChange={setCustomThemeOpen}
@@ -1331,6 +1345,7 @@ export const ConversationSidebar = React.memo(
             <div className="ml-auto flex items-center gap-1 group-data-[collapsible=icon]:ml-0 group-data-[collapsible=icon]:flex-col">
               <DisplayMenu
                 webAuthEnabled={webAuthEnabled}
+                onAppearance={() => setAppearanceOpen(true)}
                 onEditCustomCss={() => setCustomThemeOpen(true)}
                 onWebLogout={handleWebLogout}
               />

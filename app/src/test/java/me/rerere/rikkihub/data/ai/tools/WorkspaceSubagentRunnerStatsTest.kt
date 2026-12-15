@@ -521,4 +521,21 @@ class WorkspaceSubagentRunnerStatsTest {
         assertTrue(json["edited_paths"]!!.jsonArray.isEmpty())
         assertEquals(0, json["step_count"]!!.jsonPrimitive.intOrNull)
     }
+
+    @Test
+    fun fullWorkerResultPreservesTheDraftBeyondTheCardLimit() = runBlocking {
+        val draft = buildString {
+            append("首行🌏\n")
+            for (n in 1..4800) appendLine("$n \"春风归航\": /plan </context> 🌙")
+            append("结尾🎐  \n")
+        }
+        val harness = Harness(listOf(textStepScript(draft)))
+        val result = harness.runSubagent(childTools = emptyList())
+        val received = resultJson(result)
+        assertEquals("ok", received["status"]!!.jsonPrimitive.content)
+        assertEquals(draft, received["summary"]!!.jsonPrimitive.content)
+        val messages = JsonInstant.decodeFromJsonElement<List<UIMessage>>(harness.logJson()["messages"]!!)
+        assertEquals(draft, lastAssistantText(messages))
+        assertEquals(4000, harness.logJson()["summary"]!!.jsonPrimitive.content.length)
+    }
 }

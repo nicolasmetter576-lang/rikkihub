@@ -1,7 +1,7 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -12,17 +12,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -49,7 +49,6 @@ import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.pages.extensions.workspace.descriptionRes
 import me.rerere.rikkihub.ui.pages.extensions.workspace.labelRes
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import me.rerere.rikkihub.Screen
 import org.koin.androidx.compose.koinViewModel
@@ -66,14 +65,12 @@ fun SettingZaizaoPage(vm: SettingVM = koinViewModel()) {
     val navController = LocalNavController.current
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.zaizao_title)) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { contentPadding ->
         LazyColumn(
             state = rememberSettingSearchListState(),
@@ -166,6 +163,7 @@ fun SettingZaizaoPage(vm: SettingVM = koinViewModel()) {
                         supportingContent = { Text(stringResource(R.string.zaizao_include_after_desc)) },
                         trailingContent = {
                             Switch(
+                                contentDescription = stringResource(R.string.zaizao_include_after),
                                 checked = config.includeAfter,
                                 onCheckedChange = { checked -> vm.updateZaizao { it.copy(includeAfter = checked) } },
                                 modifier = Modifier.testTag("zaizao-include-after"),
@@ -189,7 +187,7 @@ fun SettingZaizaoPage(vm: SettingVM = koinViewModel()) {
                                         SegmentedButton(
                                             selected = config.defaultType == type,
                                             onClick = { vm.updateZaizao { it.copy(defaultType = type) } },
-                                            shape = SegmentedButtonDefaults.itemShape(index, ZaizaoType.entries.size),
+                                            shape = segmentShape(index, ZaizaoType.entries.size),
                                             modifier = Modifier.testTag("zaizao-default-type-${type.name}"),
                                         ) { Text(stringResource(type.labelRes)) }
                                     }

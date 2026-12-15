@@ -1,7 +1,7 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -24,19 +24,19 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -86,7 +86,6 @@ import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.context.LocalToaster
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
@@ -198,14 +197,12 @@ fun SettingQubaguPage(vm: SettingVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.qubagu_title)) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { contentPadding ->
         LazyColumn(
             state = rememberSettingSearchListState(),
@@ -222,7 +219,7 @@ fun SettingQubaguPage(vm: SettingVM = koinViewModel()) {
                                     SegmentedButton(
                                         selected = config.mode == mode,
                                         onClick = { vm.updateQubagu { it.copy(mode = mode) } },
-                                        shape = SegmentedButtonDefaults.itemShape(index, QubaguMode.entries.size),
+                                        shape = segmentShape(index, QubaguMode.entries.size),
                                         modifier = Modifier.testTag("qubagu-mode-${mode.name}"),
                                     ) { Text(stringResource(mode.labelRes)) }
                                 }
@@ -649,7 +646,7 @@ private fun ImportConflictDialog(conflicts: List<QubaguRulePack>, onConfirm: (Ma
                                 SegmentedButton(
                                     selected = (choices[pack.id] ?: QubaguImportChoice.OVERWRITE) == choice,
                                     onClick = { choices[pack.id] = choice },
-                                    shape = SegmentedButtonDefaults.itemShape(index, QubaguImportChoice.entries.size),
+                                    shape = segmentShape(index, QubaguImportChoice.entries.size),
                                     modifier = Modifier.testTag("qubagu-import-${choice.name}-${pack.id}"),
                                 ) {
                                     Text(

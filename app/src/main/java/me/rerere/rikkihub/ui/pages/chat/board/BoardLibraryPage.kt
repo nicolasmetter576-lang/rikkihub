@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.chat.board
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -25,26 +26,26 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.FilterChip
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.RadioButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -101,8 +102,6 @@ import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import org.koin.compose.koinInject
 
@@ -232,7 +231,7 @@ fun BoardLibraryPage(assistantId: String?) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(stringResource(if (assistantId != null) R.string.board_assistant_default else R.string.board_library_title))
                 },
@@ -244,11 +243,9 @@ fun BoardLibraryPage(assistantId: String?) {
                         }
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         val groupModifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)
         LazyColumn(
@@ -272,7 +269,7 @@ fun BoardLibraryPage(assistantId: String?) {
                                         selectedAssetKeys = emptySet()
                                     }
                                 },
-                                shape = SegmentedButtonDefaults.itemShape(idx, 2),
+                                shape = segmentShape(idx, 2),
                             ) {
                                 Text(
                                     stringResource(labelRes),
@@ -1009,7 +1006,7 @@ private fun ImportPackDialog(
                             SegmentedButton(
                                 selected = conflictStrategy == strategy,
                                 onClick = { conflictStrategy = strategy },
-                                shape = SegmentedButtonDefaults.itemShape(idx, 3),
+                                shape = segmentShape(idx, 3),
                             ) {
                                 Text(stringResource(labelRes), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }

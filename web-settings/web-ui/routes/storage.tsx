@@ -1,6 +1,8 @@
+import { useChatInputStore } from "~/stores";
 import * as React from "react";
 
 import { Link } from "react-router";
+import { useQuery } from "@tanstack/react-query";
 import {
   ArrowLeft,
   BrushCleaning,
@@ -16,7 +18,6 @@ import {
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { toast } from "sonner";
 
 /** Radix Checkbox 的 checked/onCheckedChange 值类型。 */
 type CheckedState = boolean | "indeterminate";
@@ -48,6 +49,7 @@ import {
   storageApi,
   storageDownloadUrl,
   storagePreviewUrl,
+  type StorageCleanupResponse,
   type StorageDeleteResult,
   type StorageFileDto,
 } from "@overlay/lib/storage";
@@ -61,8 +63,11 @@ import {
 const PAGE_SIZE = 50;
 /** 与后端 STORAGE_CLEANUP_ALLOWED_DAYS 一致 */
 const CLEANUP_DAYS = [7, 14, 30] as const;
+const DEFAULT_FILTERS = { query: "", ageFilter: "all" };
+type CleanupResults = Pick<StorageCleanupResponse, "items" | "truncated">;
 
 export default function StoragePage() {
+  const chatPath = useChatInputStore(state => state.chatPath);
   const { t } = useTranslation("storage");
 
   // ---- 列表状态 ----
@@ -71,12 +76,13 @@ export default function StoragePage() {
   const [totalSizeBytes, setTotalSizeBytes] = React.useState(0);
   const [overallTotal, setOverallTotal] = React.useState(0);
   const [overallSizeBytes, setOverallSizeBytes] = React.useState(0);
-  const [loading, setLoading] = React.useState(true);
+  const [filters, setFilters] = React.useState(DEFAULT_FILTERS);
+  const [pendingFilters, setPendingFilters] = React.useState<typeof DEFAULT_FILTERS | null>(DEFAULT_FILTERS);
+  const loading = pendingFilters !== null;
+  const { query, ageFilter } = pendingFilters ?? filters;
   const [loadingMore, setLoadingMore] = React.useState(false);
-  const [listError, setListError] = React.useState<string | null>(null);
-  const [query, setQuery] = React.useState("");
+  const [listError, setListError] = React.useState<Error | null>(null);
   const [queryInput, setQueryInput] = React.useState("");
-  const [ageFilter, setAgeFilter] = React.useState<string>("all");
   const listAbortRef = React.useRef<AbortController | null>(null);
 
   // ---- 选择/操作状态 ----
@@ -85,30 +91,41 @@ export default function StoragePage() {
   const [deleting, setDeleting] = React.useState(false);
   const [confirmCleanup, setConfirmCleanup] = React.useState<number | null>(null);
   const [cleaning, setCleaning] = React.useState(false);
-  const [cleanupResults, setCleanupResults] = React.useState<StorageDeleteResult[] | null>(null);
+  const estimates = useQuery({
+    queryKey: ["storage", "cleanup-estimates", confirmCleanup !== null],
+    queryFn: ({ signal }) => storageApi.estimates({ signal }),
+    enabled: confirmCleanup !== null,
+    retry: false,
+    gcTime: 0,
+  });
+  const estimate = estimates.data?.find(option => option.days === confirmCleanup);
+  const [cleanupResults, setCleanupResults] = React.useState<CleanupResults | null>(null);
   const [previewTarget, setPreviewTarget] = React.useState<StorageFileDto | null>(null);
 
   const load = React.useCallback(
-    async (offset: number, append: boolean) => {
+    async (nextFilters: typeof DEFAULT_FILTERS, offset = 0) => {
       listAbortRef.current?.abort();
       const abort = new AbortController();
       listAbortRef.current = abort;
-      if (append) {
-        setLoadingMore(true);
-      } else {
-        setLoading(true);
+      const append = offset > 0;
+      setLoadingMore(append);
+      if (!append) {
+        setPendingFilters(nextFilters);
+        setSelected(new Set());
       }
-      setListError(null);
       try {
         const res = await storageApi.list(
           {
             offset,
             limit: PAGE_SIZE,
-            query: query || undefined,
-            olderThanDays: ageFilter === "all" ? undefined : Number(ageFilter),
+            query: nextFilters.query || undefined,
+            olderThanDays: nextFilters.ageFilter === "all" ? undefined : Number(nextFilters.ageFilter),
           },
           { signal: abort.signal },
         );
+        if (abort.signal.aborted) return;
+        setListError(null);
+        setFilters(nextFilters);
         setFiles((prev) => (append ? [...prev, ...res.files] : res.files));
         setTotal(res.total);
         setTotalSizeBytes(res.totalSizeBytes);
@@ -117,21 +134,21 @@ export default function StoragePage() {
       } catch (error) {
         if (abort.signal.aborted) return;
         // 401 已由全局 web-auth-gate 弹登录框；这里展示一般错误
-        setListError(error instanceof Error ? error.message : t("list.load_failed"));
+        setListError(error instanceof Error ? error : new Error());
+        setFilters(nextFilters);
         if (!append) setFiles([]);
       } finally {
         if (!abort.signal.aborted) {
-          setLoading(false);
+          setPendingFilters(null);
           setLoadingMore(false);
         }
       }
     },
-    [query, ageFilter, t],
+    [],
   );
 
   React.useEffect(() => {
-    setSelected(new Set());
-    void load(0, false);
+    void load(DEFAULT_FILTERS);
     return () => listAbortRef.current?.abort();
   }, [load]);
 
@@ -169,16 +186,31 @@ export default function StoragePage() {
   };
 
   // ---- 删除 ----
+  const finishCleanup = (result: CleanupResults | null) => {
+    setCleanupResults(result);
+    // A cancelled refresh must never expose the pre-deletion list again.
+    setFiles([]);
+    setTotal(0);
+    setOverallTotal(0);
+    void load(filters);
+  };
+
   const runDelete = async (targets: StorageFileDto[]) => {
     setDeleting(true);
     const results: StorageDeleteResult[] = [];
     for (const target of targets) {
       try {
-        results.push(await storageApi.delete(target.id));
+        results.push(await storageApi.delete(target.id, { retry: 0 }));
       } catch (error) {
         // 409 受保护（竞态变化）/ 404 已消失 / 500 盘删失败
         if (error instanceof ApiError && error.code === 409) {
-          results.push({ status: "skipped", id: target.id, reasons: ["protected"] });
+          const reasons = error.details?.reasons;
+          results.push({
+            status: "skipped",
+            id: target.id,
+            reasons: Array.isArray(reasons) && reasons.length && reasons.every(reason => typeof reason === "string")
+              ? reasons : ["protected"],
+          });
         } else if (error instanceof ApiError && error.code === 404) {
           results.push({ status: "skipped", id: target.id, reasons: ["gone"], error: "not_found" });
         } else {
@@ -192,22 +224,16 @@ export default function StoragePage() {
     }
     setDeleting(false);
     setConfirmDelete(null);
-    setCleanupResults(results);
-    setSelected(new Set());
-    void load(0, false);
+    finishCleanup({ items: results });
   };
 
   const runCleanup = async (days: number) => {
     setCleaning(true);
     try {
-      const res = await storageApi.cleanup({ olderThanDays: days });
-      setCleanupResults(res.items);
-      setSelected(new Set());
-      void load(0, false);
-      if (res.truncated) {
-        toast.warning(t("cleanup.truncated", { count: res.items.length }));
-      }
+      finishCleanup(await storageApi.cleanup({ olderThanDays: days }, { retry: 0 }));
     } catch (error) {
+      // A lost response can mean a partially completed cleanup.
+      finishCleanup(null);
       reportSettingsError(error, t("cleanup.failed"));
     } finally {
       setCleaning(false);
@@ -216,14 +242,17 @@ export default function StoragePage() {
   };
 
   const reasonLabel = (reason: string) => t(`reason.${reason}`, { defaultValue: reason });
+  const resultItems = cleanupResults?.items ?? [];
+  const summary = summarizeCleanupItems(resultItems);
+  const resultDetails = resultItems.filter(item => item.status !== "deleted" || item.error || item.alreadyMissing);
 
   // ---- 渲染 ----
   return (
-    <div className="flex min-h-svh flex-col bg-background">
-      <header className="sticky top-0 z-20 border-b bg-background/90 backdrop-blur">
-        <div className="mx-auto flex w-full max-w-6xl items-center gap-3 px-4 py-3">
+    <div className="rk-management flex min-h-svh flex-col">
+      <header className="rk-tool-bar sticky top-0 z-20">
+        <div className="mx-auto flex w-full max-w-[1440px] items-center gap-3 px-4 py-2">
           <Button variant="ghost" size="sm" asChild>
-            <Link to="/">
+            <Link to={chatPath}>
               <ArrowLeft className="size-4" />
               {t("nav.back_to_chat")}
             </Link>
@@ -232,19 +261,26 @@ export default function StoragePage() {
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6">
+      <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-4">
         <div className="space-y-4">
           <SettingsPageHeader
             title={t("page.title")}
             description={t("page.description")}
             actions={
               <div className="flex items-center gap-2">
+                {overallTotal > 0 && !listError && (
+                  <Button variant="outline" size="sm" disabled={loading || cleaning}
+                    onClick={() => setConfirmCleanup(ageFilter === "all" ? 7 : Number(ageFilter))}>
+                    <BrushCleaning className="size-4" />
+                    {t("cleanup.title")}
+                  </Button>
+                )}
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
                   disabled={loading}
-                  onClick={() => void load(0, false)}
+                  onClick={() => void load(filters)}
                 >
                   {loading ? (
                     <Loader2 className="size-4 animate-spin" />
@@ -257,8 +293,9 @@ export default function StoragePage() {
             }
           />
 
+          {overallTotal > 0 && (<>
           {/* 保护语义说明 + 24h 离线草稿限制（如实告知，不承诺永存） */}
-          <div className="rounded-xl border border-dashed bg-muted/30 px-4 py-3 text-xs leading-5 text-muted-foreground">
+          <div className="max-w-prose text-xs leading-5 text-muted-foreground sm:max-w-none">
             <p>{t("page.notice_protected")}</p>
             <p>{t("page.notice_draft_window")}</p>
           </div>
@@ -271,7 +308,7 @@ export default function StoragePage() {
                 size: formatBytes(overallSizeBytes),
               })}
             </span>
-            {(query || ageFilter !== "all") && (
+            {!loading && !listError && (query || ageFilter !== "all") && (
               <span>
                 {t("list.filtered", {
                   count: total,
@@ -289,14 +326,14 @@ export default function StoragePage() {
                 value={queryInput}
                 onChange={(e) => setQueryInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") setQuery(queryInput);
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) void load({ query: queryInput, ageFilter });
                 }}
                 placeholder={t("list.search_placeholder")}
                 className="pl-9"
               />
             </div>
             <div className="flex items-center gap-2">
-              <Select value={ageFilter} onValueChange={setAgeFilter}>
+              <Select value={ageFilter} onValueChange={next => void load({ query, ageFilter: next })}>
                 <SelectTrigger className="w-[150px]">
                   <SelectValue />
                 </SelectTrigger>
@@ -313,7 +350,7 @@ export default function StoragePage() {
                 type="button"
                 variant="secondary"
                 disabled={loading}
-                onClick={() => setQuery(queryInput)}
+                onClick={() => void load({ query: queryInput, ageFilter })}
               >
                 {t("list.apply")}
               </Button>
@@ -322,7 +359,12 @@ export default function StoragePage() {
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={() => listAbortRef.current?.abort()}
+                  onClick={() => {
+                    listAbortRef.current?.abort();
+                    if (pendingFilters && queryInput === pendingFilters.query) setQueryInput(filters.query);
+                    setPendingFilters(null);
+                    setLoadingMore(false);
+                  }}
                 >
                   <X className="size-4" />
                   {t("list.cancel")}
@@ -331,8 +373,10 @@ export default function StoragePage() {
             </div>
           </div>
 
+          </>)}
+
           {/* 批量条 */}
-          {selected.size > 0 && (
+          {!listError && selected.size > 0 && (
             <div className="flex items-center justify-between rounded-lg border bg-accent/40 px-3 py-2">
               <span className="text-sm">{t("list.selected", { count: selected.size })}</span>
               <div className="flex items-center gap-2">
@@ -349,7 +393,7 @@ export default function StoragePage() {
                   variant="destructive"
                   size="sm"
                   disabled={deleting}
-                  onClick={() => setConfirmDelete(files.filter((f) => selected.has(f.id)))}
+                  onClick={() => setConfirmDelete(selectable.filter((f) => selected.has(f.id)))}
                 >
                   <Trash2 className="size-4" />
                   {t("list.delete_selected")}
@@ -365,13 +409,13 @@ export default function StoragePage() {
             </div>
           ) : listError ? (
             <div className="rounded-xl border border-destructive/40 bg-destructive/5 px-4 py-10 text-center">
-              <p className="text-sm text-destructive">{listError}</p>
+              <p className="text-sm text-destructive">{listError.message || t("list.load_failed")}</p>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 className="mt-3"
-                onClick={() => void load(0, false)}
+                onClick={() => void load(filters)}
               >
                 {t("list.retry")}
               </Button>
@@ -379,10 +423,10 @@ export default function StoragePage() {
           ) : files.length === 0 ? (
             <div className="rounded-xl border border-dashed px-4 py-16 text-center">
               <FileIcon className="mx-auto mb-3 size-8 text-muted-foreground" />
-              <p className="text-sm text-muted-foreground">{t("list.empty")}</p>
+              <p className="text-sm text-muted-foreground">{t(overallTotal > 0 ? "list.no_matches" : "list.empty")}</p>
             </div>
           ) : (
-            <div className="overflow-hidden rounded-xl border">
+            <div className="rk-group overflow-hidden">
               {/* 表头（sm+） */}
               <div className="hidden items-center gap-3 border-b bg-muted/40 px-3 py-2 text-xs text-muted-foreground sm:flex">
                 <Checkbox
@@ -429,7 +473,7 @@ export default function StoragePage() {
                 type="button"
                 variant="outline"
                 disabled={loadingMore}
-                onClick={() => void load(files.length, true)}
+                onClick={() => void load(filters, files.length)}
               >
                 {loadingMore && <Loader2 className="size-4 animate-spin" />}
                 {t("list.load_more", { loaded: files.length, total })}
@@ -437,35 +481,11 @@ export default function StoragePage() {
             </div>
           )}
 
-          {/* 按时间清理 */}
-          <div className="rounded-xl border p-3">
-            <h2 className="flex items-center gap-2 text-sm font-semibold">
-              <BrushCleaning className="size-4" />
-              {t("cleanup.title")}
-            </h2>
-            <p className="mt-1 text-xs leading-5 text-muted-foreground">
-              {t("cleanup.description")}
-            </p>
-            <div className="mt-3 flex flex-wrap gap-2">
-              {CLEANUP_DAYS.map((d) => (
-                <Button
-                  key={d}
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={cleaning || loading}
-                  onClick={() => setConfirmCleanup(d)}
-                >
-                  {t("cleanup.older_than", { days: d })}
-                </Button>
-              ))}
-            </div>
-          </div>
         </div>
       </main>
 
       {/* 删除确认 */}
-      <Dialog open={confirmDelete != null} onOpenChange={(o) => !o && setConfirmDelete(null)}>
+      <Dialog open={confirmDelete != null} onOpenChange={(o) => !o && !deleting && setConfirmDelete(null)}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t("delete.title")}</DialogTitle>
@@ -491,24 +511,50 @@ export default function StoragePage() {
       </Dialog>
 
       {/* 清理确认 */}
-      <Dialog open={confirmCleanup != null} onOpenChange={(o) => !o && setConfirmCleanup(null)}>
+      <Dialog open={confirmCleanup != null} onOpenChange={open => { if (!open && !cleaning) setConfirmCleanup(null); }}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{t("cleanup.confirm_title", { days: confirmCleanup ?? 0 })}</DialogTitle>
-            <DialogDescription>{t("cleanup.confirm_description")}</DialogDescription>
+            <DialogTitle>{t("cleanup.title")}</DialogTitle>
+            <DialogDescription>{t("cleanup.description")}</DialogDescription>
           </DialogHeader>
-          <p className="text-xs text-muted-foreground">{t("cleanup.confirm_notice")}</p>
+          {estimates.isFetching ? <Spinner className="mx-auto size-5" /> : estimates.isError ? (
+            <div className="flex items-center justify-between gap-2 text-sm text-destructive">
+              {t("cleanup.estimate_failed")}
+              <Button size="sm" variant="outline" onClick={() => void estimates.refetch()}>{t("list.retry")}</Button>
+            </div>
+          ) : (
+            <fieldset className="rk-estimates grid">
+              {estimates.data?.map(option => (
+                <label key={option.days} className="flex cursor-pointer items-center gap-2 py-2.5 text-sm">
+                  <input type="radio" name="cleanup-age" checked={option.days === confirmCleanup}
+                    disabled={cleaning} onChange={() => setConfirmCleanup(option.days)} />
+                  {t("cleanup.older_than", { days: option.days })}
+                  <span className="ml-auto text-right tabular-nums text-muted-foreground">
+                    {t("cleanup.estimate", { count: option.deletable, size: formatBytes(option.bytes) })}
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+          )}
+          {estimate && !estimates.isFetching && !estimates.isError && (
+            <div className="space-y-1 text-xs text-muted-foreground" aria-live="polite">
+              <p>{t("cleanup.confirm_description", { days: estimate.days })}</p>
+              {estimate.skipped > 0 && <p>{t("cleanup.protected", { count: estimate.skipped })}</p>}
+              {estimate.failed > 0 && <p>{t("cleanup.invalid", { count: estimate.failed })}</p>}
+              {estimate.truncated && <p>{t("cleanup.limit")}</p>}
+            </div>
+          )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setConfirmCleanup(null)} disabled={cleaning}>
               {t("common.cancel")}
             </Button>
-            <Button
-              variant="destructive"
-              disabled={cleaning}
-              onClick={() => confirmCleanup != null && void runCleanup(confirmCleanup)}
-            >
-              {cleaning ? <Loader2 className="size-4 animate-spin" /> : null}
-              {t("cleanup.confirm_action")}
+            <Button variant="destructive"
+              disabled={cleaning || estimates.isFetching || estimates.isError || !estimate?.deletable}
+              onClick={() => estimate && void runCleanup(estimate.days)}>
+              {cleaning && <Loader2 className="size-4 animate-spin" />}
+              {estimates.isFetching || estimates.isError ? t("cleanup.title") : estimate?.deletable ? t("cleanup.confirm_action", {
+                count: estimate.deletable, size: formatBytes(estimate.bytes),
+              }) : t("cleanup.none")}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -520,27 +566,25 @@ export default function StoragePage() {
           <DialogHeader>
             <DialogTitle>{t("result.title")}</DialogTitle>
             <DialogDescription>
-              {cleanupResults &&
-                (() => {
-                  const s = summarizeCleanupItems(cleanupResults);
-                  return t("result.summary", {
-                    deleted: s.deleted,
-                    skipped: s.skipped,
-                    failed: s.failed,
-                    size: formatBytes(s.deletedBytes),
-                  });
-                })()}
+              {t("result.summary", {
+                deleted: summary.deleted,
+                skipped: summary.skipped,
+                failed: summary.failed,
+                size: formatBytes(summary.deletedBytes),
+              })}
             </DialogDescription>
           </DialogHeader>
-          <div className="max-h-72 overflow-y-auto rounded-lg border">
-            {(cleanupResults ?? [])
-              .filter((r) => r.status !== "deleted")
-              .map((r, i) => (
+          {cleanupResults?.truncated && (
+            <p role="status" className="text-sm">{t("cleanup.truncated", { count: cleanupResults.items.length })}</p>
+          )}
+          {resultDetails.length > 0 ? (
+            <div className="max-h-72 overflow-y-auto rounded-lg border">
+              {resultDetails.map((r, i) => (
                 <div
                   key={r.id ?? i}
                   className="flex items-start gap-2 border-b px-3 py-2 text-xs last:border-b-0"
                 >
-                  <Badge variant={r.status === "skipped" ? "secondary" : "destructive"}>
+                  <Badge variant={r.status === "failed" || r.error ? "destructive" : "secondary"}>
                     {t(`result.status.${r.status}`, { defaultValue: r.status })}
                   </Badge>
                   <div className="min-w-0 flex-1">
@@ -550,16 +594,15 @@ export default function StoragePage() {
                         {(r.reasons ?? []).map(reasonLabel).join(" · ")}
                       </p>
                     )}
-                    {r.error && <p className="text-muted-foreground">{r.error}</p>}
+                    {r.alreadyMissing && <p className="text-muted-foreground">{t("reason.orphaned_row")}</p>}
+                    {r.error && <p className="text-muted-foreground">{t(`result.error.${r.error}`, { defaultValue: r.error })}</p>}
                   </div>
                 </div>
               ))}
-            {(cleanupResults ?? []).every((r) => r.status === "deleted") && (
-              <p className="px-3 py-6 text-center text-sm text-muted-foreground">
-                {t("result.all_deleted")}
-              </p>
-            )}
-          </div>
+            </div>
+          ) : resultItems.length > 0 && !cleanupResults?.truncated && (
+            <p className="text-center text-sm text-muted-foreground">{t("result.all_deleted")}</p>
+          )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setCleanupResults(null)}>
               {t("common.close")}

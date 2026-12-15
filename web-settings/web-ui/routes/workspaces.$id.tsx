@@ -94,9 +94,12 @@ const EXPOSED_MOUNT_ROWS = [
 ] as const;
 
 export default function WorkspaceDetailPage() {
+  const { id = "" } = useParams();
+  return <WorkspaceDetail key={id} id={id} />;
+}
+
+function WorkspaceDetail({ id }: { id: string }) {
   const { t } = useTranslation("workspace");
-  const params = useParams();
-  const id = params.id ?? "";
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedTab = searchParams.get("tab");
@@ -141,13 +144,26 @@ export default function WorkspaceDetailPage() {
   });
   const workspace = workspaceQuery.data ?? null;
   const remoteEnabled = workspace?.remoteEnabled === true;
-  const defaultTab = workspace?.bookMode ? "book" : "files";
+  const defaultTab = workspace?.bookMode && !searchParams.has("file") ? "book" : "files";
   const tab =
+    (requestedTab === "book" && workspace?.bookMode) ||
     requestedTab === "files" ||
     requestedTab === "terminal" ||
+    requestedTab === "settings" ||
     (requestedTab === "device" && !remoteEnabled)
       ? requestedTab
       : defaultTab;
+
+  const terminalKey = workspace && isWorkspaceShellReady(workspace)
+    ? workspaceLinuxBrowserKey(workspace) + (remoteEnabled ? workspaceFileBrowserKey(workspace) : "")
+    : null;
+  const [settingsVisited, setSettingsVisited] = React.useState(false);
+  const [connectedKey, setConnectedKey] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    if (tab === "settings") setSettingsVisited(true);
+    if (tab === "terminal") setConnectedKey(terminalKey);
+    else if (connectedKey !== terminalKey) setConnectedKey(null);
+  }, [tab, terminalKey, connectedKey]);
 
   const updateMutation = useMutation({
     mutationFn: (patch: Parameters<typeof workspaceApi.update>[1]) =>
@@ -166,7 +182,7 @@ export default function WorkspaceDetailPage() {
     updateMutation.mutate(patch);
   };
 
-  if (workspaceQuery.isError) {
+  if (workspaceQuery.isError && !workspace) {
     return (
       <div className="space-y-4">
         <p className="text-sm text-muted-foreground">{t("detail.not_found")}</p>
@@ -295,11 +311,20 @@ export default function WorkspaceDetailPage() {
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+    <div className="space-y-3">
+      {workspaceQuery.isRefetchError && (
+        <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+          <span>{t("detail.refresh_failed")}</span>
+          <Button type="button" variant="outline" size="sm" disabled={workspaceQuery.isFetching}
+            onClick={() => void workspaceQuery.refetch()}>
+            {t("detail.refresh")}
+          </Button>
+        </div>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-semibold">{workspace.name}</h1>
+            <h1 className="text-lg font-semibold [overflow-wrap:anywhere]">{workspace.name}</h1>
             <Badge variant={sshBadge || workspace.shellStatus === "READY" ? "default" : "secondary"}>
               {sshBadge ?? t(`status.${workspace.shellStatus}`)}
             </Badge>
@@ -310,12 +335,10 @@ export default function WorkspaceDetailPage() {
               <Badge variant="secondary">{t(`codemode.badge.${currentCodemode}`)}</Badge>
             ) : null}
           </div>
-          <p className="font-mono text-xs text-muted-foreground">{workspace.id}</p>
-          {remoteEnabled ? null : <WorkspaceRootfsInstall workspace={workspace} className="pt-1" />}
         </div>
         <SettingsSegmented
           value={tab}
-          onChange={next => requestWorkspaceEditorLeave(() => setSearchParams(current => {
+          onChange={next => next !== tab && requestWorkspaceEditorLeave(() => setSearchParams(current => {
             current.set("tab", next);
             current.delete("file");
             return current;
@@ -325,6 +348,7 @@ export default function WorkspaceDetailPage() {
             { value: "files", label: t("detail.files") },
             { value: "terminal", label: t("detail.terminal") },
             ...(remoteEnabled ? [] : [{ value: "device" as const, label: t("detail.device") }]),
+            { value: "settings", label: t("detail.settings") },
           ]}
         />
       </div>
@@ -342,384 +366,393 @@ export default function WorkspaceDetailPage() {
         />
       ) : null}
 
-      <WorkspaceRuntimeModeCard workspace={workspace} />
+      {/* Preserve unsaved role drafts while suspending the hidden settings panels' subscriptions. */}
+      {(tab === "settings" || settingsVisited) && (
+        <React.Activity mode={tab === "settings" ? "visible" : "hidden"}>
+          <div className="rk-workspace-config space-y-3">
+            <p className="font-mono text-xs text-muted-foreground">{workspace.id}</p>
+            {remoteEnabled ? null : <WorkspaceRootfsInstall workspace={workspace} />}
+            <WorkspaceRuntimeModeCard workspace={workspace} />
 
-      {remoteEnabled ? null : (
-        <WorkspaceEnvSetupPanel
-          mode={isWorkspaceSharedRuntime(workspace) ? "shared" : "workspace"}
-          workspaceId={workspace.id}
-          ready={isWorkspaceShellReady(workspace)}
-        />
-      )}
+            {remoteEnabled ? null : (
+              <WorkspaceEnvSetupPanel
+                mode={isWorkspaceSharedRuntime(workspace) ? "shared" : "workspace"}
+                workspaceId={workspace.id}
+                ready={isWorkspaceShellReady(workspace)}
+              />
+            )}
 
-      <div className="space-y-3 rounded-xl border p-3" data-testid="workspace-remote-card">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div className="min-w-0 space-y-1">
-            <h2 className="text-sm font-medium">{t("remote.card_title")}</h2>
-            <p className="break-all text-xs text-muted-foreground">
-              {remoteEnabled && workspace.remote
-                ? t("remote.card_desc_connected", {
-                    username: workspace.remote.username,
-                    host: workspace.remote.host,
-                    port: workspace.remote.port,
-                    path: workspace.remote.remotePath,
-                  })
-                : t("remote.card_desc_unconnected")}
-            </p>
-          </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant={remoteEnabled ? "outline" : "default"}
-              onClick={() => setRemoteDialogOpen(true)}
-              data-testid="workspace-remote-edit-btn"
-            >
-              {remoteEnabled ? t("remote.edit_btn") : t("remote.connect_btn")}
-            </Button>
-            {remoteEnabled ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                onClick={() => setUnbindRemoteOpen(true)}
-                data-testid="workspace-remote-unbind-btn"
-              >
-                {t("remote.unbind_btn")}
-              </Button>
-            ) : null}
-          </div>
-        </div>
-        <WorkspaceLocalTransfer
-          workspaceId={workspace.id}
-          workspaceName={workspace.name}
-          remoteEnabled={remoteEnabled}
-          showLinuxHint={!workspace.bookMode && !isWorkspaceShellReady(workspace)}
-          onChanged={refreshAfterRemoteChange}
-        />
-      </div>
-
-      {!remoteEnabled ? <WorkspaceLanSync workspaceId={workspace.id} /> : null}
-
-      <div className="space-y-4 rounded-xl border p-3" data-testid="workspace-mode-card">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div className="space-y-0.5">
-            <h2 className="text-sm font-medium">{t("detail.workspace_mode")}</h2>
-            <p className="text-xs text-muted-foreground">{t(`list.mode_desc.${currentMode}`)}</p>
-          </div>
-          <SettingsSegmented
-            value={currentMode}
-            onChange={(next) => handleWorkspaceModeSelect(next as WorkspaceMode)}
-            options={[
-              { value: "normal", label: t("detail.mode_short.normal") },
-              { value: "book", label: t("detail.mode_short.book") },
-              { value: "minimal", label: t("detail.mode_short.minimal") },
-            ]}
-          />
-        </div>
-
-        {workspace.bookMode ? (
-          <div className="flex items-center justify-between gap-3 border-t pt-3" data-testid="book-mode">
-            <div className="space-y-0.5">
-              <h3 className="text-sm">{t("book.prompts")}</h3>
-              <p className="text-xs text-muted-foreground">{t("book.prompts_desc")}</p>
-            </div>
-            <SettingsSegmented
-              value={workspace.bookPromptLanguage ?? "zh"}
-              onChange={(language) => applyPatch({ bookPromptLanguage: language })}
-              options={[
-                { value: "zh", label: t("book.prompts_zh") },
-                { value: "en", label: t("book.prompts_en") },
-              ]}
-            />
-          </div>
-        ) : null}
-
-        <div className="space-y-3 border-t pt-3" data-testid="workspace-codemode-section">
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <div className="space-y-0.5">
-              <h2 className="text-sm font-medium">{t("codemode.title")}</h2>
-              <p className="text-xs text-muted-foreground">{t(`codemode.mode_desc.${currentCodemode}`)}</p>
-            </div>
-            <SettingsSegmented
-              value={currentCodemode}
-              onChange={(next) => handleCodemodeSelect(next as CodemodeMode)}
-              options={[
-                { value: "off", label: t("codemode.mode_short.off") },
-                { value: "hybrid", label: t("codemode.mode_short.hybrid") },
-                { value: "only", label: t("codemode.mode_short.only") },
-              ]}
-            />
-          </div>
-
-          {workspace.bookMode && currentCodemode === "only" ? (
-            <p className="rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
-              {t("codemode.book_only_tip")}
-            </p>
-          ) : null}
-
-          {currentCodemode !== "off" ? (
-            <button
-              type="button"
-              onClick={() => setCodemodeApprovalOpen(true)}
-              data-testid="codemode-approval-row"
-              className="flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition-colors hover:bg-muted/40"
-            >
-              <div className="min-w-0 space-y-0.5">
-                <p className="text-sm font-medium">{t("codemode.approval_title")}</p>
-                <p className="text-xs text-muted-foreground">
-                  {t(`codemode.approval_desc.${currentCodemodeApproval}`)}
-                </p>
+            <div className="space-y-3 rounded-xl border p-3" data-testid="workspace-remote-card">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 space-y-1">
+                  <h2 className="text-sm font-medium">{t("remote.card_title")}</h2>
+                  <p className="break-all text-xs text-muted-foreground">
+                    {remoteEnabled && workspace.remote
+                      ? t("remote.card_desc_connected", {
+                          username: workspace.remote.username,
+                          host: workspace.remote.host,
+                          port: workspace.remote.port,
+                          path: workspace.remote.remotePath,
+                        })
+                      : t("remote.card_desc_unconnected")}
+                  </p>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={remoteEnabled ? "outline" : "default"}
+                    onClick={() => setRemoteDialogOpen(true)}
+                    data-testid="workspace-remote-edit-btn"
+                  >
+                    {remoteEnabled ? t("remote.edit_btn") : t("remote.connect_btn")}
+                  </Button>
+                  {remoteEnabled ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setUnbindRemoteOpen(true)}
+                      data-testid="workspace-remote-unbind-btn"
+                    >
+                      {t("remote.unbind_btn")}
+                    </Button>
+                  ) : null}
+                </div>
               </div>
-              <Badge variant="outline" className="shrink-0">
-                {t(`codemode.approval_label.${currentCodemodeApproval}`)}
-              </Badge>
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      <div className="space-y-3 rounded-xl border p-3">
-        <div className="flex items-center justify-between gap-3">
-          <div className="space-y-1">
-            <h2 className="text-sm font-medium">{t("detail.first_message_snapshot")}</h2>
-            <p className="text-xs text-muted-foreground">{t("detail.first_message_snapshot_desc")}</p>
-          </div>
-          <Switch
-            checked={workspace.firstMessageFileSnapshot === true}
-            onCheckedChange={(checked) => {
-              applyPatch({ firstMessageFileSnapshot: checked });
-            }}
-          />
-        </div>
-        {workspace.firstMessageFileSnapshot === true ? (
-          <div className="flex items-center justify-between gap-3" data-testid="snapshot-depth">
-            <div className="space-y-1">
-              <h3 className="text-sm">{t("detail.first_message_snapshot_depth")}</h3>
-              <p className="text-xs text-muted-foreground">{t("detail.first_message_snapshot_depth_desc")}</p>
-            </div>
-            <Select
-              value={String(workspace.firstMessageFileSnapshotDepth ?? 1)}
-              onValueChange={(value) => {
-                applyPatch({ firstMessageFileSnapshotDepth: Number(value) });
-              }}
-            >
-              <SelectTrigger className="w-28 shrink-0" aria-label={t("detail.first_message_snapshot_depth")}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {WORKSPACE_SNAPSHOT_DEPTHS.map((depth) => (
-                  <SelectItem key={depth} value={String(depth)}>
-                    {t("detail.first_message_snapshot_depth_value", { count: depth })}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        ) : null}
-      </div>
-
-      {remoteEnabled ? null : (
-        <div className="space-y-3 rounded-xl border p-3">
-          <div className="flex items-center justify-between gap-3">
-            <div className="space-y-1">
-              <h2 className="text-sm font-medium">{t("detail.compatibility_mode")}</h2>
-              <p className="text-xs text-muted-foreground">{t("detail.compatibility_mode_desc")}</p>
-            </div>
-            <Switch
-              checked={workspace.shellCompatibilityMode === true}
-              onCheckedChange={(checked) => {
-                applyPatch({ shellCompatibilityMode: checked });
-              }}
-            />
-          </div>
-        </div>
-      )}
-
-      <details className="space-y-3 rounded-xl border p-3">
-        <summary className="cursor-pointer text-sm font-medium">{t("detail.subagent")}</summary>
-        <p className="text-xs text-muted-foreground">{t("detail.subagent_desc")}</p>
-        <Button asChild variant="outline" size="sm">
-          <Link to="/settings/assistants">{t("dispatch.manage")}</Link>
-        </Button>
-        <div className="space-y-3">
-          <div className="space-y-3 rounded-xl border p-3">
-            {WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED && !enablementCorrupt ?
-              <SettingsSwitchRow label={t("detail.tool_names.subagent")}
-                checked={workspace.toolEnablement?.subagent !== false}
-                onCheckedChange={(checked) => {
-                  if (!checked || window.confirm(t("dispatch.shared_resource_confirm"))) {
-                    applyPatch({ toolEnablement: { subagent: checked } });
-                  }
-                }}
-              /> : null}
-            <SettingsSwitchRow label={t("dispatch.resource_approval")}
-              checked={workspaceToolNeedsApproval("subagent", workspace.toolApprovals, remoteEnabled)}
-              onCheckedChange={(checked) => {
-                if (checked || window.confirm(t("dispatch.approval_confirm"))) {
-                  applyPatch({ toolApprovals: { subagent: checked } });
-                }
-              }}
-            />
-            <SettingsSelectField
-              label={t("detail.subagent_model")}
-              value={workspace.subagentModelId ?? "parent"}
-              onValueChange={(value) => {
-                applyPatch({
-                  subagentModelId: value === "parent" ? null : value,
-                });
-              }}
-              options={[
-                { value: "parent", label: t("detail.subagent_parent_model") },
-                ...toolModels,
-              ]}
-            />
-            <p className="text-xs text-muted-foreground">{t("detail.subagent_model_desc")}</p>
-            <SettingsSwitchRow
-              label={t("detail.subagent_allow_context")}
-              checked={workspace.subagentAllowContext === true}
-              onCheckedChange={(checked) => {
-                applyPatch({ subagentAllowContext: checked });
-              }}
-            />
-            <p className="text-xs text-muted-foreground">{t("detail.subagent_allow_context_desc")}</p>
-          </div>
-
-          <WorkspaceSubagentLibrary key={`library-${workspace.id}`} workspaceId={workspace.id} />
-          <WorkspaceSubagentPresets
-            key={workspace.id}
-            workspaceId={workspace.id}
-            workspaceAllowsContext={workspace.subagentAllowContext === true}
-            workspaceModelId={workspace.subagentModelId}
-          />
-        </div>
-      </details>
-
-      <div className="space-y-3 rounded-xl border p-3">
-        <div>
-          <h2 className="text-sm font-medium">{t("detail.mounts")}</h2>
-          <p className="text-xs text-muted-foreground">{t("detail.mounts_desc")}</p>
-        </div>
-        <div className="divide-y overflow-hidden rounded-xl border">
-          {exposedMountRows.map(({ field, target, toPatch }) => (
-            <div
-              key={target}
-              className="flex items-center justify-between gap-3 px-3 py-2"
-            >
-              <div className="min-w-0 space-y-0.5">
-                <p className="font-mono text-sm">{target}</p>
-                <p className="text-xs text-muted-foreground">{t(`detail.mount_desc.${field}`)}</p>
-              </div>
-              <Switch
-                checked={workspace[field] === true}
-                onCheckedChange={(checked) => {
-                  applyPatch(toPatch(checked));
-                }}
+              <WorkspaceLocalTransfer
+                workspaceId={workspace.id}
+                workspaceName={workspace.name}
+                remoteEnabled={remoteEnabled}
+                showLinuxHint={!workspace.bookMode && !isWorkspaceShellReady(workspace)}
+                onChanged={refreshAfterRemoteChange}
               />
             </div>
-          ))}
-        </div>
-      </div>
 
-      {WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED ? (
-        <div className="space-y-3 rounded-xl border p-3">
-          <div>
-            <h2 className="text-sm font-medium">{t("detail.tool_enablement")}</h2>
-            <p className="text-xs text-muted-foreground">{t("detail.tool_enablement_desc")}</p>
-          </div>
-          {enablementCorrupt ? (
-            <div className="space-y-3">
-              <p className="text-xs text-destructive">
-                {t("detail.tool_enablement_corrupt")}
-              </p>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setResetEnablementOpen(true)}
-              >
-                {t("detail.tool_enablement_reset")}
-              </Button>
-            </div>
-          ) : (
-            <div className="divide-y overflow-hidden rounded-xl border">
-              {workspaceToolEnablementIds(workspaceMode(workspace)).filter((id) => id !== "subagent").map((toolId) => {
-                const enabled = workspace.toolEnablement?.[toolId] ?? true;
-                // 显示 Override 后的当前 wire 名（未 Override 时 = 稳定 ID 本身）
-                const wireName = resolveWorkspaceToolWireName(toolId, toolOverrides);
-                return (
-                  <div
-                    key={toolId}
-                    className="flex items-center justify-between gap-3 px-3 py-2"
+            {!remoteEnabled ? <WorkspaceLanSync workspaceId={workspace.id} /> : null}
+
+            <div className="space-y-4 rounded-xl border p-3" data-testid="workspace-mode-card">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div className="space-y-0.5">
+                  <h2 className="text-sm font-medium">{t("detail.workspace_mode")}</h2>
+                  <p className="text-xs text-muted-foreground">{t(`list.mode_desc.${currentMode}`)}</p>
+                </div>
+                <SettingsSegmented
+                  value={currentMode}
+                  onChange={(next) => handleWorkspaceModeSelect(next as WorkspaceMode)}
+                  options={[
+                    { value: "normal", label: t("detail.mode_short.normal") },
+                    { value: "book", label: t("detail.mode_short.book") },
+                    { value: "minimal", label: t("detail.mode_short.minimal") },
+                  ]}
+                />
+              </div>
+
+              {workspace.bookMode ? (
+                <div className="flex items-center justify-between gap-3 border-t pt-3" data-testid="book-mode">
+                  <div className="space-y-0.5">
+                    <h3 className="text-sm">{t("book.prompts")}</h3>
+                    <p className="text-xs text-muted-foreground">{t("book.prompts_desc")}</p>
+                  </div>
+                  <SettingsSegmented
+                    value={workspace.bookPromptLanguage ?? "zh"}
+                    onChange={(language) => applyPatch({ bookPromptLanguage: language })}
+                    options={[
+                      { value: "zh", label: t("book.prompts_zh") },
+                      { value: "en", label: t("book.prompts_en") },
+                    ]}
+                  />
+                </div>
+              ) : null}
+
+              <div className="space-y-3 border-t pt-3" data-testid="workspace-codemode-section">
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="space-y-0.5">
+                    <h2 className="text-sm font-medium">{t("codemode.title")}</h2>
+                    <p className="text-xs text-muted-foreground">{t(`codemode.mode_desc.${currentCodemode}`)}</p>
+                  </div>
+                  <SettingsSegmented
+                    value={currentCodemode}
+                    onChange={(next) => handleCodemodeSelect(next as CodemodeMode)}
+                    options={[
+                      { value: "off", label: t("codemode.mode_short.off") },
+                      { value: "hybrid", label: t("codemode.mode_short.hybrid") },
+                      { value: "only", label: t("codemode.mode_short.only") },
+                    ]}
+                  />
+                </div>
+
+                {workspace.bookMode && currentCodemode === "only" ? (
+                  <p className="rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+                    {t("codemode.book_only_tip")}
+                  </p>
+                ) : null}
+
+                {currentCodemode !== "off" ? (
+                  <button
+                    type="button"
+                    onClick={() => setCodemodeApprovalOpen(true)}
+                    data-testid="codemode-approval-row"
+                    className="flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition-colors hover:bg-muted/40"
                   >
                     <div className="min-w-0 space-y-0.5">
-                      <p className="text-sm">{t(`detail.tool_names.${toolId}`)}</p>
-                      <p className="truncate font-mono text-xs text-muted-foreground">
-                        {wireName}
+                      <p className="text-sm font-medium">{t("codemode.approval_title")}</p>
+                      <p className="text-xs text-muted-foreground">
+                        {t(`codemode.approval_desc.${currentCodemodeApproval}`)}
                       </p>
                     </div>
-                    <Switch
-                      checked={enabled}
-                      onCheckedChange={(next) => {
-                        applyPatch({ toolEnablement: { [toolId]: next } });
-                      }}
-                    />
-                  </div>
-                );
-              })}
+                    <Badge variant="outline" className="shrink-0">
+                      {t(`codemode.approval_label.${currentCodemodeApproval}`)}
+                    </Badge>
+                  </button>
+                ) : null}
+              </div>
             </div>
-          )}
-        </div>
-      ) : null}
 
-      <div className="space-y-3 rounded-xl border p-3">
-        <div>
-          <h2 className="text-sm font-medium">{t("detail.tool_approval")}</h2>
-          <p className="text-xs text-muted-foreground">{t("detail.tool_approval_desc")}</p>
-          {remoteEnabled ? (
-            <p className="mt-1 text-xs text-muted-foreground">{t("remote.shell_approval_hint")}</p>
-          ) : null}
-        </div>
-        {currentCodemode !== "off" ? (
-          <button
-            type="button"
-            onClick={() => setCodemodeApprovalOpen(true)}
-            data-testid="codemode-approval-banner"
-            className="flex w-full items-center justify-between gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/70"
-          >
-            <span className="text-muted-foreground">
-              {t(`codemode.approval_banner.${currentCodemodeApproval}`)}
-            </span>
-            <span className="shrink-0 font-medium text-primary">
-              {t("codemode.approval_configure")}
-            </span>
-          </button>
-        ) : null}
-        <div className="divide-y overflow-hidden rounded-xl border">
-          {workspaceToolEnablementIds(currentMode).filter((id) => id !== "subagent").map((toolName) => {
-            const checked = workspaceToolNeedsApproval(toolName, workspace.toolApprovals, remoteEnabled);
-            return (
-              <div
-                key={toolName}
-                className="flex items-center justify-between gap-3 px-3 py-2"
-              >
-                <div className="min-w-0 space-y-0.5">
-                  <p className="text-sm">{t(`detail.tool_names.${toolName}`)}</p>
-                  <p className="truncate font-mono text-xs text-muted-foreground">{toolName}</p>
+            <div className="space-y-3 rounded-xl border p-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <h2 className="text-sm font-medium">{t("detail.first_message_snapshot")}</h2>
+                  <p className="text-xs text-muted-foreground">{t("detail.first_message_snapshot_desc")}</p>
                 </div>
                 <Switch
-                  checked={checked}
-                  onCheckedChange={(next) => {
-                    applyPatch({ toolApprovals: { [toolName]: next } });
+                  checked={workspace.firstMessageFileSnapshot === true}
+                  onCheckedChange={(checked) => {
+                    applyPatch({ firstMessageFileSnapshot: checked });
                   }}
                 />
               </div>
-            );
-          })}
-        </div>
-      </div>
+              {workspace.firstMessageFileSnapshot === true ? (
+                <div className="flex items-center justify-between gap-3" data-testid="snapshot-depth">
+                  <div className="space-y-1">
+                    <h3 className="text-sm">{t("detail.first_message_snapshot_depth")}</h3>
+                    <p className="text-xs text-muted-foreground">{t("detail.first_message_snapshot_depth_desc")}</p>
+                  </div>
+                  <Select
+                    value={String(workspace.firstMessageFileSnapshotDepth ?? 1)}
+                    onValueChange={(value) => {
+                      applyPatch({ firstMessageFileSnapshotDepth: Number(value) });
+                    }}
+                  >
+                    <SelectTrigger className="w-28 shrink-0" aria-label={t("detail.first_message_snapshot_depth")}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {WORKSPACE_SNAPSHOT_DEPTHS.map((depth) => (
+                        <SelectItem key={depth} value={String(depth)}>
+                          {t("detail.first_message_snapshot_depth_value", { count: depth })}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              ) : null}
+            </div>
 
-      {tab === "book" ? null : tab === "files" ? (
+            {remoteEnabled ? null : (
+              <div className="space-y-3 rounded-xl border p-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <h2 className="text-sm font-medium">{t("detail.compatibility_mode")}</h2>
+                    <p className="text-xs text-muted-foreground">{t("detail.compatibility_mode_desc")}</p>
+                  </div>
+                  <Switch
+                    checked={workspace.shellCompatibilityMode === true}
+                    onCheckedChange={(checked) => {
+                      applyPatch({ shellCompatibilityMode: checked });
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <details className="space-y-3 rounded-xl border p-3">
+              <summary className="cursor-pointer text-sm font-medium">{t("detail.subagent")}</summary>
+              <p className="text-xs text-muted-foreground">{t("detail.subagent_desc")}</p>
+              <Button asChild variant="outline" size="sm">
+                <Link to="/settings/assistants">{t("dispatch.manage")}</Link>
+              </Button>
+              <div className="space-y-3">
+                <div className="space-y-3 rounded-xl border p-3">
+                  {WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED && !enablementCorrupt ?
+                    <SettingsSwitchRow label={t("detail.tool_names.subagent")}
+                      checked={workspace.toolEnablement?.subagent !== false}
+                      onCheckedChange={(checked) => {
+                        if (!checked || window.confirm(t("dispatch.shared_resource_confirm"))) {
+                          applyPatch({ toolEnablement: { subagent: checked } });
+                        }
+                      }}
+                    /> : null}
+                  <SettingsSwitchRow label={t("dispatch.resource_approval")}
+                    checked={workspaceToolNeedsApproval("subagent", workspace.toolApprovals, remoteEnabled)}
+                    onCheckedChange={(checked) => {
+                      if (checked || window.confirm(t("dispatch.approval_confirm"))) {
+                        applyPatch({ toolApprovals: { subagent: checked } });
+                      }
+                    }}
+                  />
+                  <SettingsSelectField
+                    label={t("detail.subagent_model")}
+                    value={workspace.subagentModelId ?? "parent"}
+                    onValueChange={(value) => {
+                      applyPatch({
+                        subagentModelId: value === "parent" ? null : value,
+                      });
+                    }}
+                    options={[
+                      { value: "parent", label: t("detail.subagent_parent_model") },
+                      ...toolModels,
+                    ]}
+                  />
+                  <p className="text-xs text-muted-foreground">{t("detail.subagent_model_desc")}</p>
+                  <SettingsSwitchRow
+                    label={t("detail.subagent_allow_context")}
+                    checked={workspace.subagentAllowContext === true}
+                    onCheckedChange={(checked) => {
+                      applyPatch({ subagentAllowContext: checked });
+                    }}
+                  />
+                  <p className="text-xs text-muted-foreground">{t("detail.subagent_allow_context_desc")}</p>
+                </div>
+
+                <WorkspaceSubagentLibrary key={`library-${workspace.id}`} workspaceId={workspace.id} />
+                <WorkspaceSubagentPresets
+                  key={workspace.id}
+                  workspaceId={workspace.id}
+                  workspaceAllowsContext={workspace.subagentAllowContext === true}
+                  workspaceModelId={workspace.subagentModelId}
+                />
+              </div>
+            </details>
+
+            <div className="space-y-3 rounded-xl border p-3">
+              <div>
+                <h2 className="text-sm font-medium">{t("detail.mounts")}</h2>
+                <p className="text-xs text-muted-foreground">{t("detail.mounts_desc")}</p>
+              </div>
+              <div className="divide-y overflow-hidden rounded-xl border">
+                {exposedMountRows.map(({ field, target, toPatch }) => (
+                  <div
+                    key={target}
+                    className="flex items-center justify-between gap-3 px-3 py-2"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="font-mono text-sm">{target}</p>
+                      <p className="text-xs text-muted-foreground">{t(`detail.mount_desc.${field}`)}</p>
+                    </div>
+                    <Switch
+                      checked={workspace[field] === true}
+                      onCheckedChange={(checked) => {
+                        applyPatch(toPatch(checked));
+                      }}
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED ? (
+              <div className="space-y-3 rounded-xl border p-3">
+                <div>
+                  <h2 className="text-sm font-medium">{t("detail.tool_enablement")}</h2>
+                  <p className="text-xs text-muted-foreground">{t("detail.tool_enablement_desc")}</p>
+                </div>
+                {enablementCorrupt ? (
+                  <div className="space-y-3">
+                    <p className="text-xs text-destructive">
+                      {t("detail.tool_enablement_corrupt")}
+                    </p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setResetEnablementOpen(true)}
+                    >
+                      {t("detail.tool_enablement_reset")}
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="divide-y overflow-hidden rounded-xl border">
+                    {workspaceToolEnablementIds(workspaceMode(workspace)).filter((id) => id !== "subagent").map((toolId) => {
+                      const enabled = workspace.toolEnablement?.[toolId] ?? true;
+                      // 显示 Override 后的当前 wire 名（未 Override 时 = 稳定 ID 本身）
+                      const wireName = resolveWorkspaceToolWireName(toolId, toolOverrides);
+                      return (
+                        <div
+                          key={toolId}
+                          className="flex items-center justify-between gap-3 px-3 py-2"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <p className="text-sm">{t(`detail.tool_names.${toolId}`)}</p>
+                            <p className="truncate font-mono text-xs text-muted-foreground">
+                              {wireName}
+                            </p>
+                          </div>
+                          <Switch
+                            checked={enabled}
+                            onCheckedChange={(next) => {
+                              applyPatch({ toolEnablement: { [toolId]: next } });
+                            }}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : null}
+
+            <div className="space-y-3 rounded-xl border p-3">
+              <div>
+                <h2 className="text-sm font-medium">{t("detail.tool_approval")}</h2>
+                <p className="text-xs text-muted-foreground">{t("detail.tool_approval_desc")}</p>
+                {remoteEnabled ? (
+                  <p className="mt-1 text-xs text-muted-foreground">{t("remote.shell_approval_hint")}</p>
+                ) : null}
+              </div>
+              {currentCodemode !== "off" ? (
+                <button
+                  type="button"
+                  onClick={() => setCodemodeApprovalOpen(true)}
+                  data-testid="codemode-approval-banner"
+                  className="flex w-full items-center justify-between gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/70"
+                >
+                  <span className="text-muted-foreground">
+                    {t(`codemode.approval_banner.${currentCodemodeApproval}`)}
+                  </span>
+                  <span className="shrink-0 font-medium text-primary">
+                    {t("codemode.approval_configure")}
+                  </span>
+                </button>
+              ) : null}
+              <div className="divide-y overflow-hidden rounded-xl border">
+                {workspaceToolEnablementIds(currentMode).filter((id) => id !== "subagent").map((toolName) => {
+                  const checked = workspaceToolNeedsApproval(toolName, workspace.toolApprovals, remoteEnabled);
+                  return (
+                    <div
+                      key={toolName}
+                      className="flex items-center justify-between gap-3 px-3 py-2"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="text-sm">{t(`detail.tool_names.${toolName}`)}</p>
+                        <p className="truncate font-mono text-xs text-muted-foreground">{toolName}</p>
+                      </div>
+                      <Switch
+                        checked={checked}
+                        onCheckedChange={(next) => {
+                          applyPatch({ toolApprovals: { [toolName]: next } });
+                        }}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </React.Activity>
+      )}
+
+      {tab === "files" ? (
         <WorkspaceFileBrowser
           workspaceId={workspace.id}
           remoteEnabled={remoteEnabled}
@@ -736,14 +769,19 @@ export default function WorkspaceDetailPage() {
             })
           }
         />
-      ) : tab === "terminal" ? (
-        <WorkspaceTerminal
-          workspaceId={workspace.id}
-          ready={isWorkspaceShellReady(workspace)}
-          notReadyAction={remoteEnabled ? undefined : <WorkspaceRootfsInstall workspace={workspace} className="text-left" />}
-        />
-      ) : (
+      ) : tab === "device" ? (
         <WorkspaceDevicePanel workspaceId={workspace.id} />
+      ) : null}
+
+      {(tab === "terminal" || (terminalKey && terminalKey === connectedKey)) && (
+        <div hidden={tab !== "terminal"}>
+          <WorkspaceTerminal
+            key={terminalKey}
+            workspaceId={workspace.id}
+            ready={isWorkspaceShellReady(workspace)}
+            notReadyAction={remoteEnabled ? undefined : <WorkspaceRootfsInstall workspace={workspace} className="text-left" />}
+          />
+        </div>
       )}
 
       <Dialog open={resetEnablementOpen} onOpenChange={setResetEnablementOpen}>

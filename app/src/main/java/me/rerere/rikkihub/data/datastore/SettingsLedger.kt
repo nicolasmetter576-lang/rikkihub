@@ -164,6 +164,16 @@ internal fun settingsCollections(settings: Settings): Map<String, List<Any?>> = 
     put("quickMessages", settings.quickMessages)
     put("dice", settings.dice)
     put("mcpServers", settings.mcpServers)
+    // SDK token renewal keeps a grant. Revocation, reauthorization or a changed destination does not.
+    settings.mcpServers.forEach { server ->
+        val options = server.commonOptions
+        val oauth = options.oauth
+        val grant = oauth?.copy(accessToken = null, refreshToken = null, expiresAt = 0)
+        put("mcpGrant:${server.id}", listOf(server.clone(commonOptions = options.copy(oauth = grant)), oauth?.isAuthorized))
+    }
+    settings.assistants.filter { it.mcpServers.isNotEmpty() }.forEach {
+        put("mcpBinding:${it.id}", it.mcpServers.toList())
+    }
     put("assistantTags", settings.assistantTags)
     put("searchServices", settings.searchServices)
     put("asrProviders", settings.asrProviders)

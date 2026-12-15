@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.components.message
 
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.GlyphIcon
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -8,7 +10,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -18,9 +19,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
-import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.ArrowLeft01
-import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.rikkihub.data.model.MessageNode
 
 @Composable
@@ -37,8 +35,8 @@ fun ChatMessageBranchSelector(
         if (node.messages.size > 1) {
             val actionColor = MaterialTheme.colorScheme.onSurfaceVariant
 
-            Icon(
-                imageVector = HugeIcons.ArrowLeft01,
+            GlyphIcon(
+                icon = Glyphs.Previous,
                 contentDescription = "Prev",
                 modifier = Modifier
                     .clip(CircleShape)
@@ -67,8 +65,8 @@ fun ChatMessageBranchSelector(
                 color = actionColor
             )
 
-            Icon(
-                imageVector = HugeIcons.ArrowRight01,
+            GlyphIcon(
+                icon = Glyphs.Next,
                 contentDescription = "Next",
                 modifier = Modifier
                     .clip(CircleShape)

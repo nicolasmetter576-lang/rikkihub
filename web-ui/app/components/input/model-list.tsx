@@ -1,3 +1,4 @@
+import { AppearanceIcon } from "~/components/appearance-icon";
 import * as React from "react";
 import { AccountPicker } from "./codex-controls";
 
@@ -329,21 +330,21 @@ export function ModelList({
           variant="ghost"
           size="sm"
           className={cn(
-            "h-8 min-w-0 justify-start gap-1.5 rounded-full px-2 font-normal text-foreground",
+            "h-8 min-w-0 justify-start gap-1.5 rounded-md px-2 font-medium text-foreground",
             className,
           )}
           disabled={disabled || !currentAssistant}
         >
           <AIIcon
-            name={currentModel?.modelId ?? "auto"}
-            size={16}
-            className="bg-transparent"
-            imageClassName="h-full w-full"
+            name={currentModel?.modelId}
+            size={18}
+            className="rk-model-avatar rk-model-indicator bg-transparent"
+            imageClassName="size-full"
           />
           <span className="min-w-0 flex-1 truncate text-left">
             {codex?.fast ? "Fast · " : null}{currentModelLabel}
           </span>
-          <ChevronDown className="size-3.5 shrink-0" />
+          <AppearanceIcon slot="action/chevron_down" fallback={ChevronDown} className="size-3.5 shrink-0" />
         </Button>
       </PopoverTrigger>
 

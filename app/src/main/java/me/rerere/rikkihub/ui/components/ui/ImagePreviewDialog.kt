@@ -5,7 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -30,7 +30,6 @@ import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.ui.context.LocalToaster
 import org.koin.compose.koinInject
 import androidx.compose.foundation.layout.RowScope
-
 import coil3.request.ImageRequest
 import coil3.size.Precision
 import androidx.compose.runtime.remember

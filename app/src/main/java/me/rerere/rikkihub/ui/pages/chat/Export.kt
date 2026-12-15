@@ -1,5 +1,17 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+import android.content.ActivityNotFoundException
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import kotlinx.coroutines.CompletableDeferred
+import kotlin.uuid.Uuid
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
@@ -7,8 +19,6 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Book02
 import me.rerere.hugeicons.stroke.Book04
 import me.rerere.hugeicons.stroke.Earth
-import me.rerere.hugeicons.stroke.File02
-import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Wrench01
 import androidx.compose.foundation.Image
@@ -23,16 +33,16 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.OutlinedCard
+import me.rerere.rikkihub.ui.components.ui.OutlinedCard
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
@@ -57,7 +67,6 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.compose.runtime.mutableStateListOf
 import androidx.navigation3.runtime.NavKey
-import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.Navigator
 import coil3.compose.AsyncImage
@@ -99,7 +108,6 @@ import me.rerere.rikkihub.ui.components.ui.BitmapComposer
 import me.rerere.rikkihub.ui.components.ui.ChainOfThought
 import me.rerere.rikkihub.ui.components.ui.ChainOfThoughtScope
 import me.rerere.rikkihub.ui.context.LocalNavController
-import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.components.ui.toast.rememberToasterState
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.RikkihubTheme
@@ -117,19 +125,32 @@ import me.rerere.rikkihub.ui.components.ui.CompactListItem
 fun ChatExportSheet(
     visible: Boolean,
     onDismissRequest: () -> Unit,
+    onExported: () -> Unit,
     conversation: Conversation,
     selectedMessages: List<UIMessage>
 ) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
-    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val settings = LocalSettings.current
     var imageExportOptions by remember { mutableStateOf(ImageExportOptions()) }
-    var exporting by remember { mutableStateOf(false) }
     val exportFailureMessage = stringResource(R.string.chat_page_export_failed)
 
     if (visible) {
+        val scope = rememberCoroutineScope()
+        var exporting by remember { mutableStateOf(false) }
+        val chooser = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            // ACTION_SEND does not report whether a destination was chosen.
+            onDismissRequest()
+        }
+        val pictureReasoning = selectedMessages.any { message ->
+            message.parts.any { it is UIMessagePart.Reasoning && it.reasoning.isNotBlank() }
+        }
+        val hasReasoning = pictureReasoning || selectedMessages.any { message ->
+            message.parts.any { part ->
+                part is UIMessagePart.Tool && part.output.any { it is UIMessagePart.Reasoning && it.reasoning.isNotBlank() }
+            }
+        }
         ModalBottomSheet(
             onDismissRequest = onDismissRequest,
             sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
@@ -137,13 +158,13 @@ fun ChatExportSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 32.dp),
+                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(stringResource(R.string.chat_page_export_format) + " · " + stringResource(R.string.share_count, selectedMessages.size))
 
-                OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                if (hasReasoning) OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                     CompactListItem(
                         headlineContent = { Text(stringResource(R.string.chat_page_export_include_reasoning)) },
                         trailingContent = {
@@ -156,20 +177,22 @@ fun ChatExportSheet(
                             )
                         }
                     )
-                    HorizontalDivider()
+                    if (pictureReasoning && imageExportOptions.includeReasoning) {
+                        HorizontalDivider()
 
-                    CompactListItem(
-                        headlineContent = { Text(stringResource(R.string.chat_page_export_image_expand_reasoning)) },
-                        trailingContent = {
-                            Switch(
-                                checked = imageExportOptions.expandReasoning,
-                                enabled = imageExportOptions.includeReasoning && !exporting,
-                                onCheckedChange = {
-                                    imageExportOptions = imageExportOptions.copy(expandReasoning = it)
-                                }
-                            )
-                        }
-                    )
+                        CompactListItem(
+                            headlineContent = { Text(stringResource(R.string.chat_page_export_image_expand_reasoning)) },
+                            trailingContent = {
+                                Switch(
+                                    checked = imageExportOptions.expandReasoning,
+                                    enabled = imageExportOptions.includeReasoning && !exporting,
+                                    onCheckedChange = {
+                                        imageExportOptions = imageExportOptions.copy(expandReasoning = it)
+                                    }
+                                )
+                            }
+                        )
+                    }
                 }
 
                 val markdownSuccessMessage =
@@ -183,10 +206,10 @@ fun ChatExportSheet(
                             scope.launch {
                                 try {
                                     performConversationExport(
-                                        export = { exportToMarkdown(context, conversation, messages, options) },
+                                        export = { exportToMarkdown(context, conversation, messages, options, chooser::launch) },
                                         onSuccess = {
                                             toaster.show(markdownSuccessMessage, type = ToastType.Success)
-                                            onDismissRequest()
+                                            onExported()
                                         },
                                         onFailure = {
                                             it.printStackTrace()
@@ -210,13 +233,13 @@ fun ChatExportSheet(
                             Text(stringResource(id = R.string.chat_page_export_markdown_desc))
                         },
                         leadingContent = {
-                            Icon(HugeIcons.File02, contentDescription = null)
+                            GlyphIcon(Glyphs.ExportMarkdown, null, size = 24.dp)
                         }
                     )
                 }
 
-                val imageSuccessMessage =
-                    stringResource(id = R.string.chat_page_export_success, "Image")
+                val imageSuccessMessage = stringResource(R.string.imggen_page_image_saved_success)
+                val shareFailure = stringResource(R.string.chat_export_image_saved_no_share)
                 OutlinedCard(
                     onClick = {
                         if (!exporting) {
@@ -225,9 +248,10 @@ fun ChatExportSheet(
                             exporting = true
                             scope.launch {
                                 try {
+                                    lateinit var imageShare: Intent
                                     performConversationExport(
                                         export = {
-                                            exportToImage(
+                                            imageShare = exportToImage(
                                                 context = context,
                                                 scope = scope,
                                                 density = density,
@@ -238,8 +262,15 @@ fun ChatExportSheet(
                                             )
                                         },
                                         onSuccess = {
-                                            toaster.show(imageSuccessMessage, type = ToastType.Success)
-                                            onDismissRequest()
+                                            try {
+                                                context.startActivity(imageShare)
+                                                toaster.show(imageSuccessMessage, type = ToastType.Success)
+                                            } catch (_: ActivityNotFoundException) {
+                                                toaster.show(shareFailure, type = ToastType.Warning)
+                                            } catch (_: SecurityException) {
+                                                toaster.show(shareFailure, type = ToastType.Warning)
+                                            }
+                                            onExported()
                                         },
                                         onFailure = {
                                             it.printStackTrace()
@@ -263,7 +294,7 @@ fun ChatExportSheet(
                             Text(stringResource(id = R.string.chat_page_export_image_desc))
                         },
                         leadingContent = {
-                            Icon(HugeIcons.Image02, contentDescription = null)
+                            GlyphIcon(Glyphs.ExportImage, null, size = 24.dp)
                         }
                     )
                 }
@@ -277,6 +308,7 @@ private suspend fun exportToMarkdown(
     conversation: Conversation,
     messages: List<UIMessage>,
     options: ImageExportOptions,
+    launch: (Intent) -> Unit,
 ) {
     val filename = "chat-export-${LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"))}.md"
     val uri = withContext(Dispatchers.IO) {
@@ -290,7 +322,28 @@ private suspend fun exportToMarkdown(
         FileOutputStream(file).use { it.write(content.toByteArray(Charsets.UTF_8)) }
         FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
     }
-    shareFile(context, uri, "text/markdown")
+    // The Markdown file is temporary. Opening (and cancelling) the chooser is not an export.
+    val selected = CompletableDeferred<Unit>()
+    val action = "${context.packageName}.EXPORT.${Uuid.random()}"
+    val callback = PendingIntent.getBroadcast(
+        context, 0, Intent(action).setPackage(context.packageName),
+        PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE,
+    )
+    val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            selected.complete(Unit)
+        }
+    }
+    ContextCompat.registerReceiver(context, receiver, IntentFilter(action), ContextCompat.RECEIVER_NOT_EXPORTED)
+    try {
+        launch(Intent.createChooser(
+            shareIntent(uri, "text/markdown"), context.getString(R.string.chat_page_export_share_via), callback.intentSender,
+        ))
+        selected.await()
+    } finally {
+        context.unregisterReceiver(receiver)
+        callback.cancel()
+    }
 }
 
 private suspend fun exportToImage(
@@ -301,7 +354,7 @@ private suspend fun exportToImage(
     messages: List<UIMessage>,
     settings: Settings,
     options: ImageExportOptions = ImageExportOptions()
-) {
+): Intent {
     val filename = "chat-export-${LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"))}.png"
     val composer = BitmapComposer(scope)
     val activity = context.getActivity() ?: error("Failed to get activity")
@@ -332,7 +385,9 @@ private suspend fun exportToImage(
 
         // Preserve gallery + share behavior, but don't treat a skipped/failed gallery save as success.
         context.exportImage(activity, bitmap, filename, throwOnFailure = true)
-        shareFile(context, uri, "image/png")
+        return Intent.createChooser(
+            shareIntent(uri, "image/png"), context.getString(R.string.chat_page_export_share_via),
+        )
     } finally {
         bitmap.recycle()
     }
@@ -575,7 +630,7 @@ private fun ChainOfThoughtScope.ExportedReasoningStep(
         expanded = expanded,
         onExpandedChange = {},
         icon = {
-            Icon(
+            androidx.compose.material3.Icon(
                 painter = painterResource(R.drawable.deepthink),
                 contentDescription = null,
                 modifier = Modifier.size(16.dp),
@@ -698,16 +753,8 @@ private fun ChainOfThoughtScope.ExportedToolStep(
 
 private const val LEGACY_MEMORY_TOOL = "memory_tool"
 
-private fun shareFile(context: Context, uri: Uri, mimeType: String) {
-    val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-        type = mimeType
-        putExtra(android.content.Intent.EXTRA_STREAM, uri)
-        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    context.startActivity(
-        android.content.Intent.createChooser(
-            intent,
-            context.getString(R.string.chat_page_export_share_via)
-        )
-    )
+private fun shareIntent(uri: Uri, mimeType: String) = Intent(Intent.ACTION_SEND).apply {
+    type = mimeType
+    putExtra(Intent.EXTRA_STREAM, uri)
+    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 }

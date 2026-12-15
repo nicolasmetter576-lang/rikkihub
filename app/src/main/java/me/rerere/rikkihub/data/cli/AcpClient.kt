@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.cli
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -18,7 +19,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import me.rerere.rikkihub.utils.JsonInstant
@@ -163,19 +163,18 @@ class AcpClient(
     }
 
     private suspend fun readStdout() {
-        var reason: AcpClosedException
-        try {
+        val reason = try {
             while (true) {
                 val line = runInterruptible { frameReader.readFrame() } ?: break
                 if (line.isBlank()) continue
                 val frame = runCatching { JsonInstant.parseToJsonElement(line).jsonObject }.getOrNull() ?: continue
                 dispatch(frame)
             }
-            reason = AcpClosedException("Agent exited")
+            AcpClosedException("Agent exited")
         } catch (error: AcpFrameTooLargeException) {
-            reason = AcpClosedException("Agent sent a frame larger than ${MAX_FRAME_BYTES / (1024 * 1024)} MiB", error)
-        } catch (error: IOException) {
-            reason = AcpClosedException("Agent stdout failed", error)
+            AcpClosedException("Agent sent a frame larger than ${MAX_FRAME_BYTES / (1024 * 1024)} MiB", error)
+        } catch (error: Exception) {
+            AcpClosedException("Agent stdout failed", error)
         }
         failure.compareAndSet(null, reason)
         val final = failure.get()!!
@@ -197,8 +196,8 @@ class AcpClient(
                 if (error != null) {
                     waiter.completeExceptionally(
                         AcpException(
-                            code = error["code"]?.jsonPrimitive?.intOrNull ?: AcpException.INTERNAL_ERROR,
-                            message = error["message"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                            code = (error["code"] as? JsonPrimitive)?.intOrNull ?: AcpException.INTERNAL_ERROR,
+                            message = (error["message"] as? JsonPrimitive)?.contentOrNull ?: "Invalid ACP error",
                             data = error["data"],
                         )
                     )
@@ -223,13 +222,16 @@ class AcpClient(
                 put("id", id)
                 put("result", result)
             }
-        } catch (error: AcpException) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val acp = error as? AcpException
             buildJsonObject {
                 put("jsonrpc", "2.0")
                 put("id", id)
                 put("error", buildJsonObject {
-                    put("code", error.code)
-                    put("message", error.message.orEmpty())
+                    put("code", acp?.code ?: AcpException.INTERNAL_ERROR)
+                    put("message", acp?.message ?: "ACP request handler failed")
                 })
             }
         }

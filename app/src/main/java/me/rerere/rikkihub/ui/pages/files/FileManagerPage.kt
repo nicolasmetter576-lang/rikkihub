@@ -1,5 +1,13 @@
 package me.rerere.rikkihub.ui.pages.files
 
+import me.rerere.rikkihub.ui.theme.composerSurface
+import me.rerere.rikkihub.ui.components.ui.keySurface
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.semantics.Role
+import me.rerere.rikkihub.ui.components.ui.Checkbox
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import androidx.compose.material3.LocalContentColor
 import me.rerere.rikkihub.data.book.history.BookHistory
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -39,22 +47,22 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
+import me.rerere.rikkihub.ui.components.ui.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -248,7 +256,7 @@ fun FileManagerPage(pickRequest: String? = null, importToWorkspace: Boolean = fa
                 )
                 return@Scaffold
             }
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.file_manager_title)) },
                 navigationIcon = { BackButton() },
                 actions = {
@@ -265,8 +273,6 @@ fun FileManagerPage(pickRequest: String? = null, importToWorkspace: Boolean = fa
                         Icon(HugeIcons.Refresh01, contentDescription = stringResource(R.string.file_manager_refresh))
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
         bottomBar = {
@@ -309,7 +315,7 @@ fun FileManagerPage(pickRequest: String? = null, importToWorkspace: Boolean = fa
                 },
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         state.search?.let { search ->
             FileManagerSearchResults(
@@ -471,7 +477,8 @@ fun FileManagerPage(pickRequest: String? = null, importToWorkspace: Boolean = fa
 private fun FileManagerSearchBar(query: String, scope: String, onQueryChange: (String) -> Unit, onClose: () -> Unit) {
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
-    TopAppBar(
+    AppTopBar(
+        expandedHeight = AppTopBarHeight,
         title = {
             TextField(
                 value = query,
@@ -479,6 +486,11 @@ private fun FileManagerSearchBar(query: String, scope: String, onQueryChange: (S
                 placeholder = { Text(stringResource(R.string.file_manager_search_hint, scope), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 singleLine = true,
                 colors = TextFieldDefaults.colors(
+                    focusedTextColor = LocalContentColor.current,
+                    unfocusedTextColor = LocalContentColor.current,
+                    focusedPlaceholderColor = LocalContentColor.current.copy(alpha = .7f),
+                    unfocusedPlaceholderColor = LocalContentColor.current.copy(alpha = .7f),
+                    cursorColor = LocalContentColor.current,
                     focusedContainerColor = Color.Transparent,
                     unfocusedContainerColor = Color.Transparent,
                     focusedIndicatorColor = Color.Transparent,
@@ -499,8 +511,6 @@ private fun FileManagerSearchBar(query: String, scope: String, onQueryChange: (S
                 }
             }
         },
-        colors = CustomColors.topBarColors,
-        expandedHeight = AppTopBarHeight,
     )
 }
 
@@ -857,7 +867,7 @@ private fun ViewMenu(
             }
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.file_manager_show_hidden)) },
-                leadingIcon = { androidx.compose.material3.Checkbox(checked = showHidden, onCheckedChange = null) },
+                leadingIcon = { Checkbox(checked = showHidden, onCheckedChange = null) },
                 onClick = { onToggleHidden(); open = false },
             )
         }
@@ -889,7 +899,7 @@ private fun FileManagerToolbar(
 ) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
         Row(
-            modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 4.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().composerSurface().navigationBarsPadding().padding(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (selectionSide == null) {
@@ -947,7 +957,7 @@ private fun FileManagerToolbar(
                 )
             }
             if (pickMode) {
-                FilledTonalButton(onClick = onSend, enabled = totalSelected > 0 && !busy, contentPadding = PaddingValues(horizontal = 12.dp), shape = MaterialTheme.shapes.medium) {
+                FilledTonalButton(onClick = onSend, enabled = totalSelected > 0 && !busy, contentPadding = PaddingValues(horizontal = 12.dp)) {
                     Icon(if (pickImports) HugeIcons.FileImport else HugeIcons.Sent, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(stringResource(if (pickImports) R.string.file_manager_import_count else R.string.file_manager_send_count, totalSelected))
@@ -959,12 +969,18 @@ private fun FileManagerToolbar(
 
 @Composable
 private fun ToolbarButton(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val face = LocalFinishes.current
+    val key = if (face.control == null) Modifier.clip(MaterialTheme.shapes.small)
+        else Modifier.keySurface(MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.shapes.small, pressed, face.control)
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
+            .padding(horizontal = 2.dp)
+            .then(key)
+            .clickable(enabled = enabled, role = Role.Button, interactionSource = source, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
     ) {
         val tint = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
         Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))

@@ -23,17 +23,20 @@ internal val settingSearchAliases = mapOf(
     R.string.setting_provider_page_catalog to "参考模型目录 參考模型目錄 模型价格 模型價格 pricing catalog",
     R.string.setting_page_tts_service to "朗读 朗讀 TTS 语音合成 語音合成 text to speech",
     R.string.setting_page_preferences_network_proxy to "代理 Proxy SOCKS HTTP 配置",
-    R.string.setting_page_preferences_theme to "主题设置 主題設定 配色 外观 外觀 夜间模式 夜間模式 dark mode theme",
+    R.string.setting_page_preferences_theme to "主题设置 主題設定 配色 外观 外觀 方圆 拟物 图标 图示 圖示 icons 夜间模式 夜間模式 dark mode theme",
     R.string.setting_page_message_display_settings to "界面 聊天样式 聊天樣式 排版 UI",
     R.string.setting_display_page_chat_font_family_title to "字体 字體 字型 换字体 換字體 font",
     R.string.setting_display_page_font_size_title to "字号 字號 文字大小 font size",
     R.string.setting_page_data_backup to "导出 導出 导入 匯入 恢复 還原 WebDAV S3 backup restore",
-    R.string.setting_page_chat_storage to "清理 附件 空间 空間 cleanup storage",
+    R.string.setting_page_chat_storage to "存储管理 儲存空間管理 文件管理 清理 附件 空间 空間 cleanup storage management Speicherverwaltung ストレージ管理 저장 공간 관리 Управление хранилищем",
     R.string.lan_sync_title to "局域网 區域網路 LAN sync",
 )
 
 internal val settingSearchItems = listOf(
     // SettingPreferencesThemePage
+    SettingSearchItem(R.string.appearance_design, Screen.SettingPreferencesTheme),
+    SettingSearchItem(R.string.appearance_icons, Screen.SettingPreferencesTheme),
+    SettingSearchItem(R.string.appearance_custom, Screen.SettingPreferencesTheme),
     SettingSearchItem(R.string.setting_page_color_mode, Screen.SettingPreferencesTheme),
     SettingSearchItem(R.string.setting_page_dynamic_color, Screen.SettingPreferencesTheme, SettingToggle({ it.dynamicColor }) { s, v -> s.copy(dynamicColor = v) }),
     SettingSearchItem(R.string.setting_display_page_amoled_dark_mode_title, Screen.SettingPreferencesTheme),
@@ -191,6 +194,7 @@ internal val settingSearchItems = listOf(
     // SettingToolsPage
     SettingSearchItem(R.string.setting_page_tools_parallel, Screen.SettingTools),
     SettingSearchItem(R.string.setting_page_tools_companion_request, Screen.SettingTools),
+    SettingSearchItem(R.string.setting_page_tools_coordinate, Screen.SettingTools),
     SettingSearchItem(R.string.setting_page_tools_invoke_specialist, Screen.SettingTools),
     SettingSearchItem(R.string.setting_page_tools_dispatch_specialist, Screen.SettingTools),
     SettingSearchItem(R.string.setting_page_tools_publish_report, Screen.SettingTools),

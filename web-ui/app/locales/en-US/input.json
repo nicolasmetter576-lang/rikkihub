@@ -122,6 +122,7 @@
     "editing_tip": "Editing message, sending will create a new branch",
     "cancel_edit": "Cancel Edit",
     "delete_attachment_failed": "Failed to delete attachment",
+    "remove_attachment": "Remove attachment {{name}}",
     "upload_image": "Upload Image",
     "file_manager": "File manager",
     "upload_document": "Upload Document",

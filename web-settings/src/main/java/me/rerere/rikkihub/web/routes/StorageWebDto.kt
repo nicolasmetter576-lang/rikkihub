@@ -82,6 +82,16 @@ data class StorageCleanupRequest(
 )
 
 @Serializable
+data class StorageCleanupEstimate(
+    val days: Int,
+    val deletable: Int,
+    val bytes: Long,
+    val skipped: Int,
+    val failed: Int,
+    val truncated: Boolean,
+)
+
+@Serializable
 data class StorageCleanupResponse(
     /** 实际扫描（评估）的候选数。 */
     val scanned: Int,

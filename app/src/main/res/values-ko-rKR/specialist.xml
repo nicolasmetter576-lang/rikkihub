@@ -61,7 +61,6 @@
     <string name="specialist_preview_off">이번에는 기본 채팅에서 직접 호출할 수 있는 전문가가 없습니다</string>
     <string name="specialist_preview_no_request">이번에는 기본 채팅에서 도움을 요청할 수 없습니다</string>
     <string name="specialist_memory_review">검토 (%1$d)</string>
-    <string name="specialist_memory_time">%1$d초 남음</string>
     <string name="specialist_memory_current">현재 도우미 메모리</string>
     <string name="specialist_memory_global">전역 메모리</string>
     <string name="specialist_memory_shared">전역 메모리를 사용하는 모든 도우미에 영향을 줍니다.</string>

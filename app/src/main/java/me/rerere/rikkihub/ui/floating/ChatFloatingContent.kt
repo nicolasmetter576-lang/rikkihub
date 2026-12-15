@@ -1,5 +1,18 @@
 package me.rerere.rikkihub.ui.floating
 
+import kotlin.math.roundToInt
+import me.rerere.rikkihub.ui.components.ui.inputSurface
+import me.rerere.rikkihub.ui.components.ui.keySurface
+import me.rerere.rikkihub.ui.theme.composerSurface
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.ColumnScope
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.finish
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.ui.graphics.lerp
 import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.foundation.Image
@@ -43,13 +56,12 @@ import androidx.compose.foundation.text.contextmenu.provider.TextContextMenuData
 import androidx.compose.foundation.text.contextmenu.provider.TextContextMenuProvider
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilledTonalIconButton
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -101,12 +113,10 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.displayTextOf
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
-import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.Lock
 import me.rerere.hugeicons.stroke.LockOpen
 import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.ArrowLeft01
-import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.ChartColumn
@@ -313,8 +323,57 @@ data class FloatingInputGate(
     val onEnd: () -> Unit,
 )
 
-internal fun floatingPanelBackgroundAlpha(opacity: Float): Float =
-    (0.58f + ((opacity.coerceIn(0.3f, 1f) - 0.3f) / 0.7f) * 0.32f).coerceIn(0.58f, 0.90f)
+internal fun floatingPanelBackgroundAlpha(opacity: Float): Float {
+    val percent = (opacity.coerceIn(.3f, 1f) * 100).roundToInt()
+    return 1f - (100 - percent) * .0045f
+}
+
+@Composable
+private fun PanelTitle(content: @Composable () -> Unit) {
+    val face = LocalFinishes.current
+    CompositionLocalProvider(LocalContentColor provides face.barInk) {
+        Box(Modifier.fillMaxWidth().finish(face.bar, grain = face.grain, light = face.light)) {
+            content()
+        }
+    }
+}
+
+@Composable
+internal fun HalfScreenPanel(
+    height: Dp,
+    opacity: Float,
+    modifier: Modifier,
+    header: @Composable () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val face = LocalFinishes.current
+    val shape = MaterialTheme.shapes.medium
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier.fillMaxWidth().height(height).padding(horizontal = 8.dp, vertical = 4.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Surface(
+            modifier = modifier.widthIn(max = 560.dp).fillMaxSize().amoledOutline(shape),
+            shape = shape,
+            color = face.paper.copy(alpha = floatingPanelBackgroundAlpha(opacity)),
+            contentColor = colors.onSurface,
+            shadowElevation = 0.dp,
+            onClick = {},
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                PanelTitle {
+                    Box(Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) { header() }
+                }
+                Column(
+                    modifier = Modifier.fillMaxWidth().weight(1f).padding(start = 10.dp, top = 6.dp, end = 10.dp, bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    content = content,
+                )
+            }
+        }
+    }
+}
 
 /** 半屏半透明聊天面板：紧凑顶底栏 + 中间多轮对话流（点击进入全文面板），支持工具审批和快速回复 */
 @Composable
@@ -338,103 +397,80 @@ fun ChatFloatingPanel(
     onDraftChange: ((String) -> Unit)? = null,
     inputGate: FloatingInputGate? = null,
 ) {
-    val colors = MaterialTheme.colorScheme
     val textMenu = remember { InlineTextContextMenu() }
-    val bgAlpha = floatingPanelBackgroundAlpha(opacity)
-    val shape = RoundedCornerShape(16.dp)
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(panelHeight)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-        contentAlignment = Alignment.TopCenter,
+    HalfScreenPanel(
+        height = panelHeight,
+        opacity = opacity,
+        modifier = Modifier.testTag("floating_chat_panel"),
+        header = {
+            CompactPanelHeader(
+                state = state,
+                locked = pickers.locked,
+                onToggleLock = pickers.onToggleLock,
+                onNewChat = onNewChat,
+                onOpenConversation = onOpenConversation,
+                onOpenContext = onOpenContext,
+                onDismiss = onDismiss,
+            )
+        },
     ) {
-        Surface(
-            modifier = Modifier
-                .widthIn(max = 560.dp)
-                .fillMaxSize()
-                .border(1.dp, colors.outlineVariant.copy(alpha = 0.45f), shape)
-                .amoledOutline(shape)
-                .testTag("floating_chat_panel"),
-            shape = shape,
-            color = colors.surfaceContainerHigh.copy(alpha = bgAlpha),
-            shadowElevation = 0.dp,
-            onClick = {},
-        ) {
+        PanelPickerRow(pickers)
+
+        HalfScreenMessageStream(
+            conversationId = state.conversationId,
+            messages = state.messages,
+            scrollRequest = scrollRequest,
+            onOpenFullText = onOpenFullText,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        )
+
+        if (state.pendingTools.isNotEmpty() || state.queuedCount > 0) {
             Column(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                    .fillMaxWidth()
+                    .heightIn(max = 110.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                CompactPanelHeader(
-                    state = state,
-                    locked = pickers.locked,
-                    onToggleLock = pickers.onToggleLock,
-                    onNewChat = onNewChat,
-                    onOpenConversation = onOpenConversation,
-                    onOpenContext = onOpenContext,
-                    onDismiss = onDismiss,
-                )
-                PanelPickerRow(pickers)
-
-                HalfScreenMessageStream(
-                    conversationId = state.conversationId,
-                    messages = state.messages,
-                    scrollRequest = scrollRequest,
-                    onOpenFullText = onOpenFullText,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                )
-
-                if (state.pendingTools.isNotEmpty() || state.queuedCount > 0) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 110.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        val refs = state.pendingToolRefs
-                        if (refs.isNotEmpty()) {
-                            refs.forEach { ref ->
-                                PendingToolCard(
-                                    tool = ref.tool,
-                                    onApproval = { approved -> onToolApproval(ref.tool.toolCallId, approved) },
-                                    onOpenConversation = onOpenConversation,
-                                    onReviewCodemode = onReviewCodemode?.let { cb -> { cb(ref) } },
-                                )
-                            }
-                        } else {
-                            state.pendingTools.forEach { tool ->
-                                PendingToolCard(
-                                    tool = tool,
-                                    onApproval = { approved -> onToolApproval(tool.toolCallId, approved) },
-                                    onOpenConversation = onOpenConversation,
-                                )
-                            }
-                        }
-                        if (state.queuedCount > 0) {
-                            QueueRow(count = state.queuedCount, paused = state.queuePaused, onResume = onResumeQueue)
-                        }
+                val refs = state.pendingToolRefs
+                if (refs.isNotEmpty()) {
+                    refs.forEach { ref ->
+                        PendingToolCard(
+                            tool = ref.tool,
+                            onApproval = { approved -> onToolApproval(ref.tool.toolCallId, approved) },
+                            onOpenConversation = onOpenConversation,
+                            onReviewCodemode = onReviewCodemode?.let { cb -> { cb(ref) } },
+                        )
                     }
-                }
-
-                textMenu.Bar()
-                CompositionLocalProvider(LocalTextContextMenuToolbarProvider provides textMenu) {
-                    key(state.conversationId) {
-                        ReplyBar(
-                            conversationId = state.conversationId,
-                            generating = state.generating || state.compressing && state.isCliSession,
-                            canSend = state.sendBlockedReason == null,
-                            onSend = onSend,
-                            onStop = onStop,
-                            draft = draft,
-                            onDraftChange = onDraftChange,
-                            gate = inputGate,
+                } else {
+                    state.pendingTools.forEach { tool ->
+                        PendingToolCard(
+                            tool = tool,
+                            onApproval = { approved -> onToolApproval(tool.toolCallId, approved) },
+                            onOpenConversation = onOpenConversation,
                         )
                     }
                 }
+                if (state.queuedCount > 0) {
+                    QueueRow(count = state.queuedCount, paused = state.queuePaused, onResume = onResumeQueue)
+                }
+            }
+        }
+
+        textMenu.Bar()
+        CompositionLocalProvider(LocalTextContextMenuToolbarProvider provides textMenu) {
+            key(state.conversationId) {
+                ReplyBar(
+                    conversationId = state.conversationId,
+                    generating = state.generating || state.compressing && state.isCliSession,
+                    canSend = state.sendBlockedReason == null,
+                    onSend = onSend,
+                    onStop = onStop,
+                    draft = draft,
+                    onDraftChange = onDraftChange,
+                    gate = inputGate,
+                )
             }
         }
     }
@@ -466,12 +502,13 @@ private fun PanelPickerRow(pickers: FloatingPanelPickers) {
 internal fun PanelPickerButton(label: String, description: String, onClick: (() -> Unit)?, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
     val content = if (onClick != null) colors.onSurface else colors.onSurfaceVariant.copy(alpha = 0.6f)
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
     Row(
         modifier = modifier
             .fillMaxHeight()
-            .clip(RoundedCornerShape(14.dp))
-            .background(colors.surfaceContainerHighest.copy(alpha = 0.6f))
-            .clickable(enabled = onClick != null, onClickLabel = description) { onClick?.invoke() }
+            .keySurface(colors.surfaceContainerHigh, MaterialTheme.shapes.small, pressed, LocalFinishes.current.control)
+            .clickable(enabled = onClick != null, onClickLabel = description, interactionSource = source) { onClick?.invoke() }
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -483,7 +520,7 @@ internal fun PanelPickerButton(label: String, description: String, onClick: (() 
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-        if (onClick != null) Icon(HugeIcons.ArrowDown01, contentDescription = null, tint = content, modifier = Modifier.size(14.dp))
+        if (onClick != null) GlyphIcon(Glyphs.Expand, null, tint = content, size = 13.dp)
     }
 }
 
@@ -491,6 +528,7 @@ internal fun PanelPickerButton(label: String, description: String, onClick: (() 
 @Composable
 fun ChatFullTextPanel(
     state: FloatingChatUiState,
+    opacity: Float,
     maxHeight: Dp,
     onBack: () -> Unit,
     onNewChat: () -> Unit,
@@ -504,7 +542,7 @@ fun ChatFullTextPanel(
     val context = LocalContext.current
     val textMenu = remember { InlineTextContextMenu() }
     val userLabel = stringResource(R.string.user_default_name)
-    val shape = RoundedCornerShape(18.dp)
+    val shape = MaterialTheme.shapes.medium
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = state.messages.size.coerceAtLeast(0),
     )
@@ -530,86 +568,87 @@ fun ChatFullTextPanel(
                 .amoledOutline(shape)
                 .testTag("floating_chat_full_panel"),
             shape = shape,
-            color = colors.surfaceContainerHigh.copy(alpha = 0.95f),
+            color = LocalFinishes.current.paper.copy(alpha = maxOf(.95f, floatingPanelBackgroundAlpha(opacity))),
+            contentColor = colors.onSurface,
             shadowElevation = 0.dp,
             onClick = {},
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    CompactHeaderAction(
-                        icon = HugeIcons.ArrowLeft01,
-                        contentDescription = stringResource(R.string.back),
-                        onClick = onBack,
-                        modifier = Modifier.testTag("floating_chat_full_back"),
-                    )
-                    Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
-                        Text(
-                            text = state.title.ifBlank { stringResource(R.string.floating_chat_full_text) },
-                            style = MaterialTheme.typography.titleSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = state.statusText(),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (state.failed) colors.error else colors.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    CompactHeaderAction(
-                        icon = HugeIcons.Add01,
-                        contentDescription = stringResource(R.string.assistive_new_chat),
-                        onClick = onNewChat,
-                        modifier = Modifier.testTag("floating_chat_full_new_chat"),
-                    )
-                    CompactHeaderAction(
-                        icon = HugeIcons.Copy01,
-                        contentDescription = stringResource(R.string.copy),
-                        enabled = state.messages.isNotEmpty(),
-                        onClick = {
-                            val transcript = state.messages.mapNotNull { item ->
-                                if (item.checkpointKind != null && item.text.isBlank()) return@mapNotNull null
-                                val body = item.copyableText()
-                                if (body.isBlank()) null
-                                else {
-                                    val prefix = if (item.role == MessageRole.USER) userLabel else "AI"
-                                    "[$prefix]\n$body"
-                                }
-                            }.joinToString("\n\n")
-                            if (transcript.isNotEmpty()) {
-                                context.writeClipboardText(transcript)
-                                Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                    )
-                    if (state.contextAvailable) {
+                PanelTitle {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
                         CompactHeaderAction(
-                            icon = HugeIcons.ChartColumn,
-                            contentDescription = stringResource(R.string.floating_chat_open_context),
-                            onClick = { onOpenContext(null) },
-                            modifier = Modifier.testTag("floating_chat_full_context"),
+                            icon = HugeIcons.ArrowLeft01,
+                            contentDescription = stringResource(R.string.back),
+                            onClick = onBack,
+                            modifier = Modifier.testTag("floating_chat_full_back"),
+                        )
+                        Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
+                            Text(
+                                text = state.title.ifBlank { stringResource(R.string.floating_chat_full_text) },
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = state.statusText(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = LocalContentColor.current.copy(alpha = .8f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        CompactHeaderAction(
+                            icon = HugeIcons.Add01,
+                            contentDescription = stringResource(R.string.assistive_new_chat),
+                            onClick = onNewChat,
+                            modifier = Modifier.testTag("floating_chat_full_new_chat"),
+                        )
+                        CompactHeaderAction(
+                            icon = HugeIcons.Copy01,
+                            contentDescription = stringResource(R.string.copy),
+                            enabled = state.messages.isNotEmpty(),
+                            onClick = {
+                                val transcript = state.messages.mapNotNull { item ->
+                                    if (item.checkpointKind != null && item.text.isBlank()) return@mapNotNull null
+                                    val body = item.copyableText()
+                                    if (body.isBlank()) null
+                                    else {
+                                        val prefix = if (item.role == MessageRole.USER) userLabel else "AI"
+                                        "[$prefix]\n$body"
+                                    }
+                                }.joinToString("\n\n")
+                                if (transcript.isNotEmpty()) {
+                                    context.writeClipboardText(transcript)
+                                    Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        )
+                        if (state.contextAvailable) {
+                            CompactHeaderAction(
+                                icon = HugeIcons.ChartColumn,
+                                contentDescription = stringResource(R.string.floating_chat_open_context),
+                                onClick = { onOpenContext(null) },
+                                modifier = Modifier.testTag("floating_chat_full_context"),
+                            )
+                        }
+                        CompactHeaderAction(
+                            icon = HugeIcons.Fullscreen,
+                            contentDescription = stringResource(R.string.floating_chat_open_conversation),
+                            onClick = onOpenConversation,
+                        )
+                        CompactHeaderAction(
+                            icon = HugeIcons.Cancel01,
+                            contentDescription = stringResource(R.string.floating_chat_close),
+                            onClick = onDismiss,
                         )
                     }
-                    CompactHeaderAction(
-                        icon = HugeIcons.Fullscreen,
-                        contentDescription = stringResource(R.string.floating_chat_open_conversation),
-                        onClick = onOpenConversation,
-                    )
-                    CompactHeaderAction(
-                        icon = HugeIcons.Cancel01,
-                        contentDescription = stringResource(R.string.floating_chat_close),
-                        onClick = onDismiss,
-                    )
                 }
-
-                HorizontalDivider(thickness = 0.5.dp, color = colors.outlineVariant.copy(alpha = 0.6f))
                 textMenu.Bar()
 
                 if (state.pendingTools.isNotEmpty()) {
@@ -675,7 +714,7 @@ private fun HalfScreenMessageStream(
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(12.dp)
+    val shape = MaterialTheme.shapes.small
     Box(
         modifier = modifier
             .clip(shape)
@@ -747,7 +786,7 @@ private fun CompactMessageBubble(item: FloatingChatMessageItem, isLastAssistant:
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             Surface(
                 modifier = Modifier.widthIn(max = 300.dp),
-                shape = RoundedCornerShape(12.dp, 12.dp, 4.dp, 12.dp),
+                shape = MaterialTheme.shapes.small,
                 color = colors.primaryContainer.copy(alpha = 0.85f),
             ) {
                 Column(
@@ -776,58 +815,53 @@ private fun CompactMessageBubble(item: FloatingChatMessageItem, isLastAssistant:
             }
         }
     } else {
-        Surface(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .let { if (isLastAssistant) it.testTag("floating_chat_preview") else it },
-            shape = RoundedCornerShape(12.dp, 12.dp, 12.dp, 4.dp),
-            color = colors.surfaceContainer.copy(alpha = 0.78f),
+                .let { if (isLastAssistant) it.testTag("floating_chat_preview") else it }
+                .padding(horizontal = 2.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (item.attachments.isNotEmpty()) {
+            if (item.attachments.isNotEmpty()) {
+                Text(
+                    text = item.attachments.joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            when {
+                item.text.isNotEmpty() -> {
+                    FloatingMarkdown(
+                        content = item.text,
+                        isStreaming = item.isStreaming,
+                        interactiveLinks = false,
+                        textStyle = bodyStyle,
+                        textColor = colors.onSurface,
+                    )
+                }
+                item.reasoning.isNotEmpty() -> {
                     Text(
-                        text = item.attachments.joinToString(" · "),
-                        style = MaterialTheme.typography.labelSmall,
+                        text = previewTail(item.reasoning),
+                        style = bodyStyle.copy(fontStyle = FontStyle.Italic),
                         color = colors.onSurfaceVariant,
-                        maxLines = 1,
+                        maxLines = 6,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                when {
-                    item.text.isNotEmpty() -> {
-                        FloatingMarkdown(
-                            content = item.text,
-                            isStreaming = item.isStreaming,
-                            interactiveLinks = false,
-                            textStyle = bodyStyle,
-                            textColor = colors.onSurface,
-                        )
-                    }
-                    item.reasoning.isNotEmpty() -> {
-                        Text(
-                            text = previewTail(item.reasoning),
-                            style = bodyStyle.copy(fontStyle = FontStyle.Italic),
-                            color = colors.onSurfaceVariant,
-                            maxLines = 6,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                if (!item.cliCommandOutput.isNullOrEmpty()) {
-                    CliOutputBox(item.cliCommandOutput)
-                }
-                if (item.text.isEmpty() && item.reasoning.isEmpty() && item.cliCommandOutput.isNullOrEmpty() && !item.toolStatus.isNullOrEmpty()) {
-                    Text(
-                        text = item.toolStatus,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            }
+            if (!item.cliCommandOutput.isNullOrEmpty()) {
+                CliOutputBox(item.cliCommandOutput)
+            }
+            if (item.text.isEmpty() && item.reasoning.isEmpty() && item.cliCommandOutput.isNullOrEmpty() && !item.toolStatus.isNullOrEmpty()) {
+                Text(
+                    text = item.toolStatus,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -857,19 +891,18 @@ private fun FullTextMessageCard(item: FloatingChatMessageItem, userLabel: String
     }
 
     val isUser = item.role == MessageRole.USER
-    val bgColor = if (isUser) colors.primaryContainer.copy(alpha = 0.72f) else colors.surfaceContainerLowest
+    val bgColor = if (isUser) colors.primaryContainer.copy(alpha = .72f) else Color.Transparent
     val fgColor = if (isUser) colors.onPrimaryContainer else colors.onSurface
-    val cardShape = RoundedCornerShape(12.dp)
+    val cardShape = MaterialTheme.shapes.small
 
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(0.5.dp, colors.outlineVariant.copy(alpha = 0.5f), cardShape),
+        modifier = Modifier.fillMaxWidth(),
         shape = cardShape,
         color = bgColor,
+        contentColor = fgColor,
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = if (isUser) 10.dp else 2.dp, vertical = if (isUser) 6.dp else 2.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
@@ -903,12 +936,7 @@ private fun FullTextMessageCard(item: FloatingChatMessageItem, userLabel: String
                             },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            imageVector = HugeIcons.Copy01,
-                            contentDescription = stringResource(R.string.copy),
-                            tint = fgColor.copy(alpha = 0.7f),
-                            modifier = Modifier.size(15.dp),
-                        )
+                        GlyphIcon(Glyphs.Copy, tint = fgColor.copy(alpha = .8f), size = 15.dp)
                     }
                 }
             }
@@ -940,7 +968,7 @@ private fun FullTextMessageCard(item: FloatingChatMessageItem, userLabel: String
                             content = item.text,
                             isStreaming = item.isStreaming,
                             interactiveLinks = true,
-                            textStyle = MaterialTheme.typography.bodyMedium,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp, lineHeight = 25.sp),
                             textColor = fgColor,
                         )
                     }
@@ -1073,7 +1101,9 @@ private fun CompactPanelHeader(
     onOpenContext: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
+    val ink = LocalContentColor.current
+    val faded = ink.copy(alpha = .78f)
+    val error = lerp(ink, MaterialTheme.colorScheme.error, .45f)
     Row(
         modifier = Modifier.fillMaxWidth().heightIn(min = 32.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1085,7 +1115,7 @@ private fun CompactPanelHeader(
             Icon(
                 imageVector = state.statusIcon(),
                 contentDescription = null,
-                tint = if (state.failed) colors.error else colors.primary,
+                tint = if (state.failed) error else ink,
                 modifier = Modifier.size(18.dp),
             )
         }
@@ -1097,7 +1127,7 @@ private fun CompactPanelHeader(
             Text(
                 text = state.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
                 style = MaterialTheme.typography.labelLarge,
-                color = colors.onSurface,
+                color = ink,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
@@ -1105,12 +1135,12 @@ private fun CompactPanelHeader(
             Text(
                 text = "·",
                 style = MaterialTheme.typography.labelSmall,
-                color = colors.onSurfaceVariant,
+                color = faded,
             )
             Text(
                 text = state.statusText(),
                 style = MaterialTheme.typography.labelSmall,
-                color = if (state.failed) colors.error else colors.onSurfaceVariant,
+                color = if (state.failed) error else faded,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.testTag("floating_chat_status"),
@@ -1157,7 +1187,7 @@ internal fun CompactHeaderAction(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
-    val tint = MaterialTheme.colorScheme.onSurfaceVariant.let { if (enabled) it else it.copy(alpha = 0.38f) }
+    val tint = LocalContentColor.current.let { if (enabled) it else it.copy(alpha = .38f) }
     Box(
         modifier = modifier
             .size(32.dp)
@@ -1373,6 +1403,7 @@ private fun ReplyBar(
     }
 
     Row(
+        modifier = Modifier.fillMaxWidth().composerSurface(MaterialTheme.shapes.medium).padding(4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -1392,8 +1423,7 @@ private fun ReplyBar(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 34.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(colors.surfaceContainerHighest.copy(alpha = 0.80f))
+                            .inputSurface()
                             .padding(horizontal = 12.dp, vertical = 7.dp),
                         contentAlignment = Alignment.CenterStart,
                     ) {
@@ -1422,13 +1452,13 @@ private fun ReplyBar(
                 Icon(HugeIcons.Stop, contentDescription = stringResource(R.string.stop), modifier = Modifier.size(18.dp))
             }
         }
-        FilledIconButton(
+        Button(
             onClick = ::send,
             enabled = text.isNotBlank(),
             modifier = Modifier.size(34.dp).testTag("floating_chat_send"),
-        ) {
-            Icon(HugeIcons.ArrowUp02, contentDescription = stringResource(R.string.send), modifier = Modifier.size(18.dp))
-        }
+            shape = CircleShape,
+            contentPadding = PaddingValues(0.dp),
+        ) { GlyphIcon(Glyphs.Send) }
     }
 }
 

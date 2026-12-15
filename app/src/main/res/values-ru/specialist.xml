@@ -61,7 +61,6 @@
     <string name="specialist_preview_off">В основном чате сейчас нет доступных для вызова специалистов</string>
     <string name="specialist_preview_no_request">В основном чате сейчас нельзя запрашивать помощь</string>
     <string name="specialist_memory_review">Проверить (%1$d)</string>
-    <string name="specialist_memory_time">Осталось %1$d с</string>
     <string name="specialist_memory_current">Память текущего помощника</string>
     <string name="specialist_memory_global">Общая память</string>
     <string name="specialist_memory_shared">Изменение затронет всех помощников с общей памятью.</string>

@@ -124,9 +124,7 @@ class MediaCreationVM(
 
     val settings = settingsStore.settingsFlow
 
-    val draft: StateFlow<MediaCreationDraft> = draftState
-        .map { it ?: MediaCreationDraft() }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, MediaCreationDraft())
+    val draft: StateFlow<MediaCreationDraft?> = draftState.asStateFlow()
 
     val session: StateFlow<MediaCreationSession?> = repository.observeSession(sessionId)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
@@ -139,7 +137,7 @@ class MediaCreationVM(
 
     val selection: StateFlow<MediaCreationModelSelection?> =
         combine(settingsStore.settingsFlow, draft) { settings, draft ->
-            settings.mediaGenerationProviders.findSelection(draft.modelId)
+            settings.mediaGenerationProviders.findSelection(draft?.modelId)
         }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val uploadConfigured: StateFlow<Boolean> = settingsStore.settingsFlow
@@ -191,10 +189,11 @@ class MediaCreationVM(
         syncPrompt()
         val draft = draftState.value
         val previous = savedDraft
-        appScope.launch {
+        appScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 if (draft != null && draft != previous) service.saveDraft(sessionId, draft)
             } finally {
+                repository.trackDraft(vmDraftToken, null)
                 service.clearActiveDraftPaths(vmDraftToken)
             }
         }
@@ -203,7 +202,7 @@ class MediaCreationVM(
     fun resolve(path: String): File = repository.resolve(path)
 
     fun rename(title: String) {
-        viewModelScope.launch { repository.renameSession(sessionId, title.trim()) }
+        appScope.launch(start = CoroutineStart.UNDISPATCHED) { repository.renameSession(sessionId, title.trim()) }
     }
 
     private suspend fun load() {
@@ -225,12 +224,16 @@ class MediaCreationVM(
             }?.id
         val editingNodeId = draft.editingNodeId?.takeIf { repository.hasNode(it) }
         savedDraft = draft
-        draftState.value = draft.copy(modelId = modelId, assets = assets, editingNodeId = editingNodeId)
-        promptState.setTextAndPlaceCursorAtEnd(draft.prompt)
+        val loaded = draft.copy(modelId = modelId, assets = assets, editingNodeId = editingNodeId)
+        if (!loaded.isEmpty) repository.trackDraft(vmDraftToken, sessionId)
+        promptState.setTextAndPlaceCursorAtEnd(loaded.prompt)
+        draftState.value = loaded
     }
 
     private suspend fun save(draft: MediaCreationDraft) {
         if (draft == savedDraft) return
+        // 写入期间若把输入撤回旧值再退出，onCleared 仍须把最新值刷回去。
+        savedDraft = null
         service.saveDraft(sessionId, draft)
         savedDraft = draft
     }
@@ -467,6 +470,7 @@ class MediaCreationVM(
     private fun updateDraft(transform: (MediaCreationDraft) -> MediaCreationDraft) {
         val before = draftState.value ?: return
         val after = transform(before)
+        if (before.isEmpty != after.isEmpty) repository.trackDraft(vmDraftToken, sessionId.takeUnless { after.isEmpty })
         draftState.value = after
         if (before.assets != after.assets) {
             val afterPaths = after.assets.mapTo(HashSet()) { it.path }

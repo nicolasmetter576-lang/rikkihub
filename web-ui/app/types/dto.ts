@@ -6,6 +6,8 @@ import type { UIMessagePart } from "./parts";
 
 export interface ConversationListDto {
   id: string;
+  generation?: number;
+  revision?: number;
   assistantId: string;
   title: string;
   isPinned: boolean;
@@ -181,6 +183,10 @@ export interface ConversationDto {
  * @see app/src/main/java/me/rerere/rikkihub/web/dto/WebDto.kt - SendMessageRequest
  */
 export interface SendMessageRequest {
+  initialTitle?: string;
+  expectedAssistantId?: string;
+  folderId?: string;
+  previewToken?: string;
   parts: UIMessagePart[];
   modeInjectionIds?: string[];
   lorebookIds?: string[];

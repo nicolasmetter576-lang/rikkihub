@@ -13,6 +13,8 @@ import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
+import io.modelcontextprotocol.kotlin.sdk.types.McpException
+import io.modelcontextprotocol.kotlin.sdk.types.RPCError
 import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -72,6 +74,8 @@ private sealed interface ConnectResult {
     data object Failed : ConnectResult
 }
 
+internal const val MCP_STALE_GRANT = "MCP authorization changed. No call was made."
+internal const val MCP_REVOKED_RESULT = "MCP authorization changed after dispatch. Result withheld. Verify any changes before retrying."
 internal class McpClientUnavailableException(message: String) : IllegalStateException(message)
 
 internal class McpStatusStore {
@@ -259,7 +263,13 @@ internal class McpSessionRegistry(
         }
     }
 
-    suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): CallToolResult {
+    suspend fun callTool(
+        serverId: Uuid,
+        toolName: String,
+        args: JsonObject,
+        assistantId: Uuid? = null,
+        authorization: String? = null,
+    ): CallToolResult {
         synchronized(suspendScheduleLock) { activeToolCalls.incrementAndGet() }
         try {
             val session = sessions[serverId]
@@ -273,6 +283,14 @@ internal class McpSessionRegistry(
             val sdkClient = session.client
                 ?: throw McpClientUnavailableException("MCP client $serverId is not connected")
             val config = session.connectedConfig ?: session.config
+            val issued = authorization ?: settingsStore.settingsFlow.value.mcpAuthorization(serverId, assistantId)
+            fun authorized(): Boolean {
+                val settings = settingsStore.settingsFlow.value
+                val server = settings.mcpServers.singleOrNull { it.id == serverId } ?: return false
+                return server.commonOptions.enable && settings.mcpAuthorization(serverId, assistantId) == issued &&
+                    hasSameConnectionParameters(server, config) && sessions[serverId] === session && session.client === sdkClient
+            }
+            if (!authorized()) throw McpClientUnavailableException(MCP_STALE_GRANT)
             Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
             return try {
                 sdkClient.callTool(
@@ -280,10 +298,18 @@ internal class McpSessionRegistry(
                         params = CallToolRequestParams(name = toolName, arguments = args),
                     ),
                     options = RequestOptions(timeout = 120.seconds),
-                )
+                ).also {
+                    if (!authorized()) throw McpClientUnavailableException(MCP_REVOKED_RESULT)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (!authorized()) throw McpClientUnavailableException(MCP_REVOKED_RESULT)
+                if (e is java.net.SocketTimeoutException || e is McpException &&
+                    e.code in setOf(RPCError.ErrorCode.REQUEST_TIMEOUT, RPCError.ErrorCode.CONNECTION_CLOSED)
+                ) {
+                    throw McpClientUnavailableException("MCP transport ended without a receipt. Outcome unknown. Verify before retrying.")
+                }
                 if (oauthCoordinator.needsAuthorization(config, e)) {
                     statusStore.update(config.id, McpStatus.NeedsAuthorization)
                 }

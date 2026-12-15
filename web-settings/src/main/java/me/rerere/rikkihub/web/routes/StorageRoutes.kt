@@ -22,6 +22,7 @@ import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.NotFoundException
+import me.rerere.rikkihub.web.dto.StorageCleanupEstimate
 import me.rerere.rikkihub.web.dto.StorageCleanupRequest
 import me.rerere.rikkihub.web.dto.StorageCleanupResponse
 import me.rerere.rikkihub.web.dto.StorageDeleteResult
@@ -166,6 +167,49 @@ fun Route.storageRoutes(
                     leaseTtlMillis = result.leaseTtlMillis,
                 )
             )
+        }
+
+        // Keep preview separate from the destructive endpoint, including on older servers.
+        get("/cleanup-estimates") {
+            if (settingsStore.settingsFlow.value.init) settingsStore.settingsSnapshot()
+            val now = System.currentTimeMillis()
+            val all = filesManager.list(FileFolders.UPLOAD)
+            val ranges = STORAGE_CLEANUP_ALLOWED_DAYS.associateWith { days ->
+                filterStorageFiles(all, null, days, now)
+            }
+            val candidates = ranges.values.flatMap { it.take(STORAGE_CLEANUP_MAX_CANDIDATES) }.distinctBy { it.id }
+            val batch = evaluator.prepareBatch(candidates.map { it.relativePath }, now)
+            val sizes = mutableMapOf<Long, Long>()
+            val failed = mutableSetOf<Long>()
+            for (entity in candidates) {
+                coroutineContext.ensureActive()
+                val file = filesManager.resolveUploadFile(entity)
+                if (file == null) {
+                    failed += entity.id
+                    continue
+                }
+                val facts = StorageProtectionFacts(
+                    relativePath = entity.relativePath,
+                    canonicalFileUrl = "file://${file.absolutePath}",
+                    createdAt = entity.createdAt,
+                    leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
+                    nowMillis = now,
+                )
+                if (batch.evaluateProtection(facts).isEmpty()) sizes[entity.id] = file.length()
+            }
+            call.respond(ranges.map { (days, matching) ->
+                val scanned = matching.take(STORAGE_CLEANUP_MAX_CANDIDATES)
+                val invalid = scanned.count { it.id in failed }
+                val deletable = scanned.count { it.id in sizes }
+                StorageCleanupEstimate(
+                    days = days,
+                    deletable = deletable,
+                    bytes = scanned.sumOf { sizes[it.id] ?: 0L },
+                    skipped = scanned.size - deletable - invalid,
+                    failed = invalid,
+                    truncated = matching.size > scanned.size,
+                )
+            })
         }
 
         // POST /api/storage/cleanup {ids?, olderThanDays?} —— 条件取交集

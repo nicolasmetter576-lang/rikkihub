@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.ui.components.ai
 
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import androidx.compose.foundation.border
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
@@ -30,9 +33,9 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
@@ -77,7 +80,6 @@ import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.pages.setting.SearchAbilityTagLine
-import me.rerere.rikkihub.ui.theme.AppSpacing
 
 enum class SearchMode {
     OFF,
@@ -128,9 +130,10 @@ internal fun SearchPickerButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(width = 36.dp, height = 30.dp)
-            .clip(CircleShape)
-            .background(if (active) colors.primary.copy(alpha = 0.1f) else Color.Transparent)
+            .size(ComposerHeaderButtonSize)
+            .clip(MaterialTheme.shapes.small)
+            .then(if (active) Modifier.border(1.dp, colors.primary, MaterialTheme.shapes.small) else Modifier)
+            .background(if (active) colors.primary.copy(alpha = 0.14f) else Color.Transparent)
             .testTag("chat_toolbar_search")
             .combinedClickable(
                 onClick = onClick,
@@ -140,11 +143,11 @@ internal fun SearchPickerButton(
             )
             .semantics { if (onLongClick != null) selected = active },
     ) {
-        Icon(
-            imageVector = if (mode == SearchMode.BUILT_IN) HugeIcons.AiSearch02 else HugeIcons.GlobalSearch,
+        GlyphIcon(
+            icon = Glyphs.Search,
             contentDescription = if (service == null) label else "$label · $service",
             tint = if (active) colors.primary else colors.onSurfaceVariant,
-            modifier = Modifier.size(18.dp),
+            size = ComposerHeaderIconSize,
         )
     }
 }

@@ -1,6 +1,20 @@
 package me.rerere.rikkihub.ui.pages.setting
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import androidx.compose.ui.graphics.Color
+import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
+import androidx.compose.ui.graphics.lerp
+import me.rerere.rikkihub.ui.theme.LocalIconPack
+import me.rerere.rikkihub.ui.components.ui.ComposerModelIcon
+import me.rerere.rikkihub.utils.computeAIIconByName
+import me.rerere.rikkihub.ui.components.ui.inputSurface
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import androidx.compose.ui.draw.alpha
 import android.net.Uri
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Camera01
@@ -27,26 +41,24 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
@@ -147,7 +159,7 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(text = stringResource(R.string.setting_provider_page_title))
                 },
@@ -165,39 +177,47 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                         addProvider(it)
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(top = innerPadding.calculateTopPadding())
         ) {
-            // Search bar
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                placeholder = { Text(stringResource(R.string.setting_provider_page_search_providers)) },
-                leadingIcon = {
-                    Icon(HugeIcons.Search01, contentDescription = null)
-                },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(HugeIcons.Cancel01, contentDescription = "Clear")
+            val colors = MaterialTheme.colorScheme
+            Row(
+                Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    .fillMaxWidth().inputSurface().heightIn(min = 42.dp).padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(HugeIcons.Search01, null, Modifier.size(18.dp), colors.onSurfaceVariant)
+                BasicTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier.weight(1f),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+                    cursorBrush = SolidColor(colors.primary),
+                    singleLine = true,
+                    decorationBox = { input ->
+                        Box(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+                            if (searchQuery.isEmpty()) Text(
+                                stringResource(R.string.setting_provider_page_search_providers),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.onSurfaceVariant,
+                            )
+                            input()
                         }
+                    },
+                )
+                if (searchQuery.isNotEmpty()) {
+                    IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(32.dp)) {
+                        Icon(HugeIcons.Cancel01, stringResource(R.string.setting_page_search_clear))
                     }
-                },
-                singleLine = true,
-                shape = CircleShape,
-            )
-
+                }
+            }
 
             LazyColumn(
                 modifier = Modifier
@@ -628,9 +648,12 @@ private fun ProviderItem(
         modifier = modifier,
         shape = shape,
         colors = CardDefaults.cardColors(
-            containerColor = if (provider.enabled) {
-                CustomColors.listItemColors.containerColor
-            } else MaterialTheme.colorScheme.errorContainer,
+            containerColor = when {
+                provider.enabled -> CustomColors.listItemColors.containerColor
+                LocalAmoledStrong.current -> Color.Black
+                else -> lerp(LocalFinishes.current.paper, MaterialTheme.colorScheme.onSurface, .08f)
+            },
+            contentColor = if (provider.enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
         ),
         onClick = {
             onClick()
@@ -642,10 +665,12 @@ private fun ProviderItem(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            AutoAIIcon(
-                name = provider.name,
-                modifier = Modifier.size(30.dp)
-            )
+            val badge = Modifier.size(28.dp).alpha(if (provider.enabled) 1f else .62f)
+            if (LocalIconPack.current.id == "physical" && computeAIIconByName(provider.name) != null) {
+                ComposerModelIcon(provider.name, badge)
+            } else {
+                AutoAIIcon(name = provider.name, modifier = badge)
+            }
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(1.dp),
@@ -670,7 +695,7 @@ private fun ProviderItem(
             Switch(
                 checked = provider.enabled,
                 onCheckedChange = onEnabledChange,
-                modifier = Modifier.scale(0.86f),
+                modifier = Modifier.semantics { contentDescription = provider.name },
             )
             dragHandle()
         }

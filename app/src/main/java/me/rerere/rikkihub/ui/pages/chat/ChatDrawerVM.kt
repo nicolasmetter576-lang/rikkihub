@@ -135,7 +135,7 @@ class ChatDrawerVM(
         }
     }
 
-    internal fun runBatch(items: List<Conversation>, action: DrawerBatchAction): Boolean {
+    internal fun runBatch(items: List<Conversation>, action: DrawerBatchAction, discardDocuments: Boolean = false): Boolean {
         if (items.isEmpty() || action is DrawerBatchAction.CreateFolder && action.name.isBlank()) return false
         val initial = DrawerBatchState(action, items.distinctBy { it.id })
         if (!_batch.compareAndSet(null, initial)) return false
@@ -155,7 +155,7 @@ class ChatDrawerVM(
                     val outcome = if (selected.assistantId != sourceAssistant || !sourceFilter.accepts(selected) ||
                         settingsStore.settingsFlow.value.getAssistantById(sourceAssistant)?.enabled != true ||
                         chatService.drawerConversationBusy(selected.id)
-                    ) BatchOutcome.SKIPPED else applyBatchAction(selected, action, folder, succeeded.isEmpty())
+                    ) BatchOutcome.SKIPPED else applyBatchAction(selected, action, folder, succeeded.isEmpty(), discardDocuments)
                     when (outcome) {
                         BatchOutcome.SUCCEEDED -> succeeded += selected.id
                         BatchOutcome.SKIPPED -> skipped += selected.id
@@ -195,9 +195,10 @@ class ChatDrawerVM(
         action: DrawerBatchAction,
         folder: Folder?,
         firstMove: Boolean,
+        discardDocuments: Boolean,
     ): BatchOutcome {
         val applied = when (action) {
-            DrawerBatchAction.Delete -> chatService.deleteDrawerConversation(selected)
+            DrawerBatchAction.Delete -> chatService.deleteDrawerConversation(selected, discardDocuments)
             DrawerBatchAction.RegenerateTitles -> return regenerateTitle(selected)
             is DrawerBatchAction.MoveToFolder -> chatService.moveDrawerConversation(
                 selected, selected.assistantId, action.folderId,

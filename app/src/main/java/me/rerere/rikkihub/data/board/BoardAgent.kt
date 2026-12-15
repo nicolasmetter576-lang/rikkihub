@@ -69,14 +69,16 @@ internal fun completedApiTurn(
 internal fun completedAgyTurn(result: AcpPromptResult, reply: UIMessage): Boolean =
     result.hasExplicitStopReason && result.stopReason == "end_turn" && reply.hasCompleteAgyReply()
 
-internal fun UIMessage.hasCompleteAgyReply(): Boolean {
+internal fun UIMessage.hasCompleteAgyReply(): Boolean = hasTerminalAgyReply { AcpParts.status(it) == "completed" }
+
+internal fun UIMessage.hasTerminalAgyReply(accept: (UIMessagePart.Tool) -> Boolean): Boolean {
     if (stopReason != null || role != MessageRole.ASSISTANT || !hasCompleteToolResults()) return false
     val errorMarker = CliAgent.BUILT_IN.first { it.id == CliAgent.AGY }.internalErrorMarker
     val text = parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
     if (errorMarker != null && errorMarker in text) return false
     val calls = getTools().filterNot { it.toolName == AcpParts.PLAN_TOOL }
     return (text.isNotBlank() || calls.isNotEmpty()) && calls.all {
-        AcpParts.status(it) == "completed" && !AcpParts.hasPlaceholderOutput(it)
+        !AcpParts.hasPlaceholderOutput(it) && accept(it)
     }
 }
 

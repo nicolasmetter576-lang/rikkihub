@@ -1,6 +1,6 @@
 package me.rerere.rikkihub.ui.pages.assistant.detail
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,17 +16,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Slider
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -86,18 +86,16 @@ fun AssistantBasicPage(id: String) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(stringResource(R.string.assistant_page_tab_basic))
                 },
                 navigationIcon = {
                     BackButton()
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         AssistantBasicContent(
             innerPadding = innerPadding,
@@ -143,6 +141,7 @@ internal fun AssistantBasicContent(
                 },
                 tail = {
                     Switch(
+                        contentDescription = stringResource(R.string.assistant_page_enabled),
                         checked = assistant.enabled,
                         onCheckedChange = { onUpdate(assistant.copy(enabled = it)) }
                     )
@@ -320,6 +319,7 @@ internal fun AssistantBasicContent(
                 },
                 tail = {
                     Switch(
+                        contentDescription = stringResource(R.string.assistant_page_use_assistant_avatar),
                         checked = assistant.useAssistantAvatar,
                         onCheckedChange = {
                             onUpdate(
@@ -393,6 +393,7 @@ internal fun AssistantBasicContent(
                 },
                 tail = {
                     Switch(
+                        contentDescription = stringResource(R.string.assistant_page_stream_output),
                         checked = assistant.streamOutput,
                         onCheckedChange = {
                             onUpdate(
@@ -415,6 +416,7 @@ internal fun AssistantBasicContent(
                 },
                 tail = {
                     Switch(
+                        contentDescription = stringResource(R.string.assistant_page_message_title),
                         checked = assistant.enableMessageTitle,
                         onCheckedChange = { onUpdate(assistant.copy(enableMessageTitle = it)) }
                     )
@@ -490,6 +492,7 @@ internal fun AssistantBasicContent(
                 },
                 tail = {
                     Switch(
+                        contentDescription = stringResource(R.string.assistant_page_temperature),
                         checked = assistant.temperature != null,
                         onCheckedChange = { enabled ->
                             onUpdate(
@@ -565,6 +568,7 @@ internal fun AssistantBasicContent(
                 },
                 tail = {
                     Switch(
+                        contentDescription = stringResource(R.string.assistant_page_top_p),
                         checked = assistant.topP != null,
                         onCheckedChange = { enabled ->
                             onUpdate(
@@ -718,6 +722,7 @@ internal fun AssistantBasicContent(
                 },
                 tail = {
                     Switch(
+                        contentDescription = stringResource(R.string.assistant_page_gradient_background),
                         checked = assistant.useGradientBackground,
                         onCheckedChange = {
                             onUpdate(

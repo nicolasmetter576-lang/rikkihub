@@ -1,7 +1,7 @@
 package me.rerere.rikkihub.ui.pages.backup.components
 
 import android.content.Intent
-import androidx.compose.material3.Button
+import me.rerere.rikkihub.ui.components.ui.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable

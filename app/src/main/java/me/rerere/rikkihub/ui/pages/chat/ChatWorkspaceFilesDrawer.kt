@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
@@ -17,12 +18,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.DrawerDefaults
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -81,7 +82,6 @@ import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.pages.chat.ChatWorkspaceSwipe.DrawerOwner
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceDetailVM
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceFilesBrowser
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
@@ -821,7 +821,7 @@ private fun ChatWorkspaceFilesPane(
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             topBar = {
-                TopAppBar(
+                AppTopBar(
                     title = {
                         Text(
                             text = state.workspace?.name
@@ -850,11 +850,9 @@ private fun ChatWorkspaceFilesPane(
                             Icon(HugeIcons.Refresh01, contentDescription = null)
                         }
                     },
-                    colors = CustomColors.topBarColors,
-                    expandedHeight = AppTopBarHeight,
                 )
             },
-            containerColor = CustomColors.topBarColors.containerColor,
+            containerColor = LocalFinishes.current.linen,
         ) { innerPadding ->
             WorkspaceFilesBrowser(
                 workspaceId = workspaceId,

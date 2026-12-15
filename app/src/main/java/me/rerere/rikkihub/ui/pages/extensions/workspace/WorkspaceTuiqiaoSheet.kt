@@ -13,16 +13,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedCard
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedCard
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -120,7 +120,7 @@ internal fun WorkspaceTuiqiaoSheet(
                     SegmentedButton(
                         selected = session.mode == mode,
                         onClick = { if (session.mode != mode) onModeChange(mode) },
-                        shape = SegmentedButtonDefaults.itemShape(index, TuiqiaoMode.entries.size),
+                        shape = segmentShape(index, TuiqiaoMode.entries.size),
                         modifier = Modifier.testTag("tuiqiao-mode-${mode.name}"),
                         icon = {},
                     ) { Text(stringResource(mode.labelRes), maxLines = 1) }
@@ -292,7 +292,7 @@ private fun TuiqiaoSettings(
                 SegmentedButton(
                     selected = config.effectiveCandidateCount == count,
                     onClick = { onConfigChange { it.copy(candidateCount = count) } },
-                    shape = SegmentedButtonDefaults.itemShape(index, counts.size),
+                    shape = segmentShape(index, counts.size),
                 ) { Text("$count") }
             }
         }
@@ -302,7 +302,7 @@ private fun TuiqiaoSettings(
                 SegmentedButton(
                     selected = config.explanation == explanation,
                     onClick = { onConfigChange { it.copy(explanation = explanation) } },
-                    shape = SegmentedButtonDefaults.itemShape(index, TuiqiaoExplanation.entries.size),
+                    shape = segmentShape(index, TuiqiaoExplanation.entries.size),
                 ) { Text(stringResource(explanation.labelRes)) }
             }
         }

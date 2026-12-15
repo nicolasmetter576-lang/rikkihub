@@ -344,6 +344,26 @@
   "title": "companion_request · 说明"
  },
  {
+  "key": "tool.coordinate.description",
+  "group": "13-看板",
+  "title": "coordinate · 说明"
+ },
+ {
+  "key": "tool.coordinate.tasks",
+  "group": "13-看板",
+  "title": "coordinate · tasks · 等待范围"
+ },
+ {
+  "key": "tool.coordinate.any",
+  "group": "13-看板",
+  "title": "coordinate · any · 等待条件"
+ },
+ {
+  "key": "tool.coordinate.to",
+  "group": "13-看板",
+  "title": "coordinate · to · 收件任务"
+ },
+ {
   "key": "tool.invoke_specialist.description",
   "group": "13-看板",
   "title": "invoke_specialist · 说明"

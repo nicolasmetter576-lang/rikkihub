@@ -1,5 +1,17 @@
 package me.rerere.rikkihub.ui.pages.mediacreation
 
+import androidx.compose.foundation.layout.PaddingValues
+import me.rerere.rikkihub.ui.theme.composerSurface
+import me.rerere.rikkihub.ui.components.ui.ChoiceButton
+import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceButtons
+import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceLabel
+import me.rerere.rikkihub.ui.theme.LocalDesign
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
+import me.rerere.rikkihub.ui.components.ui.Button
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.unit.sp
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -46,28 +58,22 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ButtonGroupDefaults
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledIconButton
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.ToggleButton
-import androidx.compose.material3.ToggleButtonDefaults
-import androidx.compose.material3.ToggleButtonSize
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -90,7 +96,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -98,7 +103,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
-import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Eraser
 import me.rerere.hugeicons.stroke.Image02
@@ -199,18 +203,19 @@ internal fun MediaCreationComposer(
         (hasFrameSlots || draft.assets.isNotEmpty())
     val showAddButton = capabilities != null && capabilities.acceptsAssets && !hasFrameSlots
 
-    // 和聊天页的输入框一样，是一个悬浮在页面底部的圆角容器
+    val inset = LocalDesign.current.composerInset
+    val shape = if (inset == 0.dp) RectangleShape else MaterialTheme.shapes.medium
     Surface(
         modifier = modifier
-            .windowInsetsPadding(
-                WindowInsets.ime.union(WindowInsets.navigationBars).only(WindowInsetsSides.Bottom)
-            )
-            .padding(horizontal = 8.dp)
-            .padding(bottom = 8.dp)
-            .fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = MaterialTheme.shapes.largeIncreased,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+            .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars).only(WindowInsetsSides.Bottom))
+            .padding(horizontal = inset)
+            .padding(bottom = if (inset == 0.dp) 0.dp else 4.dp)
+            .fillMaxWidth()
+            .composerSurface(shape),
+        color = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        shape = shape,
+        border = amoledOutlineBorder(),
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -272,8 +277,9 @@ internal fun MediaCreationComposer(
                 modifier = Modifier.fillMaxWidth(),
                 placeholder = { Text(stringResource(R.string.media_creation_page_prompt_placeholder)) },
                 lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 5),
-                shape = MaterialTheme.shapes.largeIncreased,
-                textStyle = MaterialTheme.typography.bodyMedium,
+                shape = MaterialTheme.shapes.small,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
                 colors = TextFieldDefaults.colors(
                     focusedContainerColor = Color.Transparent,
                     unfocusedContainerColor = Color.Transparent,
@@ -283,12 +289,7 @@ internal fun MediaCreationComposer(
                 leadingIcon = if (showAddButton) {
                     {
                         IconButton(onClick = { pickingRole = ImageRole.REFERENCE }) {
-                            Icon(
-                                imageVector = HugeIcons.Add01,
-                                contentDescription = stringResource(
-                                    R.string.media_creation_page_add_reference_asset
-                                ),
-                            )
+                            GlyphIcon(Glyphs.AddReference, size = 25.dp)
                         }
                     }
                 } else null,
@@ -473,7 +474,7 @@ private val MediaGenerationModel.name: String
 private fun ModelButton(model: MediaGenerationModel?, onClick: () -> Unit) {
     val selectModel = stringResource(R.string.media_creation_page_select_model)
     Tooltip(tooltip = { Text(model?.name ?: selectModel) }) {
-        IconButton(onClick = onClick) {
+        OutlinedButton(onClick = onClick, modifier = Modifier.size(40.dp), contentPadding = PaddingValues(0.dp)) {
             if (model != null) {
                 AutoAIIcon(
                     name = model.modelId,
@@ -481,11 +482,7 @@ private fun ModelButton(model: MediaGenerationModel?, onClick: () -> Unit) {
                     color = Color.Transparent,
                 )
             } else {
-                Icon(
-                    imageVector = HugeIcons.Image02,
-                    contentDescription = selectModel,
-                    modifier = Modifier.size(20.dp),
-                )
+                GlyphIcon(Glyphs.Media, selectModel, size = 24.dp)
             }
         }
     }
@@ -500,9 +497,8 @@ private fun ComposerChip(
 ) {
     FilledTonalButton(
         onClick = onClick,
-        // 按下时圆角收紧
         modifier = modifier,
-        contentPadding = ButtonDefaults.contentPaddingFor(ButtonDefaults.MinHeight, hasStartIcon = true)
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
     ) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
         Spacer(Modifier.width(ButtonDefaults.IconSpacing))
@@ -518,20 +514,14 @@ private fun ComposerChip(
 
 @Composable
 private fun GenerateButton(enabled: Boolean, onClick: () -> Unit) {
-    // 页面上最主要的操作：比旁边的按钮宽一截，按下时圆角收紧
-    FilledIconButton(
+    Button(
         onClick = onClick,
-        shapes = IconButtonDefaults.shapes(),
-        modifier = Modifier.size(
-            IconButtonDefaults.smallContainerSize(IconButtonDefaults.IconButtonWidthOption.Wide)
-        ),
+        modifier = Modifier.size(38.dp),
+        contentPadding = PaddingValues(0.dp),
+        shape = CircleShape,
         enabled = enabled,
     ) {
-        Icon(
-            imageVector = HugeIcons.ArrowUp02,
-            contentDescription = stringResource(R.string.media_creation_page_generate),
-            modifier = Modifier.size(IconButtonDefaults.smallIconSize),
-        )
+        GlyphIcon(Glyphs.Send, stringResource(R.string.media_creation_page_generate))
     }
 }
 
@@ -938,7 +928,7 @@ private fun ModelRow(
 ) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.medium,
         color = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
     ) {
         Row(
@@ -1139,7 +1129,6 @@ private fun <T> PresetChips(
     }
 }
 
-// 选中时从胶囊变成方角
 @Composable
 private fun PresetButton(
     selected: Boolean,
@@ -1147,17 +1136,17 @@ private fun PresetButton(
     text: String,
     icon: (@Composable () -> Unit)? = null,
 ) {
-    ToggleButton(
-        checked = selected,
-        // 再点一次已经选中的不会取消
-        onCheckedChange = { onClick() },
-        modifier = Modifier.semantics { role = Role.RadioButton },
-        buttonSize = ToggleButtonSize.ExtraSmall,
-        icon = icon,
-        colors = ToggleButtonDefaults.colors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-        ),
+    ChoiceButton(
+        selected = selected,
+        onClick = onClick,
+        modifier = Modifier,
+        role = Role.RadioButton,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
+        if (icon != null) {
+            icon()
+            Spacer(Modifier.width(6.dp))
+        }
         Text(text)
     }
 }
@@ -1225,7 +1214,7 @@ private fun TextParam(
             modifier = Modifier.fillMaxWidth(),
             placeholder = { Text(default ?: placeholder) },
             singleLine = true,
-            shape = MaterialTheme.shapes.large,
+            shape = MaterialTheme.shapes.small,
             textStyle = MaterialTheme.typography.bodyMedium,
         )
     }
@@ -1270,7 +1259,7 @@ private fun NumberParam(
             placeholder = { Text(default?.toString() ?: stringResource(R.string.media_creation_page_param_default)) },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            shape = MaterialTheme.shapes.large,
+            shape = MaterialTheme.shapes.small,
             textStyle = MaterialTheme.typography.bodyMedium,
         )
     }
@@ -1282,38 +1271,19 @@ private fun ToggleParam(
     value: Boolean?,
     onValueChange: (Boolean?) -> Unit,
 ) {
-    val options = listOf<Pair<Boolean?, String>>(
-        null to stringResource(R.string.media_creation_page_param_default),
-        true to stringResource(R.string.media_creation_page_param_on),
-        false to stringResource(R.string.media_creation_page_param_off),
-    )
     FormItem(label = { Text(label) }) {
-        // 连接式按钮组
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
-        ) {
-            options.forEachIndexed { index, (option, text) ->
-                ToggleButton(
-                    checked = value == option,
-                    onCheckedChange = { onValueChange(option) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .semantics { role = Role.RadioButton },
-                    shapes = when (index) {
-                        0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-                        options.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
-                        else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
-                    },
-                    colors = ToggleButtonDefaults.colors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    ),
-                ) {
-                    Text(text = text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+        ConnectedChoiceButtons(
+            options = listOf(null, true, false),
+            selected = value,
+            onSelect = onValueChange,
+            minHeight = 40.dp,
+        ) { option, selected ->
+            val title = when (option) {
+                null -> R.string.media_creation_page_param_default
+                true -> R.string.media_creation_page_param_on
+                false -> R.string.media_creation_page_param_off
             }
+            ConnectedChoiceLabel(stringResource(title), selected)
         }
     }
 }

@@ -35,6 +35,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.rikkihub.data.cli.AcpRuntimeInfo
 import me.rerere.rikkihub.data.cli.AcpSessionManager
 import me.rerere.rikkihub.data.cli.AgyContextPreview
@@ -53,6 +54,8 @@ import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.NodeFavoriteTarget
+import me.rerere.rikkihub.data.mutation.ConversationVersion
+import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.FavoriteRepository
 import me.rerere.rikkihub.data.repository.FolderRepository
@@ -138,6 +141,7 @@ fun Route.conversationRoutes(
         if (!conversationRepo.existsConversationById(id)) throw NotFoundException("Conversation not found")
     }
 
+    workRoutes(chatService, conversationRepo, ::resolveAuthConfig)
     route("/conversations") {
         conversationErrorDismissRoute(chatService::dismissConversationError)
         contextRoutes(chatService, conversationRepo, filesManager, workspaceRepository, ::requireContextAccess)
@@ -307,7 +311,19 @@ fun Route.conversationRoutes(
             val conversation = conversationRepo.getConversationById(uuid, seedBaseline = false)
                 ?: throw NotFoundException("Conversation not found")
 
-            conversationRepo.deleteConversation(conversation)
+            val discard = call.request.queryParameters["deleteDocuments"] == "true"
+            val selection = if (discard) {
+                requireContextAccess(call, uuid)
+                val generation = call.request.queryParameters["generation"]?.toLongOrNull()
+                val revision = call.request.queryParameters["revision"]?.toLongOrNull()
+                if (generation == null || revision == null) throw BadRequestException("Missing conversation version")
+                ConversationVersion(0, generation, revision)
+            } else null
+            try {
+                conversationRepo.deleteConversation(conversation, expected = selection, discardDocuments = discard)
+            } catch (_: MutationConflictException) {
+                throw ConflictException("Conversation changed")
+            }
             call.respond(HttpStatusCode.NoContent)
         }
 
@@ -448,8 +464,12 @@ fun Route.conversationRoutes(
                 return@post
             }
             val folderId = request.folderId?.takeIf { it.isNotBlank() }?.toUuid("folder id")
+            val expectedAssistantId = request.expectedAssistantId?.toUuid("assistant id")
 
             chatService.initializeConversation(uuid)
+            if (expectedAssistantId != null && chatService.getConversationFlow(uuid).value.assistantId != expectedAssistantId) {
+                throw CodedApiException(HttpStatusCode.Conflict, "ASSISTANT_CHANGED", "The active assistant changed")
+            }
             if (folderId != null) chatService.updateDraftConversationFolder(uuid, folderId)
             applyInitialConversationInjections(
                 chatService = chatService,
@@ -459,6 +479,9 @@ fun Route.conversationRoutes(
                 lorebookIds = request.lorebookIds,
                 diceIds = request.diceIds,
             )
+            request.initialTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { title ->
+                chatService.updateDraftConversationTitle(uuid, title)
+            }
             chatService.sendMessage(uuid, request.parts, answer = request.answer)
 
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
@@ -554,9 +577,14 @@ fun Route.conversationRoutes(
             val uuid = call.parameters["id"].toUuid("conversation id")
             val messageId = call.parameters["messageId"].toUuid("message id")
             val request = call.receive<EditMessageRequest>()
+            if (request.parts.isEmptyInputMessage()) throw BadRequestException("Empty message")
 
             chatService.initializeConversation(uuid)
-            chatService.editMessage(uuid, messageId, request.parts)
+            chatService.editMessage(
+                uuid, messageId, request.parts,
+                revokeAffectedCheckpoints = request.revokeAffectedCheckpoints,
+                failIfMissing = true,
+            )
 
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
@@ -596,7 +624,10 @@ fun Route.conversationRoutes(
             val messageId = call.parameters["messageId"].toUuid("message id")
 
             chatService.initializeConversation(uuid)
-            chatService.deleteMessage(uuid, messageId)
+            chatService.deleteMessage(
+                uuid, messageId,
+                revokeAffectedCheckpoints = call.request.queryParameters["revokeAffectedCheckpoints"] == "true",
+            )
 
             call.respond(HttpStatusCode.OK, mapOf("status" to "deleted"))
         }
@@ -714,7 +745,9 @@ fun Route.conversationRoutes(
         // POST /api/conversations/{id}/stop - Stop generation
         post("/{id}/stop") {
             val uuid = call.parameters["id"].toUuid("conversation id")
-            chatService.stopGeneration(uuid)
+            val reply = call.request.queryParameters["replyId"]?.toUuid("reply id")
+            if (reply != null && !chatService.isGenerating(uuid, reply)) throw ConflictException("Reply changed")
+            chatService.stopGeneration(uuid, reply)
             call.respond(HttpStatusCode.OK, mapOf("status" to "stopped"))
         }
 

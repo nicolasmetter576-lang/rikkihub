@@ -12,6 +12,8 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.encodeToStream
 import me.rerere.rikkihub.BuildConfig
+import me.rerere.rikkihub.data.board.WorkArchive
+import me.rerere.rikkihub.data.board.WorkLedger
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.migration.SettingsJsonMigrator
@@ -63,7 +65,7 @@ class BackupManager(
 
     suspend fun hasLiveData(): Boolean = withContext(Dispatchers.IO) {
         database.conversationDao().countAll() > 0 || database.messageNodeDao().countAll() > 0 ||
-            database.noteDao().countAll() > 0
+            database.noteDao().countAll() > 0 || database.workDao().hasDocuments()
     }
 
     fun hasPendingRestore(): Boolean = pendingRestore(context).hasPending()
@@ -290,6 +292,8 @@ class BackupManager(
                         // Reject unsupported schemas before publishing; run supported old migrations on the copy.
                         val room = AppDatabaseFactory.create(context, stagedDatabase.absolutePath, initFts = false)
                         try {
+                            WorkArchive(room).verifyContents()
+                            WorkLedger(room).freezeOnStart()
                             DatabaseBackup.checkpoint(room.openHelper.writableDatabase)
                             tavernAssistantIds = runCatching {
                                 room.openHelper.readableDatabase.query(TAVERN_CONVERSATION_ASSISTANTS_SQL).use { cursor ->

@@ -1,7 +1,7 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -13,10 +13,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Slider
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -36,7 +36,6 @@ import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.ui.components.ai.ModelSelector
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import kotlin.math.roundToInt
@@ -48,14 +47,12 @@ fun SettingPromptPolishPage(vm: SettingVM = koinViewModel()) {
     val config = settings.promptPolish
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.prompt_polish_title)) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { contentPadding ->
         LazyColumn(
             state = rememberSettingSearchListState(),
@@ -104,6 +101,7 @@ fun SettingPromptPolishPage(vm: SettingVM = koinViewModel()) {
                         supportingContent = { Text(stringResource(R.string.prompt_polish_context_desc)) },
                         trailingContent = {
                             Switch(
+                                contentDescription = stringResource(R.string.prompt_polish_context),
                                 checked = config.includeContext,
                                 onCheckedChange = { checked -> vm.updatePromptPolish { it.copy(includeContext = checked) } },
                                 modifier = Modifier.testTag("prompt-polish-context"),

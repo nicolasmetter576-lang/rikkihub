@@ -14,6 +14,8 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.ktor.utils.io.readAvailable
+import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.data.board.WorkStage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -24,8 +26,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -39,8 +43,11 @@ import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolExecutionContext
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.ai.mcp.MCP_FAILURE
+import me.rerere.rikkihub.data.ai.mcp.MCP_STRUCTURE
 import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.data.ai.mcp.McpTool
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.book.history.BookHistory
 import me.rerere.rikkihub.data.book.history.HistorySource
@@ -79,6 +86,8 @@ sealed interface BridgeTool {
         val serverName: String,
         val tool: McpTool,
         override val needsApproval: Boolean = true,
+        val authorization: String = "",
+        val isCurrent: () -> Boolean = { true },
         override val execute: suspend (JsonObject) -> List<UIMessagePart>,
     ) : BridgeTool {
         override val description: String? get() = tool.description
@@ -101,6 +110,7 @@ data class ActiveTurnContext(
     val onPreToolUse: ((String, JsonObject) -> Unit)? = null,
     val nativeCall: ((String, JsonObject) -> ToolExecutionContext?)? = null,
     val onMcpResponse: ((String, JsonObject, JsonObject) -> Unit)? = null,
+    val sessionId: (() -> String?)? = guardContext?.currentAcpSessionIdProvider,
     val recordContext: CoroutineContext = EmptyCoroutineContext,
 ) {
     internal fun idle() = ActiveTurnContext(guardContext = guardContext?.let { guard ->
@@ -115,7 +125,7 @@ data class ActiveTurnContext(
  * - `POST /mcp/<route>` the same for one session of a process that runs several ([openRoute]), each with its own
  *   token, server name and turn context
  * - `POST /hook` (deterministic `PreToolUse` / `SessionStart` guard callback from `guard.sh`), judged with the guard
- *   context of the route bound to the payload's `conversationId` ([bindHooks]), else the process's own
+ *   context of the route bound to the payload's `conversationId` ([bindHooks]) or the active main session
  *
  * Security invariants:
  * - Binds strictly to `127.0.0.1` on an ephemeral OS-assigned port (`0`).
@@ -135,20 +145,29 @@ class AcpLocalBridge(
     // Capture this before reading the request body. A slow POST must never pick up
     // another turn's tools, history or permissions after a session is reused.
     internal class Turn(val context: ActiveTurnContext) {
+        val epoch = sequence.incrementAndGet()
         val job = SupervisorJob(context.owner)
         val scope = CoroutineScope(Dispatchers.IO + job)
         val calls = ConcurrentHashMap<JsonElement, Job>()
+        val handoff = AgyHandoff()
+        val issued = ConcurrentHashMap<String, Pair<String, JsonObject>>()
+
+        suspend fun finish(result: AcpPromptResult): AcpPromptResult =
+            handoff.finish(result, calls.isEmpty() && job.isActive)
     }
 
-    internal class McpCall(val execution: ToolExecutionContext) : AbstractCoroutineContextElement(Key) {
-        val callId get() = execution.toolCallId
-        val messageId get() = execution.messageId
+    internal class McpCall(
+        val execution: ToolExecutionContext,
+        val operationId: String,
+        val handoff: AgyHandoff,
+    ) : AbstractCoroutineContextElement(Key) {
         companion object Key : CoroutineContext.Key<McpCall>
     }
 
     @Volatile
     private var activeTurn = Turn(initialContext)
     private val activeContext get() = activeTurn.context
+    internal suspend fun finishPrompt(result: AcpPromptResult) = activeTurn.finish(result)
 
     private val routes = java.util.concurrent.ConcurrentHashMap<String, Route>()
     private val hookRoutes = java.util.concurrent.ConcurrentHashMap<String, Route>()
@@ -229,7 +248,7 @@ class AcpLocalBridge(
      * unknown or missing tools always fail closed (`true` = requires approval).
      */
     fun needsApproval(exposedName: String): Boolean =
-        activeContext.exposedTools[exposedName]?.needsApproval ?: true
+        activeContext.exposedTools[exposedName]?.takeIf { it.current() }?.needsApproval ?: true
 
     fun exposedToolNames(): Set<String> = activeContext.exposedTools.keys
 
@@ -286,6 +305,7 @@ class AcpLocalBridge(
     }
 
     private suspend fun handleHookPost(call: ApplicationCall) {
+        val arrival = sequence.incrementAndGet()
         val receivedBy = activeTurn
         if (!isAuthorized(call.request.headers[HttpHeaders.Authorization], hookTokenBytes)) {
             call.respond(HttpStatusCode.Unauthorized)
@@ -307,28 +327,85 @@ class AcpLocalBridge(
         }
         val sessionId = payload.str("conversationId")
         val route = sessionId?.let { hookRoutes[it] }
-        val ctx = route?.context?.guardContext ?: activeContext.guardContext
-        val eventName = payload.str("hookEventName") ?: payload.str("hook_event_name") ?: ""
-        val response = if (ctx == null) {
-            if (eventName == "SessionStart") {
-                JsonObject(emptyMap())
-            } else {
-                buildJsonObject { put("decision", "allow") }
-            }
-        } else {
-            withContext(Dispatchers.IO) {
-                AgyGuardEvaluator.evaluateCurrent(payload, ctx)
-            }
+        val source = route?.turn ?: receivedBy
+        val ctx = source.context.guardContext
+        val event = payload.str("hookEventName") ?: payload.str("hook_event_name") ?: ""
+        val bound = source.context.sessionId
+        fun matchesTurn() = source.epoch < arrival && source.job.isActive && if (route == null) {
+            source === activeTurn && (bound == null || !sessionId.isNullOrBlank() && sessionId == bound())
+        } else source === route.turn && hookRoutes[sessionId] === route
+        if (!matchesTurn()) {
+            call.respondJson(if (event == "PreToolUse") buildJsonObject {
+                put("decision", "deny")
+                put("reason", "此调用不属于当前会话。")
+            } else JsonObject(emptyMap()))
+            return
         }
-        // Some agy versions call MCP before sending the tool card over ACP.
-        if (eventName == "PreToolUse" && response.str("decision") == "allow" && route == null &&
-            receivedBy === activeTurn && receivedBy.job.isActive && !sessionId.isNullOrBlank() &&
-            sessionId == ctx?.currentAcpSessionIdProvider?.invoke()
-        ) {
+        if (event == "PreToolUse" && source.context.recordContext[WorkRun]?.continuingText == true) {
+            call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "自动续写期间仅可接续正文。") })
+            return
+        }
+        val active = source.context.owner?.isActive == true
+        if (event == "PreInvocation" || event == "PostToolUse" || event == "Stop") {
+            if (active && event == "PostToolUse" && ctx != null) {
+                val work = source.context.recordContext[WorkRun]
+                work?.files?.nativeResult(ctx, payload)
+                payload.obj("toolCall")?.str("id")?.let { id ->
+                    val ok = payload.str("error") == ""
+                    work?.endNative(id, if (ok) WorkStage.PROCESSED else WorkStage.UNKNOWN)
+                }
+            }
+            if (active && event == "PreInvocation" && (payload["invocationNum"] as? JsonPrimitive)?.intOrNull != 0 &&
+                source.context.recordContext[WorkRun]?.pauseAtBoundary() == true && matchesTurn()
+            ) source.handoff.waitCommitted()
+            val terminate = active && source.handoff.hook(event, payload, arrival, source.calls.isEmpty())
+            call.respondJson(buildJsonObject {
+                if (terminate) put("terminationBehavior", "terminate")
+            })
+            return
+        }
+        val tools = source.context.exposedTools.filterValues { it.current() }
+        val response = if (ctx == null) {
+            buildJsonObject { if (event == "PreToolUse") put("decision", "allow") }
+        } else withContext(Dispatchers.IO) {
+            val allowed = ctx.allowedMcpToolNames - (source.context.exposedTools.keys - tools.keys)
+            AgyGuardEvaluator.evaluateCurrent(payload, ctx.copy(allowedMcpToolNames = allowed), if (active) tools else emptyMap())
+        }
+        if (event == "PreToolUse" && response.str("decision") == "allow") {
+            if (!matchesTurn()) {
+                call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "本轮已结束。") })
+                return
+            }
             val tool = payload.obj("toolCall") ?: payload.obj("tool_call")
             val id = tool?.str("id")
             val input = tool?.obj("args") ?: payload.obj("toolInput") ?: payload.obj("tool_input")
-            if (!id.isNullOrBlank() && input != null) receivedBy.context.onPreToolUse?.invoke(id, input)
+            val native = tool?.str("name")
+            val work = source.context.recordContext[WorkRun]
+            if (active && work != null && native != null && native in nativeEffects) {
+                val recorded = id != null && input != null && work.beginNative(id, native, input)
+                if (!recorded || !matchesTurn()) {
+                    call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "本次操作已失效或缺少可核对的标识。") })
+                    return
+                }
+            }
+            if (active) source.handoff.hook(event, payload, arrival, false)
+            if (!id.isNullOrBlank() && input != null) {
+                source.context.onPreToolUse?.invoke(id, input)
+                val name = input.str("ToolName")
+                val arguments = input.obj("Arguments")
+                val entry = tools[name] as? BridgeTool.Native
+                if (active && source.context.recordContext[WorkRun] != null && arguments != null && name != null &&
+                    entry?.rawName in linkedOperations && input.str("ServerName") == ctx?.mcpServerName
+                ) {
+                    if (OPERATION in arguments || source.issued.putIfAbsent(id, name to arguments) != null) {
+                        call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "操作标识冲突。") })
+                        return
+                    }
+                    val stamped = JsonObject(arguments + (OPERATION to JsonPrimitive(id)))
+                    call.respondJson(JsonObject(response + ("overwrite" to buildJsonObject { put("Arguments", stamped) })))
+                    return
+                }
+            }
         }
         call.respondJson(response)
     }
@@ -403,13 +480,7 @@ class AcpLocalBridge(
         val snapshot = ctx.exposedTools
         val toolsArray = buildJsonArray {
             for ((exposedName, entry) in snapshot) {
-                add(
-                    buildJsonObject {
-                        put("name", exposedName)
-                        entry.description?.let { put("description", it) }
-                        put("inputSchema", entry.inputSchema.toMcpInputSchema())
-                    },
-                )
+                if (entry.current()) add(entry.definition(exposedName))
             }
         }
         return jsonRpcResult(
@@ -422,11 +493,25 @@ class AcpLocalBridge(
 
     private suspend fun handleToolsCall(id: JsonElement, params: JsonObject, turn: Turn): JsonObject {
         val ctx = turn.context
+        if (ctx.recordContext[WorkRun]?.continuingText == true) return toolError(id, "Text continuation cannot call tools.")
         val requestedName = params.str("name") ?: return jsonRpcError(id, -32602, "Missing tool name")
-        val target = ctx.exposedTools[requestedName]
+        val target = ctx.exposedTools[requestedName]?.takeIf { it.current() }
             ?: return jsonRpcError(id, -32602, "Unknown or disabled tool: $requestedName")
-
-        val args = params.obj("arguments") ?: JsonObject(emptyMap())
+        val metadata = params.obj("_meta")
+        val session = ctx.sessionId
+        val claimed = metadata?.str("antigravity.google/conversation_id")
+        fun matchesSession() = session == null || !claimed.isNullOrBlank() && session() == claimed
+        if (!matchesSession()) return toolError(id, "This tool does not belong to the active session.")
+        val raw = params.obj("arguments") ?: JsonObject(emptyMap())
+        val linked = target is BridgeTool.Native && target.rawName in linkedOperations && ctx.recordContext[WorkRun] != null
+        val stamp = if (linked) raw.str(OPERATION) else null
+        val args = if (stamp == null) raw else JsonObject(raw - OPERATION)
+        if (linked && (stamp == null || !turn.issued.remove(stamp, requestedName to args))) {
+            return toolError(id, "The dispatch could not be matched to an authorized invocation.")
+        }
+        suspend fun authorized(): Boolean = turn.job.isActive && matchesSession() && target.current() &&
+            ctx.guardContext?.isProjectionCurrent?.invoke() != false &&
+            (requestedName != "rk__tool_info" || ctx.exposedTools[args.str("name")]?.current() == true)
         val task = turn.scope.async(start = CoroutineStart.LAZY) {
             val ai = ctx.historySource as? HistorySource.Ai
             val execution = ctx.nativeCall?.invoke(requestedName, args) ?: ToolExecutionContext(
@@ -436,36 +521,33 @@ class AcpLocalBridge(
             )
             val source = ai?.copy(toolCallId = execution.toolCallId) ?: ctx.historySource
             val history = source?.let { BookHistory.sourceElement(it) } ?: EmptyCoroutineContext
-            withContext(ctx.recordContext + history + McpCall(execution)) { target.execute(args) }
+            val operation = stamp ?: metadata?.str("progressToken") ?: id.toString()
+            val call = McpCall(execution, "${turn.epoch}:$operation", turn.handoff)
+            withContext(ctx.recordContext + history + call) {
+                check(authorized()) {
+                    "The tool or its permissions changed."
+                }
+                val work = currentCoroutineContext()[WorkRun]
+                if (work == null) target.execute(args)
+                else work.operation(call.operationId, requestedName, args) { target.execute(args) }
+            }
         }
         if (turn.calls.putIfAbsent(id, task) != null) {
             task.cancel()
             return jsonRpcError(id, -32600, "Request id already in use")
         }
-        val parts = try {
-            task.await()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            return jsonRpcResult(
-                id = id,
-                result = buildJsonObject {
-                    putJsonArray("content") {
-                        add(
-                            buildJsonObject {
-                                put("type", "text")
-                                put("text", e.message ?: e.javaClass.simpleName)
-                            },
-                        )
-                    }
-                    put("isError", true)
-                },
-            )
+        val result = try {
+            runCatching { task.await() }
         } finally {
             turn.calls.remove(id, task)
             withContext(NonCancellable) { task.cancelAndJoin() }
         }
-
+        currentCoroutineContext().ensureActive()
+        if (!authorized()) return toolError(id, "Authorization changed. Result withheld. Check saved changes.")
+        val parts = result.getOrElse { failure ->
+            if (failure is CancellationException) return toolError(id, "Task cancelled. Check saved changes before continuing.")
+            return toolError(id, failure.message ?: failure.javaClass.simpleName)
+        }
         return jsonRpcResult(
             id = id,
             result = buildJsonObject {
@@ -474,7 +556,10 @@ class AcpLocalBridge(
                         add(part.toMcpContent())
                     }
                 }
-                put("isError", false)
+                parts.firstNotNullOfOrNull { it.metadata?.get(MCP_STRUCTURE) }?.let { put("structuredContent", it) }
+                put("isError", parts.any {
+                    it.metadata?.get(MCP_FAILURE) == JsonPrimitive(true) || it is UIMessagePart.Image && !it.inlineImage()
+                })
             },
         )
     }
@@ -509,6 +594,46 @@ class AcpLocalBridge(
     }
 
     companion object {
+        internal const val WAIT_NAME = "rk__wait_for_task"
+        private val sequence = java.util.concurrent.atomic.AtomicLong()
+        private const val OPERATION = "_rk_op"
+        private val nativeEffects = setOf("write_file", "edit_file", "run_command")
+        private val linkedOperations = setOf(
+            BuiltinToolIds.COMPANION_REQUEST, BuiltinToolIds.DISPATCH_SPECIALIST,
+            BuiltinToolIds.INVOKE_SPECIALIST, BuiltinToolIds.BOARD_DISPATCH, BuiltinToolIds.COORDINATE,
+        )
+
+        private fun BridgeTool.current() = this !is BridgeTool.ExternalMcp || isCurrent()
+
+        // A previously suffixed name can become the bare wire name after another service is removed.
+        private fun BridgeTool.ExternalMcp.matchesFormerAlias(previous: String): Boolean {
+            val suffix = "__${tool.name}"
+            if (!previous.startsWith(EXTERNAL_PREFIX) || !previous.endsWith(suffix)) return false
+            val service = previous.removeSuffix(suffix)
+            val id = "_${serverId.toString().take(8)}"
+            return service.endsWith(id) || service.substringBeforeLast('_').endsWith(id) &&
+                service.substringAfterLast('_').toIntOrNull() != null
+        }
+
+        internal fun withManagedTools(tools: Map<String, BridgeTool>, disabled: Set<String>): Map<String, BridgeTool> {
+            val enabled = tools.filter { (name, tool) ->
+                name !in disabled && tool.current() && (tool !is BridgeTool.ExternalMcp ||
+                    disabled.none { tool.matchesFormerAlias(it) })
+            }
+            if (enabled.isEmpty() || "rk__tool_info" in disabled || "rk__tool_info" in enabled) return enabled
+            return enabled + ("rk__tool_info" to toolInfo(enabled))
+        }
+
+        private fun toolError(id: JsonElement, message: String) = jsonRpcResult(id, buildJsonObject {
+            putJsonArray("content") {
+                add(buildJsonObject {
+                    put("type", "text")
+                    put("text", message)
+                })
+            }
+            put("isError", true)
+        })
+
         const val SERVER_NAME = "rikkihub-mcp"
         const val SERVER_VERSION = "2.0.0"
         const val NATIVE_PREFIX = "rk__"
@@ -545,14 +670,15 @@ class AcpLocalBridge(
                 result[exposedName] = native
             }
 
-            for (ext in externalTools) {
-                if (!ext.tool.enable) continue
-                val sanitizedServer = ext.serverName
-                    .replace(NON_IDENTIFIER_REGEX, "_")
-                    .trim('_')
-                    .ifEmpty { "server" }
+            fun BridgeTool.ExternalMcp.serverKey() = serverName.replace(NON_IDENTIFIER_REGEX, "_").trim('_').ifEmpty { "server" }
+            val live = externalTools.filter { it.tool.enable }
+            val primary = live.groupBy { it.serverKey() to it.tool.name }.mapValues { (_, entries) ->
+                entries.minBy { it.serverId.toString() }
+            }
+            for (ext in live) {
+                val sanitizedServer = ext.serverKey()
                 var exposedName = "$EXTERNAL_PREFIX${sanitizedServer}__${ext.tool.name}"
-                if (exposedName in usedNames) {
+                if (primary[sanitizedServer to ext.tool.name] !== ext || exposedName in usedNames) {
                     val shortId = ext.serverId.toString().take(8)
                     exposedName = "$EXTERNAL_PREFIX${sanitizedServer}_${shortId}__${ext.tool.name}"
                     var suffix = 2
@@ -572,13 +698,16 @@ class AcpLocalBridge(
         fun externalToolsForAssistant(
             mcpManager: McpManager,
             assistant: Assistant,
-        ): List<BridgeTool.ExternalMcp> = mcpManager.getAllAvailableTools(assistant).map { (serverId, serverName, tool) ->
+        ): List<BridgeTool.ExternalMcp> = mcpManager.getLiveTools(assistant).map { policy ->
+            val (serverId, serverName, tool) = policy
             BridgeTool.ExternalMcp(
                 serverId = serverId,
                 serverName = serverName,
                 tool = tool,
-                needsApproval = tool.needsApproval,
-                execute = { args -> mcpManager.callTool(serverId, tool.name, args) },
+                needsApproval = policy.needsApproval,
+                authorization = policy.authorization,
+                isCurrent = { mcpManager.findLiveToolPolicy(serverId, tool.name, assistant.id) == policy },
+                execute = { args -> mcpManager.callBridgedTool(assistant.id, policy, args) },
             )
         }
 
@@ -630,33 +759,132 @@ class AcpLocalBridge(
             },
         )
 
-        // agy can call MCP without first reading its schema. Keep the directory and request modes intact.
-        private val fullDescriptions = setOf(
-            BuiltinToolIds.INVOKE_SPECIALIST, BuiltinToolIds.DISPATCH_SPECIALIST,
-            BuiltinToolIds.COMPANION_REQUEST, BuiltinToolIds.PUBLISH_REPORT,
+        private val collaborationBriefs = mapOf(
+            BuiltinToolIds.COMPANION_REQUEST to "Ask your assistant. sync waits for this reply. async (default) runs in background.",
+            BuiltinToolIds.INVOKE_SPECIALIST to "Give agent a self-contained prompt. Include context only if accepted.",
+            BuiltinToolIds.DISPATCH_SPECIALIST to "Give specialist a self-contained task. Include context only if accepted. Resume with resume_run_id.",
+            BuiltinToolIds.PUBLISH_REPORT to "Report on the last reply. INFO confirms, SUGGESTION improves, CRITICAL requires serious evidence. Skip chat and reference material.",
         )
 
-        fun buildToolCheatSheet(exposedTools: Map<String, BridgeTool>, serverName: String = SERVER_NAME): String {
+        private fun BridgeTool.definition(name: String) = buildJsonObject {
+            put("name", name)
+            description?.let { put("description", it) }
+            put("inputSchema", inputSchema.toMcpInputSchema())
+        }
+
+        // The CLI's generated definitions share a data root. Publish only this route's live schemas.
+        private fun toolInfo(tools: Map<String, BridgeTool>): BridgeTool.Native {
+            return BridgeTool.Native(
+                rawName = "tool_info",
+                description = "Get a listed tool's full description and parameters by exact name.",
+                inputSchema = InputSchema.Obj(
+                    properties = buildJsonObject { putJsonObject("name") { put("type", "string") } },
+                    required = listOf("name"),
+                ),
+                needsApproval = false,
+                execute = { args ->
+                    val name = args.str("name") ?: error("Missing tool name")
+                    val entry = tools[name]?.takeIf { it.current() } ?: error("Unknown or disabled tool")
+                    listOf(UIMessagePart.Text(entry.definition(name).toString()))
+                },
+            )
+        }
+
+        internal fun catalogueHash(prompt: String, tools: Map<String, BridgeTool>): String = CliPrompts.hash(buildString {
+            append(prompt)
+            tools.forEach { (name, tool) ->
+                appendLine(tool.definition(name))
+                appendLine(tool.needsApproval)
+                if (tool is BridgeTool.ExternalMcp) appendLine("${tool.serverId}:${tool.authorization}")
+            }
+        })
+
+        private fun JsonObject.shortEnum() = (get("enum") as? JsonArray)?.takeIf { it.size in 1..8 }
+            ?.toString()?.takeIf { it.length <= 96 }
+
+        private fun BridgeTool.signature(name: String): String {
+            val schema = inputSchema as? InputSchema.Obj ?: return "$name()"
+            val required = schema.required.orEmpty().toSet()
+            val params = schema.properties.entries.joinToString(", ") { (key, value) ->
+                val spec = value as? JsonObject
+                val type = spec?.str("type")
+                val choices = spec?.shortEnum()
+                val hint = choices ?: if (type == "array") spec.obj("items")?.str("type")?.let { "$it[]" } ?: type else type
+                val field = if (key in required) key else "$key?"
+                when {
+                    hint.isNullOrBlank() -> field
+                    else -> "$field: $hint"
+                }
+            }
+            return "$name($params)"
+        }
+
+        private fun BridgeTool.managedDescription(): String {
+            val text = description.orEmpty().trim()
+            val first = text.lineSequence().first()
+            val end = first.indexOfAny(listOf(". ", "。", "！", "？"))
+            val brief = if (end >= 0) first.take(end + 1) else first
+            if (this !is BridgeTool.Native || rawName !in collaborationBriefs) return brief
+            val stock = BuiltinToolCatalog.require(rawName).defaultDescription
+            val purpose = if (first == stock) collaborationBriefs.getValue(rawName) else brief
+            if (rawName != BuiltinToolIds.INVOKE_SPECIALIST && rawName != BuiltinToolIds.DISPATCH_SPECIALIST) return purpose
+            val field = if (rawName == BuiltinToolIds.INVOKE_SPECIALIST) "agent" else "specialist"
+            val schema = (inputSchema as? InputSchema.Obj)?.properties?.get(field) as? JsonObject
+            val keys = (schema?.get("enum") as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }?.toSet()
+            val roles = text.lineSequence().drop(1).filter { line ->
+                " — " in line && (keys == null || line.substringBefore(" — ") in keys)
+            }.map { it.substringBefore(" Tools: ") }.toList()
+            return (listOf(purpose) + roles).joinToString("\n")
+        }
+
+        internal fun discoveryHint(tool: String, args: JsonObject, server: String, tools: Map<String, BridgeTool>): String? {
+            val lookup = if ("rk__tool_info" in tools) "可用 rk__tool_info 的 name 参数查询完整工具定义。" else ""
+            val call = "直接使用 call_mcp_tool，ServerName 填 $server，ToolName 使用本轮目录中的名称。$lookup"
+            if (tool == "list_resources" && args.str("ServerName") == server) {
+                return "此服务只提供工具，没有资源列表。$call"
+            }
+            if (tool != "read_file") return null
+            val path = args.str("Path") ?: return null
+            if (server != SERVER_NAME && path.startsWith("/workspace/") && "rk__workspace_read_file" in tools) {
+                return "后台内置读取无法访问工作区。工作区文件请用 call_mcp_tool，ServerName 填 $server，" +
+                    "ToolName 填 rk__workspace_read_file，在 Arguments.path 传入完整路径。"
+            }
+            val directory = "${AgyProfileStore.GUEST_DIR}/antigravity-cli/mcp/$server/"
+            if (path == "${directory}instructions.md") return "本轮工具说明已提供，无需读取目录或说明文件。$call"
+            if (!path.startsWith(directory) || !path.endsWith(".json")) return null
+            val name = path.removePrefix(directory).removeSuffix(".json")
+            if ('/' in name || '\\' in name) return null
+            val entry = tools[name]?.takeIf { it.current() } ?: return null
+            val schema = entry.inputSchema.toMcpInputSchema().toString()
+            val detail = if (schema.length <= 4096) schema else entry.signature(name).take(4096)
+            return "已拦截文件读取。$call\n$name 的参数定义\n$detail"
+        }
+
+        fun buildToolCheatSheet(
+            exposedTools: Map<String, BridgeTool>,
+            serverName: String = SERVER_NAME,
+            managed: Boolean = false,
+        ): String {
             if (exposedTools.isEmpty()) return ""
+            if (managed) return buildString {
+                appendLine(serverName)
+                for ((name, entry) in exposedTools) {
+                    if (entry.current()) appendLine("$name ${entry.managedDescription()}".trimEnd())
+                }
+            }.trimEnd()
             return buildString {
                 appendLine("## RikkiHub Bridged Tools (`$serverName`)")
-                appendLine("Invoke these tools via `call_mcp_tool(ServerName=\"$serverName\", ToolName=\"<name>\", Arguments={...})`:")
+                appendLine("Call `call_mcp_tool(ServerName=\"$serverName\", ToolName=\"<name>\", Arguments={...})` directly using the signatures below. A ? marks an optional argument.")
+                appendLine("This server provides tools only. Skip resource discovery and file or shell lookups for tool schemas and instructions.")
                 for ((name, entry) in exposedTools) {
-                    val schema = entry.inputSchema as? InputSchema.Obj
-                    val required = schema?.required.orEmpty().toSet()
-                    val params = schema?.properties?.keys?.joinToString(", ") { k ->
-                        if (k in required) k else "$k?"
-                    }.orEmpty()
-                    val summary = if (entry is BridgeTool.Native && entry.rawName in fullDescriptions) {
+                    val summary = if (entry is BridgeTool.Native && entry.rawName in collaborationBriefs) {
                         entry.description.orEmpty().trim()
                     } else {
                         entry.description?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim()?.take(80).orEmpty()
                     }
                     append("- `")
-                    append(name)
-                    append("(")
-                    append(params)
-                    append(")`")
+                    append(entry.signature(name))
+                    append("`")
                     if (summary.isNotEmpty()) {
                         append(": ")
                         append(summary)
@@ -704,19 +932,26 @@ class AcpLocalBridge(
             }
         }
 
+        private fun UIMessagePart.mcpText(): String = when (this) {
+            is UIMessagePart.Text -> text
+            is UIMessagePart.Image -> "Image is unavailable to this session."
+            is UIMessagePart.Document -> "[document: $fileName ($url)]"
+            is UIMessagePart.Audio -> "[audio: $url]"
+            is UIMessagePart.Video -> "[video: $url]"
+            else -> toString()
+        }
+
+        private fun UIMessagePart.Image.inlineImage() = url.startsWith("data:image/") && ";base64," in url
+
         private fun UIMessagePart.toMcpContent(): JsonObject = buildJsonObject {
-            put("type", "text")
-            put(
-                "text",
-                when (this@toMcpContent) {
-                    is UIMessagePart.Text -> text
-                    is UIMessagePart.Image -> "[image: $url]"
-                    is UIMessagePart.Document -> "[document: $fileName ($url)]"
-                    is UIMessagePart.Audio -> "[audio: $url]"
-                    is UIMessagePart.Video -> "[video: $url]"
-                    else -> toString()
-                },
-            )
+            if (this@toMcpContent is UIMessagePart.Image && inlineImage()) {
+                put("type", "image")
+                put("mimeType", url.substringAfter("data:").substringBefore(";base64,"))
+                put("data", url.substringAfter(";base64,"))
+            } else {
+                put("type", "text")
+                put("text", mcpText())
+            }
         }
     }
 }

@@ -10,6 +10,11 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.files.SkillFrontmatterParser
 import me.rerere.rikkihub.data.files.SkillMetadata
 import me.rerere.rikkihub.data.files.SkillPaths
+import me.rerere.rikkihub.data.files.filesForProjection
+import me.rerere.rikkihub.utils.JsonInstant
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.security.MessageDigest
 
 internal fun resolveEnabledSkills(
     enabledSkills: Set<String>,
@@ -33,9 +38,27 @@ fun createSkillTools(
     enabledSkills: Set<String>,
     allSkills: List<SkillMetadata>,
     exposedTargets: Set<String> = emptySet(),
+    onIssued: ((Map<String, String>) -> Unit)? = null,
 ): List<Tool> {
     val available = resolveEnabledSkills(enabledSkills, allSkills)
     if (available.isEmpty()) return emptyList()
+    val digests = available.associate { skill ->
+        skill.name to skill.filesForProjection(Int.MAX_VALUE).associate { entry ->
+            val digest = MessageDigest.getInstance("SHA-256")
+            Files.newInputStream(entry.file.toPath(), LinkOption.NOFOLLOW_LINKS).use { input ->
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
+                }
+            }
+            entry.path to digest.digest().toHexString()
+        }
+    }
+    onIssued?.invoke(digests.mapValues { (_, files) ->
+        MessageDigest.getInstance("SHA-256").digest(JsonInstant.encodeToString(files).toByteArray()).toHexString()
+    })
 
     return listOf(
         Tool(
@@ -76,17 +99,19 @@ fun createSkillTools(
                 require(skill.skillDir.canonicalFile == skill.skillDir.absoluteFile.normalize()) {
                     "Skill directory changed or is unsafe"
                 }
-                val content = if (path.isNullOrBlank()) {
-                    val target = SkillPaths.resolveSkillFile(skill.skillDir, "SKILL.md")
-                        ?: error("Unsafe SKILL.md path")
-                    require(target.isFile) { "Skill '$name' not found" }
-                    SkillFrontmatterParser.extractBody(target.readText())
-                } else {
-                    val target = SkillPaths.resolveSkillFile(skill.skillDir, path)
-                        ?: error("Path '$path' is outside the skill directory")
-                    require(target.isFile) { "File '$path' not found in skill '$name'" }
-                    target.readText()
+                fun readIssuedFile(relative: String): String {
+                    val target = SkillPaths.resolveSkillFile(skill.skillDir, relative)
+                        ?: error("Path '$relative' is outside the skill directory")
+                    val key = target.relativeTo(skill.skillDir).invariantSeparatorsPath
+                    val expected = digests.getValue(name)[key] ?: error("Skill file was not available when issued.")
+                    val bytes = Files.newInputStream(target.toPath(), LinkOption.NOFOLLOW_LINKS).use { input -> input.readBytes() }
+                    check(MessageDigest.getInstance("SHA-256").digest(bytes).toHexString() == expected) {
+                        "Skill changed after this tool was issued."
+                    }
+                    return bytes.toString(Charsets.UTF_8)
                 }
+                val instructions = readIssuedFile("SKILL.md")
+                val content = if (path.isNullOrBlank()) SkillFrontmatterParser.extractBody(instructions) else readIssuedFile(path)
                 listOf(UIMessagePart.Text(content))
             }
         )

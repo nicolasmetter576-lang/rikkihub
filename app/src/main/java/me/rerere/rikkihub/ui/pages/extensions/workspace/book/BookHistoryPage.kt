@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace.book
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -18,20 +19,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.Button
+import me.rerere.rikkihub.ui.components.ui.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
+import me.rerere.rikkihub.ui.components.ui.FilterChip
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -70,7 +71,6 @@ import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.workspace.WorkspaceStorageArea
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
@@ -99,7 +99,8 @@ fun BookHistoryPage(workspaceId: String, path: String, noticeId: String? = null)
     BackHandler(enabled = selected != null) { vm.select(null) }
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
+                expandedHeight = AppTopBarHeight,
                 title = {
                     Column {
                         Text(stringResource(R.string.book_history_title), maxLines = 1)
@@ -148,8 +149,6 @@ fun BookHistoryPage(workspaceId: String, path: String, noticeId: String? = null)
                         }
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
         bottomBar = {
@@ -172,7 +171,7 @@ fun BookHistoryPage(workspaceId: String, path: String, noticeId: String? = null)
                 }
             }
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             if (state.branchesBroken) BranchBrokenBanner(onRetry = vm::retryBranches)
@@ -443,7 +442,7 @@ fun BookTrashPage(workspaceId: String) {
     BookHistoryNotices(vm.notices)
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.book_trash_title)) },
                 navigationIcon = { BackButton() },
                 actions = {
@@ -469,11 +468,9 @@ fun BookTrashPage(workspaceId: String) {
                         }
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.xs)) {
             if (state.branchesBroken) item { BranchBrokenBanner(onRetry = vm::retryBranches) }

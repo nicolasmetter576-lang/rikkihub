@@ -147,7 +147,8 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
   const edit = (patch: Partial<Pick<CollaborationConfig, "enabledSpecialistIds" | "instructions">>) => {
     if (base && config) setDraft({ base, value: { ...config, ...patch } });
   };
-  function toggle(field: "mainAware" | "autoFollow") {
+  function toggle(field: "mainAware" | "autoFollow" | "autoWake" | "activeWake" | "peerMessaging"
+    | "allowRedispatch" | "companionSubagents" | "autoContinue") {
     return <label className="flex min-h-9 items-center justify-between gap-3 text-sm">
       <span>{t(`collaboration.${field}`)}</span>
       <Switch checked={config?.[field] ?? false} onCheckedChange={(value) => apply({ [field]: value })} />
@@ -251,6 +252,20 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
           <span>{t("collaboration.solo_access")}</span>
           <Switch checked={config.mainAware} onCheckedChange={(mainAware) => apply({ mainAware })} />
         </label> : null}
+        {state && <details className="border-t pt-2 text-sm">
+          <summary className="cursor-pointer font-medium">{t("collaboration.controls")}</summary>
+          {toggle("autoWake")}
+          {toggle("activeWake")}
+          {!config.autoWake && <p className="text-xs text-muted-foreground">
+            {t(config.activeWake ? "collaboration.aiWake" : "collaboration.manualWake")}
+          </p>}
+          {config.mode !== "SOLO" && toggle("companionSubagents")}
+          {toggle("peerMessaging")}
+          {config.peerMessaging && <p className="text-xs text-muted-foreground">{t("collaboration.independent")}</p>}
+          {toggle("allowRedispatch")}
+          {toggle("autoContinue")}
+          <p className="text-xs text-muted-foreground">{t("collaboration.continueHint")}</p>
+        </details>}
         {key && previewQuery.isPending ? <p role="status" className="text-xs text-muted-foreground">{t("collaboration.loading")}</p> : null}
         {key && previewQuery.isError ? <p role="status" className="text-xs text-muted-foreground">
           {t("collaboration.preview_failed")}

@@ -43,7 +43,7 @@ interface TurnRecord {
   entries: Entry[];
 }
 
-interface JournalPage {
+export interface JournalPage {
   preferences: Preferences;
   records: TurnRecord[];
   more: boolean;

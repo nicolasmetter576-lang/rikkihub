@@ -1,27 +1,28 @@
 package me.rerere.rikkihub.ui.theme
 
-import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Shapes
 import android.os.Build
 import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.MaterialExpressiveTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTonalElevationEnabled
+import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import kotlinx.serialization.Serializable
 import me.rerere.rikkihub.ui.hooks.rememberAmoledDarkMode
@@ -74,24 +75,35 @@ fun RikkihubTheme(
     val colorScheme = when {
         settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
             val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            remember(context, LocalConfiguration.current, darkTheme) {
+                if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            }
         }
-        else -> {
+        else -> remember(settings.themeId, settings.customThemes, darkTheme) {
             val theme = findThemeById(settings.themeId, settings.customThemes)
                 ?: findPresetTheme(settings.themeId)
             theme.getColorScheme(dark = darkTheme)
         }
     }
-    val colorSchemeConverted = remember(darkTheme, amoledDarkMode, amoledStrong, colorScheme) {
+    val appearance = settings.appearance
+    val design = interfaceDesigns.firstOrNull { it.id == appearance.design } ?: interfaceDesigns.first()
+    val colorSchemeConverted = remember(design, darkTheme, amoledDarkMode, amoledStrong, colorScheme) {
+        val palette = design.palette(colorScheme, darkTheme)
         when {
-            amoledStrong -> colorScheme.toAmoledStrong()
-            darkTheme && amoledDarkMode -> colorScheme.copy(
+            amoledStrong -> palette.toAmoledStrong()
+            darkTheme && amoledDarkMode -> palette.copy(
                 background = AmoledBlack,
                 surface = AmoledBlack,
             )
-            else -> colorScheme
+            else -> palette
         }
     }
+    val iconPack = iconPacks.firstOrNull { it.id == appearance.icons }
+        ?: iconPacks.first { it.id == design.defaultIcons }
+    val finishes = remember(design, colorSchemeConverted, darkTheme, amoledStrong) {
+        design.surfaces(colorSchemeConverted, darkTheme, amoledStrong)
+    }
+    val customIcons = remember(appearance.replacements) { CustomIconCache() }
     val extendColors = if (darkTheme) ExtendDarkColors else ExtendLightColors
 
     // 更新状态栏图标颜色
@@ -117,6 +129,11 @@ fun RikkihubTheme(
     }
 
     CompositionLocalProvider(
+        LocalDesign provides design,
+        LocalAppearance provides appearance,
+        LocalIconPack provides iconPack,
+        LocalCustomIcons provides customIcons,
+        LocalFinishes provides finishes,
         LocalDarkMode provides darkTheme,
         LocalAmoledStrong provides amoledStrong,
         // 强劲模式下按钮等带色调高度的容器也保持纯黑，不叠主色调
@@ -130,7 +147,9 @@ fun RikkihubTheme(
         MaterialExpressiveTheme(
             colorScheme = colorSchemeConverted,
             typography = Typography,
-            shapes = AppShapes,
+            shapes = remember(design) {
+                AppShapes.copy(small = RoundedCornerShape(design.corner), medium = RoundedCornerShape(design.corner))
+            },
             content = content,
             motionScheme = MotionScheme.expressive()
         )

@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.components.crop
 
+import me.rerere.rikkihub.ui.components.ui.FilledTonalIconButton
+import androidx.compose.material3.IconButtonDefaults
 import android.graphics.Bitmap
 import android.net.Uri
 import android.widget.Toast
@@ -20,8 +22,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -196,7 +197,7 @@ private fun CropTopBar(
             Icon(HugeIcons.RefreshCcw, contentDescription = stringResource(R.string.image_crop_reset))
         }
         Spacer(Modifier.weight(1f))
-        FilledIconButton(onClick = onConfirm, enabled = state != null && !cropping) {
+        FilledTonalIconButton(colors = IconButtonDefaults.filledIconButtonColors(), onClick = onConfirm, enabled = state != null && !cropping) {
             Icon(HugeIcons.Tick02, contentDescription = stringResource(android.R.string.ok))
         }
     }

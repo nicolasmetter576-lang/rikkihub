@@ -12,12 +12,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ElevatedCard
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.Card
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -227,7 +227,7 @@ private fun LayoutEntryCard(
     var advanced by rememberSaveable(entry.identifier) { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
     val isMarker = entry.marker == true
-    ElevatedCard(modifier = modifier.fillMaxWidth()) {
+    Card(modifier = modifier.fillMaxWidth()) {
         Column(modifier = Modifier.animateContentSize()) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 4.dp)) {
                 Box(modifier = dragHandle, contentAlignment = Alignment.Center) {
@@ -418,7 +418,7 @@ private fun AssemblyOptionsCard(
     onChange: ((AssemblyOptions) -> AssemblyOptions) -> Unit,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.animateContentSize()) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,

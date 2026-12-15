@@ -24,9 +24,9 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.RoundedCornerShape
+import me.rerere.rikkihub.ui.components.ui.keySurface
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -144,6 +144,7 @@ private fun ToastContent(
     modifier: Modifier = Modifier,
 ) {
     val colors = toastColors(item.type)
+    val shape = MaterialTheme.shapes.small
     val scope = rememberCoroutineScope()
     val offsetX = remember { Animatable(0f) }
     var width by remember { mutableIntStateOf(0) }
@@ -153,10 +154,10 @@ private fun ToastContent(
 
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(24.dp),
+        shape = shape,
         color = colors.container,
         contentColor = colors.content,
-        shadowElevation = 6.dp,
+        shadowElevation = 2.dp,
         modifier = modifier
             .onSizeChanged { width = it.width }
             .graphicsLayer {
@@ -181,15 +182,16 @@ private fun ToastContent(
     ) {
         Row(
             modifier = Modifier
-                .heightIn(min = 48.dp)
+                .heightIn(min = 40.dp)
+                .keySurface(colors.container, shape, pressed = false)
                 .padding(
-                    start = if (colors.icon != null) 14.dp else 20.dp,
-                    end = 20.dp,
-                    top = 12.dp,
-                    bottom = 12.dp,
+                    start = if (colors.icon != null) 12.dp else 14.dp,
+                    end = 14.dp,
+                    top = 8.dp,
+                    bottom = 8.dp,
                 ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (colors.icon != null) {
                 Icon(

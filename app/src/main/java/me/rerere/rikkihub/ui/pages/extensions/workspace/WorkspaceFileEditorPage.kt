@@ -1,12 +1,14 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.components.ui.AppBarAction
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.hugeicons.stroke.TextFont
 import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.FolderOpen
 import me.rerere.hugeicons.stroke.Layout2Column
 import me.rerere.hugeicons.HugeIcons
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import android.content.ClipData
 import android.util.Log
 import androidx.activity.compose.BackHandler
@@ -94,7 +96,6 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.workspace.WorkspaceFileRevisionConflictException
 import me.rerere.workspace.WorkspaceStorageArea
 import me.rerere.workspace.WorkspaceTextSnapshot
@@ -1248,7 +1249,7 @@ internal fun WorkspaceFileEditorPane(
         topBar = {
             WorkspaceEditorTopBar(
                 navigation = {
-                    if (role == WorkspaceEditorPaneRole.MAIN) TextButton(onClick = { requestLeave() }) { Text(stringResource(R.string.back)) }
+                    if (role == WorkspaceEditorPaneRole.MAIN) AppBarAction(onClick = { requestLeave() }) { Text(stringResource(R.string.back)) }
                     else IconButton(onClick = { onSwitch?.invoke() }) {
                         Icon(HugeIcons.ArrowLeft01, contentDescription = stringResource(R.string.workspace_reference_back))
                     }
@@ -1283,20 +1284,20 @@ internal fun WorkspaceFileEditorPane(
                     val opened = draftVm.openedText
                     // 整章锁定后正文只读，“还原”也是一次改动，不给
                     if (editable && !chapterLocked && !loading && !loadError && validBaseline && canRevertState.value && opened != null) {
-                        TextButton(onClick = {
+                        AppBarAction(onClick = {
                             tableFlush.flushNow()
                             textState.revertWorkspaceEditorTo(opened)
                             toaster.show(revertedMessage, type = ToastType.Info)
                         }) { Text(stringResource(R.string.workspace_editor_revert)) }
                     }
                     if (editable && !loading && !loadError) {
-                        TextButton(onClick = { save() }, enabled = !saving && validBaseline && dirtyState.value) {
+                        AppBarAction(onClick = { save() }, enabled = !saving && validBaseline && dirtyState.value) {
                             Text(stringResource(if (saving) R.string.workspace_editor_saving else R.string.common_save))
                         }
                     }
                 },
             )
-        }, containerColor = CustomColors.topBarColors.containerColor,
+        }, containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         // innerPadding already holds the navigation bar; consumed, imePadding adds only the keyboard above it.
         Column(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding).imePadding()) {

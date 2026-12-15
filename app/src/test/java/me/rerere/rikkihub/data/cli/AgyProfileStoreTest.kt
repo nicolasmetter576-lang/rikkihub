@@ -137,7 +137,7 @@ class AgyProfileStoreTest {
         assertEquals(AgyProfileStore.MAIN_AGENT_NAME, prepared.resolvedAgentName)
         assertNotNull(prepared.profileMountSource)
 
-        val dir = store.profileDir(convId.toString())
+        val dir = prepared.profileMountSource!!
         val agentMd = File(dir, "config/agents/rikkihub-assistant.md").readText()
         // Empirically verified agy 1.5.24 requirements:
         assertTrue(agentMd.contains("description: "))
@@ -155,6 +155,9 @@ class AgyProfileStoreTest {
         // hooks.json uses grouped PreToolUse (matcher: "*") and flat SessionStart handler array (agy 1.5.24 schema)
         val hooksJson = File(dir, "config/hooks.json").readText()
         assertTrue(hooksJson.contains("\"matcher\": \"*\""))
+        for (event in listOf("PreInvocation", "PreToolUse", "PostToolUse", "SessionStart", "Stop")) {
+            assertTrue(event, hooksJson.contains("guard.sh $event"))
+        }
         assertFalse(hooksJson.substringAfter("\"SessionStart\"").contains("\"matcher\""))
 
         // guard.sh is POSIX /bin/sh with --noproxy '*', -K config file, and fail-closed PreToolUse
@@ -215,12 +218,13 @@ class AgyProfileStoreTest {
 
         assertEquals("rikkihub-ws-chief-creator", prepared.resolvedAgentName)
         assertEquals(originalSource, sourceFile.readText()) // source untouched!
-        val copyMd = File(store.profileDir(convId.toString()), "config/agents/rikkihub-ws-chief-creator.md").readText()
+        val firstCopy = File(prepared.profileMountSource, "config/agents/rikkihub-ws-chief-creator.md")
+        val copyMd = firstCopy.readText()
         assertTrue(copyMd.contains("RikkiHub assistant identity body."))
         assertFalse(copyMd.contains("Original workspace body"))
         assertFalse(copyMd.contains("  - swarm"))
 
-        // With replaceWorkspaceAgentBody = false, launches original name directly without duplicate copy.
+        // The original instructions now get an isolated tool declaration too.
         val ownBody = store.prepareProfile(
             conversationId = convId,
             cliSession = ConversationCliSession(
@@ -237,10 +241,14 @@ class AgyProfileStoreTest {
             stableSystemPrompt = "RikkiHub assistant identity body.",
             writeToDisk = true,
         )
-        assertEquals("chief-creator", ownBody.resolvedAgentName)
+        assertEquals("rikkihub-ws-chief-creator", ownBody.resolvedAgentName)
         assertTrue(ownBody.usesWorkspaceAgentOwnBody)
         assertNotEquals(prepared.agentProfileHash, ownBody.agentProfileHash)
-        assertFalse(File(store.profileDir(convId.toString()), "config/agents/rikkihub-ws-chief-creator.md").exists())
+        val current = File(ownBody.profileMountSource, "config/agents/rikkihub-ws-chief-creator.md").readText()
+        assertTrue(current.contains("Original workspace body"))
+        assertFalse(current.contains("swarm"))
+        assertEquals(copyMd, firstCopy.readText())
+        assertEquals(originalSource, sourceFile.readText())
     }
 
     @Test
@@ -309,5 +317,99 @@ class AgyProfileStoreTest {
         val recent = store.readLogs(wsDir)
         assertEquals(AgyGuardConfigStore.MAX_MEMORY_LOGS, recent.size)
         assertNull(recent.firstOrNull { it.reason.isBlank() })
+    }
+
+    @Test
+    fun workspaceAgentToolsCannotRestoreDisabledPermissions() {
+        val source = tempFolder.newFolder()
+        val agent = File(source, ".agents/agents/editor.md").apply { parentFile!!.mkdirs() }
+        val store = AgyProfileStore(tempFolder.newFolder())
+        val cli = ConversationCliSession(
+            agentId = CliAgent.AGY,
+            profileMode = AgyProfileMode.WORKSPACE_AGENT,
+            workspaceAgentName = "editor",
+            replaceWorkspaceAgentBody = false,
+        )
+        agent.writeText("---\nname: editor\ntools: [read_file, run_command, search_web, invoke_subagent, alias]\n---\nText")
+        val prepared = store.prepareProfile(
+            Uuid.random(), cli, workspace(toolEnablement = """{"workspace_shell":false}"""), source,
+            null, Assistant(enableWebSearch = false), AgyGuardConfig(), "Standalone",
+            allowNativeSubagents = false, writeToDisk = false,
+        )
+        assertEquals(listOf("read_file"), prepared.preview.allowedBuiltinTools)
+        assertFalse("run_command" in prepared.preview.generatedAgentFrontmatter)
+    }
+
+    @Test
+    fun workspaceAgentEmptyToolsDoNotInheritAndBodyChangesInvalidateReuse() {
+        val source = tempFolder.newFolder()
+        val agent = File(source, ".agents/agents/editor.md").apply { parentFile!!.mkdirs() }
+        val store = AgyProfileStore(tempFolder.newFolder())
+        val cli = ConversationCliSession(
+            agentId = CliAgent.AGY, profileMode = AgyProfileMode.WORKSPACE_AGENT,
+            workspaceAgentName = "editor", replaceWorkspaceAgentBody = false,
+        )
+        val id = Uuid.random()
+        val assistant = Assistant()
+        fun project(body: String): PreparedAgyProfile {
+            agent.writeText("---\nname: editor\ntools: []\n---\n$body")
+            return store.prepareProfile(
+                id, cli, workspace(), source, null, assistant, AgyGuardConfig(), "backup", writeToDisk = false,
+            )
+        }
+        val original = project("Alpha")
+        val edited = project("Bravo")
+        assertNotEquals(original.agentProfileHash, edited.agentProfileHash)
+        assertTrue(edited.preview.allowedBuiltinTools.isEmpty())
+        assertFalse(store.profileDir(id.toString()).exists())
+    }
+
+    @Test
+    fun nativeAlignedProfilesAvoidBothNativeAgentRootsAndDeclaredNameCollisions() {
+        val ws = tempFolder.newFolder()
+        File(ws, ".agents/agents/first.md").apply {
+            parentFile!!.mkdirs()
+            writeText("---\nname: rikkihub-assistant # preserve this role\ntools: [run_command]\n---\nWorkspace")
+        }
+        File(ws, ".agent/agents/rikkihub-assistant-1.md").apply {
+            parentFile!!.mkdirs()
+            writeText("---\nname: second\ntools: [run_command]\n---\nAnother role")
+        }
+        val profile = AgyProfileStore(tempFolder.newFolder()).prepareProfile(
+            Uuid.random(), ConversationCliSession(agentId = CliAgent.AGY),
+            workspace(toolEnablement = """{"workspace_shell":false}"""), ws,
+            null, Assistant(), AgyGuardConfig(), "Approved body",
+        )
+        assertEquals("rikkihub-assistant-2", profile.resolvedAgentName)
+        val markdown = File(profile.profileMountSource, "config/agents/${profile.resolvedAgentName}.md").readText()
+        assertTrue(markdown.contains("Approved body"))
+        assertFalse(markdown.contains("run_command"))
+    }
+
+    @Test
+    fun nativeSkillDiscoveryHonorsWorkspaceReadAndExclusions() {
+        val ws = tempFolder.newFolder()
+        val manual = File(ws, ".agent/skills/review/SKILL.md").apply {
+            parentFile!!.mkdirs()
+            writeText("---\nname: reviewer\ndescription: Inspect change\n---\nFirst")
+        }
+        val id = Uuid.random()
+        val assistant = Assistant()
+        val store = AgyProfileStore(tempFolder.newFolder())
+        fun project(read: Boolean, exclude: List<String> = emptyList()) = store.prepareProfile(
+            id, ConversationCliSession(agentId = CliAgent.AGY),
+            workspace(toolEnablement = """{"workspace_read_file":$read}"""), ws, null,
+            assistant, AgyGuardConfig(excludedSkills = exclude), "Agent",
+        )
+        val enabled = project(true)
+        assertEquals(listOf("reviewer"), enabled.preview.nativeSkills)
+        val stamp = manual.lastModified()
+        manual.writeText(manual.readText().replace("First", "Other"))
+        assertTrue(manual.setLastModified(stamp))
+        assertNotEquals(enabled.agentProfileHash, project(true).agentProfileHash)
+        val denied = project(false)
+        assertTrue(denied.preview.nativeSkills.isEmpty())
+        assertTrue(File(denied.profileMountSource, "config/skills.json").readText().contains("reviewer"))
+        assertTrue(project(true, listOf("reviewer")).preview.nativeSkills.isEmpty())
     }
 }

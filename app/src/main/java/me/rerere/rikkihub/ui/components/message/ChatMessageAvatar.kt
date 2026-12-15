@@ -1,13 +1,16 @@
 package me.rerere.rikkihub.ui.components.message
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -21,8 +24,12 @@ import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Avatar
 import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkihub.ui.components.ui.UIAvatar
-import me.rerere.rikkihub.ui.pages.character.CharacterAvatar
 import me.rerere.rikkihub.ui.context.LocalSettings
+import me.rerere.rikkihub.ui.pages.character.CharacterAvatar
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.LocalIconPack
+import me.rerere.rikkihub.ui.theme.finish
+import me.rerere.rikkihub.utils.computeAIIconByName
 
 @Composable
 fun ChatMessageUserAvatar(
@@ -92,7 +99,7 @@ fun ChatMessageAssistantAvatar(
         ) {
             if (useAssistantAvatar) {
                 if (showIcon) {
-                    UIAvatar(
+                    if (assistant.avatar == Avatar.Dummy) PelicanBadge() else UIAvatar(
                         name = assistant.name,
                         modifier = Modifier.size(28.dp),
                         value = assistant.avatar,
@@ -115,7 +122,8 @@ fun ChatMessageAssistantAvatar(
                 }
             } else if (resolvedModel != null) {
                 if (showIcon) {
-                    AutoAIIcon(
+                    if (remember(resolvedModel.modelId) { computeAIIconByName(resolvedModel.modelId) } == null) PelicanBadge()
+                    else AutoAIIcon(
                         name = resolvedModel.modelId,
                         modifier = Modifier.size(28.dp),
                         loading = loading
@@ -153,4 +161,18 @@ private fun MessageTitleLabel(title: String?, modifier: Modifier = Modifier) {
         overflow = TextOverflow.Ellipsis,
         modifier = modifier,
     )
+}
+
+@Composable
+private fun PelicanBadge() {
+    val face = LocalFinishes.current
+    val colors = MaterialTheme.colorScheme
+    val physical = LocalIconPack.current.id == "physical"
+    val badge = if (physical) Modifier.finish(
+        face.key(colors.primary), MaterialTheme.shapes.medium, rim = face.rim, light = face.light
+    ) else Modifier
+    Box(Modifier.size(28.dp).then(badge), contentAlignment = Alignment.Center) {
+        androidx.compose.material3.Icon(painterResource(R.drawable.rk_pelican), null, Modifier.size(22.dp),
+            tint = if (physical) colors.onPrimary else colors.primary)
+    }
 }

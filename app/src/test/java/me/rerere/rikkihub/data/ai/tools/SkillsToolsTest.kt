@@ -152,4 +152,24 @@ class SkillsToolsTest {
         assertTrue(prompt.contains("prefix"))
         assertTrue(prompt.contains("<name>s1</name>"))
     }
+
+    @Test
+    fun issuedSkillsRefuseReplacedInstructionsAndLinkedFilesAtTheSameTimestamp() = runBlocking {
+        val dir = tempFolder.newFolder("issued")
+        val skill = SkillMetadata("one", "first", skillDir = dir)
+        val header = skill.skillFile.apply { writeText("---\nname: one\ndescription: first\n---\nOriginal") }
+        val notes = dir.resolve("notes.txt").apply { writeText("alpha") }
+        val tool = createSkillTools(setOf("one"), listOf(skill)).single()
+        val request = buildJsonObject { put("name", "one"); put("path", "notes.txt") }
+        val stamp = notes.lastModified()
+        notes.writeText("bravo")
+        assertTrue(notes.setLastModified(stamp))
+        assertTrue(runCatching { tool.execute(request) }.isFailure)
+        notes.writeText("alpha")
+        val originalTime = header.lastModified()
+        header.writeText(header.readText().replace("name: one", "name: two"))
+        assertTrue(header.setLastModified(originalTime))
+        assertTrue(runCatching { tool.execute(request) }.isFailure)
+        assertTrue(runCatching { tool.execute(buildJsonObject { put("name", "one") }) }.isFailure)
+    }
 }

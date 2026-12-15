@@ -17,16 +17,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.ui.draw.clip
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearWavyProgressIndicator
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
+import me.rerere.rikkihub.ui.components.ui.LoadingTrack
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
@@ -147,7 +147,7 @@ fun McpPickerButton(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.padding(vertical = 2.dp)
                     ) {
-                        LinearWavyProgressIndicator()
+                        LoadingTrack()
                         Text(
                             text = stringResource(id = R.string.mcp_picker_syncing),
                             style = MaterialTheme.typography.bodySmall
@@ -265,7 +265,7 @@ private fun McpPickerSheet(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.padding(vertical = 2.dp)
                 ) {
-                    LinearWavyProgressIndicator()
+                    LoadingTrack()
                     Text(
                         text = stringResource(id = R.string.mcp_picker_syncing),
                         style = MaterialTheme.typography.bodySmall

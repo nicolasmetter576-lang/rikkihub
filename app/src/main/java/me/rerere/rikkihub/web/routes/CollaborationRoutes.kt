@@ -13,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -42,6 +43,9 @@ import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.ForbiddenException
 import me.rerere.rikkihub.web.NotFoundException
+import me.rerere.rikkihub.web.WebAuthConfig
+import me.rerere.rikkihub.web.WebCliControlForbiddenException
+import me.rerere.rikkihub.web.canAccessConversationDetails
 import java.util.UUID
 import kotlin.uuid.Uuid
 
@@ -63,6 +67,24 @@ private data class CollaborationState(
 @Serializable
 private data class CollaborationEdit(val config: CollaborationConfig?, val expected: CollaborationState)
 
+private val legacyCollaborationFields = setOf(
+    "mode", "fusionSpecialistId", "stewardModelId", "mainAware", "autoFollow", "enabledSpecialistIds", "instructions",
+)
+
+private fun CollaborationConfig.workOptions() =
+    JsonInstant.encodeToJsonElement(CollaborationConfig.serializer(), this).jsonObject - legacyCollaborationFields
+
+// Older web clients post a complete pre-task configuration, including their compare-and-set
+// snapshot. Fill only the newer fields they cannot represent, preserving explicit values.
+internal fun withWorkSettings(value: JsonElement, current: CollaborationConfig?): JsonElement {
+    if (value is JsonNull) return value
+    val fields = value.jsonObject
+    require(fields.keys.containsAll(legacyCollaborationFields))
+    if (current == null) return value
+    val defaults = JsonInstant.encodeToJsonElement(CollaborationConfig.serializer(), current).jsonObject
+    return JsonObject(defaults + fields)
+}
+
 // No directory or conversation history reads during regular polling. The library versions
 // travel separately with a preview request when the editor opens.
 internal fun collaborationPreviewKey(
@@ -83,6 +105,7 @@ internal fun Route.collaborationRoutes(
     settings: SettingsStore,
     conversations: ConversationRepository,
     workspaces: WorkspaceRepository? = null,
+    authConfigProvider: (() -> WebAuthConfig)? = null,
 ) {
     fun assistant(id: Uuid): Assistant {
         if (CreatorAssistantDefinition.isCreator(id)) throw ForbiddenException("Collaboration unavailable for creator")
@@ -123,28 +146,37 @@ internal fun Route.collaborationRoutes(
             }
             put {
                 val id = call.parameters["id"].toUuid()
+                val source = if (scope == "conversations") conversation(id) else null
+                val owner = assistant(source?.assistantId ?: id)
+                val current = snapshot(owner, source)
                 val request = try {
                     val body = call.receive<JsonObject>()
-                    val config = body.getValue("config")
-                    if (config !is JsonNull) {
-                        val fields = JsonInstant.encodeToJsonElement(CollaborationConfig.serializer(), CollaborationConfig()).jsonObject.keys
-                        require(config.jsonObject.keys.containsAll(fields))
-                    }
-                    JsonInstant.decodeFromJsonElement(CollaborationEdit.serializer(), body)
+                    val expected = body.getValue("expected").jsonObject
+                    val previous = JsonObject(expected + mapOf(
+                        "config" to withWorkSettings(expected.getValue("config"), current.config),
+                        "effective" to withWorkSettings(expected.getValue("effective"), current.effective),
+                        "inherited" to withWorkSettings(expected.getValue("inherited"), current.inherited),
+                    ))
+                    val edit = JsonObject(body + mapOf(
+                        "config" to withWorkSettings(body.getValue("config"), current.effective),
+                        "expected" to previous,
+                    ))
+                    JsonInstant.decodeFromJsonElement(CollaborationEdit.serializer(), edit)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
                     throw BadRequestException("Invalid collaboration configuration")
                 }
-                val source = if (scope == "conversations") conversation(id) else null
-                val owner = assistant(source?.assistantId ?: id)
-                val current = snapshot(owner, source)
                 if (request.expected.copy(
                         problems = current.problems, previewKey = current.previewKey,
                         legacyBoard = current.legacyBoard, boardLocked = current.boardLocked,
                     ) != current
                 ) {
                     throw ConflictException("Collaboration settings changed")
+                }
+                if ((request.config ?: current.inherited).workOptions() != current.effective.workOptions()) {
+                    val config = authConfigProvider?.invoke() ?: throw WebCliControlForbiddenException()
+                    if (!call.canAccessConversationDetails(config)) throw WebCliControlForbiddenException()
                 }
                 try {
                     if (source == null) settings.updateAssistantCollaboration(id, request.config, owner)

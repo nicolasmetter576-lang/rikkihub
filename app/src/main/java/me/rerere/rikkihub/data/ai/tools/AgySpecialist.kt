@@ -19,6 +19,7 @@ import me.rerere.ai.core.ToolProgressException
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.toMetadata
+import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.UsageRecorder
 import me.rerere.rikkihub.data.ai.UsageSource
 import me.rerere.rikkihub.data.board.BoardAgyHost
@@ -26,11 +27,14 @@ import me.rerere.rikkihub.data.board.CompanionRoute
 import me.rerere.rikkihub.data.board.completedAgyTurn
 import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.data.cli.AcpOpenResult
 import me.rerere.rikkihub.data.cli.BridgeTool
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.service.applyCliChoices
 import me.rerere.rikkihub.service.ContextPolicy
 import me.rerere.rikkihub.service.ContextRun
+import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.utils.JsonInstant
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.EmptyCoroutineContext
@@ -51,12 +55,19 @@ internal suspend fun runAgySpecialist(
     policy: ContextPolicy = ContextPolicy(),
 ): List<UIMessagePart> {
     val started = System.currentTimeMillis()
+    val work = currentCoroutineContext()[WorkRun]
+    val attempts = work?.let { it.ledger.attempts(it.task.id).filter { prior -> prior.attempt < it.task.attempt } }.orEmpty()
+    val consumedSteps = attempts.sumOf { it.steps }
+    work?.let { it.ledger.linkRecord(it.task, "SUBAGENT_LOG", run.runId) }
+    val previous = attempts.filter { it.sessionId != null }.maxByOrNull { it.attempt }
+    val remaining = preset.maxSteps - consumedSteps
     val title = request.description ?: request.prompt.replace('\n', ' ').take(80)
     val preamble = run.preamble(
         if (tools.any { it.workspaceIdentity != null }) SUBAGENT_WORKER_PREAMBLE else SPECIALIST_WORKER_PREAMBLE,
         agy = true,
     )
-    val system = policy.instructions(preamble + "\n\n" + preset.systemPrompt)
+    val identity = if (preset.id == GENERIC_EXPERT_ID) preamble else preamble + "\n\n" + preset.systemPrompt
+    val system = route.agyWorkspaceInstructions(policy.instructions(identity), tools)
     val prompt = run.prompt(request)
     currentCoroutineContext()[ContextRun]?.let { record ->
         record.add("prompt", preset.name, system, run.runId)
@@ -65,6 +76,7 @@ internal suspend fun runAgySpecialist(
     val user = UIMessage.user(prompt)
     val lock = Any()
     val steps = AtomicInteger()
+    val revision = AtomicInteger()
     var model = target.cli.modelId
     var totalTokens: Long? = null
     val reply = AcpParts.Transcript()
@@ -72,7 +84,7 @@ internal suspend fun runAgySpecialist(
     suspend fun record(status: String, error: String? = null): SubagentRunResult {
         val transcript = run.transcript(listOf(user, synchronized(lock) { reply.snapshot() }), status)
         val now = System.currentTimeMillis()
-        val running = status == "running"
+        val running = status == "running" || status == "waiting"
         val (used, paths) = collectSubagentStats(transcript, status == "step_limit")
         val report = if (running) "" else error ?: lastAssistantText(transcript)
         val result = SubagentRunResult(
@@ -82,7 +94,7 @@ internal suspend fun runAgySpecialist(
             editedPaths = paths,
             truncated = report.length > 4000,
             logPath = "/${FileFolders.SUBAGENT_RUNS}/${run.runId}.json",
-            stepCount = steps.get().coerceAtMost(preset.maxSteps) + if (status == "ok") 1 else 0,
+            stepCount = (consumedSteps + steps.get() + if (status == "ok") 1 else 0).coerceAtMost(preset.maxSteps),
             title = title,
             error = error,
             modelId = model,
@@ -122,11 +134,16 @@ internal suspend fun runAgySpecialist(
     suspend fun update() {
         run.requireCurrent()
         val snapshot = record("running")
+        if (work != null) {
+            work.checkpoint(lastAssistantText(listOf(synchronized(lock) { reply.snapshot() })))
+            work.ledger.recordSteps(work.task, steps.get())
+        }
         progress?.publishMetadata(snapshot.toSubagentMetadata().toMetadata())
     }
 
     suspend fun turn() = host.lease(target) { lease ->
         run.requireCurrent()
+        check(remaining > 0)
         supervisorScope {
             val turn = this
             val exposed = AcpLocalBridge.buildExposedTools(nativeTools = tools.map { tool ->
@@ -141,7 +158,7 @@ internal suspend fun runAgySpecialist(
                         val task = turn.async(call ?: EmptyCoroutineContext) {
                             run.requireCurrent()
                             check(!tool.needsApproval(args))
-                            check(steps.incrementAndGet() < preset.maxSteps) { "Specialist step limit reached." }
+                            check(steps.incrementAndGet() < remaining) { "Specialist step limit reached." }
                             val execution = call?.execution ?: ToolExecutionContext(Uuid.random().toString()) {}
                             tool.executeWithContext?.invoke(args, execution) ?: tool.execute(args)
                         }
@@ -153,20 +170,36 @@ internal suspend fun runAgySpecialist(
                     },
                 )
             })
-            val session = lease.open(null, "rikkihub-specialist-${run.runId}", system, exposed) { emptyList() }
+            val registered = AcpLocalBridge.withManagedTools(exposed, policy.disabledTools)
+            val session = lease.open(previous?.sessionId, "rikkihub-specialist-${run.runId}", system, registered) { emptyList() }
             try {
                 applyCliChoices(session.channel, target.cli)
                 run.requireCurrent()
                 val pending = async {
-                    session.prompt(prompt) { change ->
+                    val limit = context.getString(R.string.collab_status_agy_limit)
+                    fun accept(change: kotlinx.serialization.json.JsonObject) {
                         synchronized(lock) { reply.ingest(change) }
+                        revision.incrementAndGet()
                     }
+                    if (work?.resuming == true) {
+                        if (previous != null && session.opened is AcpOpenResult.Created) {
+                            currentCoroutineContext()[ContextRun]?.add("status", "原会话不可用", "根据任务与已保存进度重建。", run.runId)
+                        }
+                        session.prompt(listOf(work.resource()), directCommand = null, limitError = limit, onUpdate = ::accept)
+                    } else session.prompt(prompt, limit, ::accept)
                 }
+                var published = 0
                 while (withTimeoutOrNull(SUBAGENT_PROGRESS_FLUSH_INTERVAL_MS) { pending.join() } == null) {
-                    check(steps.get() < preset.maxSteps)
-                    update()
+                    check(steps.get() < remaining)
+                    val current = revision.get()
+                    if (current != published) {
+                        update()
+                        published = current
+                    } else run.requireCurrent()
                 }
                 val result = pending.await()
+                work?.checkAgy(result)
+                if (work != null) work.ledger.recordSteps(work.task, steps.get() + if (work.waiting) 0 else 1)
                 model = session.channel.runtime.value.currentModelId ?: target.cli.modelId
                 result.tokenUsage()?.let { usage ->
                     totalTokens = usage.totalTokens.toLong()
@@ -181,9 +214,10 @@ internal suspend fun runAgySpecialist(
                     )
                 }
                 run.requireCurrent()
+                if (work?.waiting == true) return@supervisorScope
                 synchronized(lock) {
                     val snapshot = reply.snapshot()
-                    check(steps.get() < preset.maxSteps && completedAgyTurn(result, snapshot))
+                    check(steps.get() < remaining && completedAgyTurn(result, snapshot))
                     check(lastAssistantText(listOf(snapshot)).isNotBlank())
                     reply.finish("[${result.stopReason}]")
                 }
@@ -196,27 +230,43 @@ internal suspend fun runAgySpecialist(
 
     val result = try {
         update()
-        val completed = withTimeoutOrNull(150_000L) {
-            turn()
-            true
-        } == true
-        if (!completed) record("timeout", "The Antigravity specialist timed out.")
-        else {
-            val error = run.complete(listOf(user, synchronized(lock) { reply.snapshot() }))
-            withContext(NonCancellable) {
-                if (error == null) record("ok") else record("error", error)
-            }
+        turn()
+        val transcript = listOf(user, synchronized(lock) { reply.snapshot() })
+        if (work?.waiting == true) {
+            work.checkpoint(lastAssistantText(transcript))
+            check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(transcript)))
+            return resultParts(record("waiting"))
+        }
+        val error = run.complete(transcript)
+        withContext(NonCancellable) {
+            if (error == null) {
+                work?.original(lastAssistantText(run.transcript(transcript, "ok")))
+                record("ok")
+            } else record("error", error)
         }
     } catch (e: CancellationException) {
-        withContext(NonCancellable) { record("cancelled", "The specialist was cancelled.") }
+        withContext(NonCancellable) {
+            record("cancelled", "The specialist was cancelled.")
+            work?.checkpoint(lastAssistantText(listOf(synchronized(lock) { reply.snapshot() })))
+        }
         throw e
     } catch (e: ToolProgressException) {
         withContext(NonCancellable) { record("interrupted", "Specialist progress was interrupted.") }
         throw e
-    } catch (_: Exception) {
-        if (steps.get() >= preset.maxSteps) record("step_limit", "The specialist reached its step limit.")
+    } catch (failure: Exception) {
+        if (work != null) {
+            work.checkpoint(lastAssistantText(listOf(synchronized(lock) { reply.snapshot() })))
+            if (work.waiting || work.uncertain || work.resuming) {
+                record("interrupted", "The specialist's continuation could not be confirmed.")
+                throw failure
+            }
+        }
+        if (steps.get() >= remaining) record("step_limit", "The specialist reached its step limit.")
         else record("error", "The Antigravity specialist could not finish. Check the model and permissions, then retry.")
     }
     progress?.publishMetadata(result.toSubagentMetadata().toMetadata())
-    return resultParts(result)
+    if (work != null) return resultParts(result)
+    return specialistResultParts(result) {
+        run.transcript(listOf(user, synchronized(lock) { reply.snapshot() }), result.status)
+    }
 }

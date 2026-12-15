@@ -20,6 +20,18 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
   get,
 ) => ({
   drafts: {},
+  homeDraftKeys: {},
+  firstSends: {},
+  chatPath: "/",
+  chatFolder: null,
+  search: null,
+  jump: null,
+  readingPosition: null,
+  setDraftTitle: (key, title) => {
+    set(({ drafts }) => ({
+      drafts: { ...drafts, [key]: { ...getDraft(drafts, key), title } },
+    }));
+  },
   setText: (conversationId, text) => {
     set((state) => {
       const draft = getDraft(state.drafts, conversationId);

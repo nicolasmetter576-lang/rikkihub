@@ -4,9 +4,9 @@ import androidx.annotation.StringRes
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.mutableStateMapOf
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
-import me.rerere.ai.ui.UIMessagePart
-import me.rerere.rikkihub.data.repository.NoteTitle
 import me.rerere.rikkihub.ui.hooks.ChatInputState
 import me.rerere.rikkihub.ui.pages.notes.NotePage
 import me.rerere.rikkihub.ui.pages.notes.NotePaste
@@ -20,8 +20,6 @@ import me.rerere.rikkihub.ui.components.ui.toast.ToasterState
 import me.rerere.rikkihub.ui.pages.setting.SettingAssistiveBallPage
 import me.rerere.rikkihub.ui.pages.setting.SettingRootPrivilegePage
 import me.rerere.rikkihub.utils.navigateToChatPage
-import kotlinx.coroutines.CancellationException
-import me.rerere.rikkihub.data.files.FilesManager
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
@@ -254,20 +252,7 @@ class RouteActivity : ComponentActivity() {
     private var readyForAssistiveRequests = false
     private val assistiveTokens = ArrayDeque<String>()
     internal val assistiveCommands = MutableStateFlow<PendingAssistiveChatCommand?>(null)
-    private val noteDraftFiles by inject<FilesManager>()
-    private val appScope by inject<AppScope>()
-    private val noteInputs = mutableMapOf<Uuid, ChatInputState>()
-    private val pendingNotePastes = mutableMapOf<Uuid, MutableList<NoteDraftInsertion>>()
-
-    private data class NoteDraftInsertion(
-        val text: String? = null,
-        val files: List<FilesManager.LocalAttachment> = emptyList(),
-    ) {
-        fun insert(input: ChatInputState) {
-            if (text != null) input.insertTextAtSelection(text)
-            else input.addFiles(files.map { it.part as UIMessagePart.Document })
-        }
-    }
+    private val noteInputs = mutableStateMapOf<Uuid, ChatInputState>()
 
     private var assistiveToaster: ToasterState? = null
     internal var assistiveScreen: Screen? = null
@@ -338,47 +323,24 @@ class RouteActivity : ComponentActivity() {
 
     internal fun bindNoteInput(id: Uuid, input: ChatInputState) {
         noteInputs[id] = input
-        deliverNotePastes(id)
     }
 
     internal fun unbindNoteInput(id: Uuid, input: ChatInputState) {
         noteInputs.remove(id, input)
     }
 
-    internal fun pasteNotes(id: Uuid, paste: NotePaste) {
-        lifecycleScope.launch {
-            try {
-                val insertion = when (paste) {
-                    is NotePaste.Text -> NoteDraftInsertion(text = paste.text)
-                    is NotePaste.Files -> {
-                        val contents = paste.notes.map { it.content }
-                        val names = NoteTitle.attachmentNames(contents)
-                        NoteDraftInsertion(files = noteDraftFiles.createChatMarkdownAttachments(names.zip(contents)))
-                    }
-                }
-                pendingNotePastes.getOrPut(id) { mutableListOf() }.add(insertion)
-                deliverNotePastes(id)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                showAssistiveMessage(R.string.note_paste_failed)
-            }
+    internal suspend fun pasteNotes(id: Uuid, paste: NotePaste, isCurrent: () -> Boolean): Boolean {
+        // A floating picker can open before the chat finishes restoring its input.
+        val (active, input) = snapshotFlow {
+            val target = (navStack?.lastOrNull() as? Screen.Chat)?.id
+            (target == id.toString() && isCurrent()) to noteInputs[id]
+        }.first { (matches, bound) -> !matches || bound != null }
+        if (!active || input == null) return false
+        when (paste) {
+            is NotePaste.Text -> input.insertTextAtSelection(paste.text)
+            is NotePaste.Files -> input.addFiles(paste.documents)
         }
-    }
-
-    private fun deliverNotePastes(id: Uuid) {
-        if ((navStack?.lastOrNull() as? Screen.Chat)?.id != id.toString()) return
-        val input = noteInputs[id] ?: return
-        pendingNotePastes.remove(id)?.forEach { it.insert(input) }
-    }
-
-    override fun onDestroy() {
-        val unused = pendingNotePastes.values.flatten().flatMap { it.files }
-        pendingNotePastes.clear()
-        if (unused.isNotEmpty()) appScope.launch {
-            for (file in unused) noteDraftFiles.deleteManagedUpload(file.file.id)
-        }
-        super.onDestroy()
+        return true
     }
 
     internal fun takeAssistiveCommand(request: PendingAssistiveChatCommand): Boolean {
@@ -643,7 +605,6 @@ class RouteActivity : ComponentActivity() {
             snapshotFlow { backStack.lastOrNull() as? Screen }.collect { screen ->
                 if (screen != assistiveScreen) chatInputTop = null
                 assistiveScreen = screen
-                if (screen is Screen.Chat) deliverNotePastes(Uuid.parse(screen.id))
                 if (screen !is Screen.WorkspaceDeviceDirectory) assistiveDeviceEditing = false
                 assistiveBalls.activityLayoutChanged(this@RouteActivity)
             }
@@ -1096,6 +1057,11 @@ class RouteActivity : ComponentActivity() {
                             }
                         }
                     )
+                    if (pendingReceipt == null && !showUndoRestartDialog && migrationState !is MigrationState.Migrating) {
+                        org.koin.compose.koinInject<me.rerere.rikkihub.service.ChatService>().work?.let {
+                            me.rerere.rikkihub.ui.pages.chat.WorkRecoveryDialog(it)
+                        }
+                    }
                     if (BuildConfig.DEBUG) {
                         Text(
                             text = "[开发模式]",

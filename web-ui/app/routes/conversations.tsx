@@ -3,12 +3,14 @@ import * as React from "react";
 import { useQuery } from "@tanstack/react-query";
 
 import { useNavigate, useParams } from "react-router";
+import { useStickToBottomContext } from "use-stick-to-bottom";
 
 import {
   ConversationQuickJump,
   MAX_QUICK_JUMP_ITEMS,
   getConversationMessageAnchorId,
   scrollToConversationMessage,
+  scrollToMatch,
 } from "~/components/conversation-quick-jump";
 import { ConversationQueuePanel } from "~/components/conversation-queue-panel";
 import {
@@ -16,6 +18,8 @@ import {
 } from "~/components/companion-panel";
 import { SpecialistMemoryReviews } from "~/components/specialist-memory-reviews";
 import { useCompanion } from "~/hooks/use-companion";
+import { WorkPanel, WorkProgress, WorkToggle } from "~/components/work-panel";
+import { useWork, type WorkVersion } from "~/hooks/use-work";
 import { ConversationSettingsMenu } from "~/components/conversation-settings-menu";
 import { CONVERSATION_SIDEBAR_STYLE, ConversationSidebar } from "~/components/conversation-sidebar";
 import {
@@ -47,8 +51,7 @@ import { CreatorProposalsButton } from "~/components/creator-proposals";
 import { ConversationNotices } from "~/components/conversation-notices";
 import { conversationSizeInfo, lastContextTokens } from "~/lib/conversation-size";
 import { isCreatorConversation } from "~/lib/creator-proposals";
-import { collectLocalAttachmentUrls } from "@overlay/lib/draft-attachments";
-import { useAttachmentDraftLeases } from "@overlay/hooks/use-attachment-draft-leases";
+import { MessageParts } from "~/components/message/message-part";
 import { ChatMessage } from "~/components/message/chat-message";
 import { ConversationLockCard, useConversationLockCards } from "@overlay/components/workspace/conversation-lock-card";
 import { WorkspaceImageProvider } from "~/components/markdown/workspace-image-context";
@@ -94,7 +97,7 @@ import { extractErrorMessage } from "~/lib/error";
 import api, { ApiError, sse } from "~/services/api";
 import { subscribeToEvent } from "~/services/events";
 import { createConversationStream } from "~/lib/conversation-stream";
-import { useChatInputStore, useAppStore, useSettingsStore } from "~/stores";
+import { type Draft, useChatInputStore, useAppStore, useSettingsStore } from "~/stores";
 import { displayScriptsSignature } from "@overlay/lib/tavern";
 import { ActiveCharacterContext, useActiveCharacter } from "@overlay/hooks/use-active-character";
 import {
@@ -111,10 +114,11 @@ import {
   type MessageNodeDto,
   type MessageDto,
   type ProviderModel,
+  type SendMessageRequest,
   type Settings,
   type UIMessagePart,
 } from "~/types";
-import { Folder, Loader2, LogOut, MessageSquare, RotateCw, Terminal, X } from "lucide-react";
+import { Check, Folder, Loader2, LogOut, MessageSquare, RotateCw, Terminal, X } from "lucide-react";
 import Logo from "~/components/logo";
 import type { GroupImperativeHandle } from "react-resizable-panels";
 import { useTranslation } from "react-i18next";
@@ -161,6 +165,8 @@ interface EditDraft {
 }
 
 interface EditingSession {
+  conversationId: string;
+  key: string;
   messageId: string;
   sourceParts: UIMessagePart[];
   textPartIndex: number | null;
@@ -168,6 +174,11 @@ interface EditingSession {
 
 function createHomeDraftId() {
   return `home-${uuidv4()}`;
+}
+
+function hasHomeDraft(draft: Draft | undefined): draft is Draft {
+  return Boolean(draft && (draft.title || draft.text || draft.parts.length ||
+    draft.modeInjectionIds?.length || draft.lorebookIds?.length || draft.diceIds?.length));
 }
 
 function truncatePreviewText(value: string, maxLength = 48): string {
@@ -292,10 +303,25 @@ function toEditDraft(message: MessageDto): EditDraft | null {
   };
 }
 
-function shouldDeleteAttachmentFileOnRemove(part: UIMessagePart): boolean {
-  if (!part.metadata) return true;
+// An accepted or interrupted request may already reference the upload in a saved message.
+// The image detail toggle replaces the part but keeps its metadata.
+const submittedUploads = new WeakSet<object>();
 
-  return part.metadata[EDIT_DRAFT_ATTACHMENT_MARK] !== true;
+function protectSubmittedUploads(parts: UIMessagePart[]) {
+  for (const part of parts) {
+    if (part.metadata?.fileId != null) submittedUploads.add(part.metadata);
+  }
+}
+
+function shouldDeleteAttachmentFileOnRemove(part: UIMessagePart): boolean {
+  if (part.metadata && (part.metadata[EDIT_DRAFT_ATTACHMENT_MARK] || submittedUploads.has(part.metadata))) return false;
+  const fileId = part.metadata?.fileId;
+  const { drafts, firstSends } = useChatInputStore.getState();
+  if (fileId == null) return true;
+  if (Object.values(firstSends).some(send => send.draft.parts.some(other => other.metadata?.fileId === fileId))) return false;
+  return !Object.values(drafts).some(draft =>
+    draft.parts.some(other => other !== part && other.metadata?.fileId === fileId)
+  );
 }
 
 function stripEditDraftMetadata(parts: UIMessagePart[]): UIMessagePart[] {
@@ -381,8 +407,17 @@ function useConversationDetail(
   // A fresh store for every visit masks the previous conversation during render,
   // not one effect later. Even A -> B -> A cannot reuse A's old callbacks/state.
   const stream = React.useMemo(() => createConversationStream(activeId, {
+    awaitingFirstSave: Boolean(activeId && useAppStore.getState().firstSends?.[activeId]),
     connect: (handlers, signal) => sse(`conversations/${activeId}/stream`, handlers, { signal }),
-    onSummary: (conversation) => callbacks.current.updateSummary(toConversationSummaryUpdate(conversation)),
+    onSummary: (conversation) => {
+      const { firstSends } = useAppStore.getState();
+      if (firstSends?.[conversation.id]) {
+        const next = { ...firstSends };
+        delete next[conversation.id];
+        useAppStore.setState({ firstSends: next });
+      }
+      callbacks.current.updateSummary(toConversationSummaryUpdate(conversation));
+    },
     onClock: (serverTime) => useAppStore.getState().setClockOffset(serverTime),
     onGenerationError: () => {
       callbacks.current.onStreamError?.();
@@ -440,6 +475,7 @@ function useDraftInputController({
   isHomeRoute,
   currentAssistantId,
   homeDraftId,
+  editKey,
   setHomeDraftId,
   useConversationPromptInjection,
   folderId,
@@ -450,14 +486,15 @@ function useDraftInputController({
   isHomeRoute: boolean;
   currentAssistantId: string | null;
   homeDraftId: string;
-  setHomeDraftId: React.Dispatch<React.SetStateAction<string>>;
+  editKey?: string;
+  setHomeDraftId: (key: string) => void;
   useConversationPromptInjection: boolean;
   /** 侧边栏当前选中的文件夹；新会话的首条消息归入它 */
   folderId: string | null;
   navigate: ReturnType<typeof useNavigate>;
   refreshList: () => void;
 }) {
-  const draftKey = activeId ?? (isHomeRoute ? homeDraftId : null);
+  const draftKey = editKey ?? activeId ?? (isHomeRoute && currentAssistantId ? homeDraftId : null);
   const draft = useChatInputStore(
     React.useCallback((state) => (draftKey ? state.drafts[draftKey] : undefined), [draftKey]),
   );
@@ -466,7 +503,7 @@ function useDraftInputController({
   const addDraftParts = useChatInputStore((state) => state.addParts);
   const removeDraftPart = useChatInputStore((state) => state.removePartAt);
   const getSubmitParts = useChatInputStore((state) => state.getSubmitParts);
-  const clearDraft = useChatInputStore((state) => state.clearDraft);
+
 
   const activeHome = React.useRef<{ key: string; assistantId: string | null } | null>(null);
   React.useLayoutEffect(() => {
@@ -489,22 +526,28 @@ function useDraftInputController({
   const handleAddInputParts = React.useCallback(
     (parts: UIMessagePart[]) => {
       if (!draftKey || parts.length === 0) return;
+      // A late upload still belongs to its original assistant, unless that draft was discarded.
+      const store = useChatInputStore.getState();
+      if (editKey && !store.drafts[editKey]) return;
+      if (!activeId && currentAssistantId && (store.homeDraftKeys[currentAssistantId] ?? `home-${currentAssistantId}`) !== draftKey) return;
       addDraftParts(draftKey, parts);
     },
-    [addDraftParts, draftKey],
+    [activeId, addDraftParts, currentAssistantId, draftKey, editKey],
   );
 
   const handleRemoveInputPart = React.useCallback(
-    (index: number) => {
+    (index: number, part: UIMessagePart) => {
       if (!draftKey) return;
-      removeDraftPart(draftKey, index);
+      const parts = useChatInputStore.getState().drafts[draftKey]?.parts;
+      if (!parts) return;
+      removeDraftPart(draftKey, parts[index] === part ? index : parts.indexOf(part));
     },
     [draftKey, removeDraftPart],
   );
 
   const handleSubmit = React.useCallback(
     async (answer = true, previewToken?: string) => {
-      if (!draftKey) return;
+      if (!draftKey || editKey || (!activeId && !currentAssistantId)) return;
 
       const store = useChatInputStore.getState();
       const parts = store.getSubmitParts(draftKey);
@@ -512,14 +555,22 @@ function useDraftInputController({
 
       const submitted = store.drafts[draftKey];
       const conversationId = activeId ?? uuidv4();
+      protectSubmittedUploads(parts);
       await api.post<{ status: string }>(`conversations/${conversationId}/messages`, {
         parts,
         answer,
         previewToken,
+        ...(!activeId && currentAssistantId ? { expectedAssistantId: currentAssistantId } : {}),
+        ...(!activeId && submitted.title ? { initialTitle: submitted.title } : {}),
         ...(!activeId && folderId ? { folderId } : {}),
         ...(!activeId && useConversationPromptInjection
           ? store.getPromptInjectionIds(draftKey)
           : {}),
+      } satisfies SendMessageRequest).catch(error => {
+        if (error instanceof ApiError && error.errorCode === "ASSISTANT_CHANGED") {
+          throw new Error(i18n.t("page:conversations.assistant_changed"));
+        }
+        throw error;
       });
 
       if (activeId) {
@@ -528,19 +579,25 @@ function useDraftInputController({
       }
 
       const home = activeHome.current;
-      const sameHome = home?.key === draftKey;
-      const assistantChanged = sameHome && home.assistantId !== currentAssistantId;
-      const targetDraft = useChatInputStore.getState().drafts[conversationId];
-      store.finishDraftSubmission(
-        draftKey,
-        assistantChanged || targetDraft ? draftKey : conversationId,
-        submitted,
-      );
-      if (!sameHome || assistantChanged) return;
+      if (!currentAssistantId) return;
+      const sameHome = home?.key === draftKey && home.assistantId === currentAssistantId;
+      const { drafts, firstSends } = useChatInputStore.getState();
+      const current = drafts[draftKey];
+      if (!current) return;
+      const targetDraft = drafts[conversationId];
+      // Only plain follow-up typing in the still-visible composer should move to the new chat.
+      const keepHome = current !== submitted && (!sameHome || !!targetDraft || current.title !== submitted.title ||
+        current.modeInjectionIds !== submitted.modeInjectionIds || current.lorebookIds !== submitted.lorebookIds ||
+        current.diceIds !== submitted.diceIds);
+      if (!keepHome) store.finishDraftSubmission(draftKey, conversationId, submitted);
+      useChatInputStore.setState({
+        firstSends: { ...firstSends, [conversationId]: { assistantId: currentAssistantId, draft: submitted } },
+      });
+      if (!sameHome) return;
       if (targetDraft) {
         toast.info(i18n.t("input:chat.draft_conflict"));
       } else {
-        setHomeDraftId(createHomeDraftId());
+        if (!keepHome) setHomeDraftId(createHomeDraftId());
         navigate(`/c/${conversationId}`);
       }
       refreshList();
@@ -549,6 +606,7 @@ function useDraftInputController({
       activeId,
       currentAssistantId,
       draftKey,
+      editKey,
       folderId,
       navigate,
       refreshList,
@@ -557,21 +615,6 @@ function useDraftInputController({
     ],
   );
 
-  const replaceDraft = React.useCallback(
-    (text: string, parts: UIMessagePart[]) => {
-      if (!draftKey) return;
-      clearDraft(draftKey);
-      setDraftText(draftKey, text);
-      addDraftParts(draftKey, parts);
-    },
-    [addDraftParts, clearDraft, draftKey, setDraftText],
-  );
-
-  const clearCurrentDraft = React.useCallback(() => {
-    if (!draftKey) return;
-    clearDraft(draftKey);
-  }, [clearDraft, draftKey]);
-
   const getCurrentSubmitParts = React.useCallback(() => {
     if (!draftKey) return [];
     return getSubmitParts(draftKey);
@@ -579,14 +622,13 @@ function useDraftInputController({
 
   return {
     draftKey,
+    hasDraft: hasHomeDraft(draft),
     inputText,
     inputAttachments,
     handleInputTextChange,
     handleAddInputParts,
     handleRemoveInputPart,
     handleSubmit,
-    replaceDraft,
-    clearCurrentDraft,
     getCurrentSubmitParts,
   };
 }
@@ -950,6 +992,18 @@ export function CliSessionBadge({
                             {previewData.preview.allowedBuiltinTools.length} · Stripped{" "}
                             {previewData.preview.strippedBuiltinTools.length}
                           </div>
+                          {!!previewData.preview.allowedBuiltinTools.length && <p className="break-words">
+                            {t("work.nativeTools")} · {previewData.preview.allowedBuiltinTools.join(", ")}
+                          </p>}
+                          {!!previewData.preview.bridgedMcpTools.length && <p className="break-words">
+                            {t("work.extensions")} · {previewData.preview.bridgedMcpTools.join(", ")}
+                          </p>}
+                          {!!previewData.preview.nativeSkills?.length && <p className="break-words">
+                            {t("work.nativeSkills")} · {previewData.preview.nativeSkills.join(", ")}
+                          </p>}
+                          {!!previewData.preview.platformDeclarations?.length && <p className="break-words text-muted-foreground">
+                            {t("work.platform")} · {previewData.preview.platformDeclarations.join(", ")}
+                          </p>}
                           <AgySpecialistPreview preview={previewData.preview} />
                           {previewData.limited && <p className="text-muted-foreground">{t("context.forbidden")}</p>}
                           {previewData.trace.available ? (
@@ -1032,6 +1086,37 @@ export function CliSessionBadge({
       ) : null}
     </div>
   );
+}
+
+function ReadingPosition({ id }: { id: string }) {
+  const { scrollRef, stopScroll } = useStickToBottomContext();
+  React.useLayoutEffect(() => {
+    const viewport = scrollRef.current;
+    if (!viewport) return;
+    const saved = useChatInputStore.getState().readingPosition;
+    const jumping = useChatInputStore.getState().jump?.id === id;
+    const frame = requestAnimationFrame(() => {
+      if (jumping || saved?.conversationId !== id) return;
+      const anchor = document.getElementById(saved.anchorId);
+      if (anchor && viewport.contains(anchor)) {
+        stopScroll();
+        viewport.scrollTop += anchor.getBoundingClientRect().top - viewport.getBoundingClientRect().top - saved.offset;
+      }
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      const top = viewport.getBoundingClientRect().top;
+      const atEnd = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 4;
+      const anchor = !atEnd && Array.from(viewport.querySelectorAll('[id^="message-anchor-"]'))
+        .find(element => element.getBoundingClientRect().bottom > top);
+      useChatInputStore.setState({
+        readingPosition: anchor
+          ? { conversationId: id, anchorId: anchor.id, offset: anchor.getBoundingClientRect().top - top }
+          : null,
+      });
+    };
+  }, [id, scrollRef, stopScroll]);
+  return null;
 }
 
 const ConversationTimeline = React.memo(
@@ -1235,6 +1320,7 @@ const ConversationTimeline = React.memo(
           )}
         </ConversationContent>
 
+        {visible && activeId && <ReadingPosition id={activeId} />}
         {canQuickJump ? (
           <ConversationQuickJump
             items={selectedNodeMessages.map(({ message }) => ({
@@ -1270,6 +1356,64 @@ export default function ConversationsPage() {
         <ConversationsPageInner />
       </CompanionDraftProvider>
     </WorkbenchProvider>
+  );
+}
+
+function ChatTitle({ title, fallback, onSave, cli, disabled }: {
+  title: string;
+  fallback: string;
+  onSave: (value: string) => Promise<void>;
+  cli: boolean;
+  disabled: boolean;
+}) {
+  const { t } = useTranslation();
+  const [value, setValue] = React.useState<string | null>(null);
+  const [saving, setSaving] = React.useState(false);
+  const trigger = React.useRef<HTMLButtonElement>(null);
+  const wasEditing = React.useRef(false);
+  const editing = value !== null;
+  React.useLayoutEffect(() => {
+    if (wasEditing.current && !editing && document.activeElement === document.body) {
+      trigger.current?.focus({ preventScroll: true });
+    }
+    wasEditing.current = editing;
+  }, [editing]);
+  if (value === null) {
+    return (
+      <button ref={trigger} type="button" data-testid="chat-header-title" className={cn("min-w-0 shrink-0 truncate text-left text-sm font-semibold", cli ? "max-w-[45%]" : "max-w-[65%]")}
+        aria-label={t("conversation_sidebar.edit_title") + " · " + (title || fallback)}
+        disabled={disabled} onClick={() => setValue(title)}>
+        {title || fallback}
+      </button>
+    );
+  }
+  return (
+    <form className="flex min-w-0 flex-1 items-center gap-1" onSubmit={async event => {
+      event.preventDefault();
+      if (saving) return;
+      if (!value.trim()) {
+        toast.error(t("conversation_sidebar.title_empty"));
+        return;
+      }
+      setSaving(true);
+      try {
+        if (value.trim() !== title) await onSave(value.trim());
+        setValue(null);
+      } catch {
+        toast.error(t("conversation_sidebar.title_update_failed"));
+      } finally {
+        setSaving(false);
+      }
+    }}>
+      <input className="min-w-0 flex-1 rounded border bg-background px-2 py-1 text-sm text-foreground"
+        aria-label={t("conversation_sidebar.edit_title_prompt")} autoFocus value={value}
+        onChange={event => setValue(event.target.value)} disabled={saving}
+        onKeyDown={event => {
+          if (event.key === "Escape" && !event.nativeEvent.isComposing) setValue(null);
+        }}/>
+      <Button type="submit" size="icon-sm" disabled={saving} aria-label={t("settings:common.save")}><Check /></Button>
+      <Button type="button" variant="ghost" size="icon-sm" disabled={saving} aria-label={t("settings:common.cancel")} onClick={() => setValue(null)}><X /></Button>
+    </form>
   );
 }
 
@@ -1309,13 +1453,64 @@ function ConversationsPageInner() {
     folderId: selectedFolderId,
   });
 
-  const [homeDraftId, setHomeDraftId] = React.useState(() => createHomeDraftId());
-  const [editingSession, setEditingSession] = React.useState<EditingSession | null>(null);
+  const work = useWork(activeId ?? undefined);
+  const owner = currentAssistantId ?? "";
+  const homeDraftId = useChatInputStore(state => state.homeDraftKeys[owner]) ?? `home-${owner}`;
+  const setHomeDraftId = React.useCallback((key: string) => {
+    useChatInputStore.setState(({ homeDraftKeys }) => ({
+      homeDraftKeys: { ...homeDraftKeys, [owner]: key },
+    }));
+  }, [owner]);
+  const [discardDraft, setDiscardDraft] = React.useState<Draft | null>(null);
+  const pendingFirstSend = useChatInputStore(state => Object.keys(state.firstSends).find(
+    id => state.firstSends[id].assistantId === currentAssistantId,
+  ));
+  const restoreFirstSend = React.useCallback((id: string) => {
+    const { drafts, firstSends } = useChatInputStore.getState();
+    const send = firstSends[id];
+    if (!send) return;
+    if (send.assistantId !== currentAssistantId || hasHomeDraft(drafts[homeDraftId])) {
+      toast.warning(t("conversations.first_send_unconfirmed"));
+      return;
+    }
+    // If the first save failed, follow-up text must not be stranded on the missing chat.
+    if (hasHomeDraft(drafts[id])) {
+      const next = { ...drafts, [homeDraftId]: drafts[id] };
+      delete next[id];
+      useChatInputStore.setState({ drafts: next });
+      toast.warning(t("conversations.first_send_unconfirmed"));
+      return;
+    }
+    const next = { ...firstSends };
+    delete next[id];
+    useChatInputStore.setState({ firstSends: next, drafts: { ...drafts, [homeDraftId]: send.draft } });
+    toast.warning(t("conversations.first_send_restored"));
+  }, [currentAssistantId, homeDraftId, t]);
+  React.useEffect(() => {
+    // A send accepted after leaving the page may never open a detail stream.
+    const { firstSends } = useChatInputStore.getState();
+    if (!Object.keys(firstSends).length) return;
+    const saved = conversations.filter(item => item.id !== activeId && firstSends[item.id]);
+    if (!saved.length) return;
+    const next = { ...firstSends };
+    for (const item of saved) delete next[item.id];
+    useChatInputStore.setState({ firstSends: next });
+  }, [conversations, activeId]);
+  const [editor, setEditingSession] = React.useState<EditingSession | null>(null);
+  const editingSession = editor?.conversationId === activeId ? editor : null;
+  React.useEffect(() => {
+    if (!editor) return;
+    return () => useChatInputStore.getState().clearDraft(editor.key);
+  }, [editor]);
+  React.useLayoutEffect(() => {
+    useChatInputStore.setState({ chatPath: routeId ? `/c/${routeId}` : "/" });
+  }, [routeId]);
   const [translatingIds, setTranslatingIds] = React.useState<ReadonlySet<string>>(
     () => new Set<string>(),
   );
   const translatingTimersRef = React.useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  const pendingScrollNodeIdRef = React.useRef<string | null>(null);
+  const jump = useChatInputStore(state => state.jump);
+  const [preview, setPreview] = React.useState<{ id: string; nodeId: string; messageId: string; query?: string } | null>(null);
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = React.useState(false);
   const [sidebarOpen, setSidebarOpen] = React.useState(() => readSidebarOpen());
   const handleSidebarOpenChange = React.useCallback((open: boolean) => {
@@ -1372,6 +1567,19 @@ function ConversationsPageInner() {
     syncStatus,
     syncNotice,
   } = useConversationDetail(activeId, updateConversationSummary, clearTranslating);
+  const previewNode = preview && detail?.id === preview.id ? detail.messages.find(n => n.id === preview.nodeId) : null;
+  const previewMessage = previewNode?.messages.find(m => m.id === preview?.messageId);
+  React.useEffect(() => {
+    if (syncStatus === "not-found" && activeId === routeId) {
+      if (activeId && useChatInputStore.getState().firstSends[activeId]) {
+        restoreFirstSend(activeId);
+      } else {
+        toast.info(t("conversations.jump_target_missing"));
+      }
+      setActiveId(null);
+      navigate("/", { replace: true });
+    }
+  }, [syncStatus, activeId, routeId, restoreFirstSend, navigate, setActiveId, t]);
   React.useEffect(() => {
     if (generationErrors.length > 0) clearTranslating();
   }, [generationErrors, clearTranslating]);
@@ -1487,12 +1695,10 @@ function ConversationsPageInner() {
   const [pendingStaleEdit, setPendingStaleEdit] = React.useState<{
     messageId: string;
     parts: ReturnType<typeof stripEditDraftMetadata>;
-    firstAffectedNodeId: string;
     affectedCount: number;
   } | null>(null);
   const [pendingStaleDelete, setPendingStaleDelete] = React.useState<{
     messageId: string;
-    firstAffectedNodeId: string;
     affectedCount: number;
   } | null>(null);
   const [pendingCascadeCheckpoint, setPendingCascadeCheckpoint] = React.useState<{
@@ -1576,34 +1782,26 @@ function ConversationsPageInner() {
 
   const {
     draftKey,
+    hasDraft,
     inputText,
     inputAttachments,
     handleInputTextChange,
     handleAddInputParts,
     handleRemoveInputPart,
     handleSubmit,
-    replaceDraft,
-    clearCurrentDraft,
     getCurrentSubmitParts,
   } = useDraftInputController({
     activeId,
     isHomeRoute,
     currentAssistantId,
     homeDraftId,
+    editKey: editingSession?.key,
     setHomeDraftId,
     useConversationPromptInjection: currentAssistant?.allowConversationPromptInjection === true,
     folderId: selectedFolderId,
     navigate,
     refreshList,
   });
-
-  // 未发送草稿附件续租：只对 draft 里的本地附件 URL 生效（文本不扫描），
-  // 编辑已发送消息走 replaceDraft 后同样被覆盖；附件增删时 urls 变化即换批。
-  const draftAttachmentUrls = React.useMemo(
-    () => collectLocalAttachmentUrls(inputAttachments),
-    [inputAttachments],
-  );
-  useAttachmentDraftLeases(draftAttachmentUrls);
 
   const activeConversation = conversations.find((item) => item.id === activeId);
   const chatSuggestions = detail?.chatSuggestions ?? EMPTY_SUGGESTIONS;
@@ -1621,29 +1819,24 @@ function ConversationsPageInner() {
   const displaySuggestions = showSuggestions ? chatSuggestions : EMPTY_SUGGESTIONS;
 
   const handleSelect = React.useCallback(
-    (id: string, nodeId?: string) => {
-      if (nodeId && activeId === id) {
-        // Conversation already loaded: jump straight to the hit node.
-        const node = detail?.messages.find((item) => item.id === nodeId);
-        const message = node?.messages[node.selectIndex] ?? node?.messages[0];
-        if (message) {
-          scrollToConversationMessage(message.id);
-        }
-      } else if (nodeId) {
-        pendingScrollNodeIdRef.current = nodeId;
-      } else {
-        pendingScrollNodeIdRef.current = null;
-      }
+    (id: string, nodeId?: string, messageId?: string, query?: string) => {
+      useChatInputStore.setState({ jump: nodeId ? { id, nodeId, messageId, query } : null });
+      setPreview(null);
       setActiveId(id);
       if (routeId !== id) {
         navigate(`/c/${id}`);
       }
     },
-    [activeId, detail?.messages, navigate, routeId, setActiveId],
+    [navigate, routeId, setActiveId],
   );
 
   React.useEffect(() => {
     setEditingSession(null);
+    setPendingStaleEdit(null);
+    setPendingStaleDelete(null);
+    setPendingCascadeCheckpoint(null);
+    setDiscardDraft(null);
+    setPreview(null);
     setContextTarget(null);
     setContextUsageOpen(false);
     setContextRecordsOpen(false);
@@ -1652,20 +1845,19 @@ function ConversationsPageInner() {
     clearTranslating();
   }, [activeId, clearTranslating]);
 
-  // Scroll to a search-hit message once the target conversation has loaded.
   React.useEffect(() => {
-    const nodeId = pendingScrollNodeIdRef.current;
-    if (!nodeId || !detail || detailLoading || detailError || detail.id !== activeId) return;
-    pendingScrollNodeIdRef.current = null;
-    const node = detail.messages.find((item) => item.id === nodeId);
-    const message = node ? (node.messages[node.selectIndex] ?? node.messages[0]) : undefined;
-    if (!message) {
-      // Compressed or deleted since the search/favorite was listed.
+    if (!jump || jump.id !== activeId || detail?.id !== jump.id) return;
+    useChatInputStore.setState({ jump: null });
+    const node = detail.messages.find(item => item.id === jump.nodeId);
+    const current = node?.messages[node.selectIndex] ?? node?.messages[0];
+    const hit = jump.messageId ? node?.messages.find(item => item.id === jump.messageId) : current;
+    if (!hit || !current) {
       toast.info(t("conversations.jump_target_missing"));
       return;
     }
-    scrollToConversationMessage(message.id);
-  }, [activeId, detail, detailLoading, detailError, t]);
+    if (hit.id !== current.id) setPreview({ ...jump, messageId: hit.id });
+    scrollToConversationMessage(current.id, { query: hit === current ? jump.query : undefined });
+  }, [activeId, detail, jump, t]);
 
   // A finished translation lands via node updates; release the pending flag.
   React.useEffect(() => {
@@ -1796,7 +1988,6 @@ function ConversationsPageInner() {
         if (affected.length > 0) {
           setPendingStaleDelete({
             messageId,
-            firstAffectedNodeId: affected[0].id,
             affectedCount: affected.length,
           });
           return;
@@ -1883,49 +2074,41 @@ function ConversationsPageInner() {
       const draft = toEditDraft(message);
       if (!draft) return;
 
+      const key = "edit-" + uuidv4();
+      const store = useChatInputStore.getState();
+      store.setText(key, draft.text);
+      store.addParts(key, draft.attachments);
       setEditingSession({
+        key,
+        conversationId: activeId,
         messageId: message.id,
         sourceParts: draft.sourceParts,
         textPartIndex: draft.textPartIndex,
       });
-      replaceDraft(draft.text, draft.attachments);
     },
-    [activeId, replaceDraft],
+    [activeId],
   );
 
   const handleCancelEdit = React.useCallback(() => {
     setEditingSession(null);
-    clearCurrentDraft();
-  }, [clearCurrentDraft]);
-
-  const handleClickSuggestion = React.useCallback(
-    (suggestion: string) => {
-      if (editingSession) {
-        setEditingSession(null);
-      }
-      handleInputTextChange(suggestion);
-    },
-    [editingSession, handleInputTextChange],
-  );
+    setPendingStaleEdit(null);
+  }, []);
 
   const commitEditedMessage = React.useCallback(
     async (
       messageId: string,
       strippedParts: ReturnType<typeof stripEditDraftMetadata>,
-      firstCheckpointNodeIdToRevoke?: string,
+      revokeAffectedCheckpoints = false,
     ) => {
       if (!activeId) return;
+      protectSubmittedUploads(strippedParts);
       await api.post<{ status: string }>(
         `conversations/${activeId}/messages/${messageId}/edit`,
-        { parts: strippedParts },
+        { parts: strippedParts, revokeAffectedCheckpoints },
       );
-      if (firstCheckpointNodeIdToRevoke) {
-        await revokeContextRecord(activeId, firstCheckpointNodeIdToRevoke, true);
-      }
-      setEditingSession(null);
-      clearCurrentDraft();
+      setEditingSession(current => current === editingSession ? null : current);
     },
-    [activeId, clearCurrentDraft],
+    [activeId, editingSession],
   );
 
   const handleSend = React.useCallback(async () => {
@@ -1946,7 +2129,6 @@ function ConversationsPageInner() {
       setPendingStaleEdit({
         messageId: editingSession.messageId,
         parts: stripped,
-        firstAffectedNodeId: affected[0].id,
         affectedCount: affected.length,
       });
       return;
@@ -1981,7 +2163,6 @@ function ConversationsPageInner() {
       await api.post<{ status: string }>(`conversations/${conversationId}/move`, { assistantId });
       if (conversationId === activeId) {
         setActiveId(null);
-        setHomeDraftId(createHomeDraftId());
         if (routeId === conversationId) {
           navigate("/", { replace: true });
         }
@@ -2001,19 +2182,40 @@ function ConversationsPageInner() {
 
   const handleDeleteConversation = React.useCallback(
     async (conversationId: string) => {
-      await api.delete<Record<string, never>>(`conversations/${conversationId}`, {
-        parseJson: (raw) => (raw ? JSON.parse(raw) : {}),
-      });
+      const selected = conversations.find((item) => item.id === conversationId);
+      const versions = work.allowed
+        ? await api.get<WorkVersion[]>(`work/documents?conversationId=${conversationId}`, { cache: "no-store" })
+        : [];
+      const discard = versions.some(version => version.conversationId === conversationId)
+        && window.confirm(t("work.discardDocuments"));
+      const generation = selected?.generation;
+      const revision = selected?.revision;
+      if (discard && (generation == null || revision == null)) {
+        refreshList();
+        toast.error(t("work.conflict"));
+        return;
+      }
+      try {
+        await api.delete<Record<string, never>>(`conversations/${conversationId}`, {
+          searchParams: discard ? { deleteDocuments: true, generation, revision } : undefined,
+          parseJson: (raw) => (raw ? JSON.parse(raw) : {}),
+          retry: 0,
+        });
+      } catch (error) {
+        if (!(error instanceof ApiError && error.code === 409)) throw error;
+        refreshList();
+        toast.error(t("work.conflict"));
+        return;
+      }
       if (conversationId === activeId) {
         setActiveId(null);
-        setHomeDraftId(createHomeDraftId());
         if (routeId === conversationId) {
           navigate("/", { replace: true });
         }
       }
       refreshList();
     },
-    [activeId, navigate, refreshList, routeId, setActiveId],
+    [activeId, conversations, navigate, refreshList, routeId, setActiveId, t, work.allowed],
   );
 
   const handleSelectFolder = React.useCallback(
@@ -2063,19 +2265,29 @@ function ConversationsPageInner() {
   );
 
   const handleCreateConversation = React.useCallback(() => {
+    const draft = useChatInputStore.getState().drafts[homeDraftId];
+    if (isNewChat && hasHomeDraft(draft)) {
+      setDiscardDraft(draft);
+      return;
+    }
     closePanel();
     setActiveId(null);
-    setHomeDraftId(createHomeDraftId());
+    if (routeId) navigate("/");
+  }, [homeDraftId, isNewChat, closePanel, navigate, routeId, setActiveId]);
 
-    if (routeId) {
-      navigate("/");
-    }
-  }, [closePanel, navigate, routeId, setActiveId]);
-
-  const handleStop = React.useCallback(async () => {
+  const handleStop = async () => {
     if (!activeId) return;
-    await api.post<{ status: string }>(`conversations/${activeId}/stop`);
-  }, [activeId]);
+    if (work.main) return work.control(work.main, "STOP");
+    if (work.here.some(task => task.role === "main" && task.status === "RUNNING")) {
+      work.open("current");
+      return;
+    }
+    const last = selectedNodeMessages.at(-1)?.message;
+    const reply = last?.role === "ASSISTANT" && !last.finishedAt ? last.id : undefined;
+    await api.post(`conversations/${activeId}/stop`, undefined, {
+      searchParams: reply ? { replyId: reply } : undefined, retry: 0, timeout: false,
+    });
+  };
 
   const handleExportConversation = React.useCallback(
     (includeReasoning: boolean) => {
@@ -2333,7 +2545,34 @@ function ConversationsPageInner() {
             className="pb-2"
           />
         ) : null}
+        <WorkProgress work={work} />
         {!companion.open && <SpecialistMemoryReviews c={companion} />}
+        {isNewChat && pendingFirstSend && (
+          <div role="status" className="mx-auto mb-2 flex max-w-3xl flex-wrap items-center gap-2 px-4 text-xs">
+            <span className="min-w-40 flex-1">{t("conversations.first_send_pending")}</span>
+            <Button type="button" variant="outline" size="sm" disabled={hasDraft}
+              onClick={() => restoreFirstSend(pendingFirstSend)}>{t("conversations.restore_draft")}</Button>
+          </div>
+        )}
+        <Dialog open={discardDraft !== null} onOpenChange={open => { if (!open) setDiscardDraft(null); }}>
+          <DialogContent className="sm:max-w-sm">
+            <DialogHeader>
+              <DialogTitle>{t("conversations.discard_title")}</DialogTitle>
+              <DialogDescription>{t("conversations.discard_description")}</DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setDiscardDraft(null)}>{t("conversations.continue_edit")}</Button>
+              <Button type="button" variant="destructive" onClick={() => {
+                setDiscardDraft(null);
+                const store = useChatInputStore.getState();
+                if (!isNewChat || store.drafts[homeDraftId] !== discardDraft) return;
+                store.clearDraft(homeDraftId);
+                setHomeDraftId(createHomeDraftId());
+                closePanel();
+              }}>{t("conversations.discard_create")}</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
         <ChatInput
           value={inputText}
           attachments={inputAttachments}
@@ -2345,11 +2584,11 @@ function ConversationsPageInner() {
           ready={draftKey !== null}
           isGenerating={detail?.isGenerating ?? false}
           cacheWarm={cacheWarm}
-          disabled={syncing}
+          disabled={syncing || (Boolean(editingSession) && staleActionBusy)}
           onValueChange={handleInputTextChange}
           onAddParts={handleAddInputParts}
-          suggestions={displaySuggestions}
-          onSuggestionClick={handleClickSuggestion}
+          suggestions={editingSession ? EMPTY_SUGGESTIONS : displaySuggestions}
+          onSuggestionClick={handleInputTextChange}
           isEditing={Boolean(editingSession)}
           onCancelEdit={editingSession ? handleCancelEdit : undefined}
           shouldDeleteFileOnRemove={shouldDeleteAttachmentFileOnRemove}
@@ -2362,6 +2601,10 @@ function ConversationsPageInner() {
             send: companion.sendDraft,
           } : undefined}
           onStop={activeId ? handleStop : undefined}
+          stopTree={work.main?.actions.includes("STOP_TREE") ? {
+            key: `${work.main.id}/${work.main.attempt}`,
+            preview: () => void work.inspectTree(work.main!),
+          } : undefined}
           onExportConversation={
             detail && detail.messages.length > 0 ? handleExportConversation : undefined
           }
@@ -2476,7 +2719,29 @@ function ConversationsPageInner() {
             </DialogFooter>
           </DialogContent>
         </Dialog>
-        <Dialog open={pendingStaleEdit !== null} onOpenChange={(next) => !next && setPendingStaleEdit(null)}>
+        {previewMessage && previewNode && (
+          <Dialog open onOpenChange={open => { if (!open) setPreview(null); }}>
+            <DialogContent className="max-h-[85svh] sm:max-w-3xl" onOpenAutoFocus={event => {
+              event.preventDefault();
+              const body = document.getElementById("search-version-preview");
+              body?.focus({ preventScroll: true });
+              if (body && preview?.query) scrollToMatch(body, preview.query);
+            }}>
+              <DialogHeader>
+                <DialogTitle>{t("conversations.search_preview", {
+                  index: previewNode.messages.indexOf(previewMessage) + 1,
+                  total: previewNode.messages.length,
+                })}</DialogTitle>
+              </DialogHeader>
+              <div id="search-version-preview" tabIndex={-1} className="max-h-[65svh] min-w-0 overflow-auto outline-none">
+                {previewMessage.title && <p className="mb-2 text-sm text-muted-foreground">{previewMessage.title}</p>}
+                <MessageParts parts={previewMessage.parts} role={previewMessage.role} display={previewMessage.display}
+                  charts={previewMessage.charts} isCliSession={isCliSession} />
+              </div>
+            </DialogContent>
+          </Dialog>
+        )}
+        <Dialog open={pendingStaleEdit !== null} onOpenChange={(next) => !next && !staleActionBusy && setPendingStaleEdit(null)}>
           <DialogContent data-testid="stale-edit-dialog">
             <DialogHeader>
               <DialogTitle>{t("conversations.stale.edit_title")}</DialogTitle>
@@ -2485,7 +2750,7 @@ function ConversationsPageInner() {
               </DialogDescription>
             </DialogHeader>
             <DialogFooter className="flex-wrap gap-2">
-              <Button type="button" variant="outline" onClick={() => setPendingStaleEdit(null)}>
+              <Button type="button" variant="outline" disabled={staleActionBusy} onClick={() => setPendingStaleEdit(null)}>
                 {t("conversations.stale.cancel")}
               </Button>
               <Button
@@ -2497,7 +2762,7 @@ function ConversationsPageInner() {
                   const current = pendingStaleEdit;
                   setStaleActionBusy(true);
                   void commitEditedMessage(current.messageId, current.parts)
-                    .then(() => setPendingStaleEdit(null))
+                    .then(() => setPendingStaleEdit(pending => pending === current ? null : pending))
                     .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
                     .finally(() => setStaleActionBusy(false));
                 }}
@@ -2512,8 +2777,8 @@ function ConversationsPageInner() {
                   if (!pendingStaleEdit) return;
                   const current = pendingStaleEdit;
                   setStaleActionBusy(true);
-                  void commitEditedMessage(current.messageId, current.parts, current.firstAffectedNodeId)
-                    .then(() => setPendingStaleEdit(null))
+                  void commitEditedMessage(current.messageId, current.parts, true)
+                    .then(() => setPendingStaleEdit(pending => pending === current ? null : pending))
                     .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
                     .finally(() => setStaleActionBusy(false));
                 }}
@@ -2524,7 +2789,7 @@ function ConversationsPageInner() {
             </DialogFooter>
           </DialogContent>
         </Dialog>
-        <Dialog open={pendingStaleDelete !== null} onOpenChange={(next) => !next && setPendingStaleDelete(null)}>
+        <Dialog open={pendingStaleDelete !== null} onOpenChange={(next) => !next && !staleActionBusy && setPendingStaleDelete(null)}>
           <DialogContent data-testid="stale-delete-dialog">
             <DialogHeader>
               <DialogTitle>{t("conversations.stale.delete_title")}</DialogTitle>
@@ -2533,7 +2798,7 @@ function ConversationsPageInner() {
               </DialogDescription>
             </DialogHeader>
             <DialogFooter className="flex-wrap gap-2">
-              <Button type="button" variant="outline" onClick={() => setPendingStaleDelete(null)}>
+              <Button type="button" variant="outline" disabled={staleActionBusy} onClick={() => setPendingStaleDelete(null)}>
                 {t("conversations.stale.cancel")}
               </Button>
               <Button
@@ -2545,7 +2810,7 @@ function ConversationsPageInner() {
                   const current = pendingStaleDelete;
                   setStaleActionBusy(true);
                   void api.delete(`conversations/${activeId}/messages/${current.messageId}`)
-                    .then(() => setPendingStaleDelete(null))
+                    .then(() => setPendingStaleDelete(pending => pending === current ? null : pending))
                     .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
                     .finally(() => setStaleActionBusy(false));
                 }}
@@ -2561,9 +2826,8 @@ function ConversationsPageInner() {
                   if (!pendingStaleDelete || !activeId) return;
                   const current = pendingStaleDelete;
                   setStaleActionBusy(true);
-                  void api.delete(`conversations/${activeId}/messages/${current.messageId}`)
-                    .then(() => revokeContextRecord(activeId, current.firstAffectedNodeId, true))
-                    .then(() => setPendingStaleDelete(null))
+                  void api.delete(`conversations/${activeId}/messages/${current.messageId}?revokeAffectedCheckpoints=true`)
+                    .then(() => setPendingStaleDelete(pending => pending === current ? null : pending))
                     .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
                     .finally(() => setStaleActionBusy(false));
                 }}
@@ -2574,7 +2838,7 @@ function ConversationsPageInner() {
             </DialogFooter>
           </DialogContent>
         </Dialog>
-        <Dialog open={pendingCascadeCheckpoint !== null} onOpenChange={(next) => !next && setPendingCascadeCheckpoint(null)}>
+        <Dialog open={pendingCascadeCheckpoint !== null} onOpenChange={(next) => !next && !staleActionBusy && setPendingCascadeCheckpoint(null)}>
           <DialogContent data-testid="context-record-cascade-dialog">
             <DialogHeader>
               <DialogTitle>{t("conversations.context_records.revoke_title")}</DialogTitle>
@@ -2585,7 +2849,7 @@ function ConversationsPageInner() {
               </DialogDescription>
             </DialogHeader>
             <DialogFooter className="flex-wrap gap-2">
-              <Button type="button" variant="outline" onClick={() => setPendingCascadeCheckpoint(null)}>
+              <Button type="button" variant="outline" disabled={staleActionBusy} onClick={() => setPendingCascadeCheckpoint(null)}>
                 {t("conversations.context_records.cancel")}
               </Button>
               <Button
@@ -2597,7 +2861,7 @@ function ConversationsPageInner() {
                   const current = pendingCascadeCheckpoint;
                   setStaleActionBusy(true);
                   void revokeContextRecord(activeId, current.nodeId, false)
-                    .then(() => setPendingCascadeCheckpoint(null))
+                    .then(() => setPendingCascadeCheckpoint(pending => pending === current ? null : pending))
                     .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
                     .finally(() => setStaleActionBusy(false));
                 }}
@@ -2614,7 +2878,7 @@ function ConversationsPageInner() {
                   const current = pendingCascadeCheckpoint;
                   setStaleActionBusy(true);
                   void revokeContextRecord(activeId, current.nodeId, true)
-                    .then(() => setPendingCascadeCheckpoint(null))
+                    .then(() => setPendingCascadeCheckpoint(pending => pending === current ? null : pending))
                     .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
                     .finally(() => setStaleActionBusy(false));
                 }}
@@ -2647,9 +2911,10 @@ function ConversationsPageInner() {
       ? `${getAssistantDisplayName(currentAssistant?.name)} / ${getModelDisplayName(currentModel.displayName, currentModel.modelId)} (${currentProvider.name})`
       : null;
   const headerSubtitle = cliSummary ?? modelLabel;
-  const chatTitle = activeConversation
-    ? activeConversation.title
-    : t("conversations.header.select_conversation");
+  const draftTitle = useChatInputStore(state => state.drafts[homeDraftId]?.title);
+  const title = isNewChat ? draftTitle : (detail?.title ?? activeConversation?.title);
+  const fallback = isNewChat ? t("conversations.header.new_conversation") : t("common:conversation_sidebar.unnamed_conversation");
+  const chatTitle = title || fallback;
   const chatPane = (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex h-[45px] shrink-0 items-center gap-1 border-b px-1.5" data-testid="chat-header">
@@ -2658,14 +2923,12 @@ function ConversationsPageInner() {
           className="flex min-w-0 flex-1 items-center gap-2 text-xs"
           title={headerSubtitle ? `${chatTitle}\n${headerSubtitle}` : chatTitle}
         >
-          <span
-            className={cn(
-              isCliSession ? "max-w-[45%] shrink-0 truncate" : "max-w-[65%] shrink-0 truncate",
-              activeConversation ? "text-foreground/90" : "text-muted-foreground",
-            )}
-          >
-            {chatTitle}
-          </span>
+          <ChatTitle key={activeId ?? homeDraftId} title={title ?? ""} fallback={fallback} cli={isCliSession}
+            disabled={!activeId && !currentAssistantId}
+            onSave={async next => {
+              if (activeId) await handleUpdateConversationTitle(activeId, next);
+              else useChatInputStore.getState().setDraftTitle(homeDraftId, next);
+            }} />
           {cliSession ? (
             <CliSessionBadge
               key={activeId}
@@ -2684,6 +2947,7 @@ function ConversationsPageInner() {
             <span className="min-w-0 truncate text-muted-foreground/70">{modelLabel}</span>
           ) : null}
         </div>
+        <WorkToggle work={work} />
         <CompanionToggle controller={companion} />
         {isMobile && workspaceId ? (
           <Button
@@ -2755,6 +3019,7 @@ function ConversationsPageInner() {
       className="h-svh overflow-hidden"
       style={CONVERSATION_SIDEBAR_STYLE}
     >
+      <WorkPanel work={work} chats={conversations} />
       <ConversationSidebar
         conversations={conversations}
         activeId={activeId}

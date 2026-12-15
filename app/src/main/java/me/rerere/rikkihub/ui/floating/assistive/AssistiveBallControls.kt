@@ -1,11 +1,14 @@
 package me.rerere.rikkihub.ui.floating.assistive
 
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.unit.dp
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
@@ -25,8 +28,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
-import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.PictureInPicture
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.privilege.PrivilegeLocalStore
 import me.rerere.rikkihub.service.AssistiveKeepAliveCoordinator
@@ -47,7 +48,7 @@ internal fun AssistiveBallTopBarButton(enabled: Boolean) {
     var confirmStop by rememberSaveable { mutableStateOf(false) }
 
     IconToggleButton(
-        modifier = Modifier.testTag("chat_topbar_assistive_toggle"),
+        modifier = Modifier.size(36.dp).testTag("chat_topbar_assistive_toggle"),
         checked = checked,
         enabled = enabled && !changing,
         colors = IconButtonDefaults.iconToggleButtonColors(
@@ -73,8 +74,8 @@ internal fun AssistiveBallTopBarButton(enabled: Boolean) {
             }
         },
     ) {
-        Icon(
-            HugeIcons.PictureInPicture,
+        GlyphIcon(
+            Glyphs.Window,
             contentDescription = stringResource(if (checked) R.string.assistive_stop_ball else R.string.assistive_enabled),
         )
     }

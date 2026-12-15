@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { useNavigate } from "react-router";
+import { useNavigate, useSearchParams } from "react-router";
 import { ChevronDown, ChevronUp, Plus, Upload } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -30,7 +30,15 @@ export default function SettingsAssistantsPage() {
   const { t } = useTranslation("settings");
   const navigate = useNavigate();
   const assistants = useSettingsStore((state) => state.settings?.assistants) ?? NO_ASSISTANTS;
-  const [createOpen, setCreateOpen] = React.useState(false);
+  const [params, setParams] = useSearchParams();
+  const [createOpen, setCreateOpen] = React.useState(() => params.get("new") === "1");
+  React.useEffect(() => {
+    if (params.get("new") !== "1") return;
+    setCreateOpen(true);
+    const next = new URLSearchParams(params);
+    next.delete("new");
+    setParams(next, { replace: true });
+  }, [params, setParams]);
   const [creating, setCreating] = React.useState(false);
   const [moving, setMoving] = React.useState<string | null>(null);
   const [importing, setImporting] = React.useState(false);

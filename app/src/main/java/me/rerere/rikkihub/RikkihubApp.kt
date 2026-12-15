@@ -340,6 +340,9 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         val processStartedAt = System.currentTimeMillis()
         get<AppScope>().launch(Dispatchers.IO) {
             runCatching {
+                val work = get<me.rerere.rikkihub.service.ChatService>().work
+                work?.awaitRecovery()
+                if (work != null && work.ledger.active().isNotEmpty()) return@runCatching
                 val dir = File(filesDir, FileFolders.TOOL_OUTPUTS)
                 if (Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                     dir.listFiles()?.forEach { file ->
@@ -358,10 +361,14 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         val processStartedAt = System.currentTimeMillis()
         get<AppScope>().launch(Dispatchers.IO) {
             runCatching {
+                val work = get<me.rerere.rikkihub.service.ChatService>().work
+                work?.awaitRecovery()
                 val dir = File(filesDir, FileFolders.SUBAGENT_RUNS)
                 if (dir.exists()) {
                     markStaleRunningSubagentLogs(dir, nowMillis = processStartedAt)
-                    me.rerere.rikkihub.data.ai.tools.pruneStaleSubagentLogs(dir, nowMillis = processStartedAt)
+                    if (work == null || work.ledger.active().isEmpty()) {
+                        me.rerere.rikkihub.data.ai.tools.pruneStaleSubagentLogs(dir, nowMillis = processStartedAt)
+                    }
                 }
             }.onFailure {
                 Log.e(TAG, "markStaleSubagentLogs failed", it)

@@ -45,6 +45,7 @@ import me.rerere.rikkihub.data.ai.withBuiltinConcurrency
 import me.rerere.rikkihub.data.ai.withoutToolApprovals
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeSubagentGrantElement
 import me.rerere.rikkihub.data.ai.transformers.InputMessageTransformer
+import me.rerere.rikkihub.data.board.WorkKind
 import me.rerere.rikkihub.data.board.completedApiTurn
 import me.rerere.rikkihub.data.board.withCollaborationContext
 import me.rerere.rikkihub.data.datastore.Settings
@@ -58,6 +59,7 @@ import me.rerere.rikkihub.data.model.withMainPromptText
 import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.service.ContextPolicy
 import me.rerere.rikkihub.service.ContextRun
+import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.utils.JsonInstant
 import kotlinx.serialization.json.JsonArray
 import java.io.File
@@ -96,6 +98,11 @@ private fun Map<SpecialistCapability, List<Tool>>.grantedTools(
         } && !tool.needsApproval(JsonObject(emptyMap()))
     }
 }
+
+internal fun Map<SpecialistCapability, List<Tool>>.forIndependentReview(): Map<SpecialistCapability, List<Tool>> =
+    filterKeys { it == SpecialistCapability.WEB_AND_EXTERNAL }.mapValues { (_, tools) ->
+        tools.filter { it.name == BuiltinToolIds.SEARCH_WEB || it.name == BuiltinToolIds.SCRAPE_WEB }
+    }
 
 class WorkspaceSubagentRunner(
     private val generationHandler: GenerationLoop,
@@ -153,6 +160,7 @@ class WorkspaceSubagentRunner(
         /** 每次取快照都重新授权。第三方工具由调用方校验只读声明与具体 server/tool 身份。 */
         additionalTools: (suspend () -> Map<SpecialistCapability, List<Tool>>)? = null,
         genericCapabilities: Set<SpecialistCapability> = emptySet(),
+        workerTools: (suspend (Model) -> List<Tool>)? = null,
         parentConversationId: Uuid? = null,
         dispatchCurrent: () -> Boolean = { true },
     ): List<UIMessagePart> {
@@ -174,6 +182,13 @@ class WorkspaceSubagentRunner(
             }
         }
         val specialist = currentCoroutineContext()[SpecialistRun]
+        val work = currentCoroutineContext()[WorkRun]?.takeIf {
+            it.task.role == "subagent" || it.task.role.startsWith("expert:")
+        }
+        if (work != null && work.task.role != preset.workerRole()) {
+            return failParts("unavailable", "The assigned role no longer matches this worker.", request.description, toolContext)
+        }
+        val independent = work?.task?.independent == true
         val ownerId = parentConversationId ?: currentCoroutineContext()[ContextRun]?.conversationId
         val role = "expert:${preset?.libraryPresetId ?: preset?.id ?: GENERIC_EXPERT_ID}"
         val policy = ownerId?.let { ContextJournal.policy(it, role) } ?: ContextPolicy()
@@ -211,9 +226,13 @@ class WorkspaceSubagentRunner(
         if (grant != null && workspaceId != null && grant.workspaceId != workspaceId) {
             return failParts("unavailable", "The script is bound to a different workspace.", request.description)
         }
+        val writable = !independent && grant?.hasWritePermit != false
+        val collaboration = if (work != null && isToolCapableChatModel(model)) {
+            workerTools?.invoke(model) ?: work.communicationTools(settings, parentAssistant)
+        } else emptyList()
         val fixed = if (childToolSnapshotProvider == null) {
             val tools = childTools.subagentWorkspaceTools(
-                preset, grant?.allowedStableIds, grant?.workspaceId ?: workspaceId, grant?.hasWritePermit != false,
+                preset, grant?.allowedStableIds, grant?.workspaceId ?: workspaceId, writable,
             )
             ChatToolSnapshot(tools, buildToolBindings(tools), texts = texts, globalTexts = texts)
         } else null
@@ -227,14 +246,16 @@ class WorkspaceSubagentRunner(
                 check(expectedId == null || expectedId == slice.capabilities.workspaceId) {
                     "The child tool snapshot belongs to a different workspace."
                 }
-                slice.forSubagent(preset, grant?.allowedStableIds, grant?.hasWritePermit != false).toChatToolSnapshot()
+                slice.forSubagent(preset, grant?.allowedStableIds, writable).toChatToolSnapshot()
             }
             val workspace = base.withoutToolApprovals().withBuiltinConcurrency(settingsProvider().toolExecution)
             val extra = if (additionalTools != null && grant == null && isToolCapableChatModel(model)) {
-                additionalTools().grantedTools(preset?.capabilities ?: genericCapabilities, parentAssistant) + specialist?.boardTools.orEmpty()
+                val issued = additionalTools()
+                val access = if (independent) issued.forIndependentReview() else issued
+                access.grantedTools(preset?.capabilities ?: genericCapabilities, parentAssistant) + specialist?.boardTools.orEmpty()
             } else emptyList()
-            if (extra.isEmpty()) return policy.filter(workspace)
-            val tools = workspace.tools + extra
+            if (extra.isEmpty() && collaboration.isEmpty()) return policy.filter(workspace)
+            val tools = workspace.tools + extra + collaboration
             check(tools.map { it.name }.distinct().size == tools.size)
             return policy.filter(workspace.copy(tools = tools, bindings = buildToolBindings(tools)))
         }
@@ -247,6 +268,7 @@ class WorkspaceSubagentRunner(
 
         // 每次执行独立的运行 id / 日志文件, 并发或重试互不覆盖
         val logId = specialist?.runId ?: Uuid.random().toString()
+        work?.let { it.ledger.linkRecord(it.task, "SUBAGENT_LOG", logId) }
         val guestLogPath = "/${FileFolders.SUBAGENT_RUNS}/$logId.json"
         val startedAtNanos = System.nanoTime()
         val startedAtEpochMs = System.currentTimeMillis()
@@ -275,7 +297,15 @@ class WorkspaceSubagentRunner(
             put("stream_output", worker.streamOutput)
         }
         val userMessage = UIMessage.user(specialist?.prompt(request) ?: buildSubagentUserMessage(request))
-        var transcript = listOf(userMessage)
+        val startingMessages = if (work?.resuming == true) {
+            val prior = work.ledger.history(work.task)?.let { JsonInstant.decodeFromString<List<UIMessage>>(it) }
+            val suppliedAfterCompletion = work.task.draftId != null && work.events.any { it.kind == WorkKind.INSTRUCTION }
+            check(prior != null || work.task.attempt == 1 || suppliedAfterCompletion) {
+                "找不到上次工具批的回执。已保留原任务，未重新执行。"
+            }
+            work.withResults(prior ?: listOf(userMessage))
+        } else listOf(userMessage)
+        var transcript = startingMessages
         // 本次运行的会话标识, 透传给生成循环; 协议失败 descriptor 据此校验任务归属
         val runConversationId = Uuid.random()
         // 事件驱动统计: 每个成功 provider 步一次 StepFinished, 与合并后的
@@ -343,7 +373,7 @@ class WorkspaceSubagentRunner(
                     logId = logId,
                     request = request,
                     transcript = specialist?.transcript(transcript, result.status) ?: transcript,
-                    result = result,
+                    result = if (work == null) result else result.copy(runId = logId),
                     workerSystemPrompt = worker.mainPromptText,
                     generationConfig = generationConfig,
                     modelConfigId = model.id.toString(),
@@ -361,6 +391,7 @@ class WorkspaceSubagentRunner(
             }
             lastFlushNanos = now
             specialist?.requireCurrent?.invoke()
+            if (work != null) work.checkpoint(lastAssistantText(transcript))
             val result = buildResult("running", null, completedAt = null, completionReason = null)
             // 先关联日志路径，再写文件；即使首次 IO 期间取消也不会遗失入口。
             toolContext?.publishMetadata(result.toSubagentMetadata().toMetadata())
@@ -377,7 +408,7 @@ class WorkspaceSubagentRunner(
                     settings = settings,
                     model = if (hasWorkspace && (preset == null || preset.legacyWorkspaceAccess && specialist == null)) model
                         else model.copy(tools = emptySet()),
-                    messages = listOf(userMessage),
+                    messages = startingMessages,
                     inputTransformers = if (hasWorkspace && fixed == null) listOf(reminderTransformer) else emptyList(),
                     outputTransformers = emptyList(),
                     assistant = worker,
@@ -416,6 +447,12 @@ class WorkspaceSubagentRunner(
                     }
                 }
             }
+            if (work?.waiting == true) {
+                work.checkpoint(lastAssistantText(transcript))
+                val parked = buildResult("waiting", null, completedAt = null)
+                persist(parked)
+                return resultParts(parked)
+            }
             // 终态由生成循环事件决定, 不再从 merged assistant 条数反推。
             when (runStats.snapshot().endReason) {
                 GenerationChunk.GenerationEnd.Reason.STEP_LIMIT -> {
@@ -449,7 +486,10 @@ class WorkspaceSubagentRunner(
                 completedAt = System.currentTimeMillis(),
                 completionReason = "cancelled",
             )
-            withContext(NonCancellable) { persist(result) }
+            withContext(NonCancellable) {
+                persist(result)
+                work?.checkpoint(lastAssistantText(transcript))
+            }
             throw cancelled
         } catch (failure: Throwable) {
             // 协议失败 attempt 的权威清理: flowOn 上抛时在途 Messages 事件可能已丢,
@@ -474,6 +514,12 @@ class WorkspaceSubagentRunner(
                 }
                 throw failure
             }
+            if (work != null) {
+                work.checkpoint(lastAssistantText(transcript))
+                if (work.waiting) {
+                    throw failure
+                }
+            }
             status = "error"
             error = if (specialist == null) failure.message?.takeIf { it.isNotBlank() } ?: failure.javaClass.simpleName
                 else "The specialist could not finish. Check its current permissions and model, then retry."
@@ -491,8 +537,19 @@ class WorkspaceSubagentRunner(
         // 终态强制发布, 让卡片从 running 收敛到准确终态; 若此刻协程被取消,
         // emit 会抛 CancellationException, 属预期收尾语义
         toolContext?.publishMetadata(result.toSubagentMetadata().toMetadata())
-        return resultParts(result)
+        if (work != null && status == "ok") {
+            work.original(lastAssistantText(specialist?.transcript(transcript, status) ?: transcript))
+            return resultParts(result)
+        }
+        return specialistResultParts(result) { specialist?.transcript(transcript, status) ?: transcript }
     }
+}
+
+// The caller publishes the original report separately from the compact card.
+internal fun specialistResultParts(result: SubagentRunResult, visible: () -> List<UIMessage>): List<UIMessagePart> {
+    if (result.status != "ok" || !result.truncated) return resultParts(result)
+    val full = result.copy(summary = lastAssistantText(visible()), truncated = false)
+    return listOf(UIMessagePart.Text(encodeSubagentResult(full).toString(), result.toSubagentMetadata().toMetadata()))
 }
 
 fun resultParts(result: SubagentRunResult): List<UIMessagePart> {

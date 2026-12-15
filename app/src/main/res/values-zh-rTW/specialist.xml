@@ -61,7 +61,6 @@
     <string name="specialist_preview_off">主對話本輪沒有可直接呼叫的專家</string>
     <string name="specialist_preview_no_request">主對話本輪未開放求助</string>
     <string name="specialist_memory_review">審閱（%1$d）</string>
-    <string name="specialist_memory_time">剩餘 %1$d 秒</string>
     <string name="specialist_memory_current">目前助理的記憶</string>
     <string name="specialist_memory_global">全域記憶</string>
     <string name="specialist_memory_shared">這項變更會影響所有使用全域記憶的助理。</string>

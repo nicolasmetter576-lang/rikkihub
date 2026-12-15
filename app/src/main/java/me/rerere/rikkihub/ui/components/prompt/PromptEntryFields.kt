@@ -6,9 +6,9 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.FilterChip
+import me.rerere.rikkihub.ui.components.ui.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -126,6 +126,7 @@ fun PromptEntryFields(
                 Switch(
                     checked = entry.forbidOverrides == true,
                     onCheckedChange = { on -> onChange { it.copy(forbidOverrides = on) } },
+                    contentDescription = stringResource(R.string.prompt_layout_forbid_overrides),
                 )
             }
         }

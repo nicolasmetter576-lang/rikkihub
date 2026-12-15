@@ -44,6 +44,15 @@ export interface StorageCleanupRequest {
   olderThanDays?: number;
 }
 
+export interface StorageCleanupEstimate {
+  days: number;
+  deletable: number;
+  bytes: number;
+  skipped: number;
+  failed: number;
+  truncated: boolean;
+}
+
 export interface StorageCleanupResponse {
   scanned: number;
   deletedBytes: number;
@@ -92,6 +101,10 @@ export const storageApi = {
    */
   delete(id: number, options?: Options): Promise<StorageDeleteResult> {
     return api.delete<StorageDeleteResult>(`storage/files/${id}`, options);
+  },
+
+  estimates(options?: Options): Promise<StorageCleanupEstimate[]> {
+    return api.get<StorageCleanupEstimate[]>("storage/cleanup-estimates", options);
   },
 
   cleanup(request: StorageCleanupRequest, options?: Options): Promise<StorageCleanupResponse> {

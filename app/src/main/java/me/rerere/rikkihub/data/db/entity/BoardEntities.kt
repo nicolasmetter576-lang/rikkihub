@@ -264,7 +264,7 @@ data class BoardStewardMessageEntity(
     /** `FEED`, `USER`, `STEWARD` or `CHECKPOINT`. */
     @ColumnInfo("kind")
     val kind: String,
-    /** STEWARD rows: `RUNNING`, `DONE`, `FAILED`, `STOPPED` or `INTERRUPTED`. */
+    /** STEWARD rows: `RUNNING`, `DONE`, `PARTIAL`, `FAILED`, `STOPPED` or `INTERRUPTED`. */
     @ColumnInfo("status")
     val status: String? = null,
     /** The turn the row belongs to: the seq of the turn's first user row. */

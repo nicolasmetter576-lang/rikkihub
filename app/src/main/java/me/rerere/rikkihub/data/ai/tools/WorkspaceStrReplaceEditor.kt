@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.data.ai.tools
 
+import kotlinx.coroutines.currentCoroutineContext
+import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.workspace.WorkspacePathInfo
 
@@ -245,6 +248,8 @@ private suspend fun viewPath(
     }
     require(info.isFile) { "cannot view \"$path\": not a regular file or directory" }
     val content = workspaceRepository.readRootfsText(workspaceId, path, STR_REPLACE_MAX_READ_BYTES, filesScope = filesScope)
+    currentCoroutineContext()[WorkRun]?.takeIf { it.task.independent }
+        ?.checkReviewSource(workspaceId, path, CliPrompts.hash(content))
     return formatFileView(path, content, maxOutputChars, viewRange, shellReady)
 }
 

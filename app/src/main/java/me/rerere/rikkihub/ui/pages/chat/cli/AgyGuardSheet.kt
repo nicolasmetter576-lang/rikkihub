@@ -1,9 +1,14 @@
 package me.rerere.rikkihub.ui.pages.chat.cli
 
+import me.rerere.rikkihub.ui.components.ui.ScrollablePageTabs
+import me.rerere.rikkihub.ui.components.ui.ChoiceButton
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.layout.widthIn
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -25,23 +30,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
+import me.rerere.rikkihub.ui.components.ui.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SecondaryScrollableTabRow
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Tab
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
@@ -58,6 +62,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -96,6 +101,8 @@ import me.rerere.rikkihub.data.cli.AgyTranscriptStepDetail
 import me.rerere.rikkihub.data.cli.AgyTranscriptTrace
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.WorkspaceAgentDescriptor
+import me.rerere.rikkihub.ui.theme.LocalDesign
+import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -286,28 +293,25 @@ fun AgyGuardSheet(
                         R.string.cli_agy_tab_logs to "agy_tab_logs",
                     )
                 }
-                SecondaryScrollableTabRow(
-                    selectedTabIndex = pagerState.currentPage,
-                    edgePadding = 12.dp,
-                ) {
-                    tabs.forEachIndexed { index, (titleRes, tag) ->
-                        Tab(
-                            selected = pagerState.currentPage == index,
-                            onClick = { scope.launch { pagerState.animateScrollToPage(index) } },
-                            modifier = Modifier
-                                .heightIn(min = 38.dp)
-                                .testTag(tag),
-                            text = {
-                                Text(
-                                    text = stringResource(titleRes),
-                                    style = MaterialTheme.typography.labelLarge.copy(
-                                        fontSize = 13.sp,
-                                        lineHeight = 16.sp,
-                                    ),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            },
+                ScrollablePageTabs(
+                    count = tabs.size,
+                    selectedIndex = pagerState.currentPage,
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                ) { index, tabModifier ->
+                    val (titleRes, tag) = tabs[index]
+                    ChoiceButton(
+                        selected = pagerState.currentPage == index,
+                        onClick = { scope.launch { pagerState.animateScrollToPage(index) } },
+                        modifier = tabModifier.widthIn(min = 90.dp).testTag(tag),
+                        role = Role.Tab,
+                        height = 38.dp,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Text(
+                            text = stringResource(titleRes),
+                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp, lineHeight = 16.sp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -700,14 +704,32 @@ private fun SubagentsAndDirsTab(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        val tagShape = RoundedCornerShape(LocalDesign.current.corner)
         config.protectedDirs.forEach { dir ->
-            CliChoiceChip(
-                label = "$dir ×",
-                selected = true,
-                onClick = {
-                    onUpdateConfig(config.copy(protectedDirs = config.protectedDirs.filterNot { it == dir }))
-                },
-            )
+            Surface(
+                shape = tagShape,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                border = amoledOutlineBorder(),
+                modifier = Modifier
+                    .clip(tagShape)
+                    .clickable(role = Role.Button) {
+                        onUpdateConfig(config.copy(protectedDirs = config.protectedDirs.filterNot { it == dir }))
+                    }
+                    .heightIn(min = 28.dp),
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "$dir ×",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
     var newDir by remember { mutableStateOf("") }
@@ -938,6 +960,18 @@ private fun PreSendSplicingView(
         }
     }
 
+    for ((title, values) in listOf(
+        R.string.work_native_skills to preview.nativeSkills,
+        R.string.work_platform to preview.platformDeclarations,
+    )) {
+        if (values.isNotEmpty()) {
+            val content = values.joinToString("\n")
+            ExpandablePreviewBlock(
+                title = stringResource(title), subtitle = values.size.toString(), content = content,
+                defaultExpanded = false, onCopy = { onCopy("tools", content) },
+            )
+        }
+    }
     if (preview.generatedAgentFrontmatter.isNotBlank()) {
         ExpandablePreviewBlock(
             title = stringResource(R.string.cli_agy_preview_frontmatter),

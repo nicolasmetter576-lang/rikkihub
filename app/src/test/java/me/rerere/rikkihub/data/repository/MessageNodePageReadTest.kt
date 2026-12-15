@@ -376,6 +376,7 @@ class MessageNodePageReadTest {
         override fun boardDao() = error("unused")
         override fun codexDialogDao(): me.rerere.rikkihub.data.codex.CodexDialogDao = error("unused")
         override fun boardStewardDao() = error("unused")
+        override fun workDao() = error("unused")
     }
 
     private class InMemoryNoopSqliteHelper : SupportSQLiteOpenHelper {

@@ -1,14 +1,5 @@
 package me.rerere.rikkihub.ui.pages.setting
 
-import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
-import androidx.compose.material3.Switch
-import me.rerere.rikkihub.ui.components.ui.CardGroup
-import me.rerere.rikkihub.ui.components.ui.Select
-import me.rerere.rikkihub.ui.hooks.rememberAmoledDarkMode
-import me.rerere.rikkihub.ui.hooks.rememberAmoledStrongMode
-import me.rerere.rikkihub.ui.hooks.rememberColorMode
-import me.rerere.rikkihub.ui.theme.ColorMode
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import android.content.ClipData
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -27,24 +18,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import androidx.compose.material3.Button
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
-import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.TopAppBar
-import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -65,7 +49,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.ColorUtils
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import kotlin.math.roundToInt
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -78,21 +63,43 @@ import me.rerere.hugeicons.stroke.PlusSign
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.nav.BackButton
-import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
-import me.rerere.rikkihub.ui.context.LocalToaster
-import me.rerere.rikkihub.ui.pages.setting.components.PresetThemeButtonGroup
-import me.rerere.rikkihub.ui.theme.CustomColors
-import me.rerere.rikkihub.ui.theme.CustomTheme
-import me.rerere.rikkihub.ui.theme.LocalDarkMode
-import me.rerere.rikkihub.ui.theme.compactSheetTitle
-import me.rerere.rikkihub.utils.plus
-import org.koin.androidx.compose.koinViewModel
-import kotlin.math.roundToInt
-import kotlin.uuid.Uuid
-import me.rerere.rikkihub.ui.components.ui.CompactListItem
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.CardGroupCorner
 import me.rerere.rikkihub.ui.components.ui.CardGroupDivider
+import me.rerere.rikkihub.ui.components.ui.CompactListItem
+import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
+import me.rerere.rikkihub.ui.components.ui.Select
+import me.rerere.rikkihub.ui.components.ui.Slider
+import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
+import me.rerere.rikkihub.ui.components.ui.switchItem
+import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.context.LocalToaster
+import me.rerere.rikkihub.ui.hooks.rememberAmoledDarkMode
+import me.rerere.rikkihub.ui.hooks.rememberAmoledStrongMode
+import me.rerere.rikkihub.ui.hooks.rememberColorMode
+import me.rerere.rikkihub.ui.pages.setting.components.PresetThemeButtonGroup
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
+import me.rerere.rikkihub.ui.theme.ColorMode
+import me.rerere.rikkihub.ui.theme.CustomColors
+import me.rerere.rikkihub.ui.theme.CustomTheme
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.LocalAppearance
+import me.rerere.rikkihub.ui.theme.LocalDarkMode
+import me.rerere.rikkihub.ui.theme.LocalDesign
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.LocalIconPack
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
+import me.rerere.rikkihub.ui.theme.iconPacks
+import me.rerere.rikkihub.ui.theme.interfaceDesigns
+import me.rerere.rikkihub.utils.plus
+import org.koin.androidx.compose.koinViewModel
 
 private val themeJson = Json {
     ignoreUnknownKeys = true
@@ -112,6 +119,8 @@ fun SettingPreferencesThemePage(vm: SettingVM = koinViewModel()) {
     val exportSuccessMsg = stringResource(R.string.setting_theme_page_export_success)
     val importSuccessMsg = stringResource(R.string.setting_theme_page_import_success)
 
+    var showIcons by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    if (showIcons) IconPicker(vm) { showIcons = false }
     var showEditSheet by remember { mutableStateOf(false) }
     var editingTheme by remember { mutableStateOf<CustomTheme?>(null) }
     var showImportDialog by remember { mutableStateOf(false) }
@@ -119,14 +128,12 @@ fun SettingPreferencesThemePage(vm: SettingVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.setting_page_preferences_theme)) },
+            AppTopBar(
+                title = { Text(stringResource(R.string.setting_page_preferences_theme), style = MaterialTheme.typography.titleMediumEmphasized) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor
+        containerColor = LocalFinishes.current.linen
     ) { innerPadding ->
         LazyColumn(
             state = rememberSettingSearchListState(),
@@ -138,6 +145,43 @@ fun SettingPreferencesThemePage(vm: SettingVM = koinViewModel()) {
                 CardGroup(
                     modifier = Modifier.padding(horizontal = AppSpacing.xxs),
                 ) {
+                    item(
+                        headlineContent = { Text(stringResource(R.string.appearance_design)) },
+                        trailingContent = {
+                            Select(
+                                interfaceDesigns, LocalDesign.current,
+                                onOptionSelected = { choice ->
+                                    vm.updateSettings { it.copy(appearance = it.appearance.copy(design = choice.id)) }
+                                },
+                                optionToString = { stringResource(it.title) },
+                                modifier = Modifier.width(150.dp),
+                            )
+                        },
+                        searchKey = R.string.appearance_design,
+                    )
+                    item(
+                        headlineContent = { Text(stringResource(R.string.appearance_icons)) },
+                        trailingContent = {
+                            val selected = LocalAppearance.current.icons
+                            Select(
+                                options = listOf(null) + iconPacks,
+                                selectedOption = iconPacks.firstOrNull { it.id == selected },
+                                onOptionSelected = { choice ->
+                                    vm.updateSettings { it.copy(appearance = it.appearance.copy(icons = choice?.id)) }
+                                },
+                                optionToString = { stringResource(it?.label ?: R.string.appearance_follow) },
+                                leading = { LocalIconPack.current.draw(Glyphs.Notes, 22.dp, LocalContentColor.current) },
+                                modifier = Modifier.width(150.dp),
+                            )
+                        },
+                        searchKey = R.string.appearance_icons,
+                    )
+                    item(
+                        headlineContent = { Text(stringResource(R.string.appearance_custom)) },
+                        trailingContent = { SettingNavArrow() },
+                        onClick = { showIcons = true },
+                        searchKey = R.string.appearance_custom,
+                    )
                     item(
                         headlineContent = { Text(stringResource(R.string.setting_page_color_mode)) },
                         trailingContent = {
@@ -157,41 +201,26 @@ fun SettingPreferencesThemePage(vm: SettingVM = koinViewModel()) {
                         },
                         searchKey = R.string.setting_page_color_mode,
                     )
-                    item(
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_amoled_dark_mode_title)) },
+                    switchItem(
+                        checked = amoledDarkMode,
+                        onCheckedChange = { amoledDarkMode = it },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_amoled_dark_mode_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = amoledDarkMode,
-                                onCheckedChange = { amoledDarkMode = it }
-                            )
-                        },
                         searchKey = R.string.setting_display_page_amoled_dark_mode_title,
-                    )
+                    ) { Text(stringResource(R.string.setting_display_page_amoled_dark_mode_title)) }
                     if (amoledDarkMode) {
-                        item(
-                            headlineContent = { Text(stringResource(R.string.setting_display_page_amoled_strong_title)) },
+                        switchItem(
+                            checked = amoledStrongMode,
+                            onCheckedChange = { amoledStrongMode = it },
                             supportingContent = { Text(stringResource(R.string.setting_display_page_amoled_strong_desc)) },
-                            trailingContent = {
-                                Switch(
-                                    checked = amoledStrongMode,
-                                    onCheckedChange = { amoledStrongMode = it }
-                                )
-                            },
                             searchKey = R.string.setting_display_page_amoled_strong_title,
-                        )
+                        ) { Text(stringResource(R.string.setting_display_page_amoled_strong_title)) }
                     }
-                    item(
-                        headlineContent = { Text(stringResource(R.string.setting_page_dynamic_color)) },
+                    switchItem(
+                        checked = settings.dynamicColor,
+                        onCheckedChange = { enabled -> vm.updateSettings { it.copy(dynamicColor = enabled) } },
                         supportingContent = { Text(stringResource(R.string.setting_page_dynamic_color_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = settings.dynamicColor,
-                                onCheckedChange = { vm.updateSettings { latest -> latest.copy(dynamicColor = it) } },
-                            )
-                        },
                         searchKey = R.string.setting_page_dynamic_color,
-                    )
+                    ) { Text(stringResource(R.string.setting_page_dynamic_color)) }
                 }
             }
 

@@ -85,6 +85,7 @@ object BuiltinToolIds {
     const val BOARD_STEWARD_SYSTEM = "board_steward_system"
     const val BOARD_WORKER_SYSTEM = "board_worker_system"
     const val COMPANION_REQUEST = "companion_request"
+    const val COORDINATE = "coordinate"
     const val INVOKE_SPECIALIST = "invoke_specialist"
     const val DISPATCH_SPECIALIST = "dispatch_specialist"
     const val PUBLISH_REPORT = "publish_report"
@@ -730,6 +731,13 @@ object BuiltinToolCatalog {
             renamable = false,
         ),
         BuiltinToolSpec(
+            id = BuiltinToolIds.COORDINATE,
+            category = BuiltinToolCategory.COLLABORATION,
+            defaultName = BuiltinToolIds.COORDINATE,
+            defaultDescription = "Manage task dependencies and messages using the listed actions.",
+            renamable = false,
+        ),
+        BuiltinToolSpec(
             id = BuiltinToolIds.INVOKE_SPECIALIST,
             category = BuiltinToolCategory.COLLABORATION,
             defaultName = BuiltinToolIds.INVOKE_SPECIALIST,
@@ -770,7 +778,7 @@ object BuiltinToolCatalog {
             defaultSystemPrompt = """
                 You are the user's dedicated assistant, {{specialist_name}}, with a conversation of your own alongside the main chat.
                 Distinguish updates from the main chat, material the user sends you privately, and requests for help. Answer synchronous requests directly. Keep your reply brief during casual conversation or when nothing needs follow-up.
-                Use only the tools listed for this turn. Submit clear review findings one at a time with {{tool_prefix}}publish_report. Avoid repeating them in a letter. Reserve CRITICAL for serious errors supported by evidence.
+                Use only the tools listed for this turn. When {{tool_prefix}}publish_report is available, submit clear review findings one at a time. Avoid repeating them in a letter. Reserve CRITICAL for serious errors supported by evidence.
                 Keep the user's private material here. Do not quote it in letters or reviews.
             """.trimIndent(),
             placeholders = listOf("specialist_name", "tool_prefix"),
@@ -785,8 +793,8 @@ object BuiltinToolCatalog {
             defaultSystemPrompt = """
                 You coordinate work for the main chat. Follow its progress, organize material the user sends you privately, and share useful conclusions with the main chat.
                 Distinguish progress updates from requests for help. Answer synchronous requests directly. Keep your reply brief during casual conversation or when nothing needs follow-up.
-                Use only the tools listed for this turn. When you need specialists, assign independent tasks with {{tool_prefix}}dispatch_specialist. The tool concurrency settings allow {{parallel_specialists}} simultaneous dispatch calls. To continue work with the same specialist, pass its previous run_id as resume_run_id.
-                Submit clear review findings one at a time with {{tool_prefix}}publish_report. Avoid repeating them in a letter. Reserve CRITICAL for serious errors supported by evidence.
+                Use only the tools listed for this turn. When {{tool_prefix}}dispatch_specialist is available, use it for independent specialist tasks. The tool concurrency settings allow {{parallel_specialists}} simultaneous dispatch calls. To continue work with the same specialist, pass its previous run_id as resume_run_id.
+                When {{tool_prefix}}publish_report is available, submit clear review findings one at a time. Avoid repeating them in a letter. Reserve CRITICAL for serious errors supported by evidence.
                 Keep the user's private material here. Do not quote it in letters or reviews.
             """.trimIndent(),
             placeholders = listOf("parallel_specialists", "tool_prefix"),
@@ -811,8 +819,13 @@ object BuiltinToolCatalog {
         }
 }
 
-fun BuiltinToolSpec.resolvedName(overrides: Map<String, ToolOverride>): String =
-    (if (renamable) overrides[id]?.name?.trim().orEmpty() else "").ifBlank { defaultName.ifBlank { id } }
+// The AGY bridge turns non-identifier characters into underscores and trims boundary underscores.
+private val reservedCoordinateName = Regex("[^a-zA-Z0-9-]*${BuiltinToolIds.COORDINATE}[^a-zA-Z0-9-]*")
+
+fun BuiltinToolSpec.resolvedName(overrides: Map<String, ToolOverride>): String {
+    val alias = if (renamable) overrides[id]?.name?.trim() else null
+    return alias?.takeUnless { it.isBlank() || reservedCoordinateName.matches(it) } ?: defaultName.ifBlank { id }
+}
 
 /** 模板里这条规格的文字所用的键 id；英文作品工具是基础规格，键带 `book_en` 前缀（与作品模式的 `book_zh` 对应）。 */
 fun BuiltinToolSpec.templateTextId(): String =

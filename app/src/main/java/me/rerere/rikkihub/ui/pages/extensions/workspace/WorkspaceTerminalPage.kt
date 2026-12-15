@@ -1,5 +1,12 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.theme.AppIcon
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Add01
+import me.rerere.rikkihub.ui.components.ui.ScrollablePageTabs
+import me.rerere.rikkihub.ui.components.ui.ChoiceButton
+import androidx.compose.ui.semantics.Role
 import android.graphics.Typeface
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
@@ -25,9 +32,7 @@ import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SecondaryScrollableTabRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -187,64 +192,61 @@ private fun WorkspaceTerminalContent(
                 BackButton()
                 Box(modifier = Modifier.weight(1f)) {
                     if (selectedTab != null) {
-                        SecondaryScrollableTabRow(
-                            selectedTabIndex = selectedIndex,
-                            modifier = Modifier.fillMaxWidth(),
-                            edgePadding = 0.dp,
-                            minTabWidth = 160.dp,
-                            containerColor = MaterialTheme.colorScheme.surface,
-                        ) {
-                            state.tabs.forEach { tab ->
-                                val tabDescription = stringResource(
-                                    R.string.workspace_terminal_tab,
-                                    tab.number,
-                                )
-                                val tabTitle = tab.title ?: tabDescription
-                                val isSelected = selectedTab.id == tab.id
-                                Tab(
-                                    selected = isSelected,
-                                    onClick = { onSelectTab(tab.id) },
+                        ScrollablePageTabs(state.tabs.size, selectedIndex) { index, tabModifier ->
+                            val tab = state.tabs[index]
+                            val tabDescription = stringResource(
+                                R.string.workspace_terminal_tab,
+                                tab.number,
+                            )
+                            val tabTitle = tab.title ?: tabDescription
+                            val isSelected = selectedTab.id == tab.id
+                            ChoiceButton(
+                                role = Role.Tab,
+                                height = 44.dp,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentPadding = PaddingValues(0.dp),
+                                selected = isSelected,
+                                onClick = { onSelectTab(tab.id) },
+                                modifier = tabModifier
+                                    .height(48.dp)
+                                    .widthIn(min = 160.dp, max = 240.dp)
+                                    .semantics {
+                                        contentDescription = tabTitle
+                                    },
+                            ) {
+                                Row(
                                     modifier = Modifier
-                                        .height(48.dp)
-                                        .widthIn(min = 160.dp, max = 240.dp)
-                                        .semantics {
-                                            contentDescription = tabTitle
-                                        },
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp, end = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Row(
+                                    Text(
+                                        text = tabTitle,
                                         modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(start = 16.dp, end = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            .weight(1f)
+                                            .then(
+                                                if (isSelected) Modifier.basicMarquee(iterations = Int.MAX_VALUE)
+                                                else Modifier,
+                                            ),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = if (isSelected) TextOverflow.Clip else TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                    val closeDescription = stringResource(
+                                        R.string.workspace_terminal_close_tab,
+                                        tab.number,
+                                    )
+                                    IconButton(
+                                        onClick = { onCloseTab(tab.id) },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .semantics {
+                                                contentDescription = closeDescription
+                                            },
                                     ) {
-                                        Text(
-                                            text = tabTitle,
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .then(
-                                                    if (isSelected) Modifier.basicMarquee(iterations = Int.MAX_VALUE)
-                                                    else Modifier,
-                                                ),
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            overflow = if (isSelected) TextOverflow.Clip else TextOverflow.Ellipsis,
-                                            style = MaterialTheme.typography.labelMedium,
-                                        )
-                                        val closeDescription = stringResource(
-                                            R.string.workspace_terminal_close_tab,
-                                            tab.number,
-                                        )
-                                        IconButton(
-                                            onClick = { onCloseTab(tab.id) },
-                                            modifier = Modifier
-                                                .size(48.dp)
-                                                .semantics {
-                                                    contentDescription = closeDescription
-                                                },
-                                        ) {
-                                            Text(text = "×", fontSize = 18.sp)
-                                        }
+                                        AppIcon(HugeIcons.Cancel01, null, Modifier.size(17.dp))
                                     }
                                 }
                             }
@@ -259,7 +261,7 @@ private fun WorkspaceTerminalContent(
                         .size(48.dp)
                         .semantics { contentDescription = newTabDescription },
                 ) {
-                    Text(text = "+", fontSize = 24.sp)
+                    AppIcon(HugeIcons.Add01, null, Modifier.size(20.dp))
                 }
             }
             if (selectedTab != null) {

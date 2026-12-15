@@ -60,9 +60,9 @@ export function SettingsSwitchRow({
   disabled?: boolean;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+    <div className="rk-toggle-row flex min-h-10 items-center justify-between gap-3 px-2 py-1.5">
       <span className="text-sm">{label}</span>
-      <Switch checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} />
+      <Switch aria-label={label} checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} />
     </div>
   );
 }
@@ -152,13 +152,14 @@ export function SettingsSegmented<T extends string>({
   options: Array<{ value: T; label: string }>;
 }) {
   return (
-    <div className="bg-muted inline-flex rounded-full p-1">
+    <div className="rk-segments inline-flex max-w-full flex-wrap gap-0.5 p-0.5">
       {options.map((option) => (
         <button
           key={option.value}
+          aria-pressed={value === option.value}
           type="button"
           className={cn(
-            "rounded-full px-3 py-1 text-xs transition",
+            "min-h-8 rounded px-3 py-1 text-sm transition-colors",
             value === option.value
               ? "bg-background text-foreground shadow-sm"
               : "text-muted-foreground",
@@ -174,7 +175,7 @@ export function SettingsSegmented<T extends string>({
 
 /** 设置列表：整组一张卡，项与项之间细分隔线（与 App 的卡片组一致），里面放 SettingsListCard */
 export function SettingsList({ children }: { children: React.ReactNode }) {
-  return <div className="divide-y overflow-hidden rounded-xl border">{children}</div>;
+  return <div className="rk-group overflow-hidden">{children}</div>;
 }
 
 export function SettingsListCard({
@@ -191,14 +192,14 @@ export function SettingsListCard({
   actions?: React.ReactNode;
 }) {
   const content = (
-    <div className="flex min-h-12 items-center justify-between gap-3 px-3 py-2">
-      <div className="min-w-0 space-y-0.5">
+    <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-2">
+      <div className="min-w-0 flex-[1_1_10rem] space-y-0.5">
         <div className="flex flex-wrap items-center gap-2">
-          <p className="truncate font-medium">{title}</p>
+          <p className="truncate text-sm font-medium">{title}</p>
           {badges}
         </div>
         {description ? (
-          <p className="line-clamp-2 text-sm text-muted-foreground">{description}</p>
+          <p className="line-clamp-2 text-xs text-muted-foreground">{description}</p>
         ) : null}
       </div>
       {actions ? <div className="flex shrink-0 items-center gap-1">{actions}</div> : null}
@@ -308,20 +309,20 @@ export function CreateNameDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[85vh] flex-col">
+      <DialogContent className="rk-create-dialog flex max-h-[90svh] flex-col gap-3 p-4">
         <DialogHeader className={submitInHeader ? "flex-row items-center justify-between space-y-0 pr-8" : undefined}>
           <DialogTitle>{title}</DialogTitle>
           {submitInHeader ? submitButton : null}
         </DialogHeader>
         <form
           id={formId}
-          className="flex min-h-0 flex-1 flex-col gap-4"
+          className="flex min-h-0 flex-1 flex-col gap-3"
           onSubmit={(event) => {
             event.preventDefault();
             void onSubmit(name);
           }}
         >
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
             {extra}
             <Input
               value={name}
@@ -363,10 +364,10 @@ export function SettingsPageHeader({
   actions?: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-      <div className="space-y-1">
-        <h1 className="text-xl font-semibold">{title}</h1>
-        {description ? <p className="text-sm text-muted-foreground">{description}</p> : null}
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="min-w-0 flex-[1_1_16rem] space-y-0.5">
+        <h1 className="text-lg font-semibold [overflow-wrap:anywhere]">{title}</h1>
+        {description ? <p className="text-xs leading-5 text-muted-foreground">{description}</p> : null}
       </div>
       {actions ? <div className="flex flex-wrap items-center gap-2">{actions}</div> : null}
     </div>

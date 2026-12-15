@@ -5,6 +5,8 @@ import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
+import me.rerere.rikkihub.data.board.WorkLedger
+import me.rerere.rikkihub.data.board.WorkStatus
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.AppDatabaseFactory
@@ -144,6 +146,63 @@ class BackupManagerTest {
         assertTrue(BackupManager.applyPendingRestore(context, JsonInstant))
         liveDatabase = AppDatabaseFactory.create(context)
         assertEquals(note, liveDatabase.noteDao().getById(note.id))
+    }
+
+    @Test fun documentOnlySnapshotRestoresAllVersionsAndFreezesQueuedWork() = runBlocking {
+        val ledger = WorkLedger(liveDatabase)
+        assertFalse(manager.hasLiveData())
+        val original = ledger.save("a", "稿件", "首行🌙" + "段落".repeat(60000) + "终")
+        val edit = ledger.save("a", "二稿", "version 2", previousId = original.id)
+        assertTrue(manager.hasLiveData())
+        val queued = ledger.enqueue(WorkLedger.Spec("a", "anchor", "main", "continue"), "enqueue")
+        val snapshot = manager.createSnapshotArchive()
+        ledger.forgetConversation("a", deleteVersions = true)
+        assertFalse(manager.hasLiveData())
+        manager.stageRestore(snapshot.file, includeDatabase = true, includeFiles = false)
+        liveDatabase.close()
+        assertTrue(BackupManager.applyPendingRestore(context, JsonInstant))
+        liveDatabase = AppDatabaseFactory.create(context)
+        val restored = WorkLedger(liveDatabase)
+        assertEquals(listOf(edit.id, original.id), restored.versions().map { it.id })
+        assertEquals("首行🌙" + "段落".repeat(60000) + "终", restored.text(original.id))
+        assertEquals("version 2", restored.text(edit.id))
+        assertEquals(WorkStatus.INTERRUPTED, restored.get(queued.id)!!.status)
+        assertEquals(null, restored.claim(queued.id))
+    }
+
+    @Test fun corruptedPublishedWorkIsRejectedBeforeSwitchingDatabases() = runBlocking {
+        val ledger = WorkLedger(liveDatabase)
+        val version = ledger.save("a", "doc", "original")
+        val copy = File(directory, "bad-content")
+        DatabaseBackup.createSnapshot(liveDatabase.openHelper.writableDatabase, copy)
+        withRoom(copy) {
+            val db = it.openHelper.writableDatabase
+            db.execSQL("UPDATE work_block SET body = ? WHERE sha256 = ?", arrayOf("modified".toByteArray(), version.sha256))
+            DatabaseBackup.checkpoint(db)
+        }
+        val archive = File(directory, "bad-content.zip")
+        ZipOutputStream(archive.outputStream()).use { addFile(it, DatabaseBackup.ARCHIVE_DATABASE, copy) }
+        assertTrue(runCatching { manager.stageRestore(archive, includeDatabase = true, includeFiles = false) }.isFailure)
+        assertFalse(manager.hasPendingRestore())
+        assertEquals("original", ledger.text(version.id))
+    }
+
+    @Test fun identicalContentWithOneInvalidManifestFailsRestoreValidation() = runBlocking {
+        val ledger = WorkLedger(liveDatabase)
+        ledger.save("chat", "first", "same")
+        val second = ledger.save("chat", "second", "same")
+        val copy = File(directory, "bad-manifest")
+        DatabaseBackup.createSnapshot(liveDatabase.openHelper.writableDatabase, copy)
+        withRoom(copy) {
+            val db = it.openHelper.writableDatabase
+            db.execSQL("UPDATE work_version SET bytes = bytes + 1 WHERE id = ?", arrayOf(second.id))
+            DatabaseBackup.checkpoint(db)
+        }
+        val archive = File(directory, "bad-manifest.zip")
+        ZipOutputStream(archive.outputStream()).use { addFile(it, DatabaseBackup.ARCHIVE_DATABASE, copy) }
+        assertTrue(runCatching { manager.stageRestore(archive, includeDatabase = true, includeFiles = false) }.isFailure)
+        assertFalse(manager.hasPendingRestore())
+        assertEquals("same", ledger.text(second.id))
     }
 
     @Test fun unsupportedSchemaIsRejectedBeforePublishing() = runBlocking {

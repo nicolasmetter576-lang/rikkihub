@@ -8,10 +8,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -114,6 +114,7 @@ fun VideoPlayerDialog(
                             runCatching { context.startActivity(Intent.createChooser(intent, null)) }
                         },
                         shape = MaterialTheme.shapes.medium,
+                        colors = ButtonDefaults.outlinedButtonColors(containerColor = Color.Black),
                     ) {
                         Text(stringResource(R.string.video_player_open_with), color = Color.White)
                     }

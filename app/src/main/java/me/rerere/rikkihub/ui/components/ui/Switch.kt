@@ -1,21 +1,19 @@
 package me.rerere.rikkihub.ui.components.ui
 
-import me.rerere.rikkihub.ui.theme.amoledOutline
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -23,12 +21,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.takeOrElse
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
+import me.rerere.rikkihub.ui.theme.LocalDarkMode
+import me.rerere.rikkihub.ui.theme.LocalDesign
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.amoledOutline
+import me.rerere.rikkihub.ui.theme.finish
 
 enum class SwitchSize {
     Small,
@@ -39,15 +46,19 @@ enum class SwitchSize {
 @Composable
 fun Switch(
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
+    onCheckedChange: ((Boolean) -> Unit)?,
     modifier: Modifier = Modifier,
     size: SwitchSize = SwitchSize.Medium,
     enabled: Boolean = true,
-    trackColor: Color = MaterialTheme.colorScheme.primary,
+    trackColor: Color = LocalFinishes.current.action,
     trackColorUnchecked: Color = MaterialTheme.colorScheme.surfaceVariant,
-    thumbColor: Color = MaterialTheme.colorScheme.onPrimary,
-    thumbColorUnchecked: Color = MaterialTheme.colorScheme.outline
+    thumbColor: Color = Color.Unspecified,
+    thumbColorUnchecked: Color = Color.Unspecified,
+    contentDescription: String? = null,
 ) {
+    val face = LocalFinishes.current
+    val trackShape = RoundedCornerShape(LocalDesign.current.corner)
+    val thumbShape = RoundedCornerShape(LocalDesign.current.corner - 2.dp)
     val dimensions = when (size) {
         SwitchSize.Small -> SwitchDimensions(
             trackWidth = 36.dp,
@@ -58,9 +69,9 @@ fun Switch(
 
         SwitchSize.Medium -> SwitchDimensions(
             trackWidth = 44.dp,
-            trackHeight = 24.dp,
+            trackHeight = 26.dp,
             thumbSize = 20.dp,
-            thumbPadding = 2.dp
+            thumbPadding = 3.dp
         )
 
         SwitchSize.Large -> SwitchDimensions(
@@ -87,26 +98,28 @@ fun Switch(
         else -> trackColorUnchecked
     }
 
+    val customThumb = if (checked) thumbColor else thumbColorUnchecked
     val currentThumbColor = when {
-        !enabled -> MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
-        checked -> thumbColor
-        else -> thumbColorUnchecked
+        !enabled -> MaterialTheme.colorScheme.outline.copy(alpha = .5f)
+        checked -> customThumb.takeOrElse { face.actionInk }
+        else -> customThumb.takeOrElse { MaterialTheme.colorScheme.outline }
     }
+    val thumbBrush = face.control.takeIf {
+        enabled && customThumb == Color.Unspecified && !LocalDarkMode.current
+    } ?: face.key(currentThumbColor)
 
+    val target = if (onCheckedChange == null) Modifier else Modifier
+        .minimumInteractiveComponentSize()
+        .then(if (contentDescription != null) Modifier.semantics { this.contentDescription = contentDescription } else Modifier)
+        .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
     Box(
-        modifier = modifier
+        modifier = modifier.then(target)
             .size(width = dimensions.trackWidth, height = dimensions.trackHeight)
-            // AMOLED 强劲模式下关闭态的轨道和底色同为纯黑，描一圈边
-            .then(if (checked && enabled) Modifier else Modifier.amoledOutline(RoundedCornerShape(50)))
-            .clip(RoundedCornerShape(50))
-            .background(currentTrackColor)
-            .clickable(
-                enabled = enabled,
-                indication = null,
-                interactionSource = remember { MutableInteractionSource() }
-            ) {
-                onCheckedChange(!checked)
-            },
+            .then(if (checked && enabled) Modifier else Modifier.amoledOutline(trackShape))
+            .then(
+                if (LocalAmoledStrong.current && (!checked || !enabled)) Modifier.background(currentTrackColor, trackShape)
+                else Modifier.keySurface(currentTrackColor, trackShape, pressed = true)
+            ),
         contentAlignment = Alignment.CenterStart
     ) {
         Box(
@@ -115,11 +128,10 @@ fun Switch(
                 .offset(x = thumbOffset)
                 .size(dimensions.thumbSize)
                 .shadow(
-                    elevation = if (enabled) 2.dp else 0.dp,
-                    shape = CircleShape
+                    elevation = if (enabled && face.control != null) 1.dp else 0.dp,
+                    shape = thumbShape
                 )
-                .clip(CircleShape)
-                .background(currentThumbColor)
+                .finish(thumbBrush, thumbShape, rim = face.rim, light = face.light)
         )
     }
 }

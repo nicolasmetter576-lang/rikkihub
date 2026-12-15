@@ -4,6 +4,7 @@ import kotlinx.serialization.json.JsonObject
 import me.rerere.rikkihub.data.ai.tools.QUBAGU_RULES_SKILL
 import me.rerere.rikkihub.data.files.SkillFileEntry
 import me.rerere.rikkihub.data.files.SkillMetadata
+import me.rerere.rikkihub.data.files.filesForProjection
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -17,6 +18,7 @@ import java.security.MessageDigest
  */
 object CliSkills {
     const val GUEST_DIR = "/.rkskills"
+    internal const val NATIVE_GUEST_DIR = "${AgyProfileStore.GUEST_DIR}/skills"
     private const val STATE_FILE = ".rikkihub-skills"
 
     /** One skill as it appears in the folder: [dir] is its folder name under [GUEST_DIR]. */
@@ -43,7 +45,7 @@ object CliSkills {
 
     /**
      * Brings [dir] in line with [skills] (each with its files from [me.rerere.rikkihub.data.files.SkillManager.listSkillFiles]):
-     * a skill folder is copied again only when a file's path, size or modification time changed; folders of skills
+     * a skill folder is copied again only when a file's path or contents changed; folders of skills
      * no longer enabled are removed. [dir] itself is the bind target and is never removed.
      */
     fun sync(dir: File, skills: List<Pair<Entry, List<SkillFileEntry>>>) {
@@ -55,7 +57,7 @@ object CliSkills {
             ?.toMap().orEmpty()
         val wanted = LinkedHashMap<String, String>()
         for ((entry, files) in skills) {
-            val stamp = stamp(files)
+            val stamp = fingerprint(files)
             wanted[entry.dir] = stamp
             val target = root.resolve(entry.dir)
             if (previous[entry.dir] == stamp && Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) continue
@@ -75,10 +77,29 @@ object CliSkills {
     }
 
     /** Whether a tool call an agent asks permission for only reads inside [GUEST_DIR] (allowed without asking). */
-    fun isSkillsRead(toolCall: JsonObject): Boolean = CliHistory.isReadInside(toolCall, GUEST_DIR)
+    fun isSkillsRead(toolCall: JsonObject): Boolean =
+        CliHistory.isReadInside(toolCall, GUEST_DIR) || CliHistory.isReadInside(toolCall, NATIVE_GUEST_DIR)
 
-    private fun stamp(files: List<SkillFileEntry>): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest(files.sortedBy { it.path }.joinToString("\n") { "${it.path}|${it.size}|${it.file.lastModified()}" }.toByteArray())
-            .joinToString("") { "%02x".format(it) }
+    internal fun files(entries: List<Entry>): List<Pair<Entry, List<SkillFileEntry>>> =
+        entries.map { entry ->
+            val files = entry.skill.filesForProjection(Int.MAX_VALUE)
+            check(files.any { it.path == "SKILL.md" }) { "Skill changed: ${entry.skill.name}" }
+            entry to files
+        }
+
+    internal fun fingerprint(files: List<SkillFileEntry>): String {
+        val hash = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        for (file in files.sortedBy { it.path }) {
+            hash.update("${file.path}\u0000${file.size}\u0000".toByteArray())
+            Files.newInputStream(file.file.toPath(), LinkOption.NOFOLLOW_LINKS).use { input ->
+                while (true) {
+                    val size = input.read(buffer)
+                    if (size == -1) break
+                    hash.update(buffer, 0, size)
+                }
+            }
+        }
+        return hash.digest().toHexString()
+    }
 }

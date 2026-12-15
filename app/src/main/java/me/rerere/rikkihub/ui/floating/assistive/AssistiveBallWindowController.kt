@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.ui.floating.assistive
 
+import me.rerere.rikkihub.data.ai.supportsTextTranslation
+import me.rerere.rikkihub.ui.pages.notes.NoteListState
+import me.rerere.rikkihub.data.ai.translationModel
 import android.app.Activity
 import android.app.AppOpsManager
 import android.app.Application
@@ -45,18 +48,17 @@ import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
+import me.rerere.rikkihub.ui.components.ui.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -263,7 +265,11 @@ internal class AssistiveBallWindowController(
         data class Models(val target: ModelPickerTarget, val current: String, val currentModelId: Uuid? = null) : Overlay {
             var committing by mutableStateOf(false)
         }
-        data class Notes(val editor: NoteEditorState? = null) : Overlay
+        data class Notes(
+            val conversationId: Uuid?,
+            val editor: NoteEditorState? = null,
+            val list: NoteListState = NoteListState(),
+        ) : Overlay
         data class InstructionPrompt(val input: Boolean, val response: CompletableDeferred<String?> = CompletableDeferred()) : Overlay
         data class ScreenshotPrivacyConsent(
             val requestId: Long,
@@ -500,7 +506,16 @@ internal class AssistiveBallWindowController(
     private fun updateNoteChatTarget() {
         val activity = resumedActivity
         val screen = activity?.assistiveScreen as? Screen.Chat
-        noteChatTarget = if (activity != null && screen != null) NoteChatTarget(activity, Uuid.parse(screen.id)) else null
+        val target = if (activity != null && screen != null) NoteChatTarget(activity, Uuid.parse(screen.id)) else null
+        noteChatTarget = target
+        val showing = overlay as? Overlay.Notes ?: return
+        // 短暂失去前台只隐藏贴入操作，切换到另一会话才清空原来的选择。
+        if (target != null && showing.conversationId != target.conversationId) {
+            overlay = showing.copy(
+                conversationId = target.conversationId,
+                list = if (showing.conversationId == null) showing.list else NoteListState(),
+            )
+        }
     }
 
     private val positions = app.getSharedPreferences("assistive_ball_pos", Application.MODE_PRIVATE)
@@ -1359,7 +1374,7 @@ internal class AssistiveBallWindowController(
         )
         overlay = Overlay.Translate(source = source, origin = origin, session = session)
         render()
-        if (source.isNotBlank() && overlay.translateSession() === session) {
+        if (source.isNotBlank() && overlay.translateSession() === session && settingsStore.settingsFlow.value.translationModel() != null) {
             session.translate()
         }
     }
@@ -1512,8 +1527,10 @@ internal class AssistiveBallWindowController(
                             if (activeScreenshotRequest !== req || overlay.translateSession() !== req.session) return
                             if (ocrResult.joinedText.isBlank()) {
                                 req.session.markRecognizeFailed(app.getString(R.string.screenshot_translate_empty_screen))
-                            } else {
-                                req.session.applyOcrSourceAndTranslate(expectedRevision, ocrResult.joinedText)
+                            } else if (req.session.applyOcrSource(expectedRevision, ocrResult.joinedText) &&
+                                settingsStore.settingsFlow.value.translationModel() != null
+                            ) {
+                                req.session.translate()
                             }
                         } else {
                             val dataUri = withContext(Dispatchers.Default) {
@@ -1663,7 +1680,7 @@ internal class AssistiveBallWindowController(
 
     fun openNotes() {
         if (!config.enabled || hidesOnCurrentPage()) return
-        overlay = Overlay.Notes()
+        overlay = Overlay.Notes(conversationId = noteChatTarget?.conversationId)
         render()
     }
 
@@ -1894,10 +1911,11 @@ internal class AssistiveBallWindowController(
             showing is Overlay.Notes && showing.editor != null -> {
                 if (!showing.editor.dismissAction()) {
                     flushNotes()
-                    overlay = Overlay.Notes()
+                    overlay = showing.copy(editor = null)
                     render()
                 }
             }
+            showing is Overlay.Notes -> if (!showing.list.dismissAction()) closeOverlay()
             else -> dismissLayer()
         }
         return true
@@ -2095,13 +2113,14 @@ internal class AssistiveBallWindowController(
                         onClick = {},
                     ) {
                         val target = noteChatTarget
-                        key(target.takeIf { showing.editor == null }) {
+                        key(target) {
                             NotePanel(
                                 repository = lazyNotes.value,
                                 editor = showing.editor,
+                                list = showing.list,
                                 onEdit = { editor ->
                                     if (editor == null) flushNotes()
-                                    overlay = Overlay.Notes(editor)
+                                    overlay = showing.copy(editor = editor)
                                     render()
                                 },
                                 onClose = ::closeOverlay,
@@ -2109,11 +2128,12 @@ internal class AssistiveBallWindowController(
                                     closeOverlay()
                                     actions.open(AssistiveRouteRequest.Chat(Uuid.random(), initialText = text), this@AssistiveBallWindowController)
                                 },
-                                onPaste = target?.let { chat ->
-                                    { paste: NotePaste ->
-                                        chat.activity.pasteNotes(chat.conversationId, paste)
-                                        closeOverlay()
+                                onPaste = if (target == null) null else { paste: NotePaste ->
+                                    val accepted = target.activity.pasteNotes(target.conversationId, paste) {
+                                        overlay === showing && noteChatTarget == target
                                     }
+                                    if (accepted) closeOverlay()
+                                    accepted
                                 },
                             )
                         }
@@ -2397,6 +2417,7 @@ internal class AssistiveBallWindowController(
             ChatFullTextPanel(
                 state = uiState,
                 maxHeight = fullHeightDp.dp,
+                opacity = config.opacity,
                 onBack = {
                     overlay = Overlay.Chat(fullText = false)
                     render()
@@ -2737,7 +2758,8 @@ internal class AssistiveBallWindowController(
         val targetLanguage = remember(settings.translateTargetLanguage) {
             Locale.forLanguageTag(settings.translateTargetLanguage)
         }
-        val modelName = settings.providers.findModelById(settings.translateModeId)
+        val model = settings.translationModel()
+        val modelName = model
             ?.let { it.displayName.ifBlank { it.modelId } }
             ?: stringResource(R.string.floating_models_title)
         TranslateFloatingPanel(
@@ -2747,6 +2769,7 @@ internal class AssistiveBallWindowController(
             locked = config.panelLocked,
             targetLanguage = targetLanguage,
             modelName = modelName,
+            hasModel = model != null,
             onToggleLock = ::toggleLock,
             onPickLanguage = {
                 hideOverlayKeyboard()
@@ -2844,7 +2867,10 @@ internal class AssistiveBallWindowController(
     @Composable
     private fun ModelPicker(showing: Overlay.Models, bounds: BallBounds) {
         val settings = LocalSettings.current
-        val providers = settings.providers.selectableFor(ModelType.CHAT)
+        val forTranslation = showing.target is ModelPickerTarget.Translate
+        val providers = settings.providers.selectableFor(ModelType.CHAT) { model, provider ->
+            !forTranslation || model.supportsTextTranslation(provider)
+        }
         val shape = RoundedCornerShape(18.dp)
         val width = minOf(320f, bounds.width)
         Surface(
@@ -2872,7 +2898,10 @@ internal class AssistiveBallWindowController(
                             modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 2.dp),
                         )
                     }
-                    items(provider.models.filter { it.type == ModelType.CHAT }, key = { it.id.toString() }) { model ->
+                    val models = provider.models.filter {
+                        if (forTranslation) it.supportsTextTranslation(provider) else it.type == ModelType.CHAT
+                    }
+                    items(models, key = { it.id.toString() }) { model ->
                         val name = model.displayName.ifBlank { model.modelId }
                         val selected = if (showing.currentModelId != null) model.id == showing.currentModelId
                         else name == showing.current

@@ -15,6 +15,20 @@ class ToolOverrideTest {
     )
 
     @Test
+    fun coordinationDoesNotAcceptAnAliasOrLetAnotherToolTakeItsName() {
+        for (alias in listOf("coordinate", " coordinate ", "___coordinate!")) {
+            val overrides = mapOf(
+                "coordinate" to ToolOverride(name = "renamed"),
+                dummyTool.name to ToolOverride(name = alias),
+            )
+            assertEquals("renamed", resolveBuiltinToolId("renamed", overrides))
+            assertEquals("coordinate", resolveBuiltinToolId("coordinate", overrides))
+            assertEquals(dummyTool.name, dummyTool.applyBuiltinOverride(overrides).name)
+            assertEquals("coordinate", BuiltinToolCatalog.require("coordinate").resolvedName(overrides))
+        }
+    }
+
+    @Test
     fun emptyOverrideKeepsDefaults() {
         val applied = dummyTool.applyBuiltinOverride(emptyMap())
         assertEquals(BuiltinToolIds.EVAL_JAVASCRIPT, applied.name)

@@ -245,6 +245,8 @@ export interface AgyContextPreviewDto {
   estimatedBaselineChars: number;
   estimatedRawBaselineChars: number;
   allowedBuiltinTools: string[];
+  nativeSkills?: string[];
+  platformDeclarations?: string[];
   bridgedMcpTools: string[];
   strippedBuiltinTools: string[];
   allowedSubagents: string[];

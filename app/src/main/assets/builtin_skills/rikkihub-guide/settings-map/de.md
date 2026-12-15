@@ -6,6 +6,9 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 ## Darstellung & Bedienung
 
 - Design
+  - Oberfläche
+  - Symbolpaket
+  - Symbole anpassen
   - Farbmodus
   - Dynamische Farben [switch]
   - AMOLED-Dunkelmodus
@@ -181,6 +184,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - Tools
   - Tool-Aufrufe parallel ausführen
   - Assistenz oder Koordination um Hilfe bitten
+  - Aufgaben und Nachrichten koordinieren
   - Fachkraft aufrufen
   - Aufgabe an eine Fachkraft vergeben
   - Prüfbericht senden
@@ -216,7 +220,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 ## Dateneinstellungen
 
 - Datensicherung
-- Speicherverwaltung
+- Chat-Anhänge
 - LAN-Synchronisierung
   - LAN-Synchronisierung aktivieren
   - Im Hintergrund weiter synchronisieren

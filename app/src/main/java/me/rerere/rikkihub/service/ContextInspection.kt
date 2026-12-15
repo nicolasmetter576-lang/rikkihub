@@ -29,8 +29,7 @@ internal data class ContextPolicy(
     val invalidated: Set<String> = emptySet(),
 ) {
     fun disabledNativeTools(mode: AgyProfileMode?, replaceBody: Boolean): Set<String> {
-        if (mode == AgyProfileMode.RAW_AGY ||
-            mode == AgyProfileMode.WORKSPACE_AGENT && !replaceBody) return emptySet()
+        if (mode == AgyProfileMode.RAW_AGY) return emptySet()
         return disabledTools.mapNotNullTo(hashSetOf()) { if (it.startsWith("agy:")) it.removePrefix("agy:") else null }
     }
 

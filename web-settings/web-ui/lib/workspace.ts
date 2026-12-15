@@ -266,7 +266,8 @@ export function resolveWorkspaceToolWireName(
   toolOverrides?: Record<string, ToolOverride>,
 ): string {
   const overridden = toolOverrides?.[toolId]?.name?.trim();
-  return overridden ? overridden : toolId;
+  // AGY normalizes punctuation to underscores and trims them at both ends.
+  return overridden && !/^[^a-zA-Z0-9-]*coordinate[^a-zA-Z0-9-]*$/.test(overridden) ? overridden : toolId;
 }
 
 /**

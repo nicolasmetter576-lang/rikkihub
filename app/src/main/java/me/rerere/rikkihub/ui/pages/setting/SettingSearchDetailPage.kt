@@ -1,6 +1,6 @@
 package me.rerere.rikkihub.ui.pages.setting
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Play
 import me.rerere.hugeicons.stroke.Delete01
@@ -15,21 +15,21 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -83,7 +83,7 @@ fun SettingSearchDetailPage(
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(options.displayName)
                 },
@@ -109,11 +109,9 @@ fun SettingSearchDetailPage(
                         }
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor
+        containerColor = LocalFinishes.current.linen
     ) { padding ->
         LazyColumn(
             modifier = Modifier
@@ -379,7 +377,7 @@ internal fun TavilyOptions(
         ) {
             depthOptions.forEachIndexed { index, depth ->
                 SegmentedButton(
-                    shape = SegmentedButtonDefaults.itemShape(index = index, count = depthOptions.size),
+                    shape = segmentShape(index = index, count = depthOptions.size),
                     onClick = {
                         onUpdateOptions(options.copy(depth = depth))
                     },
@@ -400,6 +398,7 @@ internal fun TavilyOptions(
         },
         tail = {
             Switch(
+                contentDescription = stringResource(R.string.search_detail_include_answer),
                 checked = options.includeAnswer,
                 onCheckedChange = { checked ->
                     onUpdateOptions(options.copy(includeAnswer = checked))
@@ -467,7 +466,7 @@ internal fun DoubaoOptions(
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
             modes.forEachIndexed { index, mode ->
                 SegmentedButton(
-                    shape = SegmentedButtonDefaults.itemShape(index, modes.size),
+                    shape = segmentShape(index, modes.size),
                     onClick = { onUpdateOptions(options.copy(mode = mode)) },
                     selected = options.mode == mode
                 ) {
@@ -584,7 +583,7 @@ internal fun SearchLinkUpOptions(
         ) {
             depthOptions.forEachIndexed { index, depth ->
                 SegmentedButton(
-                    shape = SegmentedButtonDefaults.itemShape(index = index, count = depthOptions.size),
+                    shape = segmentShape(index = index, count = depthOptions.size),
                     onClick = {
                         onUpdateOptions(options.copy(depth = depth))
                     },
@@ -849,6 +848,7 @@ internal fun BochaOptions(
         },
         tail = {
             Switch(
+                contentDescription = stringResource(R.string.search_detail_summary),
                 checked = options.summary,
                 onCheckedChange = { checked ->
                     onUpdateOptions(options.copy(summary = checked))

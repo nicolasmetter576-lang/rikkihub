@@ -1,7 +1,8 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.components.ui.switchItem
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,13 +16,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Slider
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -49,7 +50,6 @@ import me.rerere.rikkihub.data.ai.tools.resolvedName
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.context.LocalNavController
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 
@@ -61,14 +61,12 @@ fun SettingToolsPage(vm: SettingVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.setting_page_tools)) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { contentPadding ->
         LazyColumn(
             state = rememberSettingSearchListState(),
@@ -85,15 +83,11 @@ fun SettingToolsPage(vm: SettingVM = koinViewModel()) {
                     modifier = Modifier.padding(horizontal = AppSpacing.xxs),
                     title = { Text(stringResource(R.string.setting_page_tools_execution_title)) },
                 ) {
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_page_tools_parallel)) },
                         supportingContent = { Text(stringResource(R.string.setting_page_tools_parallel_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = execution.parallel,
-                                onCheckedChange = { checked -> save { it.copy(parallel = checked) } },
-                            )
-                        },
+                        checked = execution.parallel,
+                        onCheckedChange = { checked -> save { it.copy(parallel = checked) } },
                         searchKey = R.string.setting_page_tools_parallel,
                     )
                     if (execution.parallel) {
@@ -161,7 +155,7 @@ fun SettingToolDetailPage(id: String, vm: SettingVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(
                         spec?.let {
@@ -170,11 +164,9 @@ fun SettingToolDetailPage(id: String, vm: SettingVM = koinViewModel()) {
                     )
                 },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { contentPadding ->
         if (spec == null) {
             Text(
@@ -217,7 +209,7 @@ fun SettingToolDetailPage(id: String, vm: SettingVM = koinViewModel()) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (spec.isTool) {
+            if (spec.isTool && spec.id !in ToolConcurrencyDefaults.exclusiveIds) {
                 ToolParallelSwitch(
                     id = spec.id,
                     execution = settings.toolExecution,
@@ -227,6 +219,7 @@ fun SettingToolDetailPage(id: String, vm: SettingVM = koinViewModel()) {
                 )
             }
             if (spec.isTool && spec.renamable) {
+                val reserved = name.isNotBlank() && name.trim() != spec.resolvedName(settings.toolOverrides)
                 OutlinedTextField(
                     value = name,
                     onValueChange = {
@@ -240,8 +233,16 @@ fun SettingToolDetailPage(id: String, vm: SettingVM = koinViewModel()) {
                     },
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text(stringResource(R.string.setting_page_tools_name)) },
+                    isError = reserved,
                     singleLine = true,
                 )
+                if (reserved) {
+                    Text(
+                        stringResource(R.string.setting_page_tools_reserved_name, spec.defaultName),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
             if (spec.category == BuiltinToolCategory.COLLABORATION && !spec.isTool) {
                 Text(
@@ -262,6 +263,13 @@ fun SettingToolDetailPage(id: String, vm: SettingVM = koinViewModel()) {
             if (spec.id == BuiltinToolIds.INVOKE_SPECIALIST || spec.id == BuiltinToolIds.DISPATCH_SPECIALIST) {
                 Text(
                     text = stringResource(R.string.setting_page_tools_specialist_directory_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (spec.id == BuiltinToolIds.COORDINATE) {
+                Text(
+                    stringResource(R.string.setting_page_tools_coordinate_hint),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -352,6 +360,7 @@ private fun ToolParallelSwitch(
 
 private fun collaborationLabel(id: String): Int? = when (id) {
     BuiltinToolIds.COMPANION_REQUEST -> R.string.setting_page_tools_companion_request
+    BuiltinToolIds.COORDINATE -> R.string.setting_page_tools_coordinate
     BuiltinToolIds.INVOKE_SPECIALIST -> R.string.setting_page_tools_invoke_specialist
     BuiltinToolIds.DISPATCH_SPECIALIST -> R.string.setting_page_tools_dispatch_specialist
     BuiltinToolIds.PUBLISH_REPORT -> R.string.setting_page_tools_publish_report

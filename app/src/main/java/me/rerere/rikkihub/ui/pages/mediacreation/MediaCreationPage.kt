@@ -1,12 +1,15 @@
 package me.rerere.rikkihub.ui.pages.mediacreation
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
+import androidx.compose.material3.LinearProgressIndicator
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.animateDp
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,22 +34,18 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
+import me.rerere.rikkihub.ui.components.ui.Button
 import androidx.compose.material3.ButtonDefaults
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -79,8 +78,6 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.CheckList
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Download01
-import me.rerere.hugeicons.stroke.ImageToVideo
-import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.model.MediaCreationNode
@@ -134,13 +131,14 @@ fun MediaCreationPage(id: String) {
 
     // 从会话列表点进来时由列表项展开；切换途中带着圆角，到位后变成直角
     val heroCorner by LocalNavAnimatedContentScope.current.transition.animateDp(label = "heroCorner") { state ->
-        if (state == EnterExitState.Visible) 0.dp else 24.dp
+        if (state == EnterExitState.Visible) 0.dp else 8.dp
     }
 
     Scaffold(
+        containerColor = LocalFinishes.current.paper,
         modifier = Modifier.heroContainer(mediaCreationHeroKey(id), RoundedCornerShape(heroCorner)),
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     val selected = selectedNodes
                     val current = session
@@ -155,7 +153,7 @@ fun MediaCreationPage(id: String) {
                         Surface(
                             onClick = { renaming = true },
                             enabled = current != null,
-                            shape = CircleShape,
+                            shape = MaterialTheme.shapes.small,
                             color = Color.Transparent,
                         ) {
                             Text(
@@ -181,7 +179,6 @@ fun MediaCreationPage(id: String) {
                         }
                     }
                 },
-                expandedHeight = AppTopBarHeight,
             )
         },
     ) { innerPadding ->
@@ -204,13 +201,14 @@ fun MediaCreationPage(id: String) {
                 MediaCreationTimeline(
                     vm = vm,
                     nodes = nodes,
-                    editingNodeId = draft.editingNodeId,
+                    editingNodeId = draft?.editingNodeId,
                     selectedNodes = selectedNodes,
                     hasModels = settings.mediaGenerationProviders.any { it.models.isNotEmpty() },
                     onOpenMediaSettings = { navController.navigate(Screen.SettingMedia) },
                 )
             }
             val selected = selectedNodes
+            val currentDraft = draft
             if (selected != null) {
                 MediaCreationSelectionBar(
                     vm = vm,
@@ -218,10 +216,12 @@ fun MediaCreationPage(id: String) {
                     allSelected = nodes.itemCount > 0 && selected.size >= nodes.itemCount,
                     onDelete = { confirmDeleteSelected = true },
                 )
+            } else if (currentDraft == null) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
             } else {
                 MediaCreationComposer(
                     vm = vm,
-                    draft = draft,
+                    draft = currentDraft,
                     selection = selection,
                     providers = settings.mediaGenerationProviders,
                     recentOutputs = recentOutputs,
@@ -363,31 +363,12 @@ private fun TimelineEmpty(
         verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Box(
-            modifier = Modifier
-                .padding(bottom = 12.dp)
-                .size(112.dp)
-                .background(
-                    color = if (hasModels) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHighest
-                    },
-                    shape = (if (hasModels) MaterialShapes.Flower else MaterialShapes.Cookie4Sided).toShape(),
-                ),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = if (hasModels) HugeIcons.ImageToVideo else HugeIcons.Settings03,
-                contentDescription = null,
-                modifier = Modifier.size(48.dp),
-                tint = if (hasModels) {
-                    MaterialTheme.colorScheme.onPrimaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            )
-        }
+        GlyphIcon(
+            if (hasModels) Glyphs.Media else Glyphs.Settings,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            size = 48.dp,
+        )
         if (hasModels) {
             Text(
                 text = stringResource(R.string.media_creation_page_empty_hint),

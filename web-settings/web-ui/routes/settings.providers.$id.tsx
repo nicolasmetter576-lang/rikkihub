@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CodexAccounts, useCodexAccounts } from "@overlay/components/settings/codex-accounts";
 import { ProviderSpendLimit } from "@overlay/components/settings/provider-spend-limit";
 import { useLocation, useNavigate, useParams } from "react-router";
-import { Plus, RefreshCw, Trash2 } from "lucide-react";
+import { ChevronRight, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
@@ -164,6 +164,7 @@ export default function SettingsProviderDetailPage() {
   const codex = useCodexAccounts(provider?.type === "codex");
 
   const [draft, setDraft] = React.useState<ProviderDraft | null>(null);
+  const [savedConfig, setSavedConfig] = React.useState<ProviderDraft | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
@@ -250,12 +251,18 @@ export default function SettingsProviderDetailPage() {
     if (loadedIdRef.current !== provider.id) {
       loadedIdRef.current = provider.id;
       setDraft(connectionDraft(provider));
+      setSavedConfig(connectionDraft(provider));
       return;
     }
     setDraft((current) => (current ? { ...current, models: provider.models } : current));
+    if (savedConfig && savedConfig.id === provider.id && savedConfig.enabled !== provider.enabled) {
+      setDraft(current => current && current.enabled === savedConfig.enabled
+        ? { ...current, enabled: provider.enabled } : current);
+      setSavedConfig({ ...savedConfig, enabled: provider.enabled });
+    }
   }, [provider]);
 
-  if (!id || !provider || !draft) {
+  if (!id || !provider || !draft || draft.id !== provider.id) {
     return <p className="text-sm text-muted-foreground">{t("common.not_found")}</p>;
   }
 
@@ -263,6 +270,25 @@ export default function SettingsProviderDetailPage() {
     return <p className="text-sm text-muted-foreground">{t("siwcPhoneOnly")}</p>;
   }
   const type = draft.type;
+  const dirty = savedConfig && (Object.keys(draft) as (keyof ProviderDraft)[]).some(key =>
+    key !== "models" && draft[key] !== savedConfig[key] &&
+      JSON.stringify(draft[key]) !== JSON.stringify(savedConfig[key])
+  );
+  const headerSummary = parseProviderHeaders(draft.providerHeadersJson);
+  const enabled = draft.enabled;
+  const matchesTarget = (value: ProviderDraft) =>
+    value.type === draft.type && value.baseUrl === draft.baseUrl && value.providerHeadersJson === draft.providerHeadersJson &&
+    value.vertexAI === draft.vertexAI && value.useServiceAccount === draft.useServiceAccount && value.location === draft.location;
+  const expectedTarget = savedConfig && matchesTarget(savedConfig) && matchesTarget(connectionDraft(provider))
+    ? {
+        type: provider.type,
+        baseUrl: provider.baseUrl,
+        customHeaders: provider.customHeaders,
+        ...(provider.type === "google" ? {
+          vertexAI: provider.vertexAI, useServiceAccount: provider.useServiceAccount, location: provider.location,
+        } : {}),
+      }
+    : null;
   const builtinLocked = isBuiltInProvider(provider.id);
   const modelsDevPanel = (
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/50 px-3 py-2">
@@ -314,14 +340,14 @@ export default function SettingsProviderDetailPage() {
           ? {
               type: "codex",
               id: draft.id,
-              enabled: draft.enabled,
+              enabled,
               name: draft.name,
             }
           : type === "devin"
             ? {
                 type: "devin",
                 id: draft.id,
-                enabled: draft.enabled,
+                enabled,
                 name: draft.name,
                 clientVersion: draft.clientVersion ?? "",
               }
@@ -329,7 +355,7 @@ export default function SettingsProviderDetailPage() {
             ? {
                 type: "antigravity",
                 id: draft.id,
-                enabled: draft.enabled,
+                enabled,
                 name: draft.name,
                 clientVersion: draft.clientVersion ?? "",
               }
@@ -337,7 +363,7 @@ export default function SettingsProviderDetailPage() {
               ? {
                   type: "google",
                   id: draft.id,
-                  enabled: draft.enabled,
+                  enabled,
                   name: draft.name,
                   ...(draft.apiKeyTouched ? { apiKey: draft.apiKey } : {}),
                   ...(draft.apiKeysTouched
@@ -369,7 +395,7 @@ export default function SettingsProviderDetailPage() {
                 ? {
                     type: "claude",
                     id: draft.id,
-                    enabled: draft.enabled,
+                    enabled,
                     name: draft.name,
                     ...(draft.apiKeyTouched ? { apiKey: draft.apiKey } : {}),
                     ...(draft.apiKeysTouched
@@ -386,7 +412,7 @@ export default function SettingsProviderDetailPage() {
                 : {
                     type: "openai",
                     id: draft.id,
-                    enabled: draft.enabled,
+                    enabled,
                     name: draft.name,
                     ...(draft.apiKeyTouched ? { apiKey: draft.apiKey } : {}),
                     ...(draft.apiKeysTouched
@@ -406,7 +432,10 @@ export default function SettingsProviderDetailPage() {
         ...payload,
         ...providerHeadersPayload(draft.providerHeadersJson),
       });
-      setDraft(connectionDraft({ ...saved, models: provider.models }));
+      if (loadedIdRef.current !== saved.id) return;
+      const next = connectionDraft({ ...saved, models: provider.models });
+      setSavedConfig(next);
+      setDraft(current => current && current.id === next.id ? { ...next, models: current.models } : current);
       setStatusRefreshSignal((n) => n + 1);
       toast.success(t("common.saved"));
     } catch (error) {
@@ -473,196 +502,216 @@ export default function SettingsProviderDetailPage() {
   };
 
   return (
-    <div className="space-y-6">
-      <SettingsPageHeader
-        title={getDisplayName(draft.name, t("common.unnamed"))}
-        description={t(`provider_types.${type}`)}
-        actions={
-          <Button
-            type="button"
-            variant="destructive"
-            disabled={builtinLocked}
-            onClick={() => setDeleteOpen(true)}
-          >
-            <Trash2 className="size-4" />
-            {t("common.delete")}
-          </Button>
-        }
-      />
-
-      {type === "codex" && <CodexAccounts />}
-      <ProviderSpendLimit providerId={provider.id} />
-
-      <div className="flex flex-wrap gap-2">
-        {builtinLocked ? <Badge variant="secondary">{t("providers.builtin_badge")}</Badge> : null}
-        {!draft.enabled ? <Badge variant="outline">{t("common.disabled")}</Badge> : null}
+    <div className="space-y-3">
+      <div className="rk-provider-header sticky top-12 z-10 py-2">
+        <SettingsPageHeader
+          title={getDisplayName(draft.name, t("common.unnamed"))}
+          description={t(`provider_types.${type}`)}
+          actions={
+            <>
+              {dirty && (
+                <SettingsFormActions
+                  onSave={() => void saveConfig()}
+                  saving={saving}
+                  extra={<span className="text-xs text-muted-foreground">{t("providers.unsaved")}</span>}
+                />
+              )}
+              {builtinLocked ? <Badge variant="secondary">{t("providers.builtin_badge")}</Badge> : (
+                <Button type="button" size="icon-sm" variant="ghost" aria-label={t("common.delete")}
+                  className="text-destructive" disabled={saving} onClick={() => setDeleteOpen(true)}>
+                  <Trash2 />
+                </Button>
+              )}
+              {!enabled && <Badge variant="outline">{t("common.disabled")}</Badge>}
+            </>
+          }
+        />
       </div>
 
-      <div className="grid gap-4 md:grid-cols-2">
-        <SettingsField label={t("providers.fields.name")}>
-          <Input value={draft.name} onChange={(event) => updateDraft({ name: event.target.value })} />
-        </SettingsField>
-        {type !== "codex" && type !== "devin" && type !== "antigravity" ? (
-          <>
-            {type !== "google" || !(draft.vertexAI && draft.useServiceAccount) ? (
-              <ApiKeysPoolEditor
+      {type === "codex" && <CodexAccounts />}
+
+      <fieldset disabled={saving} className="rk-connection min-w-0 space-y-3">
+        {!expectedTarget && (type === "google" || type === "claude" || type === "openai") && (
+          <p role="status" className="text-xs text-muted-foreground">
+            {t(savedConfig && matchesTarget(savedConfig) ? "providers.credentials.target_changed" : "providers.credentials.target_unsaved")}
+          </p>
+        )}
+        <div className="grid gap-3 md:grid-cols-2">
+          <SettingsField label={t("providers.fields.name")}>
+            <Input value={draft.name} onChange={(event) => updateDraft({ name: event.target.value })} />
+          </SettingsField>
+          {type !== "codex" && type !== "devin" && type !== "antigravity" ? (
+            <>
+              {type !== "google" || !(draft.vertexAI && draft.useServiceAccount) ? (
+                <ApiKeysPoolEditor
+                  key={provider.id}
+                  providerId={provider.id}
+                  items={draft.apiKeys}
+                  expectedTarget={expectedTarget}
+                  rotationStrategy={draft.rotationStrategy}
+                  refreshSignal={statusRefreshSignal}
+                  disabled={saving}
+                  onChangeItems={(apiKeys) => updateDraft({ apiKeys, apiKeysTouched: true })}
+                  onChangeStrategy={(rotationStrategy) => updateDraft({ rotationStrategy })}
+                />
+              ) : null}
+              <SettingsField label={t("providers.fields.base_url")} className="md:col-span-2">
+                <Input value={draft.baseUrl ?? ""} onChange={(event) => updateDraft({ baseUrl: event.target.value })} />
+              </SettingsField>
+            </>
+          ) : null}
+          {type === "devin" || type === "antigravity" ? (
+            <SettingsField label={t("providers.fields.client_version")}>
+              <Input
+                value={draft.clientVersion ?? ""}
+                placeholder={type === "antigravity" ? t("providers.fields.client_version_auto") : undefined}
+                onChange={(event) => updateDraft({ clientVersion: event.target.value })}
+              />
+            </SettingsField>
+          ) : null}
+          {type === "openai" ? (
+            <>
+              <SettingsField label={t("providers.fields.chat_completions_path")}>
+                <Input
+                  value={draft.chatCompletionsPath ?? "/chat/completions"}
+                  disabled={builtinLocked}
+                  onChange={(event) => updateDraft({ chatCompletionsPath: event.target.value })}
+                />
+              </SettingsField>
+              {draft.useResponseApi === true ? (
+                <SettingsField label={t("providers.fields.responses_path")}>
+                  <Input
+                    value={draft.responsesPath ?? "/responses"}
+                    onChange={(event) => updateDraft({ responsesPath: event.target.value })}
+                  />
+                </SettingsField>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+
+        <div className="grid gap-3 md:grid-cols-2">
+          <SettingsSwitchRow
+            label={t("providers.fields.enabled")}
+            checked={enabled}
+            onCheckedChange={(checked) => updateDraft({ enabled: checked })}
+          />
+          {type === "openai" ? (
+            <>
+              <SettingsSwitchRow
+                label={t("providers.fields.use_response_api")}
+                checked={draft.useResponseApi === true}
+                onCheckedChange={(checked) => updateDraft({ useResponseApi: checked })}
+              />
+              <SettingsSwitchRow
+                label={t("providers.fields.include_history_reasoning")}
+                checked={draft.includeHistoryReasoning !== false}
+                onCheckedChange={(checked) => updateDraft({ includeHistoryReasoning: checked })}
+              />
+            </>
+          ) : null}
+          {type === "claude" ? (
+            <>
+              <SettingsSwitchRow
+                label={t("providers.fields.prompt_caching")}
+                checked={draft.promptCaching === true}
+                onCheckedChange={(checked) => updateDraft({ promptCaching: checked })}
+              />
+              <SettingsSelectField
+                label={t("providers.fields.prompt_cache_ttl")}
+                value={draft.promptCacheTtl ?? "5m"}
+                onValueChange={(value) => updateDraft({ promptCacheTtl: value as ClaudePromptCacheTtl })}
+                options={[
+                  { value: "5m", label: t("cache_ttl.5m") },
+                  { value: "1h", label: t("cache_ttl.1h") },
+                ]}
+              />
+            </>
+          ) : null}
+          {type === "google" ? (
+            <>
+              <SettingsSwitchRow
+                label={t("providers.fields.vertex_ai")}
+                checked={draft.vertexAI === true}
+                onCheckedChange={(checked) => updateDraft({ vertexAI: checked })}
+              />
+              <SettingsSwitchRow
+                label={t("providers.fields.use_interactions_api")}
+                checked={draft.useInteractionsApi}
+                disabled={draft.vertexAI || saving}
+                onCheckedChange={(checked) => updateDraft({ useInteractionsApi: checked })}
+              />
+              <p className="text-xs text-muted-foreground">
+                {t(draft.vertexAI ? "providers.interactions_vertex_hint" : "providers.interactions_hint")}
+              </p>
+              {draft.vertexAI ? (
+                <>
+                  <SettingsSwitchRow
+                    label={t("providers.fields.stream_function_call_arguments")}
+                    checked={draft.streamFunctionCallArguments}
+                    onCheckedChange={(checked) => updateDraft({ streamFunctionCallArguments: checked })}
+                  />
+                  <p className="text-xs text-muted-foreground">{t("providers.stream_function_call_arguments_hint")}</p>
+                </>
+              ) : null}
+              <SettingsSwitchRow
+                label={t("providers.fields.use_service_account")}
+                checked={draft.useServiceAccount === true}
+                onCheckedChange={(checked) => updateDraft({ useServiceAccount: checked })}
+              />
+            </>
+          ) : null}
+        </div>
+
+        {type === "google" && draft.vertexAI ? (
+          <div className="grid gap-4 md:grid-cols-2">
+            <SettingsField
+              label={t("providers.fields.location")}
+              hint={t("providers.credentials.default_location_hint")}
+              className="md:col-span-2"
+            >
+              <Input
+                value={draft.location ?? ""}
+                onChange={(event) => updateDraft({ location: event.target.value })}
+              />
+            </SettingsField>
+            {draft.useServiceAccount ? (
+              <VertexServiceAccountsEditor
+                key={provider.id}
                 providerId={provider.id}
-                items={draft.apiKeys}
+                defaultLocation={draft.location ?? "us-central1"}
+                items={draft.serviceAccounts}
+                expectedTarget={expectedTarget}
                 rotationStrategy={draft.rotationStrategy}
                 refreshSignal={statusRefreshSignal}
                 disabled={saving}
-                onChangeItems={(apiKeys) => updateDraft({ apiKeys, apiKeysTouched: true })}
+                onChangeItems={(serviceAccounts) =>
+                  updateDraft({ serviceAccounts, serviceAccountsTouched: true })
+                }
                 onChangeStrategy={(rotationStrategy) => updateDraft({ rotationStrategy })}
               />
             ) : null}
-            <SettingsField label={t("providers.fields.base_url")} className="md:col-span-2">
-              <Input value={draft.baseUrl ?? ""} onChange={(event) => updateDraft({ baseUrl: event.target.value })} />
-            </SettingsField>
-          </>
+          </div>
         ) : null}
-        {type === "devin" || type === "antigravity" ? (
-          <SettingsField label={t("providers.fields.client_version")}>
-            <Input
-              value={draft.clientVersion ?? ""}
-              placeholder={type === "antigravity" ? t("providers.fields.client_version_auto") : undefined}
-              onChange={(event) => updateDraft({ clientVersion: event.target.value })}
-            />
-          </SettingsField>
-        ) : null}
-        {type === "openai" ? (
-          <>
-            <SettingsField label={t("providers.fields.chat_completions_path")}>
-              <Input
-                value={draft.chatCompletionsPath ?? "/chat/completions"}
-                disabled={builtinLocked}
-                onChange={(event) => updateDraft({ chatCompletionsPath: event.target.value })}
-              />
-            </SettingsField>
-            {draft.useResponseApi === true ? (
-              <SettingsField label={t("providers.fields.responses_path")}>
-                <Input
-                  value={draft.responsesPath ?? "/responses"}
-                  onChange={(event) => updateDraft({ responsesPath: event.target.value })}
-                />
-              </SettingsField>
-            ) : null}
-          </>
-        ) : null}
-      </div>
 
-      <div className="grid gap-3 md:grid-cols-2">
-        <SettingsSwitchRow
-          label={t("providers.fields.enabled")}
-          checked={draft.enabled}
-          onCheckedChange={(checked) => updateDraft({ enabled: checked })}
-        />
-        {type === "openai" ? (
-          <>
-            <SettingsSwitchRow
-              label={t("providers.fields.use_response_api")}
-              checked={draft.useResponseApi === true}
-              onCheckedChange={(checked) => updateDraft({ useResponseApi: checked })}
-            />
-            <SettingsSwitchRow
-              label={t("providers.fields.include_history_reasoning")}
-              checked={draft.includeHistoryReasoning !== false}
-              onCheckedChange={(checked) => updateDraft({ includeHistoryReasoning: checked })}
-            />
-          </>
-        ) : null}
-        {type === "claude" ? (
-          <>
-            <SettingsSwitchRow
-              label={t("providers.fields.prompt_caching")}
-              checked={draft.promptCaching === true}
-              onCheckedChange={(checked) => updateDraft({ promptCaching: checked })}
-            />
-            <SettingsSelectField
-              label={t("providers.fields.prompt_cache_ttl")}
-              value={draft.promptCacheTtl ?? "5m"}
-              onValueChange={(value) => updateDraft({ promptCacheTtl: value as ClaudePromptCacheTtl })}
-              options={[
-                { value: "5m", label: t("cache_ttl.5m") },
-                { value: "1h", label: t("cache_ttl.1h") },
-              ]}
-            />
-          </>
-        ) : null}
-        {type === "google" ? (
-          <>
-            <SettingsSwitchRow
-              label={t("providers.fields.vertex_ai")}
-              checked={draft.vertexAI === true}
-              onCheckedChange={(checked) => updateDraft({ vertexAI: checked })}
-            />
-            <SettingsSwitchRow
-              label={t("providers.fields.use_interactions_api")}
-              checked={draft.useInteractionsApi}
-              disabled={draft.vertexAI || saving}
-              onCheckedChange={(checked) => updateDraft({ useInteractionsApi: checked })}
-            />
-            <p className="text-xs text-muted-foreground">
-              {t(draft.vertexAI ? "providers.interactions_vertex_hint" : "providers.interactions_hint")}
-            </p>
-            {draft.vertexAI ? (
-              <>
-                <SettingsSwitchRow
-                  label={t("providers.fields.stream_function_call_arguments")}
-                  checked={draft.streamFunctionCallArguments}
-                  onCheckedChange={(checked) => updateDraft({ streamFunctionCallArguments: checked })}
-                />
-                <p className="text-xs text-muted-foreground">{t("providers.stream_function_call_arguments_hint")}</p>
-              </>
-            ) : null}
-            <SettingsSwitchRow
-              label={t("providers.fields.use_service_account")}
-              checked={draft.useServiceAccount === true}
-              onCheckedChange={(checked) => updateDraft({ useServiceAccount: checked })}
-            />
-          </>
-        ) : null}
-      </div>
-
-      {type === "google" && draft.vertexAI ? (
-        <div className="grid gap-4 md:grid-cols-2">
-          <SettingsField
-            label={t("providers.fields.location")}
-            hint={t("providers.credentials.default_location_hint")}
-            className="md:col-span-2"
-          >
-            <Input
-              value={draft.location ?? ""}
-              onChange={(event) => updateDraft({ location: event.target.value })}
-            />
-          </SettingsField>
-          {draft.useServiceAccount ? (
-            <VertexServiceAccountsEditor
-              providerId={provider.id}
-              defaultLocation={draft.location ?? "us-central1"}
-              items={draft.serviceAccounts}
-              rotationStrategy={draft.rotationStrategy}
-              refreshSignal={statusRefreshSignal}
-              disabled={saving}
-              onChangeItems={(serviceAccounts) =>
-                updateDraft({ serviceAccounts, serviceAccountsTouched: true })
-              }
-              onChangeStrategy={(rotationStrategy) => updateDraft({ rotationStrategy })}
-            />
-          ) : null}
-        </div>
-      ) : null}
-
-      <ProviderHeadersEditor
-        value={draft.providerHeadersJson}
-        onChange={(providerHeadersJson) => updateDraft({ providerHeadersJson })}
-        disabled={saving}
-      />
-
-      <SettingsFormActions
-        onSave={() => void saveConfig()}
-        saving={saving}
-        extra={<span className="text-xs text-muted-foreground">{t("providers.save_config")}</span>}
-      />
+        <details className="space-y-2 text-sm">
+          <summary className="cursor-pointer py-1 font-medium">
+            <ChevronRight aria-hidden className="rk-disclosure size-3.5 shrink-0" />
+            {t("providers.headers.title")}
+            <span className="ml-2 text-xs text-muted-foreground">
+              {headerSummary.ok
+                ? headerSummary.customHeaders.length > 0 && t("providers.headers.count", { count: headerSummary.customHeaders.length })
+                : t(`providers.headers.errors.${headerSummary.error}`)}
+            </span>
+          </summary>
+          <ProviderHeadersEditor
+            value={draft.providerHeadersJson}
+            onChange={(providerHeadersJson) => updateDraft({ providerHeadersJson })}
+            disabled={saving}
+          />
+        </details>
+      </fieldset>
+      <ProviderSpendLimit key={provider.id} providerId={provider.id} />
 
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -778,7 +827,7 @@ export default function SettingsProviderDetailPage() {
           </div>
         ) : null}
 
-        <div className="divide-y overflow-hidden rounded-xl border">
+        <div className="rk-group overflow-hidden">
           {draft.models.map((model) => (
             <div key={model.id} className="flex min-h-12 items-center justify-between gap-3 px-3 py-2">
               <button

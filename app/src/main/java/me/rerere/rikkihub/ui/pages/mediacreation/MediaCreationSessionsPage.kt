@@ -1,9 +1,16 @@
 package me.rerere.rikkihub.ui.pages.mediacreation
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import androidx.compose.foundation.background
+import me.rerere.rikkihub.data.model.deriveMediaCreationTitle
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.finish
+import me.rerere.rikkihub.ui.components.ui.Button
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.ui.graphics.Color
+import androidx.compose.material3.CircularProgressIndicator
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,19 +20,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ContainedLoadingIndicator
-import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.ListItem
-import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.toShape
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -44,7 +45,6 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Image02
-import me.rerere.hugeicons.stroke.ImageToVideo
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
@@ -54,7 +54,6 @@ import me.rerere.rikkihub.ui.components.ui.ItemAction
 import me.rerere.rikkihub.ui.components.ui.ItemActionMenu
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.hooks.heroContainer
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import me.rerere.rikkihub.utils.toMessageTimeString
 import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
@@ -62,7 +61,6 @@ import org.koin.androidx.compose.koinViewModel
 import java.io.File
 import java.time.ZoneId
 import kotlin.uuid.Uuid
-import me.rerere.rikkihub.ui.components.ui.CardGroupCorner
 
 /**
  * 媒体创作的入口：列出所有会话，点进去是这个会话的创作页（[MediaCreationPage]）。
@@ -83,7 +81,7 @@ fun MediaCreationSessionsPage(vm: MediaCreationSessionsVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.media_creation_title)) },
                 navigationIcon = { BackButton() },
                 actions = {
@@ -92,27 +90,26 @@ fun MediaCreationSessionsPage(vm: MediaCreationSessionsVM = koinViewModel()) {
                         Icon(HugeIcons.Image02, contentDescription = stringResource(R.string.chat_page_menu_image_generation))
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
-                text = { Text(stringResource(R.string.media_creation_page_new_session)) },
-                icon = { Icon(HugeIcons.Add01, contentDescription = null) },
+            Button(
                 onClick = { vm.newSession(open) },
-                expanded = fabExpanded,
-            )
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                val create = stringResource(R.string.media_creation_page_new_session)
+                Icon(HugeIcons.Add01, contentDescription = if (fabExpanded) null else create, modifier = Modifier.size(20.dp))
+                AnimatedVisibility(fabExpanded) { Text(create, Modifier.padding(start = 6.dp)) }
+            }
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             state = listState,
             // 底部留出悬浮按钮的位置，最后一项的菜单才点得到
-            contentPadding = innerPadding + PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 96.dp),
-            // 会话之间互不相关，各自一张卡片，不做成分组
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = innerPadding + PaddingValues(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 76.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (sessions?.isEmpty() == true) {
                 item {
@@ -177,26 +174,10 @@ private fun EmptySessionsState(modifier: Modifier = Modifier) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
     ) {
-        Box(
-            modifier = Modifier
-                .padding(bottom = 16.dp)
-                .size(128.dp)
-                .background(
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    shape = MaterialShapes.Cookie9Sided.toShape(),
-                ),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = HugeIcons.ImageToVideo,
-                contentDescription = null,
-                modifier = Modifier.size(56.dp),
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-        }
+        GlyphIcon(Glyphs.Media, null, size = 54.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(
             text = stringResource(R.string.media_creation_page_sessions_empty),
-            style = MaterialTheme.typography.headlineSmallEmphasized,
+            style = MaterialTheme.typography.titleMediumEmphasized,
             textAlign = TextAlign.Center,
         )
         Text(
@@ -208,20 +189,7 @@ private fun EmptySessionsState(modifier: Modifier = Modifier) {
     }
 }
 
-private val SessionItemShape = RoundedCornerShape(CardGroupCorner)
-private val SessionLeadingSize = 42.dp
-
-// 每个会话按 id 固定分到一个形状，列表看起来不那么整齐划一
-private val sessionShapes = listOf(
-    MaterialShapes.Cookie4Sided,
-    MaterialShapes.Clover4Leaf,
-    MaterialShapes.Cookie6Sided,
-    MaterialShapes.Pentagon,
-    MaterialShapes.Flower,
-    MaterialShapes.Cookie9Sided,
-    MaterialShapes.Gem,
-    MaterialShapes.Sunny,
-)
+private val SessionLeadingSize = 38.dp
 
 @Composable
 private fun SessionItem(
@@ -232,21 +200,23 @@ private fun SessionItem(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val face = LocalFinishes.current
+    val shape = MaterialTheme.shapes.medium
     ListItem(
         onClick = onOpen,
-        shapes = ListItemDefaults.shapes(shape = SessionItemShape),
+        shapes = ListItemDefaults.shapes(shape = shape),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
         // 点开时展开成创作页
-        modifier = modifier.heroContainer(mediaCreationHeroKey(session.id.toString()), SessionItemShape),
-        colors = CustomColors.listItemColors,
+        modifier = modifier.heroContainer(mediaCreationHeroKey(session.id.toString()), shape)
+            .finish(face.group, shape, rim = face.rim, light = face.light),
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         leadingContent = {
-            val shape = sessionShapes[session.id.hashCode().mod(sessionShapes.size)].toShape()
             val cover = session.cover
             when {
-                // 有任务在生成时换成变形的加载指示器
-                session.activeCount > 0 -> ContainedLoadingIndicator(modifier = Modifier.size(SessionLeadingSize))
+                session.activeCount > 0 -> CircularProgressIndicator(
+                    modifier = Modifier.size(SessionLeadingSize).padding(6.dp), strokeWidth = 2.dp,
+                )
 
-                // 最近的产出裁成这个会话的形状当封面
                 cover != null -> MediaThumbnail(
                     file = remember(cover.path) { resolve(cover.path) },
                     isVideo = cover.isVideo,
@@ -257,28 +227,24 @@ private fun SessionItem(
                         .clip(shape),
                 )
 
-                else -> Box(
-                    modifier = Modifier
-                        .size(SessionLeadingSize)
-                        .background(color = MaterialTheme.colorScheme.secondaryContainer, shape = shape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = HugeIcons.ImageToVideo,
-                        contentDescription = null,
-                        modifier = Modifier.size(24.dp),
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                    )
-                }
+                else -> GlyphIcon(Glyphs.Media, null, size = SessionLeadingSize, tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
         supportingContent = {
             val time = remember(session.updateAt) {
                 session.updateAt.atZone(ZoneId.systemDefault()).toLocalDateTime().toMessageTimeString()
             }
+            val summary = when {
+                session.nodeCount > 0 || (session.draft.isEmpty && session.title.isBlank()) ->
+                    stringResource(R.string.media_creation_page_record_count, session.nodeCount)
+                session.draft.prompt.isNotBlank() ->
+                    stringResource(R.string.media_draft_summary, deriveMediaCreationTitle(session.draft.prompt))
+                session.draft.assets.isNotEmpty() -> stringResource(R.string.media_draft_assets, session.draft.assets.size)
+                else -> stringResource(R.string.book_status_draft)
+            }
             Text(
                 text = listOfNotNull(
-                    stringResource(R.string.media_creation_page_record_count, session.nodeCount),
+                    summary,
                     stringResource(R.string.media_creation_page_active_count, session.activeCount)
                         .takeIf { session.activeCount > 0 },
                     time,

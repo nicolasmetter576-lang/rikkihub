@@ -501,6 +501,7 @@ val appModule = module {
             bookHistory = get(),
             materialize = { id -> get<ChatService>().materializeConversation(id) },
             pendingChats = { get<me.rerere.rikkihub.data.db.dao.ConversationDAO>().getConversationsWithCompanionInbox() },
+            submitWork = { row -> get<ChatService>().work?.submitInbox(row) == true },
             statusContext = get<Context>(),
             // Resolved at call time: ChatService itself depends on the companion.
             mainChat = { id -> get<ChatService>().boardStewardView(id) },
@@ -516,6 +517,7 @@ val appModule = module {
             context = get(),
             manager = get(),
             stewards = get(),
+            work = get<me.rerere.rikkihub.data.db.AppDatabase>().workDao(),
             appScope = get(),
         )
     }
@@ -557,6 +559,7 @@ val appModule = module {
             boardSteward = get(),
             agyGuardConfigStore = get(),
             agyProfileStore = get(),
+            ledger = me.rerere.rikkihub.data.board.WorkLedger(get()),
         )
     }
 

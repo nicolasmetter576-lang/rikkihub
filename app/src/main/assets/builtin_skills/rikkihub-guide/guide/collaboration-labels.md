@@ -68,6 +68,12 @@
 | Unavailable | 不可用 | 無法使用 | 利用不可 | 사용 불가 | Nicht verfügbar | Недоступно |
 | Add missing built-ins | 补齐内置专家 | 補齊內建專家 | 不足分を追加 | 누락된 기본 전문가 추가 | Fehlende Experten ergänzen | Добавить недостающих |
 | Continue | 继续处理 | 繼續處理 | 処理を再開 | 계속 처리 | Fortsetzen | Продолжить |
+| Synchronous request from main chat | 主聊同步求助 | 主聊同步求助 | メインチャットからの同期依頼 | 메인 채팅의 동기 요청 | Direkte Anfrage aus dem Hauptchat | Синхронный запрос из основного чата |
+| Run in background | 转后台 | 轉至背景 | バックグラウンドへ | 백그라운드로 | Im Hintergrund | В фон |
+| Wait for task result | 等待任务结果 | 等待工作結果 | タスクの結果を待つ | 작업 결과 대기 | Auf Ergebnis warten | Ожидание результата задачи |
+| Read long result · Page %1$d | 读取长结果 · 第 %1$d 页 | 讀取長結果 · 第 %1$d 頁 | 長い結果の読み取り · %1$d ページ目 | 긴 결과 읽기 · %1$d페이지 | Langes Ergebnis lesen · Seite %1$d | Чтение длинного результата · Страница %1$d |
+| Tool details · %1$s | 工具说明 · %1$s | 工具說明 · %1$s | ツールの詳細 · %1$s | 도구 설명 · %1$s | Werkzeugdetails · %1$s | Описание инструмента · %1$s |
+| Replied with some read errors | 已回复，部分读取失败 | 已回覆，部分讀取失敗 | 返信済み・一部の読み取りに失敗 | 답변 완료 · 일부 읽기 실패 | Geantwortet mit Lesefehlern | Ответ получен с ошибками чтения |
 | Compare versions | 对比版本 | 比較版本 | 版を比較 | 버전 비교 | Vergleichen | Сравнить |
 | Submitted draft | 送修原稿 | 送修原稿 | 修正前 | 수정 전 원본 | Ausgangstext | Исходный текст |
 | Revision | 修订稿 | 修訂稿 | 修正後 | 수정본 | Überarbeitung | Новый текст |

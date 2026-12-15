@@ -6,6 +6,9 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 ## 外観と操作
 
 - テーマ
+  - 画面デザイン
+  - アイコンパック
+  - アイコンを変更
   - カラーモード
   - ダイナミックカラー [switch]
   - AMOLED ダークモード
@@ -181,6 +184,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - ツール
   - ツール呼び出しを並列実行
   - 専属アシスタントや管理役に相談
+  - タスクの調整とメッセージの送受信
   - 専門家を呼び出す
   - 専門家に作業を依頼
   - レビューを報告
@@ -216,7 +220,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 ## データ設定
 
 - データバックアップ
-- ストレージ管理
+- チャットの添付ファイル
 - LAN 同期
   - LAN 同期を有効にする
   - バックグラウンドで同期を続ける

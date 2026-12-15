@@ -12,17 +12,18 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.ui.SubagentMetadata
+import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
@@ -35,6 +36,8 @@ import me.rerere.rikkihub.data.board.CompanionMaterials
 import me.rerere.rikkihub.data.board.CompanionReport
 import me.rerere.rikkihub.data.board.CompanionReport.ReferenceResult
 import me.rerere.rikkihub.data.board.CompanionRoute
+import me.rerere.rikkihub.data.board.WorkAction
+import me.rerere.rikkihub.data.board.WorkStatus
 import me.rerere.rikkihub.data.board.isSynchronousCompanionRequest
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FilesManager
@@ -73,6 +76,8 @@ private data class CompanionAction(
     val selected: Set<Int>? = null,
     val startedAt: Long? = null,
     val anchor: String? = null,
+    val taskId: String? = null,
+    val synchronous: Boolean? = null,
     val seq: Long? = null,
     val operationId: String? = null,
     val allowMultiple: Boolean = false,
@@ -105,7 +110,6 @@ private data class SpecialistReviewSummary(
     val operation: String,
     val creating: Boolean,
     val path: String,
-    val remainingMs: Long,
 )
 
 @Serializable
@@ -158,6 +162,9 @@ private data class WebCompanionMessage(
     val id: String,
     val kind: String,
     val status: String?,
+    val source: String?,
+    val name: String?,
+    val toolCount: Int,
     val text: String,
     val images: Int,
     val createdAt: Long,
@@ -251,14 +258,19 @@ internal fun Route.companionRoutes(
         return engine.route(conversation) ?: throw ForbiddenException("Collaboration unavailable")
     }
 
-    fun progress(source: CompanionRoute): WebCompanionActivity? {
+    fun progress(source: CompanionRoute, canControl: Boolean): WebCompanionActivity? {
         val live = engine.activity.value[source.key]
         val chatId = source.conversation.id
         val reply = source.conversation.currentMessages.lastOrNull()?.takeIf { chat.isGenerating(chatId, it.id) }
+        val owner = live?.ownerReplyId
         val question = reply?.getTools()?.firstOrNull { it.isSynchronousCompanionRequest() }
-        val waiting = question != null && live?.synchronous != true
         val state = when {
-            live?.synchronous == true -> live.copy(anchor = reply?.id?.toString())
+            live?.taskId != null -> live.copy(anchor = owner ?: live.anchor)
+            live?.background == true -> live
+            live?.synchronous == true -> {
+                if (owner != null && owner != reply?.id?.toString()) return null
+                live.copy(anchor = owner ?: reply?.id?.toString())
+            }
             question != null -> CompanionActivity(
                 anchor = reply.id.toString(), mode = source.mode, name = source.specialist?.name, synchronous = true,
                 startedAt = question.startedAt?.toEpochMilliseconds()
@@ -266,8 +278,10 @@ internal fun Route.companionRoutes(
             )
             else -> live ?: return null
         }
-        val start = question?.startedAt?.toEpochMilliseconds() ?: state.startedAt
-        return WebCompanionActivity(state, waiting, (System.currentTimeMillis() - start).coerceAtLeast(0))
+        val waiting = question != null && live?.synchronous != true && !state.background
+        val start = if (owner != null) state.startedAt else question?.startedAt?.toEpochMilliseconds() ?: state.startedAt
+        val visible = if (canControl) state else state.copy(taskId = null, ownerReplyId = null)
+        return WebCompanionActivity(visible, waiting, (System.currentTimeMillis() - start).coerceAtLeast(0))
     }
 
     route("/conversations/{id}/companion") {
@@ -360,16 +374,21 @@ internal fun Route.companionRoutes(
             val page = if (compact) null else engine.historyPage(id, before, limit)
             val history = page?.first.orEmpty()
             val messages = history.takeLast(limit).mapNotNull { row ->
-                val message = live?.takeIf { it.first == row.seq }?.second ?: row.message.messageOrNull()
+                val running = row.status == CompanionEngine.STATUS_RUNNING
+                val message = live?.takeIf { running && it.first == row.seq }?.second ?: row.message.messageOrNull()
                     ?: return@mapNotNull null
                 WebCompanionMessage(
                     seq = row.seq, id = message.id.toString(), kind = row.kind, status = row.status,
+                    source = (message.parts.firstOrNull()?.metadata?.get(CompanionEngine.SOURCE_KEY) as? JsonPrimitive)?.contentOrNull,
+                    name = CompanionEngine.companionName(message),
+                    toolCount = message.parts.count { it is UIMessagePart.Tool && AcpParts.isAcpTool(it) && it.toolName != AcpParts.PLAN_TOOL },
                     text = message.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text },
                     images = if (row.kind == CompanionEngine.KIND_USER) message.parts.count { it is UIMessagePart.Image } else 0,
                     createdAt = row.createdAt,
                     tasks = message.getTools().mapNotNull task@{ tool ->
                         val meta = tool.metadataAs<SubagentMetadata>() ?: return@task null
-                        WebCompanionTask(meta.presetName ?: meta.title.orEmpty(), meta.status, meta.summary, meta.logPath.specialistId())
+                        val status = if (!running && meta.status == "running") "interrupted" else meta.status
+                        WebCompanionTask(meta.presetName ?: meta.title.orEmpty(), status, meta.summary, meta.logPath.specialistId())
                     },
                 )
             }
@@ -416,13 +435,12 @@ internal fun Route.companionRoutes(
                 )
             }
             call.response.header(HttpHeaders.CacheControl, "private, no-store")
-            val activity = progress(source)
-            val now = System.currentTimeMillis()
+            val activity = progress(source, call.canAccessConversationDetails(controlConfig()))
             val approvals = if (before != Long.MAX_VALUE || !call.canAccessConversationDetails(controlConfig())) emptyList() else
                 chat.specialistApprovals.pending.value.mapNotNull { request ->
-                    if (!request.appliesTo(source) || request.expiresAt <= now) return@mapNotNull null
+                    if (!request.appliesTo(source)) return@mapNotNull null
                     SpecialistReviewSummary(request.id, request.name, request.global, request.operation,
-                        request.operation != "dispatch" && request.before == null, request.path, request.expiresAt - now)
+                        request.operation != "dispatch" && request.before == null, request.path)
                 }
             val compression = engine.compressStates.value[key]
             val runningCompression = compression?.takeIf {
@@ -452,7 +470,7 @@ internal fun Route.companionRoutes(
             val source = owner(call.parameters["id"].toUuid())
             if (!call.canAccessConversationDetails(controlConfig())) throw ForbiddenException("Specialist approval requires CLI control")
             val request = chat.specialistApprovals.pending.value.singleOrNull {
-                it.id == call.parameters["requestId"] && it.appliesTo(source) && it.expiresAt > System.currentTimeMillis()
+                it.id == call.parameters["requestId"] && it.appliesTo(source)
             } ?: throw NotFoundException("Request unavailable")
             call.response.header(HttpHeaders.CacheControl, "private, no-store")
             call.respond(request)
@@ -548,16 +566,25 @@ internal fun Route.companionRoutes(
                     requireResult(engine.submitMaterial(id, action.text, images, action.identity))
                 }
                 "stop" -> {
-                    val progress = progress(source)
-                    when {
-                        action.startedAt == null -> engine.stop(id)
-                        progress == null || progress.state.startedAt != action.startedAt || progress.state.anchor != action.anchor ->
-                            throw ConflictException("The task has changed. Refresh and try again.")
-                        progress.state.synchronous -> coroutineScope {
-                            launch { engine.stopQuestion(id, progress.state.startedAt.takeUnless { progress.waiting }) }
-                            progress.state.anchor?.let { chat.stopGeneration(id, Uuid.parse(it)) }
-                        }
-                        else -> accepted(engine.stopActivity(id, action.startedAt, action.anchor))
+                    val trusted = call.canAccessConversationDetails(controlConfig())
+                    val progress = progress(source, canControl = true)
+                        ?: throw ConflictException("No current companion task")
+                    val current = progress.state
+                    if (action.startedAt != null && (current.startedAt != action.startedAt || current.anchor != action.anchor) ||
+                        action.taskId != null && action.taskId != current.taskId ||
+                        action.synchronous != null && action.synchronous != current.synchronous
+                    ) throw ConflictException("The task has changed. Refresh and try again.")
+                    if (current.taskId != null) {
+                        if (!trusted) throw ForbiddenException("Work controls require CLI access")
+                        val work = chat.work ?: throw ConflictException("Task unavailable")
+                        val task = work.ledger.get(current.taskId)?.takeIf {
+                            it.conversationId == source.key && it.role == "companion" && it.status == WorkStatus.RUNNING
+                        } ?: throw ConflictException("Task changed")
+                        accepted(work.control(task, Uuid.random().toString(), WorkAction.STOP))
+                    } else if (current.synchronous) {
+                        accepted(engine.stopQuestion(id, current.startedAt.takeUnless { progress.waiting }))
+                    } else {
+                        accepted(engine.stopActivity(id, current.startedAt, current.anchor))
                     }
                 }
                 "retry", "hold", "dismiss" -> {

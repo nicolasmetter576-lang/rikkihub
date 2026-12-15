@@ -72,7 +72,9 @@
     "global_memory": "全局记忆",
     "compression": "上下文压缩",
     "book": "作品",
-    "lan_sync": "局域网同步"
+    "lan_sync": "局域网同步",
+    "services": "模型与工具",
+    "conversation": "对话与助手"
   },
   "common": {
     "save": "保存",
@@ -350,7 +352,8 @@
         "shape": "请求头必须是对象数组，每项 name 和 value 均为字面字符串。",
         "name": "非空白请求头名称必须是 RFC7230 token（不含空格或 Unicode）。",
         "value": "请求头值只允许 ASCII 32–126 或 TAB，不允许 CR/LF、DEL 或 Unicode。"
-      }
+      },
+      "count": "已配置 {{count}} 项"
     },
     "fields": {
       "name": "名称",
@@ -412,7 +415,8 @@
       "input": "上限（美元）",
       "lift": "解除限制",
       "remove": "取消上限",
-      "save_failed": "保存消费上限失败"
+      "save_failed": "保存消费上限失败",
+      "save_limit": "单独保存上限"
     },
     "credentials": {
       "rotation_strategy": "凭证调度策略",
@@ -421,7 +425,7 @@
       "rotation_hint": "轮询会在可用凭证间均匀轮换；主备顺延优先固定使用第一条健康凭证（适合缓存命中）。",
       "api_key_pool_title": "API Key 池（已启用 {{enabled}}/{{total}}）",
       "sa_pool_title": "Service Account 池（已启用 {{enabled}}/{{total}}）",
-      "save_required_hint": "修改凭据列表或策略后，请点击下方「保存配置」生效。",
+      "save_required_hint": "修改凭据或策略后，请保存连接配置。",
       "reset_cooldown": "重置冷却",
       "reset_done": "已清除冷却与异常状态",
       "batch_paste": "批量粘贴",
@@ -435,7 +439,6 @@
       "imported_sa": "已添加 {{count}} 个服务账号",
       "imported_sa_skipped": "已添加 {{count}} 个，跳过 {{skipped}} 条无效/重复项",
       "import": "导入",
-      "empty_keys": "尚未配置 API Key。",
       "empty_sas": "尚未配置 Service Account。",
       "label_placeholder": "备注名称（可选）",
       "sa_location_optional": "区域（可选，留空继承提供商默认）",
@@ -444,11 +447,20 @@
       "duplicate": "复制",
       "test": "测试",
       "test_ok": "凭证测试成功",
+      "target_unsaved": "连接设置与已保存的配置不一致。请先核对并保存，再测试凭据。",
+      "target_changed": "测试目标已更改，未发送凭据。请重新打开提供商并核对连接设置。",
+      "test_inconclusive": "未获取到模型，暂时无法确认凭据是否有效。",
       "test_failed": "凭证测试失败：{{error}}",
-      "status_healthy": "可用",
       "status_cooling": "冷却 {{seconds}}秒",
-      "status_auth_error": "鉴权异常 {{seconds}}秒"
-    }
+      "status_auth_error": "鉴权异常 {{seconds}}秒",
+      "status_verified": "已测试通过",
+      "status_unverified": "未验证",
+      "status_error": "测试失败",
+      "status_empty": "未配置"
+    },
+    "search": "搜索名称、类型或模型",
+    "no_matches": "没有匹配的提供商",
+    "unsaved": "连接配置有未保存修改"
   },
   "extensions": {
     "title": "扩展",

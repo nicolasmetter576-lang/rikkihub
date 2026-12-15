@@ -154,6 +154,13 @@ const api = {
       return handleError(error);
     }
   },
+  async getBytes(url: string, options?: Options): Promise<ArrayBuffer> {
+    try {
+      return await kyInstance.get(url, options).arrayBuffer();
+    } catch (error) {
+      return handleError(error);
+    }
+  },
   async post<T>(url: string, data?: unknown, options?: Options): Promise<T> {
     try {
       return await kyInstance.post(url, { ...options, json: data }).json<T>();
@@ -244,7 +251,8 @@ async function sse<T>(
       ...options,
       headers: {
         ...options?.headers,
-        Accept: "text/event-stream",
+        // Ktor serializes stream setup errors as JSON. Without this fallback a 404 becomes 406.
+        Accept: "text/event-stream, application/json;q=0.8",
       },
       timeout: false,
       // SSE streams must not be retried transparently; reconnects are driven by callers.

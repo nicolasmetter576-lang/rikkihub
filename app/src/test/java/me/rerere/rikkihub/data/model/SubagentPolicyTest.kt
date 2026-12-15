@@ -12,6 +12,17 @@ class SubagentPolicyTest {
     private val chat = Conversation(assistantId = owner.id, messageNodes = emptyList())
 
     @Test
+    fun trineNeverGivesTheChatADirectDelegationTool() {
+        val permissive = owner.copy(subagents = SubagentPolicy(genericToolEnabled = true, enabled = true))
+        for (aware in listOf(true, false)) {
+            val scoped = chat.copy(collaborationOverride = CollaborationConfig(CollaborationMode.TRINE, mainAware = aware))
+            assertFalse(scoped.canDispatchSubagents(permissive))
+            assertFalse(scoped.allowsGenericSubagent(permissive))
+            assertTrue(scoped.specialistDispatch(permissive))
+        }
+    }
+
+    @Test
     fun genericToolIsIndependentOfModeAndExpertOverrides() {
         for (mode in CollaborationMode.entries) {
             val scoped = chat.copy(
@@ -19,7 +30,7 @@ class SubagentPolicyTest {
                 subagents = SubagentPolicy(specialistOverrides = mapOf(mode to false)),
             )
             assertFalse(scoped.specialistDispatch(owner))
-            assertTrue(scoped.allowsGenericSubagent(owner))
+            assertEquals(mode != CollaborationMode.TRINE, scoped.allowsGenericSubagent(owner))
             val disabled = owner.copy(subagents = SubagentPolicy(genericToolEnabled = false))
             assertFalse(scoped.allowsGenericSubagent(disabled))
             assertTrue(chat.copy(collaborationOverride = CollaborationConfig(mode)).specialistDispatch(disabled))
@@ -37,7 +48,7 @@ class SubagentPolicyTest {
             assertFalse(scoped.allowsGenericSubagent(role))
             val restricted = scoped.copy(subagents = legacy)
             assertFalse(restricted.allowsGenericSubagent(owner))
-            assertTrue(restricted.allowsGenericSubagent(role.copy(subagents = legacy.copy(genericToolEnabled = true))))
+            assertEquals(mode != CollaborationMode.TRINE, restricted.allowsGenericSubagent(role.copy(subagents = legacy.copy(genericToolEnabled = true))))
         }
         assertFalse(chat.allowsGenericSubagent(owner.copy(subagents = SubagentPolicy(generic = false))))
     }

@@ -7,11 +7,16 @@ import {
   ScrollRestoration,
 } from "react-router";
 
+import { useEffect } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Route } from "./+types/root";
-import { useSettingsSubscription } from "~/stores";
+import { collectLocalAttachmentUrls } from "@overlay/lib/draft-attachments";
+import { useAttachmentDraftLeases } from "@overlay/hooks/use-attachment-draft-leases";
+import { useChatInputStore, useSettingsSubscription } from "~/stores";
 import "./app.css";
+import "./navigation.css";
 import "./i18n";
+import { useTranslation } from "react-i18next";
 import { Toaster } from "./components/ui/sonner";
 import { ThemeProvider } from "./components/theme-provider";
 import { WebAuthGate } from "./components/web-auth-gate";
@@ -24,7 +29,7 @@ export const links: Route.LinksFunction = () => [
 
 export function Layout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en">
+    <html lang="zh-CN">
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -40,10 +45,25 @@ export function Layout({ children }: { children: React.ReactNode }) {
   );
 }
 
+function DraftLeases() {
+  const drafts = useChatInputStore(state => state.drafts);
+  const firstSends = useChatInputStore(state => state.firstSends);
+  useAttachmentDraftLeases(collectLocalAttachmentUrls([
+    ...Object.values(drafts).flatMap(draft => draft.parts),
+    ...Object.values(firstSends).flatMap(send => send.draft.parts),
+  ]));
+  return null;
+}
+
 function AppContent() {
+  const { i18n } = useTranslation();
+  useEffect(() => {
+    document.documentElement.lang = i18n.resolvedLanguage ?? i18n.language;
+  }, [i18n.resolvedLanguage, i18n.language]);
   useSettingsSubscription();
   return (
     <ThemeProvider defaultTheme="system">
+      <DraftLeases />
       <Outlet />
       <WebAuthGate />
       <Toaster position="top-center"/>

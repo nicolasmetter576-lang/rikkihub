@@ -64,7 +64,6 @@
     <string name="collab_status_access_changed">Роль, права или чат изменились. Отправьте заново.</string>
     <string name="collab_status_tool_names">Имена инструментов совпадают. Переименуйте один из них.</string>
     <string name="collab_status_approval">Фоновые задачи не могут давать согласие от вашего имени.</string>
-    <string name="collab_status_sync_timeout">Запрос отменён через 150 секунд.</string>
     <string name="collab_status_busy">Помощник занят. Повторите попытку позже.</string>
     <string name="collab_status_compress_cli">Не удалось применить модель и параметры agy. Сводка не сохранена.</string>
     <string name="collab_status_no_messages">Нет новых сообщений для сжатия.</string>

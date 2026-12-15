@@ -26,6 +26,9 @@ import me.rerere.rikkihub.data.management.adapters.skills.SkillCommand
 import me.rerere.rikkihub.data.management.adapters.subagent.SubagentPresetDraft
 import me.rerere.rikkihub.data.management.adapters.subagent.SubagentPresetPatch
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.data.model.Dice
 import me.rerere.rikkihub.data.model.DiceRules
 import me.rerere.rikkihub.data.model.QuickMessage
@@ -186,17 +189,22 @@ object CreatorSchemaCatalog {
         return (0 until d.elementsCount).map { d.getElementName(it) }.first { it.endsWith(name) }
     }
 
+    private val collaborationExample = JsonInstant.encodeToString(
+        CollaborationConfig(mode = CollaborationMode.FUSION, enabledSpecialistIds = emptySet()),
+    )
+
     private fun collaborationCommand(kind: String) = Command(
         "SetCollaboration",
         "targetId + {config: complete CollaborationConfig or null}",
-        """{"kind":"$kind","command":"SetCollaboration","targetId":"<id>","params":{"config":{"mode":"FUSION","fusionSpecialistId":null,"stewardModelId":null,"mainAware":true,"autoFollow":true,"enabledSpecialistIds":[],"instructions":""}}}""",
+        """{"kind":"$kind","command":"SetCollaboration","targetId":"<id>","params":{"config":$collaborationExample}}""",
         note = "Read the target first. Copy readOnly.effectiveCollaboration in full, changing only the requested fields. " +
             "Use config=null to follow the assistant (conversation) or the linked board (assistant). " +
             "SOLO uses specialists on demand. FUSION assigns one enabled library specialist by fusionSpecialistId, defaulting to the archivist. " +
-            "TRINE coordinates specialists. For stewardModelId choose a tool-capable chat model ID or null to follow the main chat. " +
+            "In TRINE only the steward delegates. For stewardModelId choose a tool-capable chat model ID or null to follow the main chat. " +
             "enabledSpecialistIds is a list of global specialist IDs, [] for none, null to follow library enablement. " +
             "Use SUBAGENT_PRESET to find IDs. A newly proposed specialist must be approved before assignment. " +
-            "Dispatch and specialist capabilities are separate user settings. This command cannot grant them. " +
+            "companionSubagents allows the companion to delegate temporary work. allowRedispatch controls further delegation. " +
+            "peerMessaging, activeWake, autoWake and autoContinue are separate choices. Preserve existing permissions. " +
             "In SOLO mainAware controls requests to update the board. In other modes it controls companion contact. " +
             "Explain mainAware and autoFollow before requesting approval.",
     )

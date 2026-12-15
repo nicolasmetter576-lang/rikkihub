@@ -1,7 +1,7 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,20 +18,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Card
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.InputChip
+import me.rerere.rikkihub.ui.components.ui.Card
+import me.rerere.rikkihub.ui.components.ui.FilterChip
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
+import me.rerere.rikkihub.ui.components.ui.AssistChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -67,7 +67,6 @@ import me.rerere.rikkihub.ui.components.ai.ModelSelector
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.pages.extensions.workspace.labelRes
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import sh.calvin.reorderable.ReorderableColumn
@@ -83,14 +82,12 @@ fun SettingTuiqiaoPage(vm: SettingVM = koinViewModel()) {
     var editing by remember { mutableStateOf<TuiqiaoRole?>(null) }
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.tuiqiao_title)) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { contentPadding ->
         LazyColumn(
             state = rememberSettingSearchListState(),
@@ -164,7 +161,7 @@ private fun TuiqiaoCandidateSettings(config: TuiqiaoConfig, update: ((TuiqiaoCon
                         SegmentedButton(
                             selected = config.effectiveCandidateCount == count,
                             onClick = { update { it.copy(candidateCount = count) } },
-                            shape = SegmentedButtonDefaults.itemShape(index, counts.size),
+                            shape = segmentShape(index, counts.size),
                         ) { Text("$count") }
                     }
                 }
@@ -179,7 +176,7 @@ private fun TuiqiaoCandidateSettings(config: TuiqiaoConfig, update: ((TuiqiaoCon
                         SegmentedButton(
                             selected = config.explanation == explanation,
                             onClick = { update { it.copy(explanation = explanation) } },
-                            shape = SegmentedButtonDefaults.itemShape(index, TuiqiaoExplanation.entries.size),
+                            shape = segmentShape(index, TuiqiaoExplanation.entries.size),
                         ) {
                             Text(stringResource(when (explanation) {
                                 TuiqiaoExplanation.OFF -> R.string.tuiqiao_explanation_off
@@ -307,8 +304,7 @@ private fun TuiqiaoFileSettings(config: TuiqiaoConfig, update: ((TuiqiaoConfig) 
             color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             config.effectiveExtensions.forEach { ext ->
-                InputChip(
-                    selected = false,
+                AssistChip(
                     onClick = { update { latest -> latest.copy(extensions = latest.effectiveExtensions - ext) } },
                     label = { Text(".$ext") },
                     trailingIcon = { Icon(HugeIcons.Cancel01, contentDescription = null, modifier = Modifier.size(14.dp)) },

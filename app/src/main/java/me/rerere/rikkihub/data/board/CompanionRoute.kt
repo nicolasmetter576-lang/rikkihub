@@ -5,6 +5,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
+import me.rerere.ai.core.Tool
 import me.rerere.rikkihub.data.ai.tools.SpecialistBuiltinKind
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
 import me.rerere.rikkihub.data.cli.CliAgent
@@ -24,7 +25,9 @@ import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.data.repository.decodeSettings
 import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.service.ContextRun
+import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.workspace.WorkspaceFilesScope
 import java.security.MessageDigest
 import kotlin.uuid.Uuid
 
@@ -51,6 +54,7 @@ internal suspend fun <T> withCollaborationContext(
         inboxItems = inboxItems,
     ) ?: return block(null)
     return try {
+        currentCoroutineContext()[WorkRun]?.let { it.ledger.linkRecord(it.task, "CONTEXT", run.id) }
         withContext(run) { block(run) }
     } catch (failure: Throwable) {
         run.add("error", "协作", failure.javaClass.simpleName, failed = true)
@@ -95,6 +99,14 @@ internal class CompanionRoute(
     val flags = StewardFeed.Flags(board?.locked == true, config.mainAware, mode, specialistId, specialist?.name)
     val path by lazy { StewardFeed.fedPathOf(conversation.currentMessages) }
     val pathFingerprint by lazy { fingerprint(path) }
+
+    fun agyWorkspaceInstructions(system: String, tools: List<Tool>): String {
+        if (tools.none { it.workspaceIdentity != null }) return system
+        val scope = if (conversation.workspaceCwdScoped) WorkspaceFilesScope.normalize(conversation.workspaceCwd) else null
+        val directory = scope?.let(WorkspaceFilesScope::guestPath) ?: "/workspace"
+        return "$system\n\n工作区工具只能在 `$directory` 范围内使用，请通过本轮列出的桥接工具传入完整路径。" +
+            "内置 read_file 只用于本会话明确提供的历史和会话文件。"
+    }
 
     /** No message content, system prompt or credentials are saved in an inbox destination. */
     @Serializable

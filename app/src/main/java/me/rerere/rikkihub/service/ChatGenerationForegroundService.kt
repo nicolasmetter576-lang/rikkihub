@@ -7,12 +7,12 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import kotlinx.coroutines.launch
+import me.rerere.rikkihub.AppScope
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.launch
-import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.conversationIntent
@@ -30,6 +30,7 @@ private const val TAG = "ChatGenerationFgs"
 class ChatGenerationForegroundService : Service() {
     companion object {
         private const val ACTION_ACQUIRE = "me.rerere.rikkihub.action.CHAT_GENERATION_ACQUIRE"
+        private const val ACTION_STOP = "me.rerere.rikkihub.action.STOP_GENERATION"
         private const val ACTION_RELEASE = "me.rerere.rikkihub.action.CHAT_GENERATION_RELEASE"
         private const val EXTRA_GENERATION_ID = "generation_id"
         private const val EXTRA_CONVERSATION_ID = "conversation_id"
@@ -65,8 +66,8 @@ class ChatGenerationForegroundService : Service() {
 
     private val activeGenerations = linkedMapOf<String, String>()
     private var isForeground = false
-    private val appScope: AppScope by inject()
     private val chatService: ChatService by inject()
+    private val appScope: AppScope by inject()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -74,6 +75,13 @@ class ChatGenerationForegroundService : Service() {
         when (intent?.action) {
             ACTION_ACQUIRE -> acquire(intent, startId)
             ACTION_RELEASE -> release(intent, startId)
+            ACTION_STOP -> {
+                val id = intent.getStringExtra(EXTRA_GENERATION_ID)
+                if (id != null && id in activeGenerations) appScope.launch {
+                    chatService.stopForegroundGeneration(Uuid.parse(id))
+                }
+                if (activeGenerations.isEmpty()) stopSelf(startId)
+            }
             else -> stopSelf(startId)
         }
         return START_NOT_STICKY
@@ -90,14 +98,9 @@ class ChatGenerationForegroundService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.e(TAG, "Foreground service timed out (type=$fgsType)")
-        activeGenerations.values
-            .mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }
-            .distinct()
-            .forEach { conversationId ->
-                appScope.launch {
-                    chatService.stopGeneration(conversationId)
-                }
-            }
+        for (generation in activeGenerations.keys) {
+            Uuid.parseOrNull(generation)?.let(chatService::onForegroundTimeout)
+        }
         // Android only allows a few seconds after onTimeout before raising RemoteServiceException.
         stopService()
     }
@@ -156,6 +159,18 @@ class ChatGenerationForegroundService : Service() {
             .setContentTitle(getString(R.string.app_name))
             .setContentText(getString(R.string.notification_live_update_title))
             .setContentIntent(getConversationPendingIntent(conversationId))
+            .apply {
+                val generation = activeGenerations.keys.singleOrNull()
+                if (generation != null) {
+                    val stop = Intent(this@ChatGenerationForegroundService, ChatGenerationForegroundService::class.java)
+                        .setAction(ACTION_STOP)
+                        .setData(android.net.Uri.parse("rikkihub://generation/$generation"))
+                        .putExtra(EXTRA_GENERATION_ID, generation)
+                    addAction(0, getString(R.string.stop), PendingIntent.getService(
+                        this@ChatGenerationForegroundService, 0, stop, PendingIntent.FLAG_IMMUTABLE,
+                    ))
+                }
+            }
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

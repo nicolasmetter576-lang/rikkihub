@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,9 +17,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentHeight
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Icon
-import androidx.compose.material3.LocalContentColor
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
+import androidx.compose.material3.contentColorFor
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -45,6 +45,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
@@ -81,7 +82,7 @@ fun TextAvatar(
     ) {
         Text(
             text = text.take(1).uppercase(),
-            color = LocalContentColor.current,
+            color = contentColorFor(color),
             maxLines = 1,
             overflow = TextOverflow.Clip,
             autoSize = TextAutoSize.StepBased(
@@ -101,6 +102,7 @@ fun UIAvatar(
     modifier: Modifier = Modifier,
     loading: Boolean = false,
     onUpdate: ((Avatar) -> Unit)? = null,
+    size: Dp = 32.dp,
     onClick: (() -> Unit)? = null
 ) {
     val filesManager: FilesManager = koinInject()
@@ -134,7 +136,7 @@ fun UIAvatar(
     }
 
     val rotationState = rememberAvatarRotation(loading)
-    Box(modifier = modifier.then(Modifier.size(32.dp))) {
+    Box(modifier = modifier.size(size)) {
         Surface(
             shape = if (rotationState == null) CircleShape else RectangleShape,
             modifier = if (rotationState == null) {
@@ -168,7 +170,7 @@ fun UIAvatar(
                             text = value.content,
                             autoSize = TextAutoSize.StepBased(
                                 minFontSize = 15.sp,
-                                maxFontSize = 30.sp,
+                                maxFontSize = (size.value * .65f).coerceAtLeast(30f).sp,
                             ),
                             lineHeight = 0.8.em,
                             textAlign = TextAlign.Center,
@@ -188,19 +190,21 @@ fun UIAvatar(
 
         // Show edit icon when editable
         if (onUpdate != null) {
+            val badgeSize = (size * .2f).coerceIn(14.dp, 24.dp)
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .size(14.dp)
+                    .size(badgeSize)
                     .clip(MaterialTheme.shapes.small)
-                    .background(MaterialTheme.colorScheme.tertiaryContainer),
+                    .background(MaterialTheme.colorScheme.tertiaryContainer)
+                    .clickable { showPickOption = true },
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = HugeIcons.Edit03,
-                    contentDescription = "Edit",
+                    contentDescription = stringResource(R.string.avatar_change_avatar),
                     modifier = Modifier
-                        .size(10.dp)
+                        .size(badgeSize * (10f / 14f))
                         .padding(1.dp),
                     tint = MaterialTheme.colorScheme.onTertiaryContainer
                 )

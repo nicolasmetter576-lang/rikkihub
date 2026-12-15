@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.pages.memory
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import me.rerere.rikkihub.ui.components.ui.AppBarAction
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,17 +20,16 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import me.rerere.rikkihub.ui.components.ui.FilledTonalIconButton
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.InputChip
+import me.rerere.rikkihub.ui.components.ui.AssistChip
 import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -142,7 +142,7 @@ fun MemoryFilePage(memoryId: String, path: String?) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(
                         text = (file?.title ?: MemoryFile(path = path ?: draftPath, content = "", updatedAt = 0).title)
@@ -182,7 +182,7 @@ fun MemoryFilePage(memoryId: String, path: String?) {
                 },
                 actions = {
                     if (editing) {
-                        TextButton(
+                        AppBarAction(
                             enabled = canSave,
                             onClick = {
                                 if (isNew) {
@@ -219,11 +219,9 @@ fun MemoryFilePage(memoryId: String, path: String?) {
                         }
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         when {
             editing -> MemoryFileEditor(
@@ -429,8 +427,7 @@ private fun MemoryFileEditor(
                 if (aliases.isNotEmpty()) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         aliases.forEach { alias ->
-                            InputChip(
-                                selected = false,
+                            AssistChip(
                                 onClick = { onAliasesChange(aliases - alias) },
                                 label = { Text(text = alias, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 trailingIcon = {

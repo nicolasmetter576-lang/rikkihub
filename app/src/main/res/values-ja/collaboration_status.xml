@@ -64,7 +64,6 @@
     <string name="collab_status_access_changed">役割、権限またはチャットが変わりました。再送してください。</string>
     <string name="collab_status_tool_names">ツール名が重複しています。名前を変更してください。</string>
     <string name="collab_status_approval">バックグラウンドでは代理承認できません。</string>
-    <string name="collab_status_sync_timeout">150 秒を超過したため依頼をキャンセルしました。</string>
     <string name="collab_status_busy">連携処理中です。後ほど再試行してください。</string>
     <string name="collab_status_compress_cli">現在の agy のモデルと設定を適用できず、要約を保存しませんでした。</string>
     <string name="collab_status_no_messages">圧縮する新しいメッセージがありません。</string>

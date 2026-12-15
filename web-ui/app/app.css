@@ -690,3 +690,342 @@
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
 }
+
+/* Surface, type and icon palettes are independent of the user's color theme. */
+:root {
+  --rk-paper: var(--background);
+  --rk-bar: var(--rk-paper);
+  --rk-bar-ink: var(--foreground);
+  --rk-group: color-mix(in srgb, var(--background) 82%, var(--muted));
+  --rk-rim: color-mix(in srgb, var(--foreground) 10%, transparent);
+  --rk-key: var(--primary);
+  --rk-key-ink: var(--primary-foreground);
+  --rk-metal: url(#rk-metal-day);
+  --rk-edge: 8px;
+  --rk-composer: color-mix(in srgb, var(--rk-paper) 92%, var(--primary));
+  --rk-bubble: color-mix(in srgb, var(--rk-paper) 83%, var(--primary));
+}
+
+:root[data-theme="default"] {
+  --primary: #366a64;
+  --primary-foreground: #fff;
+  --background: #fafaf6;
+  --foreground: #262b2d;
+  --muted-foreground: #525e5d;
+  --sidebar: #f0f1ed;
+  --sidebar-foreground: var(--foreground);
+  --ring: #587f7b;
+}
+:root.dark[data-theme="default"] {
+  --primary: #90b6af;
+  --primary-foreground: #152220;
+  --background: #1b2121;
+  --foreground: #c9cfca;
+  --muted-foreground: #afbab6;
+  --sidebar: #202827;
+  --card: #242d2d;
+  --card-foreground: var(--foreground);
+  --popover: var(--card);
+  --popover-foreground: var(--foreground);
+}
+:root.dark {
+  --rk-metal: url(#rk-metal-night);
+  --rk-composer: color-mix(in srgb, var(--rk-paper) 82%, var(--primary));
+  --rk-bubble: color-mix(in srgb, var(--rk-paper) 76%, var(--primary));
+}
+
+:root[data-design="classic"] {
+  --rk-edge: 7px;
+  --rk-cream: color-mix(in srgb, var(--background) 35%, #f4f2eb);
+  --rk-paper: color-mix(in srgb, var(--background) 60%, #eae6dd);
+  --rk-roof: color-mix(in srgb, var(--primary) 62%, #172c2e);
+  --rk-bar-ink: #fffdf9;
+  --rk-bar: linear-gradient(color-mix(in srgb, var(--rk-roof), white 11%), var(--rk-roof) 54%, color-mix(in srgb, var(--rk-roof), black 20%));
+  --rk-key-ink: var(--rk-bar-ink);
+  --rk-key: linear-gradient(175deg, color-mix(in srgb, var(--rk-roof), white 23%), var(--rk-roof) 56%, color-mix(in srgb, var(--rk-roof), black 18%));
+  --rk-group: linear-gradient(color-mix(in srgb, var(--rk-cream), white 32%), color-mix(in srgb, var(--rk-cream), black 3.5%));
+  --rk-raised: linear-gradient(#fffefa, #f5f4ef 30%, #e4e3de 86%, #e9e8e3);
+  --rk-field: linear-gradient(#eeede9, #faf9f6 7px);
+  --rk-well: linear-gradient(#d4d4ce, #e7e6e1);
+  --rk-composer: linear-gradient(#eeede9, #deded8 68%, #d9d9d3 95%, #d3d3cd);
+  --rk-rim: #514e4238;
+  --rk-light: #fffc;
+  --rk-base: #a6a6a0;
+  --rk-ambient: #1e231f29;
+  --rk-occlusion: #1b211e4a;
+  --rk-light-text: 0 1px #fffc;
+  --rk-overhang: inset 0 1px var(--rk-light), inset 0 -1px #1a211e19,
+    0 1px var(--rk-base), 0 2px 4px var(--rk-ambient), 0 0 0 1px var(--rk-rim);
+  --rk-relief: inset 0 1px 0 var(--rk-light), inset 0 -1px 1px #18282212,
+    0 1px 0 var(--rk-base), 0 2px 2px var(--rk-ambient), 0 0 0 1px var(--rk-rim);
+  --rk-inset: inset 0 1px 3px var(--rk-ambient), inset 0 0 0 1px var(--rk-rim), 0 1px var(--rk-light);
+  --rk-pressed: inset 0 1px 4px var(--rk-occlusion), inset 0 0 0 1px var(--rk-rim), 0 1px var(--rk-light);
+  --rk-linen: repeating-linear-gradient(90deg,#43341506 0 1px,transparent 1px 3px),
+    repeating-linear-gradient(0deg,#43341505 0 1px,transparent 1px 3px);
+}
+:root.dark[data-design="classic"] {
+  --rk-roof: color-mix(in srgb, var(--primary) 25%, #102123);
+  --rk-paper: var(--background);
+  --rk-bar-ink: #d5dfda;
+  --rk-group: linear-gradient(#303838, #242b2b);
+  --rk-composer: linear-gradient(#3b4444, #303737 66%, #2c3434 95%, #283030);
+  --rk-raised: linear-gradient(#4a5454, #3c4545 28%, #333a3b);
+  --rk-well: linear-gradient(#131919, #293333);
+  --rk-field: linear-gradient(#181d1d, #232a2a 7px);
+  --rk-rim: #0006;
+  --rk-light: #ffffff2e;
+  --rk-base: #101414;
+  --rk-ambient: #0005;
+  --rk-occlusion: #0009;
+  --rk-light-text: 0 -1px #0006;
+}
+:root.dark[data-amoled] {
+  --background: #000;
+  --rk-paper: #000;
+  --sidebar: #000;
+}
+
+[data-slot="sidebar-inset"] { background: var(--rk-paper); }
+[data-testid="chat-header"], .rk-tool-bar {
+  background: var(--rk-bar);
+  color: var(--rk-bar-ink);
+  border: none;
+}
+[data-testid="chat-header"] { padding-inline: 12px; }
+[data-testid="chat-header-title"] { font-size: .92rem; }
+[data-message-bubble][data-author="assistant"] { font-size: 1rem; line-height: 1.69; }
+[data-message-bubble][data-author="user"] {
+  background: var(--rk-bubble);
+  border-radius: var(--rk-edge);
+  font-size: .94rem;
+  line-height: 1.55;
+}
+.rk-input-dock { background: var(--rk-paper); }
+.rk-composer { border-radius: var(--rk-edge); background: var(--rk-composer); }
+.rk-composer textarea { font-size: .96rem; line-height: 1.55; }
+.rk-composer:focus-within { outline: 1px solid color-mix(in srgb, var(--ring) 66%, transparent); }
+.rk-composer [data-rk-send] { width: 33px; height: 33px; }
+.rk-composer [data-rk-send]:not(:disabled):hover { filter: brightness(1.08); }
+.rk-composer [data-rk-send] [data-rk-art="action"]:not([data-custom]) { width: 19px; height: 19px; }
+.rk-ink-arrow {
+  width: 100%;
+  height: 100%;
+  mask: center / contain no-repeat;
+  background: linear-gradient(180deg, color-mix(in srgb, currentColor, white 32%),
+    currentColor 42%, color-mix(in srgb, currentColor, black 19%) 86%, currentColor);
+}
+[data-slot="badge"] { border-radius: 4px; }
+[data-design="classic"] [data-slot="badge"]:is([data-variant="secondary"], [data-variant="outline"]) {
+  background: color-mix(in srgb, var(--foreground) 6%, transparent);
+  color: var(--muted-foreground);
+  border-color: transparent;
+  box-shadow: inset 0 1px var(--rk-rim), 0 1px var(--rk-light);
+}
+.rk-composer button:not([data-rk-send]),
+:is([data-slot="card"], [data-slot="dialog-content"], [data-slot="dropdown-menu-content"], [data-slot="select-content"], [data-slot="popover-content"]) {
+  border-radius: var(--rk-edge);
+}
+:is([data-slot="button"], [data-slot="input"], [data-slot="textarea"], [data-slot="select-trigger"], [data-testid="chat-more-grid"] button):not([data-rk-send],.size-8.rounded-full) {
+  border-radius: calc(var(--rk-edge) - 2px);
+}
+[data-design="square"] :is([data-variant="outline"], [data-variant="default"], [data-variant="secondary"],
+  [data-slot="input"], [data-slot="select-trigger"], [data-slot="switch"], [data-slot="card"]):not(:focus-visible) {
+  box-shadow: none;
+}
+[data-design="square"] .rk-chat-nav [data-active="true"] {
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+}
+
+/* Classic controls share an overhead light, a short lower edge and an inset pressed state. */
+[data-design="classic"] :is([data-testid="chat-header"], .rk-tool-bar) {
+  --rk-metal: url(#rk-metal-cap);
+  box-shadow: inset 0 1px #fff3, inset 0 -1px #0004, 0 1px 3px #12191738;
+  text-shadow: 0 -1px #0004;
+}
+[data-design="classic"] [data-testid="chat-header"] :is(button, a, span):not(.text-destructive) { color: inherit; }
+[data-design="classic"] [data-testid="chat-header"] button:hover { background-color: #ffffff16; }
+[data-design="classic"] :is([data-testid="chat-header"] button[aria-haspopup], [data-testid="chat-header"] [data-sidebar="trigger"], .rk-tool-bar button, .rk-tool-bar a) {
+  border-radius: 5px;
+  background-image: linear-gradient(#ffffff15, #0002);
+  box-shadow: inset 0 1px #ffffff38, 0 1px #fff2, 0 0 0 1px #0003;
+  text-shadow: 0 -1px #0003;
+}
+[data-design="classic"] :is([data-slot="sidebar-inner"], .rk-management) { background-image: var(--rk-linen); }
+[data-design="classic"] [data-message-bubble][data-author="user"] {
+  background: linear-gradient(color-mix(in srgb,var(--rk-bubble),var(--rk-paper) 48%),var(--rk-bubble));
+  box-shadow: inset 0 1px var(--rk-light), 0 1px 2px var(--rk-ambient), 0 0 0 1px var(--rk-rim);
+}
+[data-design="classic"] .rk-composer {
+  background: repeating-linear-gradient(90deg,#43341503 0 1px,transparent 1px 3px),
+    repeating-linear-gradient(#43341503 0 1px,transparent 1px 3px), var(--rk-composer);
+  box-shadow: inset 0 1px var(--rk-light), inset 0 -1px #0001, 0 0 0 1px var(--rk-rim),
+    0 2px var(--rk-base), 0 3px 2px var(--rk-ambient), 0 4px 8px #12191710;
+  text-shadow: var(--rk-light-text);
+}
+[data-design="classic"] .rk-composer textarea { text-shadow: var(--rk-light-text); }
+[data-design="classic"] .rk-composer-toolbar :is(button,a):not([data-rk-send]):is(:hover,[data-state="open"],[aria-pressed="true"]) {
+  background: var(--rk-well);
+  box-shadow: var(--rk-inset);
+}
+[data-design="classic"] .rk-composer-toolbar [aria-pressed="true"] {
+  outline: 1px solid var(--primary);
+}
+[data-design="classic"] :is([data-slot="dialog-content"], [data-slot="popover-content"], [data-slot="dropdown-menu-content"],
+  [data-slot="dropdown-menu-sub-content"], [data-slot="select-content"], [data-slot="context-menu-content"],
+  [data-slot="sheet-content"], [data-slot="drawer-content"]) {
+  background: var(--rk-group);
+  color: var(--foreground);
+  border-color: var(--rk-rim);
+  box-shadow: var(--rk-overhang), 0 9px 26px var(--rk-ambient);
+}
+[data-design="classic"] :is([data-slot="card"], .rk-settings-nav section, .rk-group, .rk-chat-actions, .rk-connection) {
+  background: var(--rk-group);
+  border-radius: var(--rk-edge);
+  border-color: transparent;
+  box-shadow: var(--rk-overhang);
+}
+[data-design="classic"] :is([data-slot="input"], [data-slot="textarea"], [data-slot="checkbox"], .rk-appearance select,
+  [data-testid="chat-header"] form input):not(.rk-composer *, [aria-invalid="true"]) {
+  color: var(--foreground);
+  text-shadow: none;
+  background: var(--rk-field);
+  border-color: transparent;
+  box-shadow: var(--rk-inset);
+}
+[data-design="classic"] :is([data-slot="select-trigger"], [data-testid="chat-more-grid"] button,
+  button[data-variant="secondary"], a[data-variant="secondary"], button[data-variant="outline"], a[data-variant="outline"]):not(.rk-tool-bar *, [data-testid="chat-header"] *, .text-destructive, [aria-invalid="true"]) {
+  color: var(--foreground);
+  background: var(--rk-raised);
+  border-color: transparent;
+  box-shadow: var(--rk-relief);
+  text-shadow: var(--rk-light-text);
+}
+[data-design="classic"] :is(.rk-segments, [data-slot="toggle-group"]) {
+  background: var(--rk-well);
+  border-radius: var(--rk-edge);
+  padding: 3px;
+  box-shadow: var(--rk-inset);
+}
+[data-design="classic"] [data-slot="switch"] {
+  background: var(--rk-well);
+  border-color: transparent;
+  box-shadow: var(--rk-inset);
+}
+[data-design="classic"] [data-slot="switch"][data-state="checked"] {
+  background: linear-gradient(color-mix(in srgb, var(--primary), black 24%), var(--primary));
+}
+[data-design="classic"] [data-slot="switch-thumb"] {
+  background: linear-gradient(#fff, #e9e9e5 70%, #c2c4c2);
+  box-shadow: 0 1px 2px #131a1a60, inset 0 1px #fffc, 0 0 0 .5px var(--rk-rim);
+}
+.dark[data-design="classic"] [data-slot="switch-thumb"] {
+  background: linear-gradient(#d8dedb, #a9b9b6 70%, #879593);
+}
+[data-design="classic"] :is(button[data-variant="default"], a[data-variant="default"], .rk-settings-nav a[aria-current="page"],
+  .rk-segments [aria-pressed="true"], .rk-segments label:has(input:checked), .rk-folder-strip > [aria-pressed="true"],
+  [data-slot="toggle-group-item"][data-state="on"], [data-testid="chat-more-grid"] button[aria-checked="true"],
+  [data-slot="checkbox"][data-state="checked"], .rk-chat-nav [data-sidebar="menu-button"][data-active="true"]
+):not(.bg-destructive, [data-slot="badge"], [data-slot="toggle-group"]) {
+  color: var(--rk-key-ink);
+  background: var(--rk-key);
+  box-shadow: inset 0 1px #ffffff65, inset 0 -1px #0002, 0 1px 0 var(--rk-base), 0 2px 2px var(--rk-ambient), 0 0 0 1px var(--rk-rim);
+  text-shadow: 0 -1px #0004;
+}
+[data-design="classic"] [data-rk-send]:not(.bg-destructive) {
+  color: var(--rk-key-ink);
+  background: var(--rk-key);
+  box-shadow: inset 0 1px 1px var(--rk-light), inset 0 -1px #0004,
+    0 1px 1px #0005, 0 0 0 1px var(--rk-occlusion), 0 0 0 2px var(--rk-light);
+}
+[data-design="classic"] :is([data-slot="select-item"], [data-slot^="dropdown-menu-"], [data-slot="context-menu-item"])[data-highlighted]:not([data-variant="destructive"]) {
+  color: var(--foreground);
+  background: var(--rk-well);
+  box-shadow: var(--rk-inset);
+}
+[data-design="classic"] :is([data-testid="chat-more-grid"] button, button[data-variant="default"], button[data-variant="outline"], [data-slot="select-trigger"]):hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+[data-design="classic"] :is(button, a[data-variant]):not(:disabled,[aria-disabled="true"]):active {
+  box-shadow: var(--rk-pressed);
+}
+[data-design="classic"] :is(button,a,input,textarea,select,[tabindex]):focus-visible:not(.rk-composer textarea) {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/* Changing an icon pack never changes the control's adjoining surface. */
+[data-testid="chat-more-grid"] button {
+  min-width: 0;
+  min-height: 74px;
+  padding: .625rem .25rem;
+  gap: .375rem;
+  justify-content: center;
+}
+[data-testid="chat-more-grid"] button > span:not([data-rk-art]) {
+  text-wrap: balance;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  line-height: 1.25;
+}
+[data-rk-art] { display: inline-flex; justify-content: center; align-items: center; flex: none; pointer-events: none; }
+[data-rk-art] > img { width: 100%; height: 100%; object-fit: contain; }
+.rk-composer :is(button, a) > [data-rk-art="tool"] { width: 22px; height: 22px; }
+.rk-input-dock .rk-composer :is(button,a):has(> [data-rk-art="tool"]) { min-width: 32px; padding-inline: 5px; }
+[data-rk-art="settings"] { width: 23px; height: 23px; }
+.dark :is([data-rk-art="tool"], [data-rk-art="settings"]):not([data-custom]) { filter: saturate(.68) brightness(.84); }
+[data-icons="physical"] svg.lucide:not(.animate-spin) {
+  stroke-width: 2.35;
+  filter: drop-shadow(0 .7px 0 #16242765) drop-shadow(0 .7px 0 var(--rk-light, #fff9));
+}
+[data-icons="physical"] :is(
+  button[data-variant="ghost"], button[data-variant="outline"], [data-slot="select-trigger"],
+  [data-slot="dropdown-menu-trigger"], [data-slot="dropdown-menu-item"], [data-slot="sidebar-menu-button"],
+  [data-slot="dialog-close"], .rk-tool-bar
+):not([class*="text-destructive"],[data-variant="destructive"],[aria-pressed="true"],[data-active="true"]) > svg.lucide:not(.animate-spin, [class*="fill-"], [class*="text-"]) {
+  stroke: var(--rk-metal);
+}
+.rk-model-avatar:has(svg) { color: var(--primary); background: transparent; border-radius: var(--rk-edge); }
+[data-icons="physical"] .rk-model-avatar:has(svg) {
+  color: var(--rk-key-ink);
+  background: var(--rk-key);
+  box-shadow: inset 0 1px 1px #fff8, 0 1px 2px #0003;
+}
+
+[data-icons="physical"] .rk-model-avatar:has(img) {
+  position: relative;
+  border-radius: 24%;
+  background: linear-gradient(#fff, #d7dad7);
+  box-shadow: 0 .75px 1.25px #1823224d, inset 0 0 0 .6px #2224;
+}
+[data-icons="physical"] .rk-model-avatar:has(img)::after {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  border-radius: inherit;
+  box-shadow: inset 0 1px 0 #fffd, inset 0 -1px 1px #24333240;
+  pointer-events: none;
+}
+[data-icons="physical"] .rk-model-indicator img { width: 82%; height: 82%; }
+.dark[data-icons="physical"] .rk-model-avatar { filter: saturate(.7) brightness(.85); }
+.rk-model-indicator { border-radius: 4px; }
+
+@media (max-width: 36rem) {
+  .rk-composer-toolbar {
+    flex-wrap: wrap;
+    row-gap: .25rem;
+  }
+  .rk-composer-toolbar > div:first-child {
+    flex: 0 0 auto;
+    max-width: 100%;
+  }
+  .rk-composer-toolbar > div:last-child {
+    flex: 1 1 15rem;
+    justify-content: flex-end;
+  }
+  .rk-composer-toolbar button:has(.rk-model-indicator) {
+    max-width: 14rem;
+    margin-right: auto;
+    flex-shrink: 1;
+  }
+}

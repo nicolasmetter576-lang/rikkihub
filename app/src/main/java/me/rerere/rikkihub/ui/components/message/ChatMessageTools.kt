@@ -15,12 +15,12 @@ import androidx.compose.foundation.lazy.items
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
 import me.rerere.rikkihub.ui.components.ui.FilledTonalIconButton
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.FilterChip
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.SheetValue
@@ -309,6 +309,11 @@ private fun CompanionCallProgress(conversationId: Uuid, tool: UIMessagePart.Tool
     val activities by engine.activity.collectAsStateWithLifecycle()
     val key = conversationId.toString()
     val activity = activities[key]?.takeIf { it.synchronous }
+    // A managed request spans multiple tool cards. Its controls stay with the parent reply.
+    if (activity?.ownerReplyId != null) {
+        Text(stringResource(R.string.setting_page_tools_companion_request), style = MaterialTheme.typography.titleSmall)
+        return
+    }
     val started = remember(key, tool.toolCallId) { tool.startedAt?.toEpochMilliseconds() ?: System.currentTimeMillis() }
     val elapsed by produceState(0L, started) {
         while (true) {
@@ -335,10 +340,11 @@ private fun CompanionCallProgress(conversationId: Uuid, tool: UIMessagePart.Tool
                     if (!service.isGenerating(conversationId, reply.id) ||
                         reply.getTools().none { it.toolCallId == tool.toolCallId && it.isSynchronousCompanionRequest() }
                     ) return@launch
-                    val live = engine.activity.value[key]?.takeIf { it.synchronous }
+                    val current = engine.activity.value[key]
+                    if (current?.ownerReplyId == reply.id.toString()) return@launch
+                    val live = current?.takeIf { it.synchronous }
                     if (activity != null && activity.startedAt != live?.startedAt) return@launch
-                    launch { engine.stopQuestion(conversationId, live?.startedAt) }
-                    service.stopGeneration(conversationId, reply.id)
+                    engine.stopQuestion(conversationId, live?.startedAt)
                 } finally {
                     stopping = false
                 }

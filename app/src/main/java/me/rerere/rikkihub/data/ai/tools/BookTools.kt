@@ -32,6 +32,7 @@ import me.rerere.workspace.WorkspaceManager
 
 import kotlinx.coroutines.currentCoroutineContext
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeExecutionElement
+import me.rerere.rikkihub.service.WorkRun
 
 private const val CONTENTS_LIMIT = 200
 private const val READ_MAX_CHARS = 20_000
@@ -233,6 +234,13 @@ internal inline fun bookContentsText(
     }
 }.trimEnd()
 
+private suspend fun BookStore.readChapterSource(workspaceId: String, path: String): String {
+    val snapshot = read(workspaceId, path)
+    currentCoroutineContext()[WorkRun]?.takeIf { it.task.independent }
+        ?.checkReviewSource(workspaceId, guestPath(path), snapshot.revision)
+    return snapshot.content
+}
+
 private suspend fun readChapters(store: BookStore, workspaceId: String, args: JsonObject, locks: Map<String, FileLocks>, language: BookPromptLanguage): String {
     val book = store.open(workspaceId)
     val number = args.int("chapter") ?: error("chapter is required")
@@ -243,7 +251,7 @@ private suspend fun readChapters(store: BookStore, workspaceId: String, args: Js
         entries.forEach { entry ->
             if (isNotEmpty()) append("\n\n")
             append("=== ${entry.number}. ${entry.title} (${guestPath(entry.path)}) ===\n")
-            append(if (entry.missing) "(the file of this chapter is missing)" else store.read(workspaceId, entry.path).content)
+            append(if (entry.missing) "(the file of this chapter is missing)" else store.readChapterSource(workspaceId, entry.path))
         }
     }
     val part = args.text("part") ?: "all"
@@ -284,7 +292,7 @@ private suspend fun searchChapters(store: BookStore, workspaceId: String, args: 
     var total = 0
     val chapters = LinkedHashSet<Int>()
     book.entries.filter { it.number in range && !it.missing }.forEach { entry ->
-        store.read(workspaceId, entry.path).content.lineSequence().forEachIndexed { index, line ->
+        store.readChapterSource(workspaceId, entry.path).lineSequence().forEachIndexed { index, line ->
             var at = line.indexOf(query, 0, ignoreCase)
             while (at >= 0) {
                 total++

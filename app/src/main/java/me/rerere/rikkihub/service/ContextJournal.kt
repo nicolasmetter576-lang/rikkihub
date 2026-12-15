@@ -23,12 +23,17 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.dice.DiceRecord
 import me.rerere.rikkihub.data.ai.tavern.PreparedTurn
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AgyArchive
 import me.rerere.rikkihub.data.cli.AgyContents
 import me.rerere.rikkihub.data.cli.AgyProfileStore.Companion.TranscriptCursor
 import me.rerere.rikkihub.data.cli.AgyProfileStore.Companion.TranscriptDelta
+import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.AgyPromptTemplate
 import me.rerere.rikkihub.data.cli.AgyReconstruction
+import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.cli.str
 import me.rerere.rikkihub.data.model.Conversation
 import okio.utf8Size
@@ -88,6 +93,26 @@ internal class ContextRun(
             add(section.kind, label, section.text, section.source.take(160))
         }
     }
+}
+
+/** Only the managed AGY main chat displays the bridged name. Other roles edit the raw tool name. */
+internal fun ContextEdit.sharedToolChanges(
+    targetRole: String,
+    disabled: Set<String>,
+    cli: ConversationCliSession?,
+): Set<String> {
+    val managed = cli?.agentId == CliAgent.AGY && (cli.usesSharedWorkspace ||
+        cli.profileMode != AgyProfileMode.RAW_AGY && (cli.profileMode != null || cli.acpSessionId == null))
+    val raw = BuiltinToolIds.COORDINATE
+    val wire = AcpLocalBridge.NATIVE_PREFIX + raw
+    fun project(names: Set<String>) = when {
+        !managed -> names
+        role == "main" && wire in names -> names - wire + raw
+        targetRole == "main" && raw in names -> names - raw + wire
+        else -> names
+    }
+    return (disabled - project(previous.disabledTools - policy.disabledTools)) +
+        project(policy.disabledTools - previous.disabledTools)
 }
 
 /** Separate from Room exports. All writes, eviction and pinning share a FIFO, never the provider's I/O thread. */
@@ -208,8 +233,7 @@ internal object ContextJournal {
             val selection = if (role == edit.role) edit.policy else previous.copy(
                 prompt = if (edit.previous.prompt != edit.policy.prompt) edit.policy.prompt else previous.prompt,
                 variables = if (edit.previous.variables != edit.policy.variables) edit.policy.variables else previous.variables,
-                disabledTools = (previous.disabledTools - (edit.previous.disabledTools - edit.policy.disabledTools)) +
-                    (edit.policy.disabledTools - edit.previous.disabledTools),
+                disabledTools = edit.sharedToolChanges(role, previous.disabledTools, main.cliSession),
                 excluded = (previous.excluded - (edit.previous.excluded - edit.policy.excluded)) +
                     (edit.policy.excluded - edit.previous.excluded),
                 corrections = (previous.corrections - (edit.previous.corrections.keys - edit.policy.corrections.keys)) +
@@ -962,18 +986,28 @@ internal object ContextJournal {
         changes.update { it + 1 }
     }
 
-    suspend fun page(conversationId: Uuid, query: String = "", anchor: String? = null, offset: Int = 0): ContextPage {
+    suspend fun page(
+        conversationId: Uuid,
+        query: String = "",
+        anchor: String? = null,
+        offset: Int = 0,
+        runId: String? = null,
+    ): ContextPage {
         val db = withContext(io) { db() }
         return withContext(reads) {
             val cid = conversationId.toString()
             val matches = mutableListOf<String>()
             val search = query.takeIf { it.isNotBlank() }?.let(::EntrySearch)
             var skip = offset
-            val sql = if (anchor == null) "SELECT grp FROM runs WHERE cid=? GROUP BY grp ORDER BY min(stamp) DESC,min(rowid) DESC" else
-                """SELECT grp FROM runs WHERE cid=? AND (anchor=? OR EXISTS
+            val (sql, args) = when {
+                runId != null -> "SELECT grp FROM runs WHERE cid=? AND id=?" to arrayOf(cid, runId)
+                anchor == null -> "SELECT grp FROM runs WHERE cid=? GROUP BY grp ORDER BY min(stamp) DESC,min(rowid) DESC" to arrayOf(cid)
+                else -> """SELECT grp FROM runs WHERE cid=? AND (anchor=? OR EXISTS
                     (SELECT 1 FROM run_blocks JOIN dep_ids USING(block) WHERE run=runs.id AND msg=?)) GROUP BY grp
-                    ORDER BY max(anchor=? AND role='main') DESC,max(anchor=?) DESC,min(stamp) DESC,min(rowid) DESC"""
-            db.rawQuery(sql, if (anchor == null) arrayOf(cid) else arrayOf(cid, anchor, anchor, anchor, anchor)).use { groups ->
+                    ORDER BY max(anchor=? AND role='main') DESC,max(anchor=?) DESC,min(stamp) DESC,min(rowid) DESC""" to
+                    arrayOf(cid, anchor, anchor, anchor, anchor)
+            }
+            db.rawQuery(sql, args).use { groups ->
                 while (matches.size <= 20 && groups.moveToNext()) {
                     currentCoroutineContext().ensureActive()
                     val group = groups.getString(0)
@@ -984,16 +1018,29 @@ internal object ContextJournal {
             }
             val records = matches.take(20).flatMap { group ->
                 currentCoroutineContext().ensureActive()
-                db.rawQuery("SELECT id,role,source,anchor,stamp,locked,failed,done FROM runs WHERE cid=? AND grp=? ORDER BY stamp,rowid",
-                    arrayOf(cid, group)).use { runs ->
+                val filter = if (runId == null) "grp=?" else "id=?"
+                db.rawQuery("SELECT id,role,source,anchor,stamp,locked,failed,done FROM runs WHERE cid=? AND $filter ORDER BY stamp,rowid",
+                    arrayOf(cid, runId ?: group)).use { runs ->
                     buildList {
                         while (runs.moveToNext()) {
                             val id = runs.getString(0)
+                            val policy = if (runId != null) policy(conversationId, runs.getString(1)) else null
+                            if (policy != null && (!enabled(conversationId) || runs.getString(3) in policy.excluded ||
+                                    runs.getString(3) in policy.invalidated || runs.getString(3) in policy.corrections)
+                            ) continue
                             val entries = db.rawQuery("SELECT seq,kind,title,origin,bytes,digest,failed FROM entries WHERE run=? ORDER BY seq",
                                 arrayOf(id)).use { rows ->
                                 buildList {
-                                    while (rows.moveToNext()) add(ContextEntry(rows.getLong(0), rows.getString(1),
-                                        rows.getString(2), rows.getString(3), rows.getLong(4), rows.getString(5), rows.getInt(6) == 1))
+                                    while (rows.moveToNext()) {
+                                        if (policy != null) {
+                                            val origin = rows.getString(3).substringBefore(" · ")
+                                            if (origin in policy.excluded || origin in policy.invalidated || origin in policy.corrections ||
+                                                policy.excluded.any { it.startsWith("$origin/tool/") } || rows.getString(2) in policy.disabledTools
+                                            ) continue
+                                        }
+                                        add(ContextEntry(rows.getLong(0), rows.getString(1), rows.getString(2), rows.getString(3),
+                                            rows.getLong(4), rows.getString(5), rows.getInt(6) == 1))
+                                    }
                                 }
                             }
                             add(ContextRecord(id, group, runs.getString(1), runs.getString(2), runs.getString(3),

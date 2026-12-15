@@ -1,5 +1,6 @@
 import * as React from "react";
 
+import { ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
@@ -72,16 +73,19 @@ export function ProviderSpendLimit({ providerId }: { providerId: string }) {
   const valid = input.trim() !== "" && Number.isFinite(value) && value > 0 && value <= 1_000_000;
 
   return (
-    <section className="space-y-2 rounded-xl border bg-card p-3" data-testid="provider-spend-limit">
-      <div className="text-sm font-medium">{t("providers.spend_limit.title")}</div>
-      <p className="text-xs text-muted-foreground">{t("providers.spend_limit.desc")}</p>
-      <div className={state?.blocked ? "text-sm text-destructive" : "text-sm"}>
-        {state === null || state.limit === null
+    <details className="space-y-2 text-sm" data-testid="provider-spend-limit">
+      <summary className="cursor-pointer py-1 font-medium">
+        <ChevronRight aria-hidden className="rk-disclosure size-3.5 shrink-0" />
+        {t("providers.spend_limit.title")}
+        <span className={state?.blocked ? "ml-2 text-xs text-destructive" : "ml-2 text-xs text-muted-foreground"}>
+        {state === null ? "" : state.limit === null
           ? t("providers.spend_limit.none")
           : state.blocked
             ? t("providers.spend_limit.blocked", { limit: usd(state.limit) })
             : t("providers.spend_limit.status", { spent: usd(state.spent), limit: usd(state.limit) })}
-      </div>
+        </span>
+      </summary>
+      <p className="text-xs text-muted-foreground">{t("providers.spend_limit.desc")}</p>
       <div className="flex flex-wrap items-center gap-2">
         <Input
           className="w-40"
@@ -97,7 +101,7 @@ export function ProviderSpendLimit({ providerId }: { providerId: string }) {
           disabled={!valid || busy}
           onClick={() => void run(() => api.put<LimitResponse>(path, { limit: value }))}
         >
-          {t("common.save")}
+          {t("providers.spend_limit.save_limit")}
         </Button>
         {state?.blocked ? (
           <Button
@@ -128,6 +132,6 @@ export function ProviderSpendLimit({ providerId }: { providerId: string }) {
           </Button>
         ) : null}
       </div>
-    </section>
+    </details>
   );
 }

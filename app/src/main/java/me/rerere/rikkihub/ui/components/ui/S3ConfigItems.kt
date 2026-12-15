@@ -1,9 +1,8 @@
 package me.rerere.rikkihub.ui.components.ui
 
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf

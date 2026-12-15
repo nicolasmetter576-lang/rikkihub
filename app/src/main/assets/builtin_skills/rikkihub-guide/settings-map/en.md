@@ -6,6 +6,9 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 ## Appearance & Interaction
 
 - Theme
+  - Interface
+  - Icon pack
+  - Customize icons
   - Color Mode
   - Dynamic Color [switch]
   - AMOLED Dark Mode
@@ -181,6 +184,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - Tools
   - Run tool calls in parallel
   - Ask the assistant or steward
+  - Coordinate tasks and messages
   - Call a specialist
   - Assign a task to a specialist
   - Publish a review
@@ -216,7 +220,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 ## Data Settings
 
 - Data Backup
-- Storage Management
+- Chat attachments
 - LAN sync
   - Enable LAN sync
   - Keep syncing in the background

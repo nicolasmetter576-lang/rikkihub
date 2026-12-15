@@ -41,9 +41,23 @@ class HistoryVM(
     // Serializes delete and its undo: an undo tapped right away still runs after the delete.
     private val deletions = Mutex()
 
-    fun deleteConversations(conversations: List<Conversation>) {
+    fun deleteConversations(
+        conversations: List<Conversation>,
+        discardDocuments: Boolean,
+        onComplete: (List<Uuid>) -> Unit,
+    ) {
         viewModelScope.launch {
-            deletions.withLock { conversations.forEach { conversationRepo.deleteConversation(it) } }
+            val deleted = deletions.withLock {
+                conversations.mapNotNull { conversation ->
+                    try {
+                        conversationRepo.deleteConversation(conversation, discardDocuments = discardDocuments)
+                        conversation.id
+                    } catch (_: MutationConflictException) {
+                        null
+                    }
+                }
+            }
+            onComplete(deleted)
         }
     }
 
@@ -59,13 +73,6 @@ class HistoryVM(
                     }
                 }
             }
-        }
-    }
-
-    fun deleteAllConversations() {
-        val assistant = assistant.value ?: return
-        viewModelScope.launch {
-            conversationRepo.deleteConversationOfAssistant(assistant.id)
         }
     }
 

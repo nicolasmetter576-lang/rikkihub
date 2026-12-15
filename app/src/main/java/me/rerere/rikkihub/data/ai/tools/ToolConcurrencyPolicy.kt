@@ -69,15 +69,17 @@ object ToolConcurrencyDefaults {
         else -> null
     }
 
-    /** 设置里能切换的内置工具（排除只是系统提示的条目以及强制独占的 codemode）。 */
+    /** 任务等待和回复按调用顺序登记，不能与同批操作并行。 */
+    val exclusiveIds = setOf(BuiltinToolIds.CODEMODE, BuiltinToolIds.COORDINATE)
+
     fun configurableIds(): List<String> = BuiltinToolCatalog.all
-        .filter { it.isTool && it.id != BuiltinToolIds.CODEMODE }
+        .filter { it.isTool && it.id !in exclusiveIds }
         .map { it.id }
 }
 
-/** 内置工具 [id] 当前是否可并行（用户覆盖优先，其次默认分类；codemode 永远独占）。 */
+/** 内置工具 [id] 当前是否可并行。 */
 fun ToolExecutionConfig.isBuiltinParallel(id: String): Boolean =
-    if (id == BuiltinToolIds.CODEMODE) false else (parallelOverrides[id] ?: (id in ToolConcurrencyDefaults.PARALLEL_BY_DEFAULT))
+    id !in ToolConcurrencyDefaults.exclusiveIds && (parallelOverrides[id] ?: (id in ToolConcurrencyDefaults.PARALLEL_BY_DEFAULT))
 
 internal fun ToolExecutionConfig.specialistDispatchLimit(): Int =
     if (isBuiltinParallel(BuiltinToolIds.DISPATCH_SPECIALIST)) effectiveLimit() else 1

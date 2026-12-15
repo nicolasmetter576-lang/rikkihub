@@ -72,7 +72,9 @@
     "global_memory": "Global Memory",
     "compression": "Compression",
     "book": "Books",
-    "lan_sync": "LAN sync"
+    "lan_sync": "LAN sync",
+    "services": "Models & tools",
+    "conversation": "Chat & assistants"
   },
   "common": {
     "save": "Save",
@@ -350,7 +352,8 @@
         "shape": "Headers must be an array of objects with literal string name and value fields.",
         "name": "Nonblank header names must be RFC7230 tokens (no spaces or Unicode).",
         "value": "Header values allow ASCII 32–126 or TAB only; CR/LF, DEL and Unicode are not allowed."
-      }
+      },
+      "count": "{{count}} configured"
     },
     "fields": {
       "name": "Name",
@@ -412,7 +415,8 @@
       "input": "Limit in USD",
       "lift": "Lift limit",
       "remove": "Remove limit",
-      "save_failed": "Failed to save the spending limit"
+      "save_failed": "Failed to save the spending limit",
+      "save_limit": "Save limit separately"
     },
     "credentials": {
       "rotation_strategy": "Credential rotation strategy",
@@ -421,7 +425,7 @@
       "rotation_hint": "Round-Robin spreads traffic evenly; Failover keeps using the first healthy credential (ideal for prompt caching).",
       "api_key_pool_title": "API Keys ({{enabled}}/{{total}} enabled)",
       "sa_pool_title": "Service Accounts ({{enabled}}/{{total}} enabled)",
-      "save_required_hint": "Remember to click Save configuration below to persist pool changes.",
+      "save_required_hint": "Save the connection settings to apply credential and strategy changes.",
       "reset_cooldown": "Reset cooldown",
       "reset_done": "Cooldown state cleared",
       "batch_paste": "Batch paste",
@@ -435,7 +439,6 @@
       "imported_sa": "Added {{count}} service account(s)",
       "imported_sa_skipped": "Added {{count}} account(s), skipped {{skipped}} invalid/duplicate",
       "import": "Import",
-      "empty_keys": "No API keys configured yet.",
       "empty_sas": "No service accounts configured yet.",
       "label_placeholder": "Label (optional)",
       "sa_location_optional": "Location (optional, blank inherits provider default)",
@@ -444,11 +447,20 @@
       "duplicate": "Duplicate",
       "test": "Test",
       "test_ok": "Credential check succeeded",
+      "target_unsaved": "The connection differs from the saved configuration. Review and save it before testing credentials.",
+      "target_changed": "The connection changed. No credential was sent to the provider. Reopen the provider and check the connection.",
+      "test_inconclusive": "No models were returned. The credential could not be verified.",
       "test_failed": "Credential check failed: {{error}}",
-      "status_healthy": "Healthy",
       "status_cooling": "Cooling {{seconds}}s",
-      "status_auth_error": "Auth error {{seconds}}s"
-    }
+      "status_auth_error": "Auth error {{seconds}}s",
+      "status_verified": "Test passed",
+      "status_unverified": "Unverified",
+      "status_error": "Test failed",
+      "status_empty": "Not configured"
+    },
+    "search": "Search name, type or model",
+    "no_matches": "No matching providers",
+    "unsaved": "Unsaved connection changes"
   },
   "extensions": {
     "title": "Extensions",

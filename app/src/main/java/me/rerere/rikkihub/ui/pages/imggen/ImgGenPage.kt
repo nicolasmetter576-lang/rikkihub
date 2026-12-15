@@ -1,9 +1,16 @@
 package me.rerere.rikkihub.ui.pages.imggen
 
+import me.rerere.rikkihub.ui.theme.composerSurface
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.components.ui.Button
+import androidx.compose.material3.ButtonDefaults
+import me.rerere.rikkihub.ui.components.ui.BottomTabs
+import me.rerere.rikkihub.ui.components.ui.BottomTab
 import android.content.Context
 import android.net.Uri
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,24 +47,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.Card
-import androidx.compose.material3.CircularWavyProgressIndicator
+import me.rerere.rikkihub.ui.components.ui.Checkbox
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.ContainedLoadingIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.FilterChip
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SheetState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.SheetValue
@@ -95,7 +99,6 @@ import me.rerere.ai.ui.ImageGenSize
 import me.rerere.common.android.appTempFolder
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
-import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Colors
 import me.rerere.hugeicons.stroke.Copy01
@@ -147,7 +150,7 @@ fun ImageGenPage(
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(stringResource(R.string.imggen_page_title))
                 },
@@ -162,7 +165,6 @@ fun ImageGenPage(
                         )
                     }
                 },
-                expandedHeight = AppTopBarHeight,
             )
         },
         bottomBar = {
@@ -228,8 +230,8 @@ private fun BottomBar(
     pagerState: PagerState,
     scope: CoroutineScope
 ) {
-    NavigationBar {
-        NavigationBarItem(
+    BottomTabs {
+        BottomTab(
             selected = 0 == pagerState.currentPage,
             label = {
                 Text(stringResource(R.string.imggen_page_title))
@@ -244,7 +246,7 @@ private fun BottomBar(
             }
         )
 
-        NavigationBarItem(
+        BottomTab(
             selected = 1 == pagerState.currentPage,
             label = {
                 Text(stringResource(R.string.imggen_page_gallery))
@@ -382,7 +384,7 @@ private fun InputBar(
         }
 
     Column(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().composerSurface(MaterialTheme.shapes.medium).padding(6.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (referenceImages.isNotEmpty()) {
@@ -401,8 +403,8 @@ private fun InputBar(
                 .heightIn(max = 140.dp),
             minLines = 1,
             maxLines = 5,
-            shape = MaterialTheme.shapes.large,
-            textStyle = MaterialTheme.typography.bodySmall,
+            shape = MaterialTheme.shapes.small,
+            textStyle = MaterialTheme.typography.bodyMedium,
         )
 
         Row(
@@ -442,7 +444,8 @@ private fun InputBar(
             Spacer(modifier = Modifier.weight(1f))
 
             val canSend = prompt.isNotBlank()
-            Surface(
+            val face = LocalFinishes.current
+            Button(
                 onClick = {
                     if (!isGenerating) {
                         if (referenceImages.isEmpty()) {
@@ -457,26 +460,16 @@ private fun InputBar(
                 enabled = isGenerating || canSend,
                 modifier = Modifier.size(40.dp),
                 shape = CircleShape,
-                color = when {
-                    isGenerating -> MaterialTheme.colorScheme.errorContainer
-                    !canSend -> MaterialTheme.colorScheme.surfaceContainerHigh
-                    else -> MaterialTheme.colorScheme.primary
-                },
+                contentPadding = PaddingValues(0.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isGenerating) MaterialTheme.colorScheme.errorContainer else face.action,
+                    contentColor = if (isGenerating) MaterialTheme.colorScheme.onErrorContainer else face.actionInk,
+                ),
             ) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = if (isGenerating) HugeIcons.Cancel01 else HugeIcons.ArrowUp02,
-                        contentDescription = stringResource(R.string.imggen_page_generate_image),
-                        tint = when {
-                            isGenerating -> MaterialTheme.colorScheme.onErrorContainer
-                            !canSend -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-                            else -> MaterialTheme.colorScheme.onPrimary
-                        },
-                        modifier = Modifier.size(20.dp)
-                    )
+                if (isGenerating) {
+                    Icon(HugeIcons.Cancel01, stringResource(R.string.stop), Modifier.size(20.dp))
+                } else {
+                    GlyphIcon(Glyphs.Send, stringResource(R.string.imggen_page_generate_image))
                 }
             }
         }

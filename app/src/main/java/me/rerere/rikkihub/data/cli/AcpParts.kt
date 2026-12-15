@@ -43,6 +43,16 @@ object AcpParts {
 
     fun status(part: UIMessagePart.Tool): String? = part.metadata?.obj(META_KEY)?.str("status")
 
+    internal fun openToolIds(message: UIMessage): Set<String> = message.parts.mapNotNullTo(mutableSetOf()) {
+        if (it is UIMessagePart.Tool && isAcpTool(it) && !it.isExecuted) it.toolCallId else null
+    }
+
+    internal fun checkpointProgress(message: UIMessage): Int = message.parts.sumOf { part ->
+        if (part is UIMessagePart.Tool && part.isExecuted) {
+            if (hasPlaceholderOutput(part)) 1 else 2
+        } else 0
+    }
+
     /** A `!command` card: run by rikkihub itself, never seen by the agent. */
     fun isLocalCommand(part: UIMessagePart): Boolean =
         part is UIMessagePart.Tool && (part.metadata?.obj(META_KEY)?.get("local") as? JsonPrimitive)?.booleanOrNull == true
@@ -121,11 +131,19 @@ object AcpParts {
      * later taken for an interrupted call. An [ASK_QUESTION] card gets an empty output: it is
      * answered by the user's next message. The others show [reason] (e.g. cancelled).
      */
-    fun finishTools(message: UIMessage, reason: String, now: Instant = Clock.System.now()): UIMessage =
+    fun finishTools(
+        message: UIMessage,
+        reason: String,
+        now: Instant = Clock.System.now(),
+        cancelledCalls: Set<String>? = null,
+    ): UIMessage =
         message.copy(parts = closeReasoning(message.parts, now).map { part ->
             if (part is UIMessagePart.Tool && isAcpTool(part)) {
-                val cleanedMeta = stripTransientAcpMeta(part.metadata)
-                if (part.output.isEmpty()) {
+                // A cancel can be followed by an empty "failed" frame. Never rewrite a previous failure
+                // or an actual result delivered during cancellation.
+                val cancelledPlaceholder = cancelledCalls != null && part.toolCallId in cancelledCalls &&
+                    status(part) == "failed" && hasPlaceholderOutput(part) && part.approvalState !is ToolApprovalState.Denied
+                if (!part.isExecuted || cancelledPlaceholder) {
                     val staged = pendingOutputOf(part)
                     val text = when {
                         part.toolName == ASK_QUESTION -> ""
@@ -134,13 +152,17 @@ object AcpParts {
                     }
                     part.copy(
                         output = listOf(UIMessagePart.Text(text)),
-                        metadata = cleanedMeta,
+                        metadata = stripTransientAcpMeta(part.metadata, when {
+                            part.toolName == ASK_QUESTION && cancelledCalls == null -> null
+                            cancelledCalls != null -> "cancelled"
+                            else -> "interrupted"
+                        }),
+                        approvalState = if (part.isPending) ToolApprovalState.Auto else part.approvalState,
                         finishedAt = part.finishedAt ?: now,
                     )
-                } else if (cleanedMeta !== part.metadata) {
-                    part.copy(metadata = cleanedMeta)
                 } else {
-                    part
+                    val cleanedMeta = stripTransientAcpMeta(part.metadata)
+                    if (cleanedMeta === part.metadata) part else part.copy(metadata = cleanedMeta)
                 }
             } else {
                 part
@@ -215,12 +237,14 @@ object AcpParts {
 
     private fun stripTransientAcpMeta(metadata: JsonObject?, status: String? = null): JsonObject? {
         val previous = metadata?.obj(META_KEY) ?: return metadata
-        val hasTransient = META_PENDING_OUTPUT in previous || META_PLACEHOLDER in previous
+        // A synthetic completion is still missing a result after saving and reloading the conversation.
+        val keepPlaceholder = status == null && previous.str("status") == "completed"
+        val hasTransient = META_PENDING_OUTPUT in previous || !keepPlaceholder && META_PLACEHOLDER in previous
         val statusUnchanged = status == null || previous.str("status") == status
         if (!hasTransient && statusUnchanged) return metadata
         val updated = JsonObject(buildMap {
             previous.forEach { (key, value) ->
-                if (key != META_PENDING_OUTPUT && key != META_PLACEHOLDER) put(key, value)
+                if (key != META_PENDING_OUTPUT && (key != META_PLACEHOLDER || keepPlaceholder)) put(key, value)
             }
             if (status != null) put("status", JsonPrimitive(status))
         })

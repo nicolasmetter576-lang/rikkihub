@@ -10,14 +10,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.ProvideTextStyle
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -42,17 +39,17 @@ fun FormItem(
             modifier = Modifier.weight(1f),
         ) {
             ProvideTextStyle(MaterialTheme.typography.formLabel, label)
-            ProvideTextStyle(
-                value = MaterialTheme.typography.bodySmall.copy(
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                    color = LocalContentColor.current.copy(alpha = 0.65f),
-                )
-            ) {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+            if (description != null) {
+                ProvideTextStyle(
+                    MaterialTheme.typography.bodySmall.copy(
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        color = LocalContentColor.current.copy(alpha = .76f),
+                    ),
                 ) {
-                    description?.invoke()
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        description()
+                    }
                 }
             }
             content()
@@ -74,10 +71,9 @@ internal fun FormSwitch(
             .heightIn(min = 48.dp)
             .toggleable(checked, enabled, Role.Switch, onValueChange = onCheckedChange),
         label = { Text(label) },
-        description = { if (description != null) Text(description) },
+        description = description?.let { text -> { Text(text) } },
         tail = {
             Switch(
-                modifier = Modifier.scale(0.86f),
                 checked = checked,
                 enabled = enabled,
                 onCheckedChange = null,

@@ -24,6 +24,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.UsageRecorder
 import me.rerere.rikkihub.data.ai.mcp.McpManager
+import me.rerere.rikkihub.data.ai.mcp.mcpAuthorization
 import me.rerere.rikkihub.data.ai.prompts.promptTexts
 import me.rerere.rikkihub.data.board.BoardAgyHost
 import me.rerere.rikkihub.data.board.BoardWorker
@@ -33,6 +34,9 @@ import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.service.ContextMeter
 import me.rerere.rikkihub.service.ContextPreview
 import me.rerere.rikkihub.service.ContextSection
+import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.service.WorkTarget
+import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.data.board.CollaborationStatus
 import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.book.history.BookHistory
@@ -55,7 +59,6 @@ import me.rerere.rikkihub.data.model.SubagentState
 import me.rerere.rikkihub.data.model.SubagentPolicy
 import me.rerere.rikkihub.data.model.SubagentEdit
 import me.rerere.rikkihub.data.model.allowsGenericSubagent
-import me.rerere.rikkihub.data.model.canDispatchSubagents
 import me.rerere.rikkihub.data.model.genericDefaultsFor
 import me.rerere.rikkihub.data.model.dispatchMode
 import me.rerere.rikkihub.data.model.GenericSubagentDefaults
@@ -72,6 +75,16 @@ import java.security.MessageDigest
 import kotlin.uuid.Uuid
 
 internal const val GENERIC_EXPERT_ID = "00000000-0000-0000-0000-000000000000"
+
+internal fun CompanionRoute.canIssueWorker(dispatch: Boolean, delegatedBy: String?): Boolean = when {
+    legacyBoard || CreatorAssistantDefinition.isCreator(assistant.id) -> false
+    delegatedBy == "subagent" || delegatedBy?.startsWith("expert:") == true -> config.allowRedispatch
+    dispatch -> mode != CollaborationMode.SOLO && config.companionSubagents
+    else -> mode != CollaborationMode.TRINE && conversation.allowsGenericSubagent(assistant)
+}
+
+internal fun CompanionRoute.canIssueSpecialists(dispatch: Boolean): Boolean =
+    !legacyBoard && dispatchEnabled && if (dispatch) mode == CollaborationMode.TRINE else mode == CollaborationMode.SOLO
 
 /** One directory is issued for one turn. The model selects only a key within that directory. */
 internal class SpecialistRuntime(
@@ -110,13 +123,13 @@ internal class SpecialistRuntime(
         val boardRoles: Set<String> = emptySet(),
         val names: List<String> = emptyList(),
         val codes: Map<String, String> = emptyMap(),
+        private val selector: String = "agent",
     ) {
         val catalogueIdentity: String = MessageDigest.getInstance("SHA-256")
             .digest(identities.toSortedMap().toString().toByteArray()).toHexString()
 
         fun identity(args: JsonElement): String? {
-            val field = if (tool?.name == BuiltinToolIds.DISPATCH_SPECIALIST) "specialist" else "agent"
-            val key = (args as? JsonObject)?.get(field) as? JsonPrimitive ?: return null
+            val key = (args as? JsonObject)?.get(selector) as? JsonPrimitive ?: return null
             return if (key.isString) identities[key.content] else null
         }
     }
@@ -261,6 +274,8 @@ internal class SpecialistRuntime(
         parentModel: Model?,
         agyTarget: BoardAgyHost.Target?,
         dispatch: Boolean,
+        executing: Boolean = false,
+        delegatedBy: String? = null,
         boardDispatch: Tool? = null,
         onBoardCommitted: (suspend (BoardWorker.WorkerResult) -> Unit)? = null,
         currentBoardPath: suspend () -> List<String> = { route.path.map { it.id } },
@@ -268,14 +283,11 @@ internal class SpecialistRuntime(
     ): Directory {
         val assistant = route.assistant
         val cli = route.conversation.cliSession
-        val wantsGeneric = !dispatch && agyTarget != null && route.conversation.allowsGenericSubagent(assistant)
-        val selection = if (!dispatch && (route.mode != CollaborationMode.SOLO ||
-                !route.dispatchEnabled)) emptySet()
-            else route.config.enabledSpecialistIds
-        val enabled = if (dispatch) route.dispatchEnabled else route.conversation.canDispatchSubagents(assistant)
-        if (!enabled || (selection?.isEmpty() == true && !wantsGeneric) ||
-            (dispatch && (route.mode != CollaborationMode.TRINE || route.legacyBoard))
-        ) return Directory(null, emptyMap())
+        val nested = delegatedBy == "subagent" || delegatedBy?.startsWith("expert:") == true
+        val wantsGeneric = (dispatch || nested || cli?.agentId == CliAgent.AGY) && route.canIssueWorker(dispatch, delegatedBy)
+        val named = !nested && route.canIssueSpecialists(dispatch)
+        val selection = if (named) route.config.enabledSpecialistIds else emptySet()
+        if (!named && !wantsGeneric) return Directory(null, emptyMap())
 
         val unavailable = linkedMapOf<String, String>()
         val codes = mutableMapOf<String, String>()
@@ -287,23 +299,66 @@ internal class SpecialistRuntime(
         val genericDefaults = assistant.subagents.genericDefaultsFor(row)
         val legacy = assistant.subagents.legacyWorkspaceId
         val workspaceModel = row?.takeIf { it.id == legacy }?.subagentModelId
-        val generic = wantsGeneric && (legacy == null || row != null &&
-            (!route.dispatchEnabled || !assistant.subagents.followWorkspaceDefaults || BuiltinToolIds.SUBAGENT !in declaredWorkspaceToolIds(row)))
+        val directWorkspace = !dispatch && !nested && row != null && legacy == row.id &&
+            BuiltinToolIds.SUBAGENT in declaredWorkspaceToolIds(row)
+        val issuers = linkedMapOf<String, Set<String>>()
+        val genericAccess = when {
+            nested -> {
+                // A descendant can only use the intersection of every issuer's grants.
+                val work = checkNotNull(currentCoroutineContext()[WorkRun])
+                var parent = if (executing) work.task.parentId?.let { work.ledger.get(it) } else work.task
+                var inherited = genericDefaults.capabilities
+                while (parent != null && parent.role != "main") {
+                    val role = parent.role
+                    val policyRole = if (role == "subagent") "expert:$GENERIC_EXPERT_ID" else role
+                    val disabled = ContextJournal.policy(route.conversation.id, policyRole).disabledTools
+                    issuers[policyRole] = disabled
+                    inherited = when (role) {
+                        "subagent" -> inherited
+                        "companion" -> inherited.intersect(route.specialist?.capabilities ?: setOf(SpecialistCapability.MEMORY_READ))
+                        else -> {
+                            val id = role.removePrefix("expert:")
+                            val preset = (route.presets + issued.roles).firstOrNull { it.id == id && it.enabled }
+                            // Legacy workspace presets execute only file tools. Their caller's memory and
+                            // network capabilities were never issued to this worker.
+                            val destination = if (parent.id == work.task.id) work.target
+                                else JsonInstant.decodeFromString<WorkTarget>(parent.payload)
+                            if (destination.tool == BuiltinToolIds.SUBAGENT) emptySet()
+                            else inherited.intersect(preset?.capabilities.orEmpty())
+                        }
+                    }
+                    parent = parent.parentId?.let { checkNotNull(work.ledger.get(it)) }
+                }
+                inherited
+            }
+            dispatch -> genericDefaults.capabilities.intersect(
+                route.specialist?.capabilities ?: setOf(SpecialistCapability.MEMORY_READ),
+            )
+            directWorkspace && assistant.subagents.followWorkspaceDefaults ->
+                genericDefaults.capabilities + SpecialistPresets.fullWorkspace
+            else -> genericDefaults.capabilities
+        }
+        val inheritedRestrictions = issuers.values.flatten().mapTo(hashSetOf()) { it.removePrefix(AcpLocalBridge.NATIVE_PREFIX) }
+        fun Map<SpecialistCapability, List<Tool>>.withinGrant() = if (inheritedRestrictions.isEmpty()) this
+            else mapValues { (_, tools) -> tools.filterNot { it.name in inheritedRestrictions } }
         val textAgent = genericRole.copy(
-            capabilities = genericDefaults.capabilities,
+            capabilities = genericAccess,
             modelSelection = if (genericDefaults.modelId == null) SubagentPresetModelSelection.PARENT
                 else SubagentPresetModelSelection.FIXED,
             modelId = genericDefaults.modelId,
             acceptContext = genericDefaults.allowContext,
         )
-        val selected = route.presets.filter { it.builtinKind == null && (selection?.contains(it.id) ?: it.enabled) }
+        val oldApiDirectory = if (directWorkspace && cli == null) issued.roles.mapNotNull { it.libraryPresetId }.toSet() else emptySet()
+        val selected = route.presets.filter {
+            it.builtinKind == null && it.id !in oldApiDirectory && (selection?.contains(it.id) ?: it.enabled)
+        }
         val locals = if (legacy != null && legacy == row?.id && (dispatch || cli != null || agyTarget != null)) issued.roles.filter {
             it.libraryPresetId == null && it.builtinKind == null && (selection?.contains(it.id) ?: it.enabled)
         } else emptyList()
         val boardKeys = mutableSetOf<String>()
         val entries = linkedMapOf<String, Entry>()
         val settings = settingsStore.settingsFlow.value
-        for (source in selected + locals + listOfNotNull(textAgent.takeIf { generic })) {
+        for (source in selected + locals + listOfNotNull(textAgent.takeIf { wantsGeneric })) {
             val key = source.key
             fun reject(code: String, reason: String): Nothing {
                 codes[key] = code
@@ -344,7 +399,7 @@ internal class SpecialistRuntime(
                         reject("parameters", collaborationStatus.agyParameters)
                     }
                 }
-                var access = externalTools(settings, assistant, source.capabilities, genericDefaults.takeIf { source === textAgent })
+                var access = externalTools(settings, assistant, source.capabilities, genericDefaults.takeIf { source === textAgent }).withinGrant()
                 val canWorkOnBoard = SpecialistCapability.BOARD in source.capabilities && route.board?.locked == false &&
                     boardWorker != null && boards != null
                 val model = if (target != null) null else {
@@ -369,6 +424,7 @@ internal class SpecialistRuntime(
                         workspaces.runtimeGate.currentToolEpoch(ws.id, it)
                     } }, allowContext, model?.id, model?.modelId, model?.findProvider(settings.providers)?.id, target?.hostKey,
                     accessIdentity(settings, assistant, access), canWorkOnBoard,
+                    ContextJournal.policy(route.conversation.id, "expert:${source.id}").copy(compressionHint = null),
                 )
                 if (canWorkOnBoard) boardKeys += key
                 val controller = if (ids.isEmpty()) null else issued.controlled(route, source, files)
@@ -380,7 +436,7 @@ internal class SpecialistRuntime(
                 unavailable[key] = collaborationStatus.accessChanged
             }
         }
-        val maintainer = route.maintainer?.takeIf { dispatch && boardDispatch != null && it.key !in entries }
+        val maintainer = route.maintainer?.takeIf { named && dispatch && boardDispatch != null && it.key !in entries }
         if (entries.isEmpty() && maintainer == null) return Directory(null, unavailable, codes = codes)
         val field = if (dispatch) "specialist" else "agent"
         suspend fun invoke(args: JsonElement, progress: ToolExecutionContext?): List<UIMessagePart> {
@@ -395,9 +451,25 @@ internal class SpecialistRuntime(
             val entry = key?.let(entries::get)
                 ?: return failParts("unavailable", "Choose an enabled specialist from the current directory.", null, progress)
             val source = entry.source
+            val request = JsonObject(obj - "wait" - "independent")
+            val options = listOfNotNull(obj["wait"], obj["independent"])
+            if (options.any { it != JsonPrimitive(true) && it != JsonPrimitive(false) }) {
+                return failParts("error", "wait and independent must be boolean values.", source.name, progress)
+            }
+            val work = currentCoroutineContext()[WorkRun]
+            val independent = obj["independent"] == JsonPrimitive(true) || work?.task?.independent == true
+            if (independent && "resume_run_id" in request) {
+                return failParts("error", "Independent reviews cannot reuse a previous run.", source.name, progress)
+            }
+            if (!entry.allowContext && request.keys.any { it in setOf("context", "excerpts", "summary") }) {
+                return failParts("error", "Context is disabled for this specialist.", source.name, progress)
+            }
             suspend fun requireCurrent() {
                 currentCoroutineContext().ensureActive()
                 check(stillCurrent())
+                check(issuers.all { (issuer, disabled) ->
+                    ContextJournal.policy(route.conversation.id, issuer).disabledTools == disabled
+                })
                 val latest = settingsStore.settingsFlow.value
                 val actor = checkNotNull(latest.getAssistantById(assistant.id))
                 check(actor.workspaceId == assistant.workspaceId && actor.enabled && actor.subagents == assistant.subagents)
@@ -414,7 +486,7 @@ internal class SpecialistRuntime(
                 }
                 val freshAccess = if (source === textAgent && entry.model?.let(::isToolCapableChatModel) == false) {
                     emptyMap()
-                } else externalTools(latest, actor, source.capabilities, genericDefaults.takeIf { source === textAgent })
+                } else externalTools(latest, actor, source.capabilities, genericDefaults.takeIf { source === textAgent }).withinGrant()
                 check(accessIdentity(latest, actor, freshAccess) == accessIdentity(settings, assistant, entry.access))
                 if (row != null && (entry.controlled != null || entry.allowContext || source === textAgent ||
                         source.modelSelection == SubagentPresetModelSelection.WORKSPACE_DEFAULT && row.subagentModelId != null)
@@ -429,25 +501,43 @@ internal class SpecialistRuntime(
             }
             return try {
                 requireCurrent()
-                if (source === textAgent && genericDefaults.requireApproval) {
+                if (!executing && work != null) {
+                    return work.dispatch(
+                        role = source.workerRole(),
+                        label = source.name,
+                        tool = if (dispatch) BuiltinToolIds.DISPATCH_SPECIALIST else BuiltinToolIds.INVOKE_SPECIALIST,
+                        args = request, context = progress, identity = entry.identity,
+                        wait = obj["wait"] != JsonPrimitive(false), independent = independent,
+                        backend = entry.model?.modelId ?: "AGY ${entry.target?.cli?.modelId.orEmpty()}",
+                        model = entry.model?.id?.toString(),
+                    )
+                }
+                if (work == null && (independent || obj["wait"] == JsonPrimitive(false))) {
+                    return failParts("unavailable", "This session cannot accept a managed task.", source.name, progress)
+                }
+                if (source === textAgent && genericDefaults.requireApproval &&
+                    (work == null || !work.resuming || work.ledger.history(work.task) == null)
+                ) {
                     val label = entry.model?.let { it.displayName.ifBlank { it.modelId } }
                         ?: entry.target?.cli?.modelId ?: "Antigravity"
                     val summary = listOfNotNull(
-                        obj?.subagentString("prompt"), obj?.subagentString("context"),
+                        request.subagentString("prompt") ?: request.subagentString("task"),
+                        request.subagentString("context"), request.subagentString("summary"), request.subagentString("excerpts"),
                     ).joinToString("\n\n")
                     val approved = approvals.ask(route.key, label, false, "dispatch", "", null, summary)
                     if (!approved) return failParts("unavailable", "Dispatch was not approved.", source.name, progress)
                     requireCurrent()
                 }
                 execute(
-                    route, issued, entry, checkNotNull(obj), dispatch, progress, ::requireCurrent,
+                    route, issued, entry, request, dispatch, progress, ::requireCurrent,
                     onBoardCommitted, currentBoardPath,
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ToolProgressException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                if (work != null) throw failure
                 failParts("unavailable", "The specialist or its permissions changed. Refresh the directory and retry.", source.name, progress)
             }
         }
@@ -486,7 +576,7 @@ internal class SpecialistRuntime(
                     SpecialistCapability.WORKSPACE_WRITE !in role.capabilities,
             )
         }
-        return Directory(tool, unavailable, identities, preview, boardKeys, entries.values.map { it.source.name }, codes)
+        return Directory(tool, unavailable, identities, preview, boardKeys, entries.values.map { it.source.name }, codes, field)
     }
 
     private fun parameters(dispatch: Boolean, keys: Set<String>, context: Boolean): InputSchema.Obj {
@@ -499,6 +589,7 @@ internal class SpecialistRuntime(
         }
         return InputSchema.Obj(
             properties = buildJsonObject {
+                addDispatchOptions()
                 put(selector, buildJsonObject {
                     put("type", "string")
                     put("enum", buildJsonArray { keys.forEach { add(it) } })
@@ -531,6 +622,8 @@ internal class SpecialistRuntime(
         currentBoardPath: suspend () -> List<String>,
     ): List<UIMessagePart> {
         val source = entry.source
+        val work = currentCoroutineContext()[WorkRun]
+        val independent = work?.task?.independent == true
         val fields = if (dispatch) setOf("task", "specialist", "excerpts", "summary", "resume_run_id")
             else setOf("prompt", "agent", "context", "description")
         if (input.any { (key, value) ->
@@ -553,14 +646,17 @@ internal class SpecialistRuntime(
 
         suspend fun start(snapshot: (suspend () -> WorkspaceToolSnapshot)?): List<UIMessagePart> {
             requireCurrent()
-            val initial = snapshot?.invoke()?.tools.orEmpty()
+            suspend fun currentTools() = snapshot?.invoke()?.let {
+                if (independent) it.forSubagent(source, allowWrites = false) else it
+            }
+            val initial = currentTools()?.tools.orEmpty()
             if (initial.mapNotNull { it.workspaceIdentity?.stableId }.any { it !in entry.ids }) {
                 return failParts("unavailable", "Workspace tools changed. Retry with the current directory.", source.name, progress)
             }
             val workspaceIds = initial.mapNotNullTo(mutableSetOf()) { it.workspaceIdentity?.stableId }
             val runId = Uuid.random().toString()
             val bound = route.board
-            val board = if (SpecialistCapability.BOARD in source.capabilities &&
+            val board = if (!independent && SpecialistCapability.BOARD in source.capabilities &&
                 route.mode != CollaborationMode.FUSION && bound?.locked == false && boardWorker != null && boards != null
             ) {
                 val owner = currentCoroutineContext().job
@@ -592,11 +688,12 @@ internal class SpecialistRuntime(
                     },
                 ))
             } else null
+            val access = if (independent) entry.access.forIndependentReview() else entry.access
             val effective = buildSet {
-                addAll(entry.access.filterValues { it.isNotEmpty() }.keys)
+                addAll(access.filterValues { it.isNotEmpty() }.keys)
                 if (board != null) add(SpecialistCapability.BOARD)
                 if (workspaceIds.any { it in specialistReadIds }) add(SpecialistCapability.WORKSPACE_READ)
-                if (workspaceIds.any { it !in specialistReadIds } || BuiltinToolIds.STR_REPLACE_EDITOR in workspaceIds &&
+                if (workspaceIds.any { it !in specialistReadIds } || !independent && BuiltinToolIds.STR_REPLACE_EDITOR in workspaceIds &&
                     SpecialistCapability.WORKSPACE_WRITE in source.capabilities &&
                     (scope.workspace?.bookMode != true || BookHistory.currentSource() is HistorySource.Ai)
                 ) add(SpecialistCapability.WORKSPACE_WRITE)
@@ -615,10 +712,17 @@ internal class SpecialistRuntime(
                     "unavailable", "That run cannot be resumed in this branch or with the current permissions. Start a new task.",
                     source.name, progress,
                 )
-                val extra = gateMemory(entry.access, route, source, entry.target != null, requireCurrent)
+                val extra = gateMemory(access, route, source, entry.target != null, requireCurrent)
                     .mapValues { (_, tools) -> tools.map(run::authorized) }
+                val collaboration = if (work == null || entry.model?.let(::isToolCapableChatModel) == false) emptyList() else {
+                    val worker = if (!work.config.allowRedispatch) null else directory(
+                        route, entry.model, entry.target, dispatch = false, delegatedBy = work.task.role,
+                        stillCurrent = { requireCurrent(); true },
+                    ).tool
+                    (work.communicationTools(route.settings, route.assistant) + listOfNotNull(worker)).map(run::authorized)
+                }
                 if (entry.target != null) {
-                    val tools = initial.map(run::authorized) + extra.values.flatten() + run.boardTools
+                    val tools = initial.map(run::authorized) + extra.values.flatten() + run.boardTools + collaboration
                     check(tools.map { it.name }.distinct().size == tools.size)
                     withCollaborationContext(route.conversation.id, role, route.path.map { it.id }, true) {
                         runAgySpecialist(
@@ -639,10 +743,10 @@ internal class SpecialistRuntime(
                         args = args,
                         childTools = emptyList(),
                         toolContext = progress,
-                        childToolSnapshotProvider = snapshot?.let { load ->
+                        childToolSnapshotProvider = snapshot?.let {
                             {
                                 requireCurrent()
-                                val current = load()
+                                val current = checkNotNull(currentTools())
                                 check(current.tools.map { it.workspaceIdentity?.stableId }.toSet() == workspaceIds)
                                 current.copy(tools = current.tools.map(run::authorized))
                             }
@@ -650,6 +754,8 @@ internal class SpecialistRuntime(
                         preset = source.takeUnless { it.key == WorkspaceSubagentPresets.DEFAULT_AGENT },
                         texts = settingsStore.settingsFlow.value.promptTexts(route.assistant),
                         additionalTools = { extra },
+                        genericCapabilities = source.capabilities,
+                        workerTools = { collaboration },
                     )
                 }
             }
@@ -675,6 +781,7 @@ internal class SpecialistRuntime(
         }.sortedBy { it.id.toString() }
         return signature(
             names, assistant.memoryId.takeIf { names.any { it in MemoryToolNames.ALL } },
+            servers.map { server -> settings.mcpAuthorization(server.id, assistant.id) },
             servers.map { server -> server.id to server.commonOptions.tools.filter {
                 "mcp__${server.commonOptions.name}__${it.name}" in names
             } },
@@ -730,9 +837,10 @@ internal class SpecialistRuntime(
                     }
                 })
                 if (generic?.externalRead == false) return@buildList
-                val available = mcp.getAllAvailableTools(assistant).groupBy { "mcp__${it.second}__${it.third.name}" }
+                val available = mcp.getLiveTools(assistant).groupBy { "mcp__${it.serverName}__${it.tool.name}" }
                 for ((wire, entries) in available) {
-                    val (id, serverName, tool) = entries.singleOrNull() ?: continue
+                    val issued = entries.singleOrNull() ?: continue
+                    val (id, serverName, tool) = issued
                     if (tool.readOnlyHint != true || tool.needsApproval || !serverName.matches(Regex("[A-Za-z0-9]+")) ||
                         !wire.matches(Regex("[A-Za-z0-9_-]{1,64}"))
                     ) continue
@@ -743,12 +851,10 @@ internal class SpecialistRuntime(
                         parameters = { tool.inputSchema },
                         execute = { args ->
                             val live = mcp.findLiveToolPolicy(id, tool.name, assistant.id)
-                            check(live?.serverName == serverName && live.tool == tool && !live.needsApproval &&
-                                settingsStore.settingsFlow.value.mcpServers.singleOrNull { it.id == id } == server)
-                            val result = mcp.callToolStructured(id, tool.name, args.jsonObject, assistant.id)
-                            if (result.isError) listOf(UIMessagePart.Text("External read failed."))
-                            else (result.texts + listOfNotNull(result.structuredContent?.toString()))
-                                .distinct().map { UIMessagePart.Text(it) }
+                            check(live == issued && settingsStore.settingsFlow.value.mcpServers.singleOrNull { it.id == id } == server)
+                            if (currentCoroutineContext()[AcpLocalBridge.McpCall] != null) {
+                                mcp.callBridgedTool(assistant.id, issued, args.jsonObject)
+                            } else mcp.callTool(assistant.id, issued, args.jsonObject)
                         },
                         concurrency = if (tool.isParallel) ToolConcurrency.Parallel else ToolConcurrency.Exclusive,
                     ))
@@ -787,7 +893,12 @@ internal class SpecialistRuntime(
         val files = scope.files(route, preset, local = scope.roles.any { it === preset })
         val workspace = files.ids.sorted()
         val external = externalTools(route.settings, route.assistant, preset.capabilities, defaults.takeIf { generic })
-        val tools = (workspace + external.values.flatten().map { it.name } + draft?.tools.orEmpty().map { it.name }).distinct()
+        val contact = if (agy || model?.let(::isToolCapableChatModel) == true) {
+            WorkRun.communication(route.config, role, child = true, overrides = route.settings.toolOverrides,
+                texts = route.settings.promptTexts(route.assistant)).singleOrNull()
+        } else null
+        val tools = (workspace + external.values.flatten().map { it.name } + draft?.tools.orEmpty().map { it.name } +
+            listOfNotNull(contact?.name)).distinct()
         val preamble = if (workspace.isEmpty()) SPECIALIST_WORKER_PREAMBLE else SUBAGENT_WORKER_PREAMBLE
         val system = buildString {
             append(preamble)
@@ -804,7 +915,11 @@ internal class SpecialistRuntime(
                 add(ContextSection("template", part.title, part.content, preset.key, omitted = if (part.enabled) null else "disabled"))
             }
             for (name in tools) {
-                add(ContextSection("tools", name, name, preset.key, omitted = if (name in policy.disabledTools) "disabled" else null))
+                val content = if (contact != null && name == contact.name) {
+                    val schema = contact.parameters()?.let { JsonInstant.encodeToString(InputSchema.serializer(), it) }
+                    listOfNotNull(contact.description, schema).joinToString("\n")
+                } else name
+                add(ContextSection("tools", name, content, preset.key, omitted = if (name in policy.disabledTools) "disabled" else null))
             }
             for (item in history) {
                 add(item.copy(omitted = if (item.messageId in policy.excluded) "excluded" else "resume_run_id"))

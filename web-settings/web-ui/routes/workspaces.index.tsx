@@ -194,50 +194,37 @@ export default function WorkspacesIndexPage() {
         submitLabel={storageSource === "remote" ? t("list.next_remote_setup") : undefined}
         extra={
           <div className="space-y-3">
-            <div className="space-y-1.5">
-              <p className="text-xs font-medium text-muted-foreground">{t("list.storage_source")}</p>
-              <div className="divide-y rounded-lg border" role="radiogroup">
-                {STORAGE_SOURCES.map((source) => (
-                  <label key={source} className="flex items-start gap-3 px-3 py-2 text-sm">
-                    <input
-                      type="radio"
-                      name="workspace-storage-source"
-                      className="mt-1"
-                      checked={storageSource === source}
-                      onChange={() => setStorageSource(source)}
-                    />
-                    <span>
-                      <span className="block font-medium">{t(`list.storage_${source}`)}</span>
-                      <span className="mt-0.5 block text-xs text-muted-foreground">
-                        {t(`list.storage_${source}_desc`)}
-                      </span>
-                    </span>
+            <fieldset className="space-y-1">
+              <legend className="text-xs text-muted-foreground">{t("list.storage_source")}</legend>
+              <div className="rk-segments grid grid-cols-2 gap-0.5 p-0.5">
+                {STORAGE_SOURCES.map(source => (
+                  <label key={source} className="cursor-pointer rounded px-2 py-1.5 text-center text-sm has-checked:bg-background has-checked:shadow-sm focus-within:ring-2">
+                    <input type="radio" className="sr-only" name="workspace-storage-source"
+                      checked={storageSource === source} onChange={() => setStorageSource(source)} />
+                    {t(`list.storage_${source}`)}
                   </label>
                 ))}
               </div>
-            </div>
-            <div className="divide-y rounded-lg border" role="radiogroup">
-              {MODES.map((value) => (
-                <label key={value} className="flex items-start gap-3 px-3 py-2 text-sm">
-                  <input
-                    type="radio"
-                    name="workspace-mode"
-                    className="mt-1"
-                    checked={mode === value}
-                    onChange={() => setMode(value)}
-                  />
-                  <span>
-                    <span className="block font-medium">{t(`list.mode.${value}`)}</span>
-                    <span className="mt-1 block text-muted-foreground">{t(`list.mode_desc.${value}`)}</span>
-                  </span>
-                </label>
-              ))}
-            </div>
+              <p className="text-xs text-muted-foreground">{t(`list.storage_${storageSource}_desc`)}</p>
+            </fieldset>
+            <fieldset className="space-y-1">
+              <legend className="text-xs text-muted-foreground">{t("list.mode_title")}</legend>
+              <div className="rk-segments grid grid-cols-3 gap-0.5 p-0.5">
+                {MODES.map(value => (
+                  <label key={value} className="cursor-pointer rounded px-2 py-1.5 text-center text-sm has-checked:bg-background has-checked:shadow-sm focus-within:ring-2">
+                    <input type="radio" className="sr-only" name="workspace-mode"
+                      checked={mode === value} onChange={() => setMode(value)} />
+                    {t(`list.mode.${value}`)}
+                  </label>
+                ))}
+              </div>
+              <p className="text-xs text-muted-foreground">{t(`list.mode_desc.${mode}`)}</p>
+            </fieldset>
           </div>
         }
         afterName={
           <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
+            <div className="flex items-center justify-between gap-3 py-1.5">
               <div className="min-w-0 space-y-0.5">
                 <p className="text-sm font-medium">{t("codemode.create_switch_title")}</p>
                 <p className="text-xs text-muted-foreground">{t("codemode.create_switch_desc")}</p>
@@ -250,7 +237,7 @@ export default function WorkspacesIndexPage() {
                   {t("shared_runtime.create_auto_shared_hint")}
                 </p>
               ) : (
-                <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
+                <div className="flex items-center justify-between gap-3 py-1.5">
                   <div className="min-w-0 space-y-0.5">
                     <p className="text-sm font-medium">{t("shared_runtime.create_install_shared_title")}</p>
                     <p className="text-xs text-muted-foreground">{t("shared_runtime.create_install_shared_desc")}</p>

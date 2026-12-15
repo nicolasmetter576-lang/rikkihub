@@ -9,9 +9,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.Checkbox
+import me.rerere.rikkihub.ui.components.ui.Checkbox
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
+import me.rerere.rikkihub.ui.components.ui.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -57,10 +57,18 @@ private fun label(capability: SpecialistCapability): Int = when (capability) {
 internal fun specialistCapabilitiesText(capabilities: Set<SpecialistCapability>): String {
     if (capabilities.isEmpty()) return stringResource(R.string.specialist_text_only)
     val names = mutableListOf<String>()
-    for (capability in SpecialistCapability.entries) {
-        if (capability !in capabilities || capability == WORKSPACE_READ && WORKSPACE_WRITE in capabilities) continue
-        names += stringResource(label(capability))
+    if (WORKSPACE_SHELL in capabilities) names += stringResource(label(WORKSPACE_SHELL))
+    when {
+        WORKSPACE_WRITE in capabilities -> names += stringResource(label(WORKSPACE_WRITE))
+        WORKSPACE_READ in capabilities -> names += stringResource(label(WORKSPACE_READ))
     }
+    when {
+        MEMORY_WRITE in capabilities && MEMORY_READ in capabilities -> names += stringResource(R.string.specialist_memory_both)
+        MEMORY_WRITE in capabilities -> names += stringResource(label(MEMORY_WRITE))
+        MEMORY_READ in capabilities -> names += stringResource(label(MEMORY_READ))
+    }
+    if (WEB_AND_EXTERNAL in capabilities) names += stringResource(label(WEB_AND_EXTERNAL))
+    if (BOARD in capabilities) names += stringResource(label(BOARD))
     return names.joinToString(" · ")
 }
 

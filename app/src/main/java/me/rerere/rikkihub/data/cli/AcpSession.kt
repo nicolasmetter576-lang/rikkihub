@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.data.cli
 
+import me.rerere.rikkihub.data.ai.TextContinuation
+import me.rerere.rikkihub.service.WorkRun
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -7,6 +9,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,6 +33,7 @@ import me.rerere.rikkihub.service.ContextRun
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 
@@ -45,6 +49,7 @@ data class AcpAgentInfo(
     /** agy's `_meta.antigravity.systemPrompt.append` extension. */
     val agySystemPromptAppend: Boolean,
     val mcpHttp: Boolean = false,
+    val embeddedContext: Boolean = false,
 )
 
 @Serializable
@@ -116,6 +121,8 @@ data class AcpPromptResult(
     val stopReason: String,
     val usage: JsonObject?,
     val hasExplicitStopReason: Boolean = true,
+    val parked: Boolean = false,
+    val handoffUncertain: Boolean = false,
 ) {
     /** The turn's token counts as the agent reported them; null when it reported none. */
     fun tokenUsage(): TokenUsage? = usage?.let { usage ->
@@ -164,6 +171,7 @@ class AcpSession(
 
     private val channels = ConcurrentHashMap<String, Channel>()
 
+    private val connectionId = kotlin.uuid.Uuid.random().toString()
     lateinit var agent: AcpAgentInfo
         private set
 
@@ -193,6 +201,7 @@ class AcpSession(
             loadSession = capabilities?.get("loadSession") == JsonPrimitive(true),
             resume = sessionCapabilities?.containsKey("resume") == true,
             close = sessionCapabilities?.containsKey("close") == true,
+            embeddedContext = capabilities?.obj("promptCapabilities")?.get("embeddedContext") == JsonPrimitive(true),
             imagePrompts = capabilities?.obj("promptCapabilities")?.get("image") == JsonPrimitive(true),
             authMethods = result.arr("authMethods").mapNotNull { method ->
                 val obj = method as? JsonObject ?: return@mapNotNull null
@@ -309,7 +318,9 @@ class AcpSession(
      */
     suspend fun closeSession(id: String) {
         channels.remove(id)?.cancelTurn()
-        if (agent.close) runCatching { client.request("session/close", buildJsonObject { put("sessionId", id) }) }
+        if (agent.close) withTimeoutOrNull(CANCEL_WAIT_MS) {
+            runCatching { client.request("session/close", buildJsonObject { put("sessionId", id) }) }
+        }
     }
 
     fun close() {
@@ -397,9 +408,107 @@ class AcpSession(
         suspend fun prompt(
             blocks: List<JsonObject>,
             onUpdate: (JsonObject) -> Unit,
+            onCancel: () -> Unit = {},
+            onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
+        ): AcpPromptResult {
+            val work = currentCoroutineContext()[WorkRun]
+            if (work == null || !work.config.autoContinue || !agent.embeddedContext) {
+                return promptTurn(blocks, onUpdate, onCancel, onPermission)
+            }
+
+            val draft = StringBuilder()
+            val unsafe = AtomicBoolean()
+            fun collect(update: JsonObject, target: StringBuilder) {
+                when (update.str("sessionUpdate")) {
+                    "agent_message_chunk" -> {
+                        val block = update.obj("content")
+                        val text = block?.str("text")
+                        if (block?.str("type") == "text" && text != null) target.append(text) else unsafe.set(true)
+                    }
+                    "agent_thought_chunk" -> Unit
+                    else -> unsafe.set(true)
+                }
+            }
+            var last = promptTurn(blocks, { update ->
+                collect(update, draft)
+                onUpdate(update)
+            }, onCancel) {
+                unsafe.set(true)
+                onPermission(it)
+            }
+            var total = last.usage
+            val record = currentCoroutineContext()[ContextRun]
+            while (last.hasExplicitStopReason && last.stopReason == "max_tokens" && !unsafe.get() && !work.waiting) {
+                val original = draft.toString()
+                val boundary = TextContinuation.plan(
+                    original, last.stopReason, last.tokenUsage(), null, runtime.value.contextTokens, lastPromptUsed,
+                ) ?: break
+                currentCoroutineContext().ensureActive()
+                if (!work.mayContinueText()) break
+                work.checkpoint(original)
+                val material = buildJsonObject {
+                    put("source", "RikkiHub")
+                    put("type", "continue_truncated_text")
+                    put("task", work.task.id)
+                    put("instruction", boundary.instruction)
+                    put("anchor", boundary.anchor)
+                }
+                val resource = buildJsonObject {
+                    put("type", "resource")
+                    putJsonObject("resource") {
+                        put("uri", "rikkihub://work/${work.task.id}/continuation")
+                        put("mimeType", "application/json")
+                        put("text", material.toString())
+                    }
+                }
+                val candidate = StringBuilder()
+                val next = try {
+                    work.continuingText = true
+                    promptTurn(listOf(resource), { collect(it, candidate) }, onCancel) {
+                        unsafe.set(true)
+                        AcpPermissionOutcome.Cancelled
+                    }
+                } finally {
+                    work.continuingText = false
+                }
+                total = next.usage?.let { extra ->
+                    val previous = total
+                    JsonObject(extra + buildJsonObject {
+                        for (key in listOf("inputTokens", "outputTokens", "cachedReadTokens", "totalTokens")) {
+                            val increment = extra.long(key) ?: continue
+                            put(key, (previous?.long(key) ?: 0L) + increment)
+                        }
+                    })
+                } ?: total
+                if (next.stopReason == "cancelled") return next.copy(usage = total)
+                val suffix = if (unsafe.get() || !next.hasExplicitStopReason) null
+                    else boundary.suffix(candidate.toString(), next.stopReason)
+                if (suffix == null) {
+                    record?.add("status", "续写衔接待核实", "保留原稿，未合并本次输出。", "continuation", failed = true)
+                    break
+                }
+                currentCoroutineContext().ensureActive()
+                draft.append(suffix)
+                onUpdate(buildJsonObject {
+                    put("sessionUpdate", "agent_message_chunk")
+                    putJsonObject("content") { put("type", "text"); put("text", suffix) }
+                })
+                last = next
+            }
+            return last.copy(usage = total)
+        }
+
+        private suspend fun promptTurn(
+            blocks: List<JsonObject>,
+            onUpdate: (JsonObject) -> Unit,
+            onCancel: () -> Unit,
             onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
         ): AcpPromptResult {
             check(isOpen) { "ACP session $sessionId is not open" }
+            check(turn == null) { "A prompt is already active on this channel" }
+            check(agent.embeddedContext || blocks.none { it.str("type") == "resource" }) {
+                "当前 CLI 未声明支持嵌入资料。成果已保留。"
+            }
             val record = currentCoroutineContext()[ContextRun]?.takeIf { it.source == "agy" }
             val current = Turn(onUpdate, onPermission, record)
             lastPromptUsed = null
@@ -410,21 +519,37 @@ class AcpSession(
                     put("prompt", JsonArray(blocks))
                 }
                 record?.add("acp", "交给 CLI 的原文", params.toString(), "session/prompt")
-                val response = client.call("session/prompt", params)
+                // Once the write starts, retain its response even if cancellation races the IO dispatcher.
+                currentCoroutineContext().ensureActive()
+                val work = currentCoroutineContext()[WorkRun]
+                val delivering = work != null && blocks.any { it.obj("resource")?.str("uri") == work.resourceUri }
+                if (work != null) {
+                    check(work.ledger.bind(work.task, sessionId, connectionId))
+                    if (delivering) work.beforeSend()
+                }
+                val response = withContext(NonCancellable) { client.call("session/prompt", params) }
                 try {
                     val result = response.await() as? JsonObject
                     val reason = result?.str("stopReason")
+                    if (delivering && reason != null && reason != "cancelled") work?.acknowledged()
+                    if (reason == "cancelled") onCancel()
                     record?.add("status", "CLI 回合结果", buildJsonObject {
                         reason?.let { put("stopReason", it) }
                         result?.obj("usage")?.let { put("usage", it) }
                     }.toString(), "session/prompt")
-                    return AcpPromptResult(reason ?: "end_turn", result?.obj("usage"), hasExplicitStopReason = reason != null)
+                    val prompt = AcpPromptResult(reason ?: "end_turn", result?.obj("usage"), hasExplicitStopReason = reason != null)
+                    work?.usage(prompt.tokenUsage()?.totalTokens)
+                    return prompt
                 } catch (cancel: CancellationException) {
                     withContext(NonCancellable) {
+                        onCancel()
                         current.scope.cancel()
                         runCatching { client.notify("session/cancel", buildJsonObject { put("sessionId", sessionId) }) }
-                        val ended = withTimeoutOrNull(CANCEL_WAIT_MS) { runCatching { response.await() } } != null
-                        if (!ended) {
+                        val ended = withTimeoutOrNull(CANCEL_WAIT_MS) {
+                            runCatching { response.await() as? JsonObject }.getOrNull()
+                        }
+                        if (ended?.str("stopReason") !in setOf("cancelled", "end_turn")) work?.cancellationUnconfirmed = true
+                        if (ended == null) {
                             channels.remove(sessionId, this@Channel)
                             if (channels.values.none { it.turn != null }) closeProcess()
                         }

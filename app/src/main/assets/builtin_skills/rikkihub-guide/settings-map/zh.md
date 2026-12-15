@@ -6,6 +6,9 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 ## 外观与交互
 
 - 主题
+  - 界面设计
+  - 图标包
+  - 自定义图标
   - 颜色模式
   - 动态颜色 [switch]
   - AMOLED 暗色模式
@@ -181,6 +184,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 - 工具
   - 并行执行工具调用
   - 向专属助手或总管求助
+  - 协调任务与收发消息
   - 调用专家
   - 向专家分派任务
   - 提交审阅报告
@@ -216,7 +220,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 ## 数据设置
 
 - 数据备份
-- 存储管理
+- 聊天附件
 - 局域网同步
   - 启用局域网同步
   - 后台保持同步

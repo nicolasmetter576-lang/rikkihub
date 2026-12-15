@@ -23,6 +23,7 @@ import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceHandleClass
 import me.rerere.rikkihub.data.workspace.WorkspaceOperationKind
+import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.utils.JsonInstant
 import kotlin.uuid.Uuid
 
@@ -201,13 +202,14 @@ internal suspend fun <T> withWorkspaceSubagentTools(
 ): T {
     val owner = PersistentBashOwner("subagent:${Uuid.random()}")
     val grant = currentCoroutineContext()[CodemodeSubagentGrantElement]
+    val review = currentCoroutineContext()[WorkRun]?.takeIf { it.task.independent }
     suspend fun snapshot() = repository.runtimeGate.withSnapshot(workspaceId) { epochs ->
         val latest = loadWorkspace()
         val allowed = WorkspaceToolEnablement.idsFor(latest.mode).filterTo(linkedSetOf()) { id ->
             preset.allowsWorkspaceTool(id) && (allowedStableIds == null || id in allowedStableIds) &&
                 (grant?.allowedStableIds?.contains(id) != false)
         }
-        createWorkspaceToolSnapshot(
+        val issued = createWorkspaceToolSnapshot(
             workspace = latest,
             workspaceRepository = repository,
             cwd = cwd,
@@ -218,7 +220,7 @@ internal suspend fun <T> withWorkspaceSubagentTools(
             loadWorkspace = { loadWorkspace() },
             placeholders = builtinToolPlaceholders(cwd = cwd, workspaceName = latest.name),
             snapshotEpochs = epochs,
-            exposedTargets = repository.executionMountTargets(latest, filesScope),
+            exposedTargets = if (review == null) repository.executionMountTargets(latest, filesScope) else emptySet(),
             filesScope = filesScope,
             bookStore = bookStore,
             remotePath = if (latest.remoteEnabled) repository.remotePath(latest.id) else null,
@@ -226,6 +228,10 @@ internal suspend fun <T> withWorkspaceSubagentTools(
             texts = texts.withToolNames { it },
             childToolIds = allowed,
         )
+        if (review == null) issued else {
+            val restricted = issued.forSubagent(preset, allowed, allowWrites = false)
+            restricted.copy(tools = restricted.tools.map { it.reviewScope(filesScope) })
+        }
     }
     try {
         return withContext(owner) { block(::snapshot) }
@@ -234,4 +240,23 @@ internal suspend fun <T> withWorkspaceSubagentTools(
             persistentBashSessionManager?.closeOwner(workspaceId, owner.owner, filesScope)
         }
     }
+}
+
+
+internal fun Tool.reviewScope(filesScope: String?): Tool {
+    val id = workspaceIdentity?.stableId
+    if (id != BuiltinToolIds.WORKSPACE_READ_FILE && id != BuiltinToolIds.STR_REPLACE_EDITOR) return this
+    val directory = filesScope?.let { "/workspace/$it" } ?: "/workspace"
+    fun checkPath(args: JsonElement) {
+        val path = args.jsonObject.getValue("path").jsonPrimitive.content
+        require((path == directory || path.startsWith("$directory/")) && ".." !in path.split('/') && '\\' !in path) {
+            "Independent reviews can only access the original workspace directory."
+        }
+    }
+    return copy(
+        execute = { args -> checkPath(args); execute(args) },
+        executeWithContext = executeWithContext?.let { body ->
+            { args, context -> checkPath(args); body(args, context) }
+        },
+    )
 }

@@ -228,7 +228,7 @@ class AcpSessionManager internal constructor(
     private var retireJob: Job? = null
     private var retireGeneration: Long = 0L
     private var appInBackground: Boolean = false
-    private val pendingApprovals = java.util.concurrent.ConcurrentHashMap<Pair<Uuid, String>, CompletableDeferred<CliApprovalDecision>>()
+    private val pendingApprovals = java.util.concurrent.ConcurrentHashMap<Triple<Uuid, Uuid, String>, CompletableDeferred<CliApprovalDecision>>()
 
     private val _state = MutableStateFlow<CliProcessState?>(null)
     val state: StateFlow<CliProcessState?> = _state.asStateFlow()
@@ -628,16 +628,17 @@ class AcpSessionManager internal constructor(
     fun isRunning(conversationId: Uuid): Boolean = live?.let { it.launch.conversationId == conversationId && it.busy } == true
 
     /** Registers the wait for the user's answer to a permission card; see [tryDeliverPermissionDecision]. */
-    fun awaitApproval(conversationId: Uuid, toolCallId: String): CompletableDeferred<CliApprovalDecision> =
-        CompletableDeferred<CliApprovalDecision>().also { pendingApprovals[conversationId to toolCallId] = it }
-
-    fun dropApproval(conversationId: Uuid, toolCallId: String) {
-        pendingApprovals.remove(conversationId to toolCallId)
+    fun awaitApproval(conversationId: Uuid, messageId: Uuid, toolCallId: String): CompletableDeferred<CliApprovalDecision>? {
+        val key = Triple(conversationId, messageId, toolCallId)
+        val waiter = CompletableDeferred<CliApprovalDecision>()
+        if (pendingApprovals.putIfAbsent(key, waiter) != null) return null
+        waiter.invokeOnCompletion { pendingApprovals.remove(key, waiter) }
+        return waiter
     }
 
     /** Wakes the turn waiting on this card. False = no turn is waiting (process gone, app restarted). */
-    fun tryDeliverPermissionDecision(conversationId: Uuid, toolCallId: String, decision: CliApprovalDecision): Boolean =
-        pendingApprovals.remove(conversationId to toolCallId)?.complete(decision) == true
+    fun tryDeliverPermissionDecision(conversationId: Uuid, messageId: Uuid, toolCallId: String, decision: CliApprovalDecision): Boolean =
+        pendingApprovals[Triple(conversationId, messageId, toolCallId)]?.complete(decision) == true
 
     /** Closes the conversation's process (restart, CLI switched off, conversation deleted). */
     suspend fun closeConversation(conversationId: Uuid) {
@@ -818,7 +819,7 @@ class AcpSessionManager internal constructor(
                                     required = true,
                                 ),
                             )
-                            add(
+                            if (!hasAgyProfile) add(
                                 WorkspaceBindMount(
                                     source = history.skillsMountSource(launch.conversationId),
                                     target = CliSkills.GUEST_DIR,
@@ -842,7 +843,7 @@ class AcpSessionManager internal constructor(
                             command = buildLaunchCommand(agent.executable, args, hasAgyProfile, launch.setupScript),
                             cwd = launch.cwd,
                             env = env,
-                            mounts = if (launch.usesSharedWorkspace) {
+                            mounts = if (launch.usesSharedWorkspace || hasAgyProfile) {
                                 me.rerere.workspace.WorkspaceMountSelection(exposedTargets = launch.exposedTargetsOverride)
                             } else {
                                 me.rerere.workspace.WorkspaceMountSelection()

@@ -48,11 +48,11 @@ interface MediaCreationDAO {
     @Query(
         """
         SELECT s.* FROM media_creation_session s
-        WHERE NOT EXISTS (SELECT 1 FROM media_creation_record r WHERE r.session_id = s.id)
-        ORDER BY s.update_at DESC LIMIT 1
+        WHERE s.title = '' AND NOT EXISTS (SELECT 1 FROM media_creation_record r WHERE r.session_id = s.id)
+        ORDER BY s.update_at DESC
         """
     )
-    suspend fun getEmptySession(): MediaCreationSessionEntity?
+    suspend fun untitledSessionsWithoutRecords(): List<MediaCreationSessionEntity>
 
     @Insert
     suspend fun insertSession(session: MediaCreationSessionEntity)

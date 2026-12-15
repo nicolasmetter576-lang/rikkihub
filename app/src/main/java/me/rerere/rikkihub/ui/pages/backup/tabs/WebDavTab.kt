@@ -1,34 +1,30 @@
 package me.rerere.rikkihub.ui.pages.backup.tabs
 
+import me.rerere.rikkihub.ui.pages.backup.BackupItemChoices
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularWavyProgressIndicator
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.LoadingRing
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MultiChoiceSegmentedButtonRow
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -52,7 +48,6 @@ import com.composables.icons.lucide.Lock
 import com.composables.icons.lucide.Lucide
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Upload02
 import me.rerere.hugeicons.stroke.View
 import me.rerere.hugeicons.stroke.ViewOff
 import me.rerere.rikkihub.R
@@ -62,10 +57,9 @@ import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalToaster
-import me.rerere.rikkihub.ui.pages.backup.BackupPasswordResolution
 import me.rerere.rikkihub.ui.pages.backup.BackupVM
 import me.rerere.rikkihub.ui.pages.backup.WorkspaceBackupNotice
-import me.rerere.rikkihub.ui.pages.backup.components.BackupPasswordPromptDialog
+import me.rerere.rikkihub.ui.pages.backup.components.BackupFileName
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.utils.UiState
 import me.rerere.rikkihub.utils.fileSizeToString
@@ -87,31 +81,6 @@ fun WebDavTab(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showBackupFiles by remember { mutableStateOf(false) }
-    var isBackingUp by remember { mutableStateOf(false) }
-    var showPasswordPrompt by remember { mutableStateOf(false) }
-    var passwordPromptError by remember { mutableStateOf<String?>(null) }
-    var showKeystoreWarning by remember { mutableStateOf(false) }
-
-    fun performWebDavBackup(encryptPassword: String?) {
-        scope.launch {
-            isBackingUp = true
-            runCatching {
-                vm.backup(encryptPassword)
-                vm.loadBackupFileItems()
-                toaster.show(
-                    context.getString(R.string.backup_page_backup_success),
-                    type = ToastType.Success
-                )
-            }.onFailure {
-                it.printStackTrace()
-                toaster.show(
-                    it.message ?: context.getString(R.string.backup_page_unknown_error),
-                    type = ToastType.Error
-                )
-            }
-            isBackingUp = false
-        }
-    }
 
     // 在最新的配置上只改这一项（快速输入时不会被旧快照覆盖）
     fun updateWebDavConfig(transform: (WebDavConfig) -> WebDavConfig) {
@@ -194,7 +163,10 @@ fun WebDavTab(
                             trailingIcon = {
                                 val image = if (passwordVisible) HugeIcons.ViewOff else HugeIcons.View
                                 IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                                    Icon(imageVector = image, contentDescription = null)
+                                    Icon(
+                                        imageVector = image,
+                                        contentDescription = stringResource(if (passwordVisible) R.string.hide_password else R.string.show_password),
+                                    )
                                 }
                             },
                             singleLine = true
@@ -218,29 +190,13 @@ fun WebDavTab(
                 item(
                     headlineContent = { Text(stringResource(R.string.backup_page_backup_items)) },
                     supportingContent = {
-                        MultiChoiceSegmentedButtonRow(
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            WebDavConfig.BackupItem.entries.forEachIndexed { index, item ->
-                                SegmentedButton(
-                                    shape = SegmentedButtonDefaults.itemShape(
-                                        index = index,
-                                        count = WebDavConfig.BackupItem.entries.size
-                                    ),
-                                    onCheckedChange = { checked ->
-                                        updateWebDavConfig { current ->
-                                            current.copy(items = if (checked) current.items + item else current.items - item)
-                                        }
-                                    },
-                                    checked = item in webDavConfig.items
-                                ) {
-                                    Text(
-                                        when (item) {
-                                            WebDavConfig.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
-                                            WebDavConfig.BackupItem.FILES -> stringResource(R.string.backup_page_attachments)
-                                        }
-                                    )
-                                }
+                        BackupItemChoices(
+                            records = WebDavConfig.BackupItem.DATABASE,
+                            attachments = WebDavConfig.BackupItem.FILES,
+                            selected = webDavConfig.items,
+                        ) { item, checked ->
+                            updateWebDavConfig { current ->
+                                current.copy(items = if (checked) current.items + item else current.items - item)
                             }
                         }
                         WorkspaceBackupNotice()
@@ -290,62 +246,11 @@ fun WebDavTab(
             ) {
                 Text(stringResource(R.string.backup_page_restore))
             }
-            Button(
-                onClick = {
-                    scope.launch {
-                        when (val res = vm.resolveBackupPassword()) {
-                            BackupPasswordResolution.NotEncrypted -> performWebDavBackup(null)
-                            is BackupPasswordResolution.Resolved -> performWebDavBackup(res.password)
-                            is BackupPasswordResolution.NeedPrompt -> {
-                                showKeystoreWarning = res.showKeystoreWarning
-                                passwordPromptError = null
-                                showPasswordPrompt = true
-                            }
-                        }
-                    }
-                },
-                enabled = !isBackingUp,
-                shape = MaterialTheme.shapes.medium,
-            ) {
-                if (isBackingUp) {
-                    CircularWavyProgressIndicator(
-                        modifier = Modifier.size(18.dp)
-                    )
-                } else {
-                    Icon(HugeIcons.Upload02, contentDescription = null, modifier = Modifier.size(18.dp))
-                }
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    if (isBackingUp) {
-                        stringResource(R.string.backup_page_backing_up)
-                    } else {
-                        stringResource(R.string.backup_page_backup_now)
-                    }
-                )
+            RemoteBackupButton(vm, { vm.settings.value.webDavConfig }) { config, password ->
+                vm.backup(config, password)
+                vm.loadBackupFileItems()
             }
         }
-    }
-
-    if (showPasswordPrompt) {
-        BackupPasswordPromptDialog(
-            title = stringResource(R.string.backup_enc_enter_password_title),
-            description = stringResource(
-                if (showKeystoreWarning) R.string.backup_enc_keystore_unavailable
-                else R.string.backup_enc_enter_password_encrypt_desc
-            ),
-            errorMessage = passwordPromptError,
-            onDismiss = { showPasswordPrompt = false },
-            onConfirm = { password ->
-                scope.launch {
-                    if (vm.verifyEnteredBackupPassword(password)) {
-                        showPasswordPrompt = false
-                        performWebDavBackup(password)
-                    } else {
-                        passwordPromptError = context.getString(R.string.backup_enc_wrong_password)
-                    }
-                }
-            },
-        )
     }
 
     if (showBackupFiles) {
@@ -435,7 +340,7 @@ fun WebDavTab(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center
                     ) {
-                        CircularWavyProgressIndicator()
+                        LoadingRing()
                     }
                 }
             }
@@ -504,10 +409,10 @@ private fun WebDavBackupItemCard(
                             tint = MaterialTheme.colorScheme.primary,
                         )
                     }
-                    Text(
-                        text = item.displayName,
-                        style = MaterialTheme.typography.titleMedium,
+                    BackupFileName(
+                        name = item.displayName,
                         modifier = Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.titleMedium,
                     )
                     if (item.isEncrypted) {
                         Surface(

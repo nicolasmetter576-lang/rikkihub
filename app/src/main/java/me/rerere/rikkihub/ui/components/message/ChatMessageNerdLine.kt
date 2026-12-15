@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.components.message
 
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.GlyphIcon
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,7 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
@@ -46,10 +48,7 @@ import kotlinx.coroutines.launch
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.ui.UIMessage
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Download04
-import me.rerere.hugeicons.stroke.Layers01
 import me.rerere.hugeicons.stroke.Repeat
-import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.ui.context.LocalSettings
@@ -67,7 +66,7 @@ import java.text.NumberFormat
 fun ChatMessageNerdLine(
     message: UIMessage,
     modifier: Modifier = Modifier,
-    color: Color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f),
+    color: Color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .88f),
     onOpenContextBreakdown: (() -> Unit)? = null,
 ) {
     val settings = LocalSettings.current
@@ -134,7 +133,7 @@ fun ChatMessageNerdLine(
                         )
                     }
                     StatsItem(
-                        icon = { StatsIcon(HugeIcons.Layers01, stringResource(R.string.chat_message_usage_context)) },
+                        icon = { GlyphIcon(Glyphs.Context, size = 12.dp) },
                         content = {
                             Text(
                                 text = stringResource(
@@ -149,7 +148,7 @@ fun ChatMessageNerdLine(
                         }
                     )
                     StatsItem(
-                        icon = { StatsIcon(HugeIcons.Download04, stringResource(R.string.chat_message_usage_output)) },
+                        icon = { GlyphIcon(Glyphs.Output, size = 12.dp) },
                         content = {
                             Text(
                                 text = stringResource(
@@ -161,7 +160,7 @@ fun ChatMessageNerdLine(
                     )
                     if (stats.tps != null) {
                         StatsItem(
-                            icon = { StatsIcon(HugeIcons.Zap, stringResource(R.string.chat_message_usage_speed)) },
+                            icon = { GlyphIcon(Glyphs.Speed, size = 12.dp) },
                             content = {
                                 Text(text = if (stats.estimated) {
                                     stringResource(R.string.chat_message_usage_speed_estimated, stats.tps.toFixed(1))

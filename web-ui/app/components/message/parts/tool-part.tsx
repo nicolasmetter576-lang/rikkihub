@@ -646,7 +646,6 @@ function JsonOrTextBlock({ text }: { text: string }) {
 
 /** One tool call inside the subagent transcript — grouped input/output, collapsed by default. */
 function SubagentToolEntry({ part }: { part: Extract<UIMessagePart, { type: "tool" }> }) {
-  const { t } = useTranslation("message");
   const outputText = part.output
     .filter((output): output is UITextPart => output.type === "text")
     .map((output) => output.text)
@@ -655,39 +654,54 @@ function SubagentToolEntry({ part }: { part: Extract<UIMessagePart, { type: "too
     (output) => output.type === "image" || output.type === "video" || output.type === "audio",
   );
   return (
-    <CollapsibleSection label={part.toolName || t("tool_part.subagent_log_tool")}>
-      <div className="space-y-2">
-        <div>
-          <div className="mb-1 text-muted-foreground">{t("tool_part.subagent_log_input")}</div>
-          <JsonOrTextBlock text={part.input} />
+    <SubagentToolCall name={part.toolName} input={part.input} output={outputText}>
+      {mediaOutputs.length > 0 && (
+        <div className="flex flex-wrap gap-1">
+          {mediaOutputs.map((output, index) =>
+            output.type === "image" ? (
+              <img
+                key={index}
+                alt=""
+                className="h-16 w-auto rounded border border-muted object-contain"
+                src={resolveFileUrl(output.url)}
+              />
+            ) : (
+              <span
+                key={index}
+                className="inline-flex items-center rounded border border-muted bg-muted/30 px-2 py-1 text-muted-foreground"
+              >
+                {output.type}
+              </span>
+            ),
+          )}
         </div>
-        {outputText ? (
+      )}
+    </SubagentToolCall>
+  );
+}
+
+export function SubagentToolCall({ name, input, output, children, defaultOpen }: {
+  name?: string;
+  input?: string;
+  output?: string;
+  children?: React.ReactNode;
+  defaultOpen?: boolean;
+}) {
+  const { t } = useTranslation("message");
+  return (
+    <CollapsibleSection label={name || t("tool_part.subagent_log_tool")} defaultOpen={defaultOpen}>
+      <div className="space-y-2">
+        {input !== undefined && <div>
+          <div className="mb-1 text-muted-foreground">{t("tool_part.subagent_log_input")}</div>
+          <JsonOrTextBlock text={input} />
+        </div>}
+        {output ? (
           <div>
             <div className="mb-1 text-muted-foreground">{t("tool_part.subagent_log_output")}</div>
-            <JsonOrTextBlock text={outputText} />
+            <JsonOrTextBlock text={output} />
           </div>
         ) : null}
-        {mediaOutputs.length > 0 ? (
-          <div className="flex flex-wrap gap-1">
-            {mediaOutputs.map((output, index) =>
-              output.type === "image" ? (
-                <img
-                  key={index}
-                  alt=""
-                  className="h-16 w-auto rounded border border-muted object-contain"
-                  src={resolveFileUrl(output.url)}
-                />
-              ) : (
-                <span
-                  key={index}
-                  className="inline-flex items-center rounded border border-muted bg-muted/30 px-2 py-1 text-muted-foreground"
-                >
-                  {output.type}
-                </span>
-              ),
-            )}
-          </div>
-        ) : null}
+        {children}
       </div>
     </CollapsibleSection>
   );
@@ -759,22 +773,7 @@ function SubagentTranscriptEntryView({ entry }: { entry: SubagentTranscriptEntry
       ) : null}
       {entry.text.trim() ? <Markdown content={entry.text} className="text-sm" /> : null}
       {entry.tools.map((tool, index) => (
-        <CollapsibleSection key={index} label={tool.name}>
-          <div className="space-y-2">
-            <div>
-              <div className="mb-1 text-muted-foreground">{t("tool_part.subagent_log_input")}</div>
-              <JsonOrTextBlock text={tool.input} />
-            </div>
-            {tool.output ? (
-              <div>
-                <div className="mb-1 text-muted-foreground">
-                  {t("tool_part.subagent_log_output")}
-                </div>
-                <JsonOrTextBlock text={tool.output} />
-              </div>
-            ) : null}
-          </div>
-        </CollapsibleSection>
+        <SubagentToolCall key={index} {...tool} />
       ))}
     </div>
   );
@@ -1176,6 +1175,7 @@ export function ToolPart({
   const memoryAction = getStringField(args, "action");
   const acpMeta = React.useMemo(() => parseAcpMetadata(tool), [tool]);
   const isAcp = isAcpToolPart(tool);
+  const nativeAgent = isAcp && ["acp_invoke_subagent", "acp_manage_subagents", "acp_send_message"].includes(tool.toolName);
   const isAcpLocal = acpMeta?.local === true;
   const acpDiffs = React.useMemo(
     () => (isAcp ? extractAcpDiffs(acpMeta) : []),
@@ -1183,6 +1183,25 @@ export function ToolPart({
   );
   const title = React.useMemo(() => {
     if (!isAcp) return getToolTitle(tool.toolName, args, t);
+    if (tool.toolName === "acp_call_mcp_tool" || tool.toolName === "call_mcp_tool") {
+      const server = getStringField(args, "ServerName") ?? getStringField(args, "serverName") ?? getStringField(args, "server_name");
+      const name = getStringField(args, "ToolName") ?? getStringField(args, "toolName") ?? getStringField(args, "tool_name");
+      if (server === "rikkihub-mcp" || server?.startsWith("rikkihub-steward-") ||
+          server?.startsWith("rikkihub-board-") || server?.startsWith("rikkihub-specialist-")) {
+        if (name === "rk__wait_for_task") return t("tool_part.acp_task_wait");
+        if (name === "rk__tool_info" || name === "rk__read_result") {
+          const input = args as Record<string, unknown>;
+          const params = input.Arguments ?? input.arguments;
+          if (name === "rk__read_result") {
+            const page = (params as Record<string, unknown> | undefined)?.page;
+            if (typeof page === "number" && Number.isInteger(page)) return t("tool_part.acp_read_result", { page });
+          } else {
+            const target = getStringField(params, "name");
+            if (target) return t("tool_part.acp_tool_info", { name: target });
+          }
+        }
+      }
+    }
     const hasMetaTitle =
       typeof acpMeta?.title === "string" && acpMeta.title.replace(/[\r\n]+/g, " ").trim().length > 0;
     if (hasMetaTitle) return getAcpToolTitle(tool, acpMeta);
@@ -1247,7 +1266,7 @@ export function ToolPart({
     hasMediaOutput;
 
   // Running subagents and Codemode cards expose live progress / script review.
-  const canOpenDrawer = isPending || isExecuted || isSubagent || isCodemode || (isAcp && acpDiffs.length > 0);
+  const canOpenDrawer = isPending || isExecuted || isSubagent || isCodemode || nativeAgent || (isAcp && acpDiffs.length > 0);
   const Icon = isCodemode
     ? Terminal
     : isAcp
@@ -1324,6 +1343,7 @@ export function ToolPart({
                   {t("tool_part.acp_local_tag")}
                 </span>
               ) : null}
+              {acpMeta?.status === "cancelled" && `${t("tool_part.acp_cancelled")} · `}
               {title}
             </span>
           )
@@ -1523,6 +1543,7 @@ export function ToolPart({
             <DrawerDescription>
               {isAcpLocal ? `${t("tool_part.acp_local_tag")} · ` : ""}
               {t("tool_part.tool_name_label", { toolName: tool.toolName })}
+              {nativeAgent && <span className="mt-1 block">{t("tool_part.native_limits")}</span>}
             </DrawerDescription>
           </DrawerHeader>
 
@@ -1550,7 +1571,7 @@ export function ToolPart({
                 running={subagentRunning}
                 outputContent={outputContent}
               />
-            ) : isAcp && (acpDiffs.length > 0 || acpVisibleOutput.length > 0) ? (
+            ) : isAcp && !nativeAgent && (acpDiffs.length > 0 || acpVisibleOutput.length > 0) ? (
               <div className="space-y-3">
                 {acpDiffs.length > 0 ? <AcpDiffView diffs={acpDiffs} /> : null}
                 {acpVisibleOutput.length > 0 ? (

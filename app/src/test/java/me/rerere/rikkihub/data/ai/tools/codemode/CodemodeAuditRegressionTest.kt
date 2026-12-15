@@ -6,6 +6,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolExecutionContext
+import me.rerere.rikkihub.data.ai.mcp.LiveMcpToolPolicy
+import me.rerere.rikkihub.data.ai.mcp.McpTool
 import me.rerere.ai.ui.CodemodeApprovalGrant
 import me.rerere.ai.ui.CodemodeMetadata
 import me.rerere.ai.ui.SubagentMetadata
@@ -124,7 +126,6 @@ class CodemodeAuditRegressionTest {
             parameters = null,
             tool = readTool,
             deferred = false,
-            isMcp = false,
         )
         val code = """const res = await tools.workspace_read_file({ path: "/workspace/a.txt" }); return res;"""
         val args = buildJsonObject { put("code", code) }
@@ -209,5 +210,40 @@ class CodemodeAuditRegressionTest {
         val enBlock = BookToolPrompts.availableTools(BookPromptLanguage.EN, caps)
         assertTrue("Expected codemode line in EN book prompt: $enBlock", enBlock.contains("`codemode`"))
         assertFalse("Must not say unavailable: $enBlock", enBlock.contains("unavailable"))
+    }
+
+    @Test
+    fun codemodeRechecksTheMcpGenerationEvenWhenTheNameIsStatic() {
+        val workspace = WorkspaceEntity("ws", "sample", "ws", createdAt = 1L, updatedAt = 1L, codemodeMode = CodemodeMode.HYBRID.id)
+        val endpoint = Uuid.random()
+        val chat = Uuid.random()
+        val name = "mcp__demo__read"
+        val gate = WorkspaceRuntimeGate()
+        fun entry(version: String) = CodemodeCallableEntry(
+            stableId = name, jsName = name, namespace = "mcp_demo", description = "read", parameters = null,
+            tool = Tool(name = name, description = "read", parameters = { null }, execute = { emptyList() }),
+            mcp = LiveMcpToolPolicy(endpoint, "demo", McpTool(name = "read", needsApproval = true), true, version),
+        )
+        fun runner(tool: CodemodeCallableEntry) = CodemodeToolRunner(
+            workspace, null, gate.currentEpoch(workspace.id), listOf(tool), gate, { workspace },
+            tmp.root, tmp.root, null, null, null, chat,
+        )
+        val current = entry("0/3/0")
+        val execution = runner(current)
+        for (code in listOf("""return await callTool("$name", {});""", """const tool="$name"; return await callTool(tool, {});""")) {
+            val payload = buildJsonObject { put("code", code) }
+            val old = runner(entry("0/1/0")).analyzeApproval(payload).pendingSnapshot
+            val grant = CodemodeApprovalGrant(
+                conversationId = chat.toString(), messageId = "message", partIndex = 0, scriptSha256 = old.scriptSha256,
+                workspaceId = workspace.id, approvedStableIds = old.displayedGatedStableIds,
+                dynamicApprovedCapabilityDigest = old.displayedCapabilityDigest,
+                dynamicAccessApproved = old.displayedDynamicAccess, approvalPolicyAtGrant = old.approvalPolicy,
+            )
+            val context = ToolExecutionContext(toolCallId = "call", publishMetadataCallback = {}, messageId = "message", partIndex = 0)
+            val method = execution.javaClass.declaredMethods.single { it.name == "verifyRuntimeApproval" }.apply { isAccessible = true }
+            assertNotNull(code, method.invoke(execution, current, workspace, grant, context, old.scriptSha256))
+            val fresh = grant.copy(dynamicApprovedCapabilityDigest = execution.analyzeApproval(payload).pendingSnapshot.displayedCapabilityDigest)
+            assertNull(code, method.invoke(execution, current, workspace, fresh, context, old.scriptSha256))
+        }
     }
 }

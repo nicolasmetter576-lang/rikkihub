@@ -1,5 +1,11 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.text.style.TextAlign
+import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceButtons
+import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceLabel
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Build
@@ -20,19 +26,18 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.FilterChip
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
+import me.rerere.rikkihub.ui.components.ui.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -104,8 +109,6 @@ import me.rerere.rikkihub.ui.floating.assistive.icon
 import me.rerere.rikkihub.ui.floating.assistive.label
 import me.rerere.rikkihub.ui.floating.assistive.title
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
@@ -225,14 +228,12 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
     val profile = config.profileFor(inApp)
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.setting_page_assistive_ball)) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { padding ->
         LazyColumn(
             state = rememberSettingSearchListState(),
@@ -256,26 +257,10 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
                             searchKey = R.string.assistive_stop_all,
                         ) { Text(stringResource(R.string.assistive_stop_all)) }
                     }
-                    switchItem(config.showOnBoot, { value -> vm.updateAssistiveBall { it.copy(showOnBoot = value) } },
-                        searchKey = R.string.assistive_show_on_boot) { Text(stringResource(R.string.assistive_show_on_boot)) }
                     switchItem(config.autoHide, { value -> vm.updateAssistiveBall { it.copy(autoHide = value) } },
                         searchKey = R.string.assistive_auto_hide) { Text(stringResource(R.string.assistive_auto_hide)) }
                     switchItem(config.stripWhileGenerating, { value -> vm.updateAssistiveBall { it.copy(stripWhileGenerating = value) } },
                         searchKey = R.string.assistive_strip) { Text(stringResource(R.string.assistive_strip)) }
-                    switchItem(config.panelLocked, { value -> vm.updateAssistiveBall { it.copy(panelLocked = value) } },
-                        supportingContent = { Text(stringResource(R.string.assistive_panel_locked_desc)) },
-                        searchKey = R.string.assistive_panel_locked) { Text(stringResource(R.string.assistive_panel_locked)) }
-                    switchItem(config.panelOutsideScrim, { value -> vm.updateAssistiveBall { it.copy(panelOutsideScrim = value) } },
-                        enabled = !config.panelLocked,
-                        supportingContent = { Text(stringResource(R.string.assistive_panel_scrim_desc)) },
-                        searchKey = R.string.assistive_panel_scrim) { Text(stringResource(R.string.assistive_panel_scrim)) }
-                    item(
-                        onClick = { context.requestAssistiveOverlayPermission() },
-                        supportingContent = { Text(stringResource(
-                            if (hasPermission) R.string.assistive_overlays_granted else R.string.assistive_overlays_app_only,
-                        )) },
-                        searchKey = R.string.assistive_overlay_permission,
-                    ) { Text(stringResource(R.string.assistive_overlay_permission)) }
                     formItem(
                         headlineContent = { Text(stringResource(R.string.assistive_opacity)) },
                         searchKey = R.string.assistive_opacity,
@@ -287,9 +272,149 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
                                     vm.updateAssistiveBall { it.copy(opacity = opacity) }
                                 },
                                 modifier = Modifier.weight(1f).padding(end = 8.dp))
-                            Text("${(previewOpacity * 100).roundToInt()}%")
+                            Text(
+                                "${(previewOpacity * 100).roundToInt()}%",
+                                modifier = Modifier.widthIn(min = 48.dp),
+                                textAlign = TextAlign.End,
+                                style = MaterialTheme.typography.labelLarge,
+                            )
                         }
                     }
+                }
+            }
+            item {
+                CardGroup {
+                    formItem(
+                        headlineContent = {
+                            ConnectedChoiceButtons(
+                                options = listOf(true, false),
+                                selected = inApp,
+                                onSelect = { inApp = it },
+                                minHeight = 38.dp,
+                            ) { localProfile, selected ->
+                                val title = if (localProfile) R.string.assistive_in_app else R.string.assistive_external
+                                ConnectedChoiceLabel(stringResource(title), selected)
+                            }
+                        },
+                        searchKey = R.string.assistive_grid,
+                    ) {
+                        androidx.compose.runtime.key(inApp, importEpoch) {
+                            AssistiveMenuPreview(
+                                slots = profile.slots,
+                                instructions = instructions,
+                                inApp = inApp,
+                                opacity = previewOpacity,
+                                changeSlots = { transform ->
+                                    changeProfile { previous -> previous.copy(slots = transform(previous.slots)) }
+                                },
+                            )
+                        }
+                    }
+                    item(
+                        onClick = { pickingGesture = GesturePick.LONG_PRESS },
+                        trailingContent = {
+                            Text(
+                                profile.gestures.longPress?.title(instructions) ?: stringResource(R.string.assistive_unbound),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        },
+                        searchKey = R.string.assistive_long_press,
+                    ) { Text(stringResource(R.string.assistive_long_press)) }
+                    item(
+                        onClick = { pickingGesture = GesturePick.DOUBLE_TAP },
+                        trailingContent = {
+                            Text(
+                                profile.gestures.doubleTap?.title(instructions) ?: stringResource(R.string.assistive_unbound),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        },
+                        searchKey = R.string.assistive_double_tap,
+                    ) { Text(stringResource(R.string.assistive_double_tap)) }
+                }
+            }
+            item {
+                CardGroup {
+                    formItem(
+                        headlineContent = { Text(stringResource(R.string.assistive_instructions)) },
+                        searchKey = R.string.assistive_instructions,
+                    ) {
+                        for ((index, instruction) in instructions.withIndex()) {
+                            androidx.compose.runtime.key(instruction.id) {
+                                EditableAssistiveRow(
+                                    title = instruction.name,
+                                    index = index,
+                                    count = instructions.size,
+                                    onEdit = { instructionEdit = instruction },
+                                    onMove = { target ->
+                                        val offset = target - index
+                                        vm.updateAssistiveBall { previous ->
+                                            val items = previous.quickInstructions.toMutableList()
+                                            val current = items.indexOfFirst { it.id == instruction.id }
+                                            val destination = current + offset
+                                            if (current >= 0 && destination in items.indices) items.add(destination, items.removeAt(current))
+                                            previous.copy(quickInstructions = items)
+                                        }
+                                    },
+                                    onRemove = {
+                                        vm.updateAssistiveBall { previous ->
+                                            previous.copy(quickInstructions = previous.quickInstructions.filterNot { it.id == instruction.id })
+                                        }
+                                    },
+                                )
+                                if ((instruction.assistantId != null && settings.assistiveAssistant(instruction.assistantId) == null) ||
+                                    (instruction.modelId != null && Uuid.parseOrNull(instruction.modelId)?.let(settings::assistiveChatModel) == null)
+                                ) {
+                                    Text(stringResource(R.string.assistive_instruction_rebind),
+                                        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+                            TextButton(onClick = {
+                                instructionEdit = AssistiveQuickInstruction(Uuid.random().toString(), "", "")
+                            }) { Text(stringResource(R.string.assistive_instruction_add)) }
+                            TextButton(onClick = { generatingQuickSend = true }) {
+                                Text(stringResource(R.string.assistive_instruction_quick_send))
+                            }
+                        }
+                    }
+                }
+            }
+            item {
+                CardGroup {
+                    formItem(
+                        headlineContent = { Text(stringResource(R.string.note_paste_mode)) },
+                        searchKey = R.string.note_paste_mode,
+                    ) {
+                        ConnectedChoiceButtons(
+                            options = AssistiveNotePasteMode.entries,
+                            selected = config.notePasteMode,
+                            onSelect = { mode -> vm.updateAssistiveBall { it.copy(notePasteMode = mode) } },
+                            minHeight = 38.dp,
+                        ) { mode, selected ->
+                            val label = when (mode) {
+                                AssistiveNotePasteMode.ASK_EVERY_TIME -> R.string.note_paste_ask
+                                AssistiveNotePasteMode.AS_TEXT -> R.string.note_paste_text
+                                AssistiveNotePasteMode.AS_FILE -> R.string.note_paste_file
+                            }
+                            ConnectedChoiceLabel(stringResource(label), selected)
+                        }
+                        Text(
+                            stringResource(R.string.note_paste_threshold, settings.displaySetting.pasteLongTextThreshold),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+            item {
+                CardGroup {
+                    switchItem(config.panelLocked, { value -> vm.updateAssistiveBall { it.copy(panelLocked = value) } },
+                        supportingContent = { Text(stringResource(R.string.assistive_panel_locked_desc)) },
+                        searchKey = R.string.assistive_panel_locked) { Text(stringResource(R.string.assistive_panel_locked)) }
+                    switchItem(config.panelOutsideScrim, { value -> vm.updateAssistiveBall { it.copy(panelOutsideScrim = value) } },
+                        enabled = !config.panelLocked,
+                        supportingContent = { Text(stringResource(R.string.assistive_panel_scrim_desc)) },
+                        searchKey = R.string.assistive_panel_scrim) { Text(stringResource(R.string.assistive_panel_scrim)) }
                     formItem(
                         headlineContent = { Text(stringResource(R.string.assistive_hide_pages)) },
                         searchKey = R.string.assistive_hide_pages,
@@ -314,6 +439,15 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
             }
             item {
                 CardGroup {
+                    item(
+                        onClick = { context.requestAssistiveOverlayPermission() },
+                        supportingContent = { Text(stringResource(
+                            if (hasPermission) R.string.assistive_overlays_granted else R.string.assistive_overlays_app_only,
+                        )) },
+                        searchKey = R.string.assistive_overlay_permission,
+                    ) { Text(stringResource(R.string.assistive_overlay_permission)) }
+                    switchItem(config.showOnBoot, { value -> vm.updateAssistiveBall { it.copy(showOnBoot = value) } },
+                        searchKey = R.string.assistive_show_on_boot) { Text(stringResource(R.string.assistive_show_on_boot)) }
                     switchItem(
                         checked = local.keepAliveForegroundService,
                         onCheckedChange = { coordinator.setForegroundKeepAlive(it) },
@@ -370,134 +504,6 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
                         onClick = { nav.navigate(Screen.SettingRootPrivilege) },
                         searchKey = R.string.setting_page_root_privilege,
                     ) { Text(stringResource(R.string.setting_page_root_privilege)) }
-                }
-            }
-            item {
-                CardGroup {
-                    formItem(
-                        headlineContent = {
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FilterChip(
-                                    selected = inApp,
-                                    onClick = { inApp = true },
-                                    label = { Text(stringResource(R.string.assistive_in_app)) },
-                                )
-                                FilterChip(
-                                    selected = !inApp,
-                                    onClick = { inApp = false },
-                                    label = { Text(stringResource(R.string.assistive_external)) },
-                                )
-                            }
-                        },
-                        searchKey = R.string.assistive_grid,
-                    ) {
-                        androidx.compose.runtime.key(inApp, importEpoch) {
-                            AssistiveMenuPreview(
-                                slots = profile.slots,
-                                instructions = instructions,
-                                inApp = inApp,
-                                opacity = previewOpacity,
-                                changeSlots = { transform ->
-                                    changeProfile { previous -> previous.copy(slots = transform(previous.slots)) }
-                                },
-                            )
-                        }
-                    }
-                    item(
-                        onClick = { pickingGesture = GesturePick.LONG_PRESS },
-                        trailingContent = {
-                            Text(
-                                profile.gestures.longPress?.title(instructions) ?: stringResource(R.string.assistive_unbound),
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        },
-                        searchKey = R.string.assistive_long_press,
-                    ) { Text(stringResource(R.string.assistive_long_press)) }
-                    item(
-                        onClick = { pickingGesture = GesturePick.DOUBLE_TAP },
-                        trailingContent = {
-                            Text(
-                                profile.gestures.doubleTap?.title(instructions) ?: stringResource(R.string.assistive_unbound),
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        },
-                        searchKey = R.string.assistive_double_tap,
-                    ) { Text(stringResource(R.string.assistive_double_tap)) }
-                }
-            }
-            item {
-                CardGroup {
-                    formItem(
-                        headlineContent = { Text(stringResource(R.string.note_paste_mode)) },
-                        searchKey = R.string.note_paste_mode,
-                    ) {
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            AssistiveNotePasteMode.entries.forEach { mode ->
-                                val label = when (mode) {
-                                    AssistiveNotePasteMode.ASK_EVERY_TIME -> R.string.note_paste_ask
-                                    AssistiveNotePasteMode.AS_TEXT -> R.string.note_paste_text
-                                    AssistiveNotePasteMode.AS_FILE -> R.string.note_paste_file
-                                }
-                                FilterChip(
-                                    selected = config.notePasteMode == mode,
-                                    onClick = { vm.updateAssistiveBall { it.copy(notePasteMode = mode) } },
-                                    label = { Text(stringResource(label)) },
-                                )
-                            }
-                        }
-                        Text(
-                            stringResource(R.string.note_paste_threshold, settings.displaySetting.pasteLongTextThreshold),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                }
-            }
-            item {
-                CardGroup {
-                    formItem(
-                        headlineContent = { Text(stringResource(R.string.assistive_instructions)) },
-                        searchKey = R.string.assistive_instructions,
-                    ) {
-                        for ((index, instruction) in instructions.withIndex()) {
-                            androidx.compose.runtime.key(instruction.id) {
-                                EditableAssistiveRow(
-                                    title = instruction.name,
-                                    index = index,
-                                    count = instructions.size,
-                                    onEdit = { instructionEdit = instruction },
-                                    onMove = { target ->
-                                        val offset = target - index
-                                        vm.updateAssistiveBall { previous ->
-                                            val items = previous.quickInstructions.toMutableList()
-                                            val current = items.indexOfFirst { it.id == instruction.id }
-                                            val destination = current + offset
-                                            if (current >= 0 && destination in items.indices) items.add(destination, items.removeAt(current))
-                                            previous.copy(quickInstructions = items)
-                                        }
-                                    },
-                                    onRemove = {
-                                        vm.updateAssistiveBall { previous ->
-                                            previous.copy(quickInstructions = previous.quickInstructions.filterNot { it.id == instruction.id })
-                                        }
-                                    },
-                                )
-                                if ((instruction.assistantId != null && settings.assistiveAssistant(instruction.assistantId) == null) ||
-                                    (instruction.modelId != null && Uuid.parseOrNull(instruction.modelId)?.let(settings::assistiveChatModel) == null)
-                                ) {
-                                    Text(stringResource(R.string.assistive_instruction_rebind),
-                                        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
-                                }
-                            }
-                        }
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
-                            TextButton(onClick = {
-                                instructionEdit = AssistiveQuickInstruction(Uuid.random().toString(), "", "")
-                            }) { Text(stringResource(R.string.assistive_instruction_add)) }
-                            TextButton(onClick = { generatingQuickSend = true }) {
-                                Text(stringResource(R.string.assistive_instruction_quick_send))
-                            }
-                        }
-                    }
                 }
             }
             item {
@@ -1067,7 +1073,7 @@ private fun AssistiveInstructionEditor(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
+                androidx.compose.material3.OutlinedTextField(
                     value = template,
                     onValueChange = { template = it },
                     label = { Text(stringResource(R.string.assistive_instruction_template)) },

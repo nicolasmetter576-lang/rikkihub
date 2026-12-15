@@ -4,4 +4,9 @@
     <string name="companion_continue_title">Поручить «%1$s» продолжить?</string>
     <string name="companion_continue_message">Помощник проверит, что уже сделано, и продолжит работу. Изменения в файлах, памяти и других данных сохранятся. Основной чат не будет снова ждать ответа на прошлый запрос.</string>
     <string name="companion_continue_unavailable">Продолжить не удалось. Проверьте, не изменились ли задача, роль, доска или ветка, и отправьте задачу заново.</string>
+    <string name="companion_background">В фон</string>
+    <string name="companion_in_background">%1$s работает в фоне</string>
+    <string name="companion_wait_task">Ожидание результата задачи</string>
+    <string name="companion_tool_info">Описание инструмента · %1$s</string>
+    <string name="companion_read_result">Чтение длинного результата · Страница %1$d</string>
 </resources>

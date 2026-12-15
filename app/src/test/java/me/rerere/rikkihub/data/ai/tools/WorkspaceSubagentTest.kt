@@ -8,6 +8,10 @@ import me.rerere.rikkihub.data.model.AssistantPresets
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.core.Tool
+import me.rerere.rikkihub.data.ai.WorkspaceToolFixture
+import kotlinx.coroutines.runBlocking
+import java.nio.file.Files
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
@@ -17,7 +21,13 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.workspace.WorkspaceRequestCapabilities
 import me.rerere.rikkihub.data.workspace.workspaceReminderPrompt
+import me.rerere.rikkihub.data.board.CompanionRoute
+import me.rerere.rikkihub.data.db.entity.BoardEntity
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.SubagentPolicy
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -248,5 +258,140 @@ class WorkspaceSubagentTest {
         val (tools, paths) = collectSubagentStats(listOf(assistantWithTool), false)
         assertEquals(listOf(BuiltinToolIds.WORKSPACE_WRITE_FILE), tools)
         assertEquals(listOf("/workspace/a.txt"), paths)
+    }
+
+    @Test
+    fun workerKeepsVerbatimTextBeforeConstructingTheCompactCard() {
+        val first = "  <rk-title>题记</rk-title>\n"
+        val tail = "末行🌙  \n"
+        val answer = UIMessage(role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text(first), UIMessagePart.Text(tail)))
+        assertEquals(first + tail, lastAssistantText(listOf(answer)))
+    }
+
+    @Test
+    fun workerPreservesSignificantWhitespaceInSubmittedMaterial() {
+        val material = "  chapter one\n    line two\n"
+        val parsed = parseSubagentArgs(buildJsonObject {
+            put("prompt", material)
+            put("context", material)
+        }, allowContext = true) as SubagentParseResult.Ok
+        assertEquals(material, parsed.args.context)
+        assertEquals(material, parsed.args.prompt)
+    }
+
+    @Test
+    fun workerIdentityDoesNotDictateReportLengthOrCommunicationPolicy() {
+        for (preamble in listOf(SPECIALIST_WORKER_PREAMBLE, SUBAGENT_WORKER_PREAMBLE)) {
+            assertFalse(preamble.contains("concise"))
+            assertFalse(preamble.contains("delegate further"))
+            assertFalse(preamble.contains("cannot dispatch"))
+        }
+    }
+
+    private fun route(
+        config: CollaborationConfig?,
+        policy: SubagentPolicy = SubagentPolicy(genericToolEnabled = true),
+        board: BoardEntity? = null,
+    ): CompanionRoute {
+        val actor = Assistant(collaboration = config, subagents = policy)
+        return CompanionRoute(
+            Conversation(assistantId = actor.id, messageNodes = emptyList()),
+            actor, board, emptyList(), Settings(assistants = listOf(actor)),
+        )
+    }
+
+    @Test
+    fun trineNeverIssuesDownstreamWorkersToTheMainChat() {
+        val trine = route(CollaborationConfig(mode = CollaborationMode.TRINE, companionSubagents = true))
+        assertFalse(trine.canIssueWorker(false, "main"))
+        assertFalse(trine.canIssueSpecialists(false))
+        assertTrue(trine.canIssueWorker(true, "companion"))
+        assertTrue(trine.canIssueSpecialists(true))
+        assertFalse(trine.canIssueWorker(false, "expert:critic"))
+        assertFalse(trine.canIssueWorker(false, "subagent"))
+        val legacy = route(null, board = BoardEntity("board", "sample", "CONVERSATION", createdAt = 0L, updatedAt = 0L))
+        assertEquals(CollaborationMode.TRINE, legacy.mode)
+        assertFalse(legacy.canIssueWorker(false, "main"))
+        assertFalse(legacy.canIssueSpecialists(false))
+    }
+
+    @Test
+    fun fusionUsesTwoIndependentGenericGrantsWithoutExposingTheLibrary() {
+        val config = CollaborationConfig(mode = CollaborationMode.FUSION)
+        val main = route(config)
+        assertTrue(main.canIssueWorker(false, "main"))
+        assertFalse(main.canIssueWorker(true, "companion"))
+        val helper = route(config.copy(companionSubagents = true), SubagentPolicy(genericToolEnabled = false))
+        assertFalse(helper.canIssueWorker(false, "main"))
+        assertTrue(helper.canIssueWorker(true, "companion"))
+        assertFalse(helper.canIssueSpecialists(true))
+        assertFalse(helper.canIssueSpecialists(false))
+    }
+
+    @Test
+    fun soloRespectsSeparateGenericAndNamedGrantsAndExplicitRedispatch() {
+        val policy = SubagentPolicy(genericToolEnabled = false)
+        val solo = route(CollaborationConfig(mode = CollaborationMode.SOLO), policy)
+        assertFalse(solo.canIssueWorker(false, "main"))
+        assertTrue(solo.canIssueSpecialists(false))
+        assertFalse(solo.canIssueWorker(false, "expert:judge"))
+        val issued = route(
+            CollaborationConfig(mode = CollaborationMode.SOLO, allowRedispatch = true),
+            policy.copy(genericToolEnabled = true, specialistOverrides = mapOf(CollaborationMode.SOLO to false)),
+        )
+        assertTrue(issued.canIssueWorker(false, "main"))
+        assertFalse(issued.canIssueSpecialists(false))
+        assertTrue(issued.canIssueWorker(false, "expert:judge"))
+    }
+
+    @Test
+    fun independentReviewDoesNotInheritAnotherAgentsDraftsOrExternalServices() {
+        fun tool(name: String) = Tool(name = name, description = name, parameters = { null }, execute = { emptyList() })
+        val offered = mapOf(
+            SpecialistCapability.MEMORY_READ to listOf(tool(MemoryToolNames.LIST)),
+            SpecialistCapability.MEMORY_WRITE to listOf(tool(MemoryToolNames.WRITE)),
+            SpecialistCapability.BOARD to listOf(tool("board_edit")),
+            SpecialistCapability.WEB_AND_EXTERNAL to listOf(tool("mcp__research__lookup"), tool(BuiltinToolIds.SEARCH_WEB)),
+        )
+        assertEquals(listOf(BuiltinToolIds.SEARCH_WEB), offered.forIndependentReview().values.flatten().map { it.name })
+    }
+
+    @Test
+    fun onlyManagedCallsCanRequestIndependentOrDeferredWork() {
+        for (field in listOf("wait", "independent")) {
+            assertTrue(field in subagentParameters(false, managed = true).properties)
+            assertFalse(field in subagentParameters(false).properties)
+        }
+    }
+
+    @Test
+    fun independentReadCannotReachSharedResultsEvenWhenTheWorkspaceMountsThem() = runBlocking {
+        val root = Files.createTempDirectory("review-scope").toFile()
+        try {
+            WorkspaceToolFixture(root, BuiltinToolIds.WORKSPACE_READ_FILE).use { files ->
+                files.outputsDir.resolve("peer.txt").writeText("private")
+                files.workspaceFiles.resolve("material.txt").writeText("original")
+                val read = files.snapshot().forSubagent(null, allowWrites = false).tools.single().reviewScope(null)
+                for (path in listOf("/tool_outputs/peer.txt", "/subagent_runs/peer.json", "/skills/demo/SKILL.md",
+                    "/workspace/../tool_outputs/peer.txt", "/workspace/sub/../../subagent_runs/data")) {
+                    assertTrue(path, runCatching { read.execute(buildJsonObject { put("path", path) }) }.isFailure)
+                }
+                val allowed = read.execute(buildJsonObject { put("path", "/workspace/material.txt") })
+                assertTrue((allowed.single() as UIMessagePart.Text).text.contains("original"))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+        Unit
+    }
+
+    @Test
+    fun workspaceAssignmentsKeepTheIdentityOfTheActorThatGrantedTools() {
+        val role = WorkspaceSubagentPreset(key = "read", capabilities = setOf(SpecialistCapability.WORKSPACE_READ))
+        val copy = role.copy(id = Uuid.random().toString(), libraryPresetId = role.id)
+        assertEquals("expert:${role.id}", role.workerRole())
+        assertEquals(role.workerRole(), copy.workerRole())
+        assertEquals("subagent", null.workerRole())
     }
 }

@@ -1,5 +1,10 @@
 package me.rerere.rikkihub.ui.pages.extensions
 
+import me.rerere.rikkihub.ui.components.ui.Button
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import me.rerere.rikkihub.ui.components.ui.AppBarAction
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -12,22 +17,21 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -61,7 +65,6 @@ import me.rerere.rikkihub.data.model.DiceThrow
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
@@ -105,7 +108,7 @@ fun DiceDetailPage(id: String, vm: PromptVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 navigationIcon = { BackButton() },
                 title = {
                     Text(
@@ -116,28 +119,28 @@ fun DiceDetailPage(id: String, vm: PromptVM = koinViewModel()) {
                 },
                 actions = {
                     if (parsed != null && valid) {
-                        TextButton(onClick = { testResult = DiceRules.roll(parsed.roll, Random.Default).let { it to DiceRules.outcomeOf(parsed, it.value) } }) {
+                        AppBarAction(onClick = { testResult = DiceRules.roll(parsed.roll, Random.Default).let { it to DiceRules.outcomeOf(parsed, it.value) } }) {
                             Icon(HugeIcons.Dices, null)
                             Text(stringResource(R.string.dice_test_roll), modifier = Modifier.padding(start = 4.dp))
                         }
                     }
                 },
                 scrollBehavior = scrollBehavior,
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
         floatingActionButton = {
             if (current != null && current.outcomes.size < DiceRules.MAX_OUTCOMES) {
-                ExtendedFloatingActionButton(
+                Button(
                     onClick = { draft = current.withNewOutcome(parsed) },
-                    icon = { Icon(HugeIcons.Add01, null) },
-                    text = { Text(stringResource(R.string.dice_outcome_add)) },
-                )
+                ) {
+                    Icon(HugeIcons.Add01, null)
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.dice_outcome_add))
+                }
             }
         },
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         if (current == null) {
             Column(
@@ -191,7 +194,7 @@ fun DiceDetailPage(id: String, vm: PromptVM = koinViewModel()) {
                             SegmentedButton(
                                 selected = current.expression == expression,
                                 onClick = { draft = current.copy(expression = expression) },
-                                shape = SegmentedButtonDefaults.itemShape(index, 2),
+                                shape = segmentShape(index, 2),
                             ) { Text(stringResource(label)) }
                         }
                     }
@@ -237,7 +240,7 @@ fun DiceDetailPage(id: String, vm: PromptVM = koinViewModel()) {
                                     SegmentedButton(
                                         selected = current.position == position,
                                         onClick = { draft = current.copy(position = position) },
-                                        shape = SegmentedButtonDefaults.itemShape(index, positions.size),
+                                        shape = segmentShape(index, positions.size),
                                     ) {
                                         Text(stringResource(if (index == 0) R.string.dice_position_top else R.string.dice_position_bottom))
                                     }

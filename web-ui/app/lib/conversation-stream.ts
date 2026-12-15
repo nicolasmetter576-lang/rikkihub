@@ -63,6 +63,7 @@ export function applyNodeUpdates(
 }
 
 interface StreamDependencies {
+  awaitingFirstSave?: boolean;
   connect: (callbacks: SSECallbacks<unknown>, signal: AbortSignal) => void | Promise<void>;
   onSummary: (detail: ConversationDto) => void;
   onClock: (serverTime: number) => void;
@@ -124,12 +125,14 @@ export function createConversationStream(id: string | null, deps: StreamDependen
 
   const fail = (error?: Error) => {
     const code = (error as (Error & { code?: number }) | undefined)?.code;
+    // A newly accepted message can return 202 before its conversation becomes visible in Room.
+    const saving = code === 404 && deps.awaitingFirstSave && !state.detail && retries < 3;
     const terminal =
       code === 401
         ? "unauthorized"
         : code === 403
           ? "forbidden"
-          : code === 404
+          : code === 404 && !saving
             ? "not-found"
             : null;
     disconnect();
@@ -137,7 +140,9 @@ export function createConversationStream(id: string | null, deps: StreamDependen
     publish(
       terminal
         ? { ...empty, status: terminal, error: error?.message ?? null }
-        : { status: "retrying", error: error?.message ?? null },
+        : saving
+          ? { status: "connecting", error: null }
+          : { status: "retrying", error: error?.message ?? null },
     );
     if (terminal) return;
     const attempt = generation;

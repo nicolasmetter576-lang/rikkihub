@@ -1,27 +1,26 @@
 package me.rerere.rikkihub.ui.pages.assistant.detail
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import me.rerere.rikkihub.ui.theme.Glyph
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.finish
+import androidx.compose.ui.graphics.Color
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.DashboardSquare02
-import me.rerere.hugeicons.stroke.BookOpen01
-import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.ArrowRight01
-import me.rerere.hugeicons.stroke.Code
 import me.rerere.hugeicons.stroke.MoreVertical
-import me.rerere.hugeicons.stroke.Message02
-import me.rerere.hugeicons.stroke.Settings03
-import me.rerere.hugeicons.stroke.Puzzle
-import me.rerere.hugeicons.stroke.Wrench01
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.foundation.layout.width
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.sp
 import kotlin.uuid.Uuid
@@ -31,17 +30,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import androidx.compose.material3.DropdownMenu
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,6 +55,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -78,8 +79,8 @@ import me.rerere.rikkihub.data.model.isPlainPromptEntry
 import me.rerere.rikkihub.data.model.libraryEnabled
 import me.rerere.rikkihub.data.model.regexScripts
 import me.rerere.rikkihub.ui.components.nav.BackButton
-import me.rerere.rikkihub.ui.components.ui.CardGroupCorner
 import me.rerere.rikkihub.ui.components.ui.CardGroupDivider
+import me.rerere.rikkihub.ui.components.ui.CardGroupDividerThickness
 import me.rerere.rikkihub.ui.pages.chat.board.assistantDefaultBoardName
 import me.rerere.rikkihub.ui.components.ui.UIAvatar
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
@@ -89,7 +90,6 @@ import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.hooks.EditStateContent
 import me.rerere.rikkihub.ui.hooks.heroAnimation
 import me.rerere.rikkihub.ui.hooks.useEditState
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
@@ -118,7 +118,11 @@ fun AssistantDetailPage(id: String) {
         }.value
     } else false
     val name = assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }
-    val promptPreview = remember(assistant.promptPreset) { assistant.promptPreviewText().take(100) }
+    val promptPreview = remember(assistant.promptPreset) {
+        val prompt = assistant.promptPreviewText()
+        val preview = prompt.take(100).trim().replace(Regex("\\s+"), " ")
+        if (prompt.length > 100) "$preview…" else preview
+    }
     val servers = settings.mcpServers.filter { it.commonOptions.enable && it.id in assistant.mcpServers }
     val extensions = remember(assistant, settings, skills) {
         val fixed = settings.quickMessages.count { it.id in assistant.quickMessageIds } +
@@ -171,32 +175,8 @@ fun AssistantDetailPage(id: String) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        UIAvatar(
-                            value = assistant.avatar,
-                            name = name,
-                            onUpdate = { vm.update(assistant.copy(avatar = it)) },
-                            modifier = Modifier.size(40.dp).heroAnimation("assistant_${assistant.id}"),
-                        )
-                        Column(Modifier.weight(1f).clickable { nameState.open(assistant.name) }) {
-                            Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (promptPreview.isNotBlank()) {
-                                Text(
-                                    promptPreview,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                },
+            AppTopBar(
+                title = {},
                 navigationIcon = {
                     BackButton()
                 },
@@ -212,37 +192,92 @@ fun AssistantDetailPage(id: String) {
                         )
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor
+        containerColor = LocalFinishes.current.linen
     ) { innerPadding ->
         val rowCount = if (creator) 8 else 9
         BoxWithConstraints(
-            Modifier.padding(innerPadding).padding(horizontal = AppSpacing.sm, vertical = 8.dp)
-                .heightIn(max = 54.dp * rowCount).fillMaxSize(),
+            Modifier.padding(innerPadding).padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs).fillMaxSize(),
         ) {
-            val inline = maxHeight / rowCount < 44.dp * LocalDensity.current.fontScale
+            val density = LocalDensity.current
+            val face = LocalFinishes.current
+            val dividers = CardGroupDividerThickness * (rowCount - 1)
+            val sideBySide = maxWidth > maxHeight && maxHeight < 54.dp * rowCount + 120.dp
+            val profileWidth = if (sideBySide) minOf(maxWidth / 3, 260.dp) else maxWidth
+            // Reserve the option rows first, including the dividers between them.
+            val profileLimit = if (sideBySide) maxHeight else maxOf(maxHeight * .22f, maxHeight - 44.dp * rowCount - dividers)
+            val compact = profileLimit < with(density) { 168.sp.toDp() }
+            val titleStyle = if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall
+            val previewStyle = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium
+            val gap = if (compact) AppSpacing.xxs else AppSpacing.xs
+            val nameHeight = with(density) { titleStyle.lineHeight.toDp() }
+            val lineHeight = with(density) { previewStyle.lineHeight.toDp() }
+            val previewLines = when {
+                promptPreview.isBlank() || profileLimit < nameHeight + lineHeight + 64.dp -> 0
+                compact -> 1
+                else -> 2
+            }
+            val textHeight = nameHeight + lineHeight * previewLines + gap * 3
+            val avatarSize = minOf(profileWidth * .4f, 144.dp, profileLimit - textHeight).coerceAtLeast(48.dp)
+            val profileHeight = avatarSize + textHeight
+            Column(
+                modifier = Modifier.width(profileWidth).align(if (sideBySide) Alignment.CenterStart else Alignment.TopCenter),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                UIAvatar(
+                    value = assistant.avatar,
+                    name = name,
+                    size = avatarSize,
+                    onUpdate = { vm.update(assistant.copy(avatar = it)) },
+                    modifier = Modifier.heroAnimation("assistant_${assistant.id}"),
+                )
+                Column(
+                    modifier = Modifier.fillMaxWidth().clickable { nameState.open(assistant.name) },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        name, style = titleStyle, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    if (previewLines > 0) {
+                        Text(
+                            promptPreview, style = previewStyle, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = previewLines, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            }
+            val optionsTop = if (sideBySide) 0.dp else profileHeight
+            val optionsHeight = minOf(maxHeight - optionsTop, 54.dp * rowCount)
+            val inline = (optionsHeight - dividers) / rowCount < 44.dp * density.fontScale
+            val minimumHeight = maxOf(26.dp, with(density) { MaterialTheme.typography.bodyMedium.lineHeight.toDp() }) * rowCount + dividers
+            val options = if (optionsHeight < minimumHeight) {
+                Modifier.verticalScroll(rememberScrollState()).height(minimumHeight)
+            } else Modifier.fillMaxSize()
             Surface(
-                shape = RoundedCornerShape(CardGroupCorner),
-                color = CustomColors.listItemColors.containerColor,
+                modifier = Modifier.padding(start = if (sideBySide) profileWidth + AppSpacing.sm else 0.dp, top = optionsTop)
+                    .heightIn(max = 54.dp * rowCount),
+                shape = MaterialTheme.shapes.medium,
+                color = Color.Transparent,
+                contentColor = MaterialTheme.colorScheme.onSurface,
                 border = amoledOutlineBorder(),
             ) {
-                Column(Modifier.fillMaxSize()) {
+                Column(options.finish(face.group, MaterialTheme.shapes.medium, rim = face.rim, light = face.light)) {
                     @Composable
-                    fun Link(icon: ImageVector, label: Int, screen: Screen, summary: String) {
+                    fun Link(icon: Glyph, screen: Screen, summary: String) {
                         Row(
                             Modifier.fillMaxWidth().weight(1f).clickable { navController.navigate(screen) }
                                 .padding(horizontal = AppSpacing.sm),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Icon(icon, null, modifier = Modifier.size(21.dp))
+                            GlyphIcon(icon, null, size = 26.dp)
 
                             val content: @Composable () -> Unit = {
                                 Text(
-                                    stringResource(label),
+                                    stringResource(icon.label),
                                     style = MaterialTheme.typography.bodyMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -280,27 +315,27 @@ fun AssistantDetailPage(id: String) {
                         else -> "$model · $binding"
                     }
                     Link(
-                        HugeIcons.Settings03, R.string.assistant_page_tab_basic, Screen.AssistantBasic(id),
+                        Glyphs.AssistantBasic, Screen.AssistantBasic(id),
                         if (assistant.enabled) basic else stringResource(R.string.assistant_page_disabled_tag) + " · " + basic,
                     )
                     CardGroupDivider()
                     val promptSummary = stringResource(R.string.assistant_detail_prompts, prompts, regexes)
                     Link(
-                        HugeIcons.Message02, R.string.assistant_page_tab_prompt, Screen.AssistantPrompt(id),
+                        Glyphs.AssistantPrompt, Screen.AssistantPrompt(id),
                         if (assistant.tavernMode) stringResource(R.string.assistant_page_tavern_mode) + " · " + promptSummary
                         else promptSummary,
                     )
                     CardGroupDivider()
                     val extensionSummary = stringResource(R.string.assistant_detail_active_count, extensions)
                     Link(
-                        HugeIcons.Puzzle, R.string.assistant_page_tab_extensions, Screen.AssistantInjections(id),
+                        Glyphs.AssistantExtensions, Screen.AssistantInjections(id),
                         if (assistant.allowConversationPromptInjection) {
                             extensionSummary + " · " + stringResource(R.string.assistant_detail_per_chat)
                         } else extensionSummary,
                     )
                     CardGroupDivider()
                     Link(
-                        HugeIcons.Brain02, R.string.assistant_page_tab_memory, Screen.AssistantMemory(id),
+                        Glyphs.AssistantMemory, Screen.AssistantMemory(id),
                         when {
                             !assistant.enableMemory -> stringResource(R.string.assistant_detail_memory_off)
                             assistant.useGlobalMemory -> stringResource(R.string.assistant_detail_memory_global, globalMemoryCount)
@@ -309,12 +344,12 @@ fun AssistantDetailPage(id: String) {
                     )
                     CardGroupDivider()
                     Link(
-                        HugeIcons.DashboardSquare02, R.string.board_assistant_default,
+                        Glyphs.AssistantBoard,
                         Screen.BoardLibrary(assistantId = id), assistantDefaultBoardName(id),
                     )
                     CardGroupDivider()
                     Link(
-                        HugeIcons.Code, R.string.assistant_page_tab_request, Screen.AssistantRequest(id),
+                        Glyphs.AssistantRequest, Screen.AssistantRequest(id),
                         stringResource(
                             R.string.assistant_detail_request,
                             assistant.customHeaders.count { it.name.isNotBlank() },
@@ -323,7 +358,7 @@ fun AssistantDetailPage(id: String) {
                     )
                     CardGroupDivider()
                     Link(
-                        HugeIcons.Wrench01, R.string.assistant_page_tab_mcp, Screen.AssistantMcp(id),
+                        Glyphs.AssistantMcp, Screen.AssistantMcp(id),
                         stringResource(
                             R.string.assistant_detail_mcp, servers.size,
                             servers.sumOf { server -> server.commonOptions.tools.count { it.enable } },
@@ -331,14 +366,14 @@ fun AssistantDetailPage(id: String) {
                     )
                     CardGroupDivider()
                     Link(
-                        HugeIcons.BookOpen01, R.string.assistant_page_tab_local_tools, Screen.AssistantLocalTool(id),
+                        Glyphs.AssistantTools, Screen.AssistantLocalTool(id),
                         stringResource(R.string.assistant_detail_active_count, assistant.localTools.distinct().size),
                     )
                     if (!creator) {
                         CardGroupDivider()
                         val subagentModel = assistant.subagents.genericDefaultsFor(workspace).modelId
                         Link(
-                            HugeIcons.Message02, R.string.dispatch_generic, Screen.AssistantGenericSubagent(id),
+                            Glyphs.AssistantSpecialists, Screen.AssistantGenericSubagent(id),
                             if (defaultChat.allowsGenericSubagent(assistant)) {
                                 stringResource(
                                     R.string.assistant_detail_active_model,

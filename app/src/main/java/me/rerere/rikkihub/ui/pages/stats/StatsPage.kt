@@ -1,9 +1,10 @@
 package me.rerere.rikkihub.ui.pages.stats
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import me.rerere.rikkihub.ui.components.ui.AppBarAction
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.hugeicons.stroke.Delete01
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
@@ -26,16 +27,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -109,7 +110,7 @@ fun StatsPage(vm: StatsVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.stats_page_title)) },
                 navigationIcon = { BackButton() },
                 actions = {
@@ -118,15 +119,13 @@ fun StatsPage(vm: StatsVM = koinViewModel()) {
                     }) {
                         me.rerere.rikkihub.ui.pages.setting.components.SiwcUsageLink()
                     }
-                    TextButton(onClick = vm::refresh, enabled = !stats.isRefreshing) {
+                    AppBarAction(onClick = vm::refresh, enabled = !stats.isRefreshing) {
                         Text(stringResource(R.string.stats_refresh))
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { padding ->
         val report = stats.report
         if (stats.failed) {
@@ -191,7 +190,7 @@ private fun RangeSelector(range: UsageRange, onChange: (UsageRange) -> Unit) {
             SegmentedButton(
                 selected = value == range,
                 onClick = { onChange(value) },
-                shape = SegmentedButtonDefaults.itemShape(index, options.size),
+                shape = segmentShape(index, options.size),
                 label = { Text(label, maxLines = 1) },
             )
         }

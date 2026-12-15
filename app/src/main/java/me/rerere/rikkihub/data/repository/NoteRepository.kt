@@ -14,14 +14,14 @@ import me.rerere.rikkihub.data.db.entity.NoteEntity
 import kotlin.uuid.Uuid
 
 class NoteRepository(private val dao: NoteDAO, private val scope: CoroutineScope) {
-    private class Pending(val content: String) {
-        lateinit var timer: Job
+    private class Pending(val content: String, val insert: Boolean) {
+        var timer: Job? = null
     }
 
     private val lock = Any()
     private val pending = mutableMapOf<String, Pending>()
-    private val writes = mutableMapOf<String, Deferred<Int>>()
-    private val openEditors = linkedMapOf<Any, String>()
+    private val writes = mutableMapOf<String, Deferred<Unit>>()
+    private val openEditors = linkedMapOf<Any, String?>()
     private val _currentNoteId = MutableStateFlow<String?>(null)
     val currentNoteId = _currentNoteId.asStateFlow()
 
@@ -46,23 +46,27 @@ class NoteRepository(private val dao: NoteDAO, private val scope: CoroutineScope
         dao.deleteById(id)
     }
 
-    fun editorOpened(owner: Any, id: String) = synchronized(lock) {
+    fun editorOpened(owner: Any, id: String?) = synchronized(lock) {
         openEditors[owner] = id
-        _currentNoteId.value = id
+        _currentNoteId.value = openEditors.values.lastOrNull()
     }
 
     fun editorClosed(owner: Any) {
         synchronized(lock) {
-            val id = openEditors.remove(owner) ?: return
+            val id = openEditors.remove(owner)
             _currentNoteId.value = openEditors.values.lastOrNull()
-            startWrite(id)
+            if (id != null) startWrite(id)
         }
     }
 
-    fun save(id: String, content: String) = synchronized(lock) {
+    fun save(id: String, content: String, insert: Boolean = false) = synchronized(lock) {
         pending.remove(id)?.timer?.cancel()
-        val edit = Pending(content)
+        val edit = Pending(content, insert)
         pending[id] = edit
+        if (insert) {
+            startWrite(id)
+            return@synchronized
+        }
         edit.timer = scope.launch {
             delay(300)
             synchronized(lock) {
@@ -83,13 +87,18 @@ class NoteRepository(private val dao: NoteDAO, private val scope: CoroutineScope
     }
 
     // Only the delay is cancelled. Once dispatched, writes for this ID finish in submission order.
-    private fun startWrite(id: String): Deferred<Int>? {
+    private fun startWrite(id: String): Deferred<Unit>? {
         val previous = writes[id]
         val edit = pending.remove(id) ?: return previous
-        edit.timer.cancel()
-        val write = scope.async {
+        edit.timer?.cancel()
+        val write = scope.async<Unit> {
             previous?.join()
-            dao.updateContentIfExists(id, edit.content, System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            if (edit.insert) {
+                dao.insert(NoteEntity(id, edit.content, createdAt = now, updatedAt = now))
+            } else {
+                dao.updateContentIfExists(id, edit.content, now)
+            }
         }
         writes[id] = write
         write.invokeOnCompletion {

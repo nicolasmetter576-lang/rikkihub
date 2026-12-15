@@ -1,0 +1,305 @@
+package me.rerere.rikkihub.web.routes
+
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.withCharset
+import io.ktor.server.application.ApplicationCall
+import io.ktor.server.request.receive
+import io.ktor.server.response.header
+import io.ktor.server.response.respond
+import io.ktor.server.response.respondOutputStream
+import io.ktor.server.routing.Route
+import io.ktor.server.routing.get
+import io.ktor.server.routing.post
+import io.ktor.server.routing.route
+import kotlinx.coroutines.flow.first
+import kotlinx.serialization.Serializable
+import me.rerere.rikkihub.data.board.WorkLedger
+import me.rerere.rikkihub.data.board.WorkAction
+import me.rerere.rikkihub.data.board.WorkCoverage
+import me.rerere.rikkihub.data.board.WorkDiagnosis
+import me.rerere.rikkihub.data.board.WorkKind
+import me.rerere.rikkihub.data.board.WorkStage
+import me.rerere.rikkihub.data.board.WorkStatus
+import me.rerere.rikkihub.data.board.WorkTask
+import me.rerere.rikkihub.data.board.WorkVersion
+import me.rerere.rikkihub.data.board.actions
+import me.rerere.rikkihub.data.board.diagnose
+import me.rerere.rikkihub.data.board.workErrorCode
+import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
+import me.rerere.rikkihub.data.repository.ConversationRepository
+import me.rerere.rikkihub.service.ChatService
+import me.rerere.rikkihub.web.BadRequestException
+import me.rerere.rikkihub.web.ConflictException
+import me.rerere.rikkihub.web.NotFoundException
+import me.rerere.rikkihub.web.WebAuthConfig
+import me.rerere.rikkihub.web.WebCliControlForbiddenException
+import me.rerere.rikkihub.web.canAccessConversationDetails
+
+// Do not serialize a task or attempt directly. Leases, dispatch inputs and connection
+// identities are internal. Large content is read separately by immutable version.
+@Serializable
+internal data class WebWorkTask(
+    val id: String,
+    val conversationId: String,
+    val anchor: String,
+    val role: String,
+    val label: String,
+    val backend: String,
+    val status: WorkStatus,
+    val attempt: Int,
+    val revision: Long,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val parentId: String?,
+    val controlParentId: String?,
+    val waitIds: List<String>,
+    val waitAny: Boolean,
+    val questionId: String?,
+    val independent: Boolean,
+    val autoWake: Boolean,
+    val pauseRequested: Boolean,
+    val resumeStatus: WorkStatus?,
+    val error: String?,
+    val inputId: String,
+    val resultId: String?,
+    val draftId: String?,
+    val actions: List<WorkAction>,
+)
+
+internal fun webWorkTasks(tasks: List<WorkTask>): List<WebWorkTask> {
+    val byId = tasks.associateBy { it.id }
+    val parents = mutableSetOf<String>()
+    for (task in tasks) {
+        if (task.status.terminal) continue
+        var parent = task.controlParentId
+        while (parent != null && parents.add(parent)) parent = byId[parent]?.controlParentId
+    }
+    return tasks.map {
+        WebWorkTask(
+            it.id, it.conversationId, it.anchor, it.role, it.label, it.backend, it.status,
+            it.attempt, it.revision, it.createdAt, it.updatedAt, it.parentId, it.controlParentId,
+            it.waitIds, it.waitAny, it.questionId, it.independent, it.autoWake, it.pauseRequested, it.resumeStatus,
+            it.error.workErrorCode(), it.inputId, it.resultId, it.draftId, it.actions(it.id in parents),
+        )
+    }
+}
+
+@Serializable
+private data class WebAttempt(
+    val attempt: Int, val status: WorkStatus, val startedAt: Long, val finishedAt: Long?,
+    val waitIds: List<String>, val steps: Int, val tokens: Long?, val cost: Double?, val error: String?,
+)
+
+@Serializable
+private data class WebOperation(
+    val attempt: Int, val name: String, val stage: WorkStage, val createdAt: Long,
+    val updatedAt: Long, val scope: String, val error: String?,
+)
+
+@Serializable
+private data class WebDelivery(
+    val id: String, val senderId: String?, val targetId: String, val kind: WorkKind, val stage: WorkStage,
+    val versionId: String?, val questionId: String?, val wake: Boolean, val attempt: Int?, val error: String?,
+    val coverage: WorkCoverage, val sentBytes: Long?, val createdAt: Long, val updatedAt: Long,
+    val sentAt: Long?, val receivedAt: Long?, val awakenedAt: Long?, val processedAt: Long?,
+)
+
+@Serializable
+private data class WebWorkDetail(
+    val attempts: List<WebAttempt>,
+    val operations: List<WebOperation>,
+    val deliveries: List<WebDelivery>,
+    val files: List<WorkVersion>,
+    val diagnosis: WorkDiagnosis?,
+)
+
+@Serializable
+private data class ControlRequest(
+    val operationId: String,
+    val attempt: Int,
+    val revision: Long,
+    val action: WorkAction,
+    val scope: Map<String, Long>? = null,
+)
+
+@Serializable
+private data class Instruction(
+    val operationId: String, val attempt: Int, val revision: Long, val text: String,
+)
+
+@Serializable
+private data class DocumentSave(
+    val conversationId: String, val label: String, val text: String, val previousId: String? = null,
+)
+
+@Serializable
+private data class TargetChat(val id: String, val title: String, val recipient: WorkLedger.Recipient)
+
+@Serializable
+private data class DocumentTarget(
+    val conversationId: String, val recipient: WorkLedger.Recipient, val companion: Boolean = false, val operationId: String,
+)
+
+internal fun Route.workRoutes(
+    chat: ChatService,
+    conversations: ConversationRepository,
+    auth: () -> WebAuthConfig,
+) {
+    val work = chat.work ?: return
+    val ledger = work.ledger
+
+    fun ApplicationCall.requireAccess() {
+        response.header(HttpHeaders.CacheControl, "private, no-store")
+        if (!canAccessConversationDetails(auth())) throw WebCliControlForbiddenException()
+    }
+
+    suspend fun ApplicationCall.task(): WorkTask {
+        requireAccess()
+        return ledger.get(parameters["task"].toUuid("task id").toString())
+            ?: throw NotFoundException("Task unavailable")
+    }
+
+    suspend fun ApplicationCall.version(): WorkVersion {
+        requireAccess()
+        return ledger.version(parameters["version"].toUuid("version id").toString())
+            ?.takeIf { it.kind in setOf("DOCUMENT", "INPUT", "DRAFT", "MESSAGE") }
+            ?: throw NotFoundException("Version unavailable")
+    }
+
+    suspend fun target(id: String): String {
+        val uuid = id.toUuid("conversation id")
+        if (!conversations.existsConversationById(uuid)) throw NotFoundException("Conversation not found")
+        return uuid.toString()
+    }
+
+    suspend fun ApplicationCall.accepted(ok: Boolean) {
+        if (!ok) throw ConflictException("Work changed. Refresh before acting.")
+        respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+    }
+
+    route("/work") {
+        get {
+            call.requireAccess()
+            val conversationId = call.request.queryParameters["conversationId"]?.toUuid("conversation id")
+            val tasks = if (conversationId == null) ledger.active() else ledger.list(conversationId.toString())
+            call.respond(webWorkTasks(tasks))
+        }
+        get("/recovery") {
+            call.requireAccess()
+            call.respond(webWorkTasks(ledger.pendingRecovery()))
+        }
+        route("/tasks/{task}") {
+            get {
+                val task = call.task()
+                val rawOperations = ledger.operations(task.id)
+                val rawDeliveries = ledger.deliveries(task.id)
+                val attempts = ledger.attempts(task.id).map {
+                    WebAttempt(it.attempt, it.status, it.startedAt, it.finishedAt, it.waitIds, it.steps, it.tokens, it.cost, it.error.workErrorCode())
+                }
+                val operations = rawOperations.map {
+                    WebOperation(it.attempt, it.name, it.stage, it.createdAt, it.updatedAt, it.scope, it.error.workErrorCode())
+                }
+                val deliveries = rawDeliveries.map {
+                    WebDelivery(
+                        it.id, it.senderId, it.targetId, it.kind, it.stage, it.versionId, it.questionId,
+                        it.wake, it.attempt, it.error.workErrorCode(), it.coverage, it.sentBytes, it.createdAt,
+                        it.updatedAt, it.sentAt, it.receivedAt, it.awakenedAt, it.processedAt,
+                    )
+                }
+                call.respond(WebWorkDetail(
+                    attempts, operations, deliveries, ledger.files(task.id), task.diagnose(rawDeliveries, rawOperations),
+                ))
+            }
+            get("/tree") {
+                val task = call.task()
+                call.respond(webWorkTasks(ledger.previewTree(task.id)))
+            }
+            post("/control") {
+                call.requireAccess()
+                val request = call.receive<ControlRequest>()
+                val task = call.task()
+                val operation = request.operationId.toUuid("operation id").toString()
+                if ((request.action == WorkAction.STOP_TREE) != (request.scope != null)) {
+                    throw BadRequestException("Tree scope required only for recursive stop")
+                }
+                // The ledger checks the recorded operation before checking the current revision.
+                call.accepted(work.control(
+                    task.copy(attempt = request.attempt, revision = request.revision),
+                    operation, request.action, request.scope,
+                ))
+            }
+            post("/instruct") {
+                call.requireAccess()
+                val request = call.receive<Instruction>()
+                val task = call.task()
+                if (request.text.isBlank()) throw BadRequestException("Empty instruction")
+                call.accepted(work.instruct(
+                    task.copy(attempt = request.attempt, revision = request.revision),
+                    request.text, request.operationId.toUuid("operation id").toString(),
+                ))
+            }
+        }
+        get("/targets") {
+            call.requireAccess()
+            val assistant = call.request.queryParameters["assistantId"].toUuid("assistant id")
+            if (CreatorAssistantDefinition.isCreator(assistant)) throw BadRequestException("Invalid recipient")
+            val chats = conversations.getConversationsOfAssistant(assistant).first()
+            call.respond(chats.map { TargetChat(it.id.toString(), it.title, WorkLedger.Recipient(it)) })
+        }
+        get("/documents") {
+            call.requireAccess()
+            val id = call.request.queryParameters["conversationId"]?.toUuid("conversation id")
+            call.respond(ledger.versions(id?.toString()))
+        }
+        post("/documents") {
+            call.requireAccess()
+            val request = call.receive<DocumentSave>()
+            call.requireAccess()
+            if (request.label.isBlank()) throw BadRequestException("Missing document name")
+            val id = request.conversationId
+            if (request.previousId == null && id.isNotEmpty()) target(id)
+            if (request.previousId != null) {
+                val previous = ledger.version(request.previousId)
+                if (previous == null || previous.kind != "DOCUMENT" || previous.conversationId != id) {
+                    throw ConflictException("Document owner changed")
+                }
+            }
+            call.respond(ledger.save(id, request.label, request.text, request.previousId))
+        }
+        route("/versions/{version}") {
+            get {
+                call.respond(call.version())
+            }
+            get("/content") {
+                val version = call.version()
+                call.response.header("X-Content-Type-Options", "nosniff")
+                if (call.request.queryParameters["download"] == "true") {
+                    call.response.header(HttpHeaders.ContentDisposition, "attachment; filename=\"work-${version.id}.txt\"")
+                }
+                call.respondOutputStream(
+                    contentType = ContentType.Text.Plain.withCharset(Charsets.UTF_8),
+                    contentLength = version.bytes,
+                ) {
+                    ledger.copyTo(version.id, this)
+                }
+            }
+            for (action in listOf("reference", "transfer")) {
+                post("/$action") {
+                    call.requireAccess()
+                    val request = call.receive<DocumentTarget>()
+                    val version = call.version()
+                    if (version.kind != "DOCUMENT") throw BadRequestException("A published document is required")
+                    val id = target(request.conversationId)
+                    val operation = request.operationId.toUuid("operation id").toString()
+                    call.accepted(if (action == "reference") {
+                        ledger.reference(id, version.id, request.recipient)
+                    } else {
+                        work.transfer(version.id, id, request.recipient, request.companion, operation)
+                    })
+                }
+            }
+        }
+    }
+}

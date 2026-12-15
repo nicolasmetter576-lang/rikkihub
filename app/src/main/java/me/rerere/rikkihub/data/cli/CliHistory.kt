@@ -378,7 +378,7 @@ class CliHistory(private val root: File) {
                 },
             )
             val tools = AcpLocalBridge.buildExposedTools(listOf(tool))
-            val sheet = AcpLocalBridge.buildToolCheatSheet(tools, server)
+            val sheet = AcpLocalBridge.buildToolCheatSheet(tools, server, managed = true)
             val count = pages["draft"]?.size ?: 0
             val notePages = pages["notes"]?.size ?: 0
             fun instructions(historyPages: Int) = buildString {
@@ -442,6 +442,7 @@ class CliHistory(private val root: File) {
             entries: List<CliPrompts.TranscriptEntry>,
             userNotes: String? = null,
             maxBytes: Int = INLINE_HISTORY_MAX_BYTES,
+            disabledTools: Set<String> = emptySet(),
         ): InlineHistoryResult {
             if (entries.isEmpty()) return InlineHistoryResult("", truncated = false, totalEntries = 0)
             val prefix = buildString {
@@ -497,7 +498,9 @@ class CliHistory(private val root: File) {
             val omittedEnd = (firstTailNum?.minus(1) ?: entries.last().number).coerceAtLeast(omittedStart)
             val hasOmitted = !allFit && entries.size > 1 && (firstTailNum == null || firstTailNum > 2)
             val omittedRange = if (hasOmitted) omittedStart..omittedEnd else null
-            val notice = if (omittedRange != null) {
+            val notice = if (omittedRange != null && "rk__history_read" in disabledTools) {
+                "[Earlier messages #${omittedRange.first}..#${omittedRange.last} were omitted. History lookup is disabled.]\n\n"
+            } else if (omittedRange != null) {
                 "[Earlier messages #${omittedRange.first}..#${omittedRange.last} (of ${entries.size} total) were omitted to stay within context budget. " +
                     "If you need any of them, call `call_mcp_tool(ServerName=\"${AcpLocalBridge.SERVER_NAME}\", ToolName=\"${AcpLocalBridge.NATIVE_PREFIX}history_read\", Arguments={\"fromIndex\":${omittedRange.first},\"toIndex\":${omittedRange.last}})`]\n\n"
             } else {

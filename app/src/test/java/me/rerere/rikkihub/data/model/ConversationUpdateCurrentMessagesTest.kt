@@ -21,6 +21,17 @@ class ConversationUpdateCurrentMessagesTest {
     private val Conversation.shape get() = messageNodes.map { node -> node.messages.map { it.toText() } }
 
     @Test
+    fun resumingAnEarlierReplyKeepsAQuestionAppendedWhileWaiting() {
+        val first = user("A")
+        val waiting = reply("accepted")
+        val question = user("B")
+        val latest = conversationOf(first, waiting, question, reply("answer B"))
+        val resumed = latest.updateStreamReply(latest.messageNodes.take(1), reply("result A", waiting.id))
+        assertEquals(listOf("A", "result A", "B", "answer B"), resumed.texts)
+        assertSame(latest.messageNodes[3], resumed.messageNodes[3])
+    }
+
+    @Test
     fun `streaming appends a reply node, then rewrites it and keeps earlier nodes as they are`() {
         val u1 = user("u1")
         val a1 = reply("a1")

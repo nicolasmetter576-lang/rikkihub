@@ -1,20 +1,15 @@
+import { AppearanceIcon, type IconSlot } from "~/components/appearance-icon";
 import * as React from "react";
 import { useMutation } from "@tanstack/react-query";
 
 import {
   ArrowUp,
-  BarChart3,
-  ChevronDown,
-  Eraser,
   File,
   FileDown,
-  Flame,
-  FolderOpen,
   Image,
   LoaderCircle,
   MessageSquarePlus,
   MessageSquareText,
-  Shrink,
   Mic,
   Plus,
   Square,
@@ -53,6 +48,7 @@ import { Textarea } from "~/components/ui/textarea";
 import { resolveFileUrl } from "~/lib/files";
 import { cn } from "~/lib/utils";
 import { createLongPress } from "@overlay/lib/long-press";
+import { useStopPress } from "~/hooks/use-work";
 import { FileManagerPickDialog } from "@overlay/components/file-manager/file-manager-pick-dialog";
 import { updateQubaguConfig } from "@overlay/lib/qubagu";
 import { useWorkspaceFileCompletion } from "@overlay/hooks/use-workspace-file-completion";
@@ -110,6 +106,7 @@ export interface ChatInputProps {
   onSendNoAnswer?: () => Promise<void> | void;
   companion?: { label: string; disabled: boolean; send: () => Promise<void> };
   onStop?: () => Promise<void> | void;
+  stopTree?: { key: string; preview: () => void };
   onCancelEdit?: () => void;
   onSuggestionClick?: (suggestion: string) => void;
   onExportConversation?: (includeReasoning: boolean) => void;
@@ -134,7 +131,7 @@ const MORE_TILE_CLASS = "h-auto min-h-20 flex-col gap-2 rounded-xl bg-muted px-1
  * With [checked] it is a switch tile and is highlighted while on.
  */
 function MoreTile({
-  icon: Icon,
+  icon,
   label,
   testId,
   disabled,
@@ -142,7 +139,7 @@ function MoreTile({
   onClick,
   onOpenSettings,
 }: {
-  icon: React.ComponentType<{ className?: string }>;
+  icon: IconSlot;
   label: string;
   testId: string;
   disabled: boolean;
@@ -181,7 +178,7 @@ function MoreTile({
         onOpenSettings();
       }}
     >
-      <Icon className="size-6" />
+      <AppearanceIcon slot={icon} className="size-6" />
       <span className="max-w-full truncate">{label}</span>
     </Button>
   );
@@ -199,7 +196,7 @@ function SettingToggleTile({
 }: {
   enabled: boolean;
   update: (next: boolean) => Promise<unknown>;
-  icon: React.ComponentType<{ className?: string }>;
+  icon: IconSlot;
   label: string;
   testId: string;
   disabled: boolean;
@@ -230,7 +227,7 @@ function CacheKeepAliveTile({ disabled, onOpenSettings }: { disabled: boolean; o
     <SettingToggleTile
       enabled={enabled}
       update={(next) => updateCacheKeepAlive({ enabled: next })}
-      icon={Flame}
+      icon="tool/cache"
       label={t("chat.cache_warm_menu")}
       testId="chat-more-cache-keep-alive"
       disabled={disabled}
@@ -252,7 +249,7 @@ function QubaguTile({ disabled, onOpenSettings }: { disabled: boolean; onOpenSet
           }
         })
       }
-      icon={Eraser}
+      icon="tool/qubagu"
       label={t("chat.qubagu_menu")}
       testId="chat-more-qubagu"
       disabled={disabled}
@@ -344,15 +341,13 @@ function partLabel(part: UIMessagePart, t: (key: string) => string): string {
 function partIcon(part: UIMessagePart) {
   switch (part.type) {
     case "image":
-      return <Image className="size-3.5" />;
+      return <AppearanceIcon slot="tool/image" fallback={Image} className="size-3.5" />;
     case "video":
       return <Video className="size-3.5" />;
     case "audio":
       return <Mic className="size-3.5" />;
-    case "document":
-      return <File className="size-3.5" />;
     default:
-      return <File className="size-3.5" />;
+      return <AppearanceIcon slot="tool/file_text" fallback={File} className="size-3.5" />;
   }
 }
 
@@ -389,6 +384,7 @@ function ChatInputInner({
   onSendNoAnswer,
   companion,
   onStop,
+  stopTree,
   onCancelEdit,
   onSuggestionClick,
   onExportConversation,
@@ -444,6 +440,7 @@ function ChatInputInner({
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
+  const [removingPart, setRemovingPart] = React.useState<UIMessagePart | null>(null);
   const [uploading, setUploading] = React.useState(false);
   const [uploadMenuOpen, setUploadMenuOpen] = React.useState(false);
   const [fileManagerOpen, setFileManagerOpen] = React.useState(false);
@@ -490,7 +487,8 @@ function ChatInputInner({
     const key = draftKey;
     return () =>
       polisher.detach((original) => {
-        if (key) useChatInputStore.getState().setText(key, original);
+        const store = useChatInputStore.getState();
+        if (key && store.drafts[key]) store.setText(key, original);
       });
   }, [polisher, draftKey]);
   const polishModel = resolvePromptPolishModel(settings, currentAssistant?.chatModelId ?? null);
@@ -505,7 +503,7 @@ function ChatInputInner({
   const completion = useWorkspaceFileCompletion({
     workspaceId,
     cwd: conversation?.workspaceCwd ?? null,
-    enabled: ready && !disabled && workspaceId != null && !composing,
+    enabled: ready && !disabled && !(isEditing && submitting) && workspaceId != null && !composing,
     textareaRef,
     onApplyValue: React.useCallback(
       (nextText: string, nextCaret: number) => {
@@ -555,7 +553,7 @@ function ChatInputInner({
 
   // 与 App 一致：生成中有输入 → 发送（消息进入队列）；生成中无输入 → 停止
   const canStop = ready && Boolean(onStop) && isGenerating && isEmpty && !disabled;
-  const canSend = ready && !disabled && !isEmpty && (!phoneOnly || isEditing);
+  const canSend = ready && !disabled && !removingPart && !isEmpty && (!phoneOnly || isEditing);
   const canUpload = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canSwitchModel = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canUseQuickMessage = ready && !disabled && !uploading && !submitting && !polishing;
@@ -767,6 +765,9 @@ function ChatInputInner({
     }
   }, [actionDisabled, canSend, canStop, handleWebCliInput, onSend, onStop, t]);
 
+  const primaryPress = useStopPress(canStop ? stopTree?.key : undefined,
+    () => void handlePrimaryAction(), canStop ? stopTree?.preview : undefined);
+
   const handleSecondaryAction = React.useCallback(async (direct = false) => {
     if (secondaryDisabled || !onSendNoAnswer) {
       return;
@@ -973,7 +974,7 @@ function ChatInputInner({
   return (
     <div
       className={cn(
-        "bg-background/95 backdrop-blur supports-backdrop-filter:bg-background/60",
+        "rk-input-dock",
         adaptiveToolbar && "@container/composer",
         className,
       )}
@@ -986,7 +987,7 @@ function ChatInputInner({
       >
         <div
           className={cn(
-            "relative flex flex-col gap-2 rounded-3xl border border-border/60 bg-muted/50 p-2.5 transition-colors focus-within:border-border",
+            "rk-composer relative flex flex-col gap-1 p-2.5 transition-colors",
             dragActive && "border-primary/40 bg-primary/5 ring-2 ring-primary/30",
           )}
           onDragEnter={handleDragEnter}
@@ -1084,7 +1085,7 @@ function ChatInputInner({
                 return (
                   <div
                     key={key}
-                    className="group inline-flex max-w-[220px] items-center gap-1 rounded-full border bg-background/80 px-2 py-1 text-xs"
+                    className="group inline-flex max-w-[220px] items-center gap-1 rounded-md border bg-background/80 px-2 py-1 text-xs"
                   >
                     {part.type === "image" ? (
                       <img
@@ -1099,6 +1100,7 @@ function ChatInputInner({
                     {codex && part.type === "image" && draftKey && (codex.original || part.originalDetail) && (
                       <button type="button" aria-pressed={!!part.originalDetail}
                         className="shrink-0 text-xs aria-pressed:font-semibold aria-pressed:text-primary"
+                        disabled={disabled || submitting || removingPart !== null}
                         onClick={() => useChatInputStore.setState(({ drafts }) => {
                           const draft = drafts[draftKey];
                           if (!draft || draft.parts[index] !== part) return {};
@@ -1108,14 +1110,15 @@ function ChatInputInner({
                         })}>{part.originalDetail ? "✓ " : ""}{codex.t("codex.original")}</button>
                     )}
                     <button
+                      aria-label={t("chat.remove_attachment", { name: partLabel(part, t) })}
+                      disabled={!ready || disabled || isGenerating || submitting || removingPart !== null}
                       className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
                       onClick={async () => {
-                        if (!ready || disabled || isGenerating || submitting) return;
-
                         const fileId = getPartFileId(part);
                         if (fileId != null && (shouldDeleteFileOnRemove?.(part) ?? true)) {
+                          setRemovingPart(part);
                           try {
-                            await api.delete<{ status: string }>(`files/${fileId}`);
+                            await api.delete<{ status: string }>(`files/${fileId}`, { retry: 0 });
                           } catch (deleteError) {
                             const message =
                               deleteError instanceof Error
@@ -1123,6 +1126,8 @@ function ChatInputInner({
                                 : t("chat.delete_attachment_failed");
                             setError(message);
                             return;
+                          } finally {
+                            setRemovingPart(null);
                           }
                         }
 
@@ -1130,7 +1135,7 @@ function ChatInputInner({
                       }}
                       type="button"
                     >
-                      <X className="size-3" />
+                      {removingPart === part ? <LoaderCircle className="size-3 animate-spin" /> : <X className="size-3" />}
                     </button>
                   </div>
                 );
@@ -1160,7 +1165,7 @@ function ChatInputInner({
           <Textarea
             ref={textareaRef}
             value={value}
-            readOnly={polishing}
+            readOnly={polishing || (isEditing && submitting)}
             onChange={handleTextChange}
             onKeyDown={handleKeyDown}
             onSelect={() => completion.refresh()}
@@ -1189,7 +1194,7 @@ function ChatInputInner({
             }}
             placeholder={placeholder}
             disabled={!ready || disabled}
-            className="min-h-[64px] max-h-[200px] min-w-0 flex-1 resize-none border-0 bg-transparent dark:bg-transparent p-2 text-sm shadow-none focus-visible:ring-0"
+            className="min-h-[56px] max-h-[200px] min-w-0 flex-1 resize-none border-0 bg-transparent dark:bg-transparent p-2 text-sm shadow-none focus-visible:ring-0"
             rows={2}
           />
           </div>
@@ -1202,7 +1207,7 @@ function ChatInputInner({
           ) : null}
           <div
             className={cn(
-              "flex items-center",
+              "rk-composer-toolbar flex items-center",
               // Adaptive: the tool icons never shrink; once the space left beside them drops
               // under the send cluster's basis, that cluster wraps to its own row.
               adaptiveToolbar ? "flex-wrap gap-x-2 gap-y-1" : "justify-between gap-2",
@@ -1240,19 +1245,19 @@ function ChatInputInner({
                     data-testid="chat-more"
                     className="size-8 rounded-full text-muted-foreground hover:text-foreground"
                   >
-                    <Plus
-                      className={cn("size-4 transition-transform", uploadMenuOpen && "rotate-45")}
+                    <AppearanceIcon slot="tool/plus" fallback={Plus}
+                      className={cn("size-4 transition-transform", uploadMenuOpen && "[&.lucide]:rotate-45")}
                     />
                   </Button>
                 </PopoverTrigger>
                 <PopoverContent className="w-[min(92vw,24rem)] space-y-2 p-3" side="top" align="start">
                   <div className="grid grid-cols-4 gap-2" data-testid="chat-more-grid">
                     <Button variant="ghost" className={MORE_TILE_CLASS} onClick={() => imageInputRef.current?.click()}>
-                      <Image className="size-6" />
+                      <AppearanceIcon slot="tool/image" fallback={Image} className="size-6" />
                       <span className="max-w-full truncate">{t("chat.upload_image")}</span>
                     </Button>
                     <Button variant="ghost" className={MORE_TILE_CLASS} onClick={() => fileInputRef.current?.click()}>
-                      <File className="size-6" />
+                      <AppearanceIcon slot="tool/file_text" fallback={File} className="size-6" />
                       <span className="max-w-full truncate">{t("chat.upload_document")}</span>
                     </Button>
                     <Button
@@ -1264,7 +1269,7 @@ function ChatInputInner({
                         setFileManagerOpen(true);
                       }}
                     >
-                      <FolderOpen className="size-6" />
+                      <AppearanceIcon slot="tool/file_manager" className="size-6" />
                       <span className="max-w-full truncate">{t("chat.file_manager")}</span>
                     </Button>
                     {!isCliSession ? <ReasoningPickerButton disabled={!canSwitchModel} /> : null}
@@ -1287,7 +1292,7 @@ function ChatInputInner({
                       />
                     ) : null}
                     <MoreTile
-                      icon={MessageSquareText}
+                      icon="tool/prompt"
                       label={t("chat.prompt_menu")}
                       testId="chat-more-prompt"
                       disabled={!ready || disabled || !currentAssistant}
@@ -1302,7 +1307,7 @@ function ChatInputInner({
                     />
                     {onCompressConversation && (
                       <MoreTile
-                        icon={Shrink}
+                        icon="tool/compress"
                         label={t("chat.compress_conversation")}
                         testId="chat-more-compress"
                         disabled={false}
@@ -1314,7 +1319,7 @@ function ChatInputInner({
                     )}
                     {onOpenContextBreakdown && (
                       <MoreTile
-                        icon={BarChart3}
+                        icon="tool/usage"
                         label={t("chat.context_breakdown")}
                         testId="chat-input-context-breakdown"
                         disabled={false}
@@ -1428,7 +1433,7 @@ function ChatInputInner({
                     else if (polishState.phase === "done") polisher.undo();
                     else if (canPolish) void polisher.start();
                   }}
-                  disabled={polishState.phase === "idle" && !canPolish}
+                  disabled={(isEditing && (submitting || disabled)) || (polishState.phase === "idle" && !canPolish)}
                   size="icon"
                   variant="ghost"
                   className={cn(
@@ -1442,16 +1447,15 @@ function ChatInputInner({
                   ) : polishState.phase === "done" ? (
                     <Undo2 className="size-4" />
                   ) : (
-                    <WandSparkles className="size-4" />
+                    <AppearanceIcon slot="tool/wand_sparkles" fallback={WandSparkles} className="size-4" />
                   )}
                 </Button>
               ) : null}
               <Button
+                data-rk-send
                 aria-label={canStop ? t("chat.stop_generating") : t("chat.send")}
                 title={sendHint}
-                onClick={() => {
-                  void handlePrimaryAction();
-                }}
+                {...primaryPress}
                 disabled={actionDisabled}
                 size="icon"
                 className={cn(
@@ -1466,7 +1470,7 @@ function ChatInputInner({
                 ) : canStop ? (
                   <Square className="size-4" />
                 ) : (
-                  <ArrowUp className="size-4" />
+                  <AppearanceIcon slot="action/arrow_up" fallback={ArrowUp} className="size-4" />
                 )}
               </Button>
               {onSendNoAnswer && !isEditing ? (
@@ -1480,7 +1484,7 @@ function ChatInputInner({
                       variant="ghost"
                       className="size-9 shrink-0 rounded-full text-muted-foreground hover:text-foreground"
                     >
-                      <ChevronDown className="size-4" />
+                      <AppearanceIcon slot="action/send_options" className="size-4" />
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent side="top" align="end" className="min-w-48">

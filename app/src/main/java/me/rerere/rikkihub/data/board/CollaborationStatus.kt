@@ -65,6 +65,12 @@ internal class CollaborationStatus(private val context: Context?) {
         ?: "回复未完整结束，请重试"
     val agyIncomplete get() = context?.getString(R.string.collab_status_agy_incomplete)
         ?: "Antigravity 未完整结束本轮，请重试"
+    val partialReply get() = context?.getString(R.string.companion_partial_reply)
+        ?: "已回复，部分读取失败"
+    val toolProblem get() = context?.getString(R.string.companion_tool_problem)
+        ?: "部分工具调用未成功，继续前请核对已保存的改动。"
+    val noAnswer get() = context?.getString(R.string.companion_no_answer)
+        ?: "这次同步求助没有收到最终答复。"
     val replyFailed get() = context?.getString(R.string.collab_status_reply_failed)
         ?: "本轮未能正常结束，请检查模型、看板锁定或分支后重试。"
     val boardMissing get() = context?.getString(R.string.collab_status_board_missing)
@@ -139,8 +145,6 @@ internal class CollaborationStatus(private val context: Context?) {
         ?: "专家工具重名，请修改工具名称。"
     val approval get() = context?.getString(R.string.collab_status_approval)
         ?: "后台不能代替用户审批"
-    val syncTimeout get() = context?.getString(R.string.collab_status_sync_timeout)
-        ?: "等待超过 150 秒，已取消这次求助"
     val continueRequest get() = context?.getString(R.string.review_continue_request)
         ?: "请先核对已保存的改动，再继续处理上轮未完成的任务，不要重复操作。请在这里回复。"
     val busy get() = context?.getString(R.string.collab_status_busy)

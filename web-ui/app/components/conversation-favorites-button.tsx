@@ -32,7 +32,7 @@ export function filterFavorites(items: FavoriteItemDto[], query: string): Favori
 }
 
 export function ConversationFavoritesButton({ onSelect }: ConversationFavoritesButtonProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
   const [loading, setLoading] = React.useState(false);
@@ -204,7 +204,7 @@ export function ConversationFavoritesButton({ onSelect }: ConversationFavoritesB
                             {item.title || t("conversation_favorites.unnamed_conversation")}
                           </span>
                           <span className="shrink-0 text-xs text-muted-foreground">
-                            {formatRelativeTime(item.createdAt, t)}
+                            {formatRelativeTime(item.createdAt, t, i18n.language)}
                           </span>
                         </div>
                         {item.preview ? (

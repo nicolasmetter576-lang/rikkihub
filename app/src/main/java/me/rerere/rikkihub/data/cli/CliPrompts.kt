@@ -112,7 +112,13 @@ object CliPrompts {
 
     /** How a CLI turn gets the assistant's enabled skills ([entries]: the effective skills, in listing order). */
     data class SkillDelivery(val via: Via, val entries: List<CliSkills.Entry>) {
+        internal fun toolPrompt() = entries.joinToString("\n", prefix = "Skills (rk__use_skill)\n") {
+            "- ${it.skill.name} — ${it.skill.description.lineSequence().firstOrNull().orEmpty()}"
+        }
+
         enum class Via {
+            /** AGY discovers only the installed skills projected into this profile. */
+            NATIVE,
             /** The bridged `use_skill` tool. */
             TOOL,
             /** The workspace's `/skills` and `/builtin_skills` mounts. */
@@ -134,10 +140,15 @@ object CliPrompts {
         canReadFiles: Boolean,
         exposedTargets: Set<String>,
         filesScope: String?,
+        managed: Boolean = false,
+        excludedSkills: List<String> = emptyList(),
     ): SkillDelivery? {
-        val entries = CliSkills.layout(assistant.enabledSkills, allSkills).takeIf { it.isNotEmpty() } ?: return null
+        val enabled = if (managed) assistant.enabledSkills - excludedSkills.map(String::trim).toSet() -
+            AgyGuardConfig.BUILTIN_EXCLUDED_SKILLS.toSet() else assistant.enabledSkills
+        val entries = CliSkills.layout(enabled, allSkills).takeIf { it.isNotEmpty() } ?: return null
         val via = when {
             usesSharedWorkspace || !canReadFiles -> SkillDelivery.Via.TOOL
+            managed -> SkillDelivery.Via.NATIVE
             filesScope == null && "/skills" in exposedTargets -> SkillDelivery.Via.MOUNTS
             else -> SkillDelivery.Via.FOLDER
         }
@@ -163,6 +174,7 @@ object CliPrompts {
         bookPromptLanguage: BookPromptLanguage? = null,
         bridgedToolCheatSheet: String? = null,
         skillDelivery: SkillDelivery? = null,
+        managedTools: Set<String>? = null,
     ): String = rikkihubAppendixDetailed(
         assistant = assistant,
         settings = settings,
@@ -174,6 +186,7 @@ object CliPrompts {
         bookPromptLanguage = bookPromptLanguage,
         bridgedToolCheatSheet = bridgedToolCheatSheet,
         skillDelivery = skillDelivery,
+        managedTools = managedTools,
     ).first
 
     /** Same byte-exact text as [rikkihubAppendix], paired with ordered section metadata for transparent previews. */
@@ -188,6 +201,7 @@ object CliPrompts {
         bookPromptLanguage: BookPromptLanguage? = null,
         bridgedToolCheatSheet: String? = null,
         skillDelivery: SkillDelivery? = null,
+        managedTools: Set<String>? = null,
     ): Pair<String, List<PromptSection>> {
         val envSection = if (usesSharedWorkspace) {
             null
@@ -197,20 +211,39 @@ object CliPrompts {
                 if (filesScope == null) {
                     deviceDirectoryPromptLines(exposedTargets).trimEnd().takeIf { it.isNotBlank() }?.let(::add)
                     if ("/upload" in exposedTargets) add(UPLOAD_READ_ONLY_LINE)
-                    if (exposedTargets.isNotEmpty() || rootfsEnvironment != null) add(WORKSPACE_AGENTS_HINT)
+                    if (managedTools == null && (exposedTargets.isNotEmpty() || rootfsEnvironment != null)) add(WORKSPACE_AGENTS_HINT)
                 }
             }.joinToString("\n").takeIf { it.isNotBlank() }
         }
 
         val bookSection = if (!usesSharedWorkspace && bookPromptLanguage != null) {
-            buildCliBookPrompt(bookPromptLanguage)
+            when {
+                managedTools == null -> buildCliBookPrompt(bookPromptLanguage)
+                bookPromptLanguage == BookPromptLanguage.ZH ->
+                    "书稿和设定在 /workspace。已锁定的内容和 .book/ 元数据受保护，平行稿目录 .book/branches/ 除外。"
+                else -> "Manuscripts and notes are under /workspace. Locked text and .book/ metadata are protected except parallel drafts under .book/branches/."
+            }
         } else {
             null
         }
 
-        val memorySection = if (assistant.enableMemory) {
+        val memorySection = if (assistant.enableMemory && managedTools != null) {
+            val readable = "rk__memory_read" in managedTools
             buildString {
-                append(buildMemoryPrompt(memoryFiles, settings.toolOverrides).trimEnd())
+                for (file in memoryFiles) {
+                    if (file.path == MemoryFile.PROFILE_PATH || file.path == MemoryFile.PREFERENCES_PATH) {
+                        appendLine("<memory path=\"${file.path}\" version=\"${file.version}\">")
+                        appendLine(file.content)
+                        appendLine("</memory>")
+                    } else if (readable) {
+                        appendLine("${file.path} — ${file.description}")
+                    }
+                }
+            }.trimEnd()
+        } else if (assistant.enableMemory) {
+            buildString {
+                // The CLI bridge registers the original memory tool IDs, independently of API aliases.
+                append(buildMemoryPrompt(memoryFiles).trimEnd())
                 append("\n\n")
                 append(
                     "Note: Invoke memory tools through `call_mcp_tool(ServerName=\"${AcpLocalBridge.SERVER_NAME}\", ToolName=\"${AcpLocalBridge.NATIVE_PREFIX}<memory_tool>\", Arguments={...})`.",
@@ -221,10 +254,14 @@ object CliPrompts {
         }
 
         val skillsSection = skillDelivery?.let { delivery ->
+            if (managedTools != null && delivery.via == SkillDelivery.Via.TOOL) {
+                return@let if ("rk__use_skill" in managedTools) delivery.toolPrompt() else null
+            }
             val skills = delivery.entries.map { it.skill }
             buildString {
                 appendLine("**Skills**")
                 when (delivery.via) {
+                    SkillDelivery.Via.NATIVE -> return@let null
                     SkillDelivery.Via.TOOL -> {
                         appendLine(
                             "You have access to the following skills. Load a skill with `call_mcp_tool(ServerName=\"${AcpLocalBridge.SERVER_NAME}\", ToolName=\"${AcpLocalBridge.NATIVE_PREFIX}use_skill\", Arguments={\"name\":\"...\"})` when relevant."

@@ -1,5 +1,15 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import me.rerere.rikkihub.ui.theme.TitleGlyph
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.finish
+import me.rerere.rikkihub.ui.theme.titleSurface
+import me.rerere.rikkihub.ui.theme.titleColors
+import androidx.compose.ui.graphics.SolidColor
 import me.rerere.ai.core.MessageRole
 import me.rerere.rikkihub.ui.pages.notes.NoteList
 import me.rerere.rikkihub.ui.pages.notes.NotePaste
@@ -10,7 +20,6 @@ import androidx.compose.ui.layout.positionOnScreen
 import me.rerere.rikkihub.RouteActivity
 import me.rerere.rikkihub.ui.floating.assistive.AssistiveBallTopBarButton
 import me.rerere.rikkihub.ui.floating.assistive.AssistiveChatCommand
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import androidx.compose.ui.platform.LocalContext
 import androidx.activity.ComponentActivity
 import android.content.Context
@@ -31,7 +40,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.platform.testTag
@@ -41,15 +50,15 @@ import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.ui.pages.chat.cli.CliSessionSheet
+import me.rerere.rikkihub.ui.pages.chat.cli.CliSheetMode
 import me.rerere.rikkihub.ui.pages.chat.cli.CliCommandHint
+import me.rerere.rikkihub.ui.pages.chat.cli.defaultCliSheetModeForTarget
 import me.rerere.rikkihub.ui.pages.chat.cli.rememberCliSlashProvider
 import me.rerere.rikkihub.ui.pages.chat.cli.rememberCompactDecision
 import me.rerere.rikkihub.ui.pages.chat.cli.CliBarState
 import me.rerere.rikkihub.ui.pages.chat.cli.CliModelCapsule
 import me.rerere.rikkihub.ui.pages.chat.cli.CliTopBarButton
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.PermanentNavigationDrawer
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SheetValue
@@ -57,13 +66,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.adaptive.currentWindowDpSize
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -99,10 +108,6 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
-import me.rerere.hugeicons.stroke.LeftToRightListBullet
-import me.rerere.hugeicons.stroke.Menu03
-import me.rerere.hugeicons.stroke.MessageAdd01
-import me.rerere.hugeicons.stroke.Package01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.message.LocalActiveCharacter
 import me.rerere.rikkihub.ui.components.message.DiceActions
@@ -140,6 +145,10 @@ import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.repository.CharacterRepository
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds
+import me.rerere.rikkihub.data.board.WorkAction
+import me.rerere.rikkihub.data.board.WorkStatus
+import me.rerere.rikkihub.data.board.WorkTask
+import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.ChatError
 import me.rerere.rikkihub.service.CompressState
 import me.rerere.rikkihub.service.CompressStatus
@@ -166,6 +175,7 @@ import me.rerere.rikkihub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkihub.ui.components.ai.AssistantSwitchSheet
 import me.rerere.rikkihub.ui.components.ai.ChatInput
 import me.rerere.rikkihub.ui.components.ai.ChatInputTools
+import me.rerere.rikkihub.ui.components.ai.ComposerHeaderButtonSize
 import me.rerere.rikkihub.ui.components.ai.DraftAttachmentLeases
 import me.rerere.rikkihub.ui.components.ai.FilesPicker
 import me.rerere.rikkihub.ui.components.ai.InjectionQuickConfigSheet
@@ -610,7 +620,6 @@ private fun ChatPageContent(
     val stewardInputState = vm.stewardInputState
     val stewardListState = remember(conversation.id) { LazyListState() }
     var sendingToCompanion by remember(conversation.id) { mutableStateOf(false) }
-    var continuedSeq by remember(conversation.id) { mutableStateOf<Long?>(null) }
     var stewardCompressJob by remember(conversation.id) { mutableStateOf<Job?>(null) }
     val stewardActiveCompressState = stewardCompressStates[stewardKey]
     val isAgy = conversation.cliSession?.agentId == CliAgent.AGY
@@ -669,6 +678,27 @@ private fun ChatPageContent(
     var inspectorRole by remember(conversation.id) { mutableStateOf("main") }
     var showContextRecordsSheet by remember(conversation.id) { mutableStateOf(false) }
     var showContextBreakdownSheet by remember(conversation.id) { mutableStateOf(false) }
+    val work = koinInject<ChatService>().work
+    val tasks by remember(work, conversation.id) {
+        work?.ledger?.observe(conversation.id.toString()) ?: kotlinx.coroutines.flow.flowOf(emptyList())
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    var treeRoot by remember(conversation.id) { mutableStateOf<WorkTask?>(null) }
+    var showWork by remember(conversation.id) { mutableStateOf(false) }
+    fun stopWork(task: WorkTask) {
+        scope.launch {
+            if (work?.control(task, Uuid.random().toString(), WorkAction.STOP) != true) {
+                toaster.show(context.getString(R.string.work_conflict), ToastType.Warning)
+            }
+        }
+    }
+    if (work != null) {
+        treeRoot?.let { WorkTreeConfirmation(work, it) { treeRoot = null } }
+        if (showWork) WorkPanel(work, conversation.id.toString(), global = false, onInspect = {
+            showWork = false
+            inspectorRole = it
+            showContextBreakdownSheet = true
+        }, onDismiss = { showWork = false })
+    }
     var showClearContextConfirm by remember(conversation.id, stewardViewActive) { mutableStateOf(false) }
     var pendingStaleEdit by remember { mutableStateOf<Triple<Uuid, List<UIMessagePart>, Int>?>(null) }
     var pendingStaleDelete by remember { mutableStateOf<Pair<UIMessage, Int>?>(null) }
@@ -713,8 +743,15 @@ private fun ChatPageContent(
     val cliCatalogs by cliCatalogStore.catalogs.collectAsStateWithLifecycle()
     var showCliSheet by remember(conversation.id) { mutableStateOf(false) }
     var cliSheetTarget by remember(conversation.id) { mutableStateOf<CliInput.Local?>(null) }
-    fun openCliSheet(target: CliInput.Local? = null) {
+    var cliSheetMode by remember(conversation.id) { mutableStateOf(CliSheetMode.FULL) }
+    var cliSheetRequestId by remember(conversation.id) { mutableIntStateOf(0) }
+    fun openCliSheet(
+        target: CliInput.Local? = null,
+        mode: CliSheetMode = defaultCliSheetModeForTarget(target),
+    ) {
         cliSheetTarget = target
+        cliSheetMode = mode
+        cliSheetRequestId++
         showCliSheet = true
     }
 
@@ -743,6 +780,8 @@ private fun ChatPageContent(
     if (showCliSheet) {
         CliSessionSheet(
             target = cliSheetTarget,
+            initialMode = cliSheetMode,
+            requestId = cliSheetRequestId,
             conversation = conversation,
             assistant = conversationAssistant,
             settings = setting,
@@ -933,17 +972,16 @@ private fun ChatPageContent(
     val hasCustomBg = assistant.useGradientBackground || assistant.background != null
     val canClear = activeShowContextControls &&
         remember(activeContextConversation.messageNodes) { canClearContext(activeContextConversation.messageNodes) }
-    val stewardSubtitle = remember(stewardBackend, cliRuntime, cliCatalogs, cliWorkspaceId, conversation.cliSession) {
-        when (stewardBackend) {
-            is CompanionEngine.StewardBackend.Api -> stewardBackend.model.displayName
-            is CompanionEngine.StewardBackend.Agy -> {
-                val cliLabel = conversation.cliSession?.let { cli ->
-                    cliCatalogs.resolveModelLabel(cli, cliRuntime, cliWorkspaceId)
-                } ?: stewardBackend.modelLabel
-                if (cliLabel.isNullOrBlank()) "agy" else "agy · $cliLabel"
+    val stewardSubtitle = if (route.usesAgy) {
+        val cliLabel = remember(cliRuntime, cliCatalogs, cliWorkspaceId, conversation.cliSession) {
+            conversation.cliSession?.let { cli ->
+                cliCatalogs.resolveModelLabel(cli, cliRuntime, cliWorkspaceId) ?: cli.modelId
             }
-            is CompanionEngine.StewardBackend.Unavailable -> stewardBackend.reason
         }
+        if (cliLabel.isNullOrBlank()) "agy" else "agy · $cliLabel"
+    } else {
+        route.apiModel?.let { it.displayName.ifBlank { it.modelId } }
+            ?: stringResource(R.string.model_list_select_model)
     }
     val latestConversation by rememberUpdatedState(conversation)
     val decideCompact = androidx.compose.runtime.key(conversation.id, stewardViewActive) { rememberCompactDecision() }
@@ -1012,7 +1050,7 @@ private fun ChatPageContent(
                             if (input.local == CliInput.Local.LOGIN) {
                                 val agent = CliAgent.find(setting, conversation.cliSession?.agentId ?: return@LaunchedEffect)
                                 navController.navigate(Screen.WorkspaceTerminal(cliWorkspaceId ?: return@LaunchedEffect, agent?.loginCommand?.ifBlank { null }))
-                            } else openCliSheet(input.local)
+                            } else openCliSheet(target = input.local)
                             command.accepted()
                         }
                         CliInput.Prompt -> if (isAgy && CliInput.slashName(command.text) == "compact") {
@@ -1343,10 +1381,15 @@ private fun ChatPageContent(
         }
     }
 
+    val face = LocalFinishes.current
     Surface(
-        color = MaterialTheme.colorScheme.background,
+        color = face.paper,
+        contentColor = MaterialTheme.colorScheme.onBackground,
         modifier = Modifier.fillMaxSize()
     ) {
+        if (!hasCustomBg && face.grain > 0f) {
+            Box(Modifier.fillMaxSize().finish(SolidColor(face.paper), grain = face.grain))
+        }
         if (hasCustomBg) {
             AssistantBackground(
                 setting = setting,
@@ -1376,7 +1419,7 @@ private fun ChatPageContent(
                     cliModelName = conversation.cliSession?.let { cli ->
                         cliCatalogs.resolveModelLabel(cli, cliRuntime, cliWorkspaceId)
                     } ?: cliRuntime?.currentModelName,
-                    onOpenCli = { openCliSheet() },
+                    onOpenCli = { openCliSheet(mode = CliSheetMode.FULL) },
                     companionTitle = companionTitle,
                     stewardViewActive = stewardViewActive,
                     stewardSubtitle = if (library == null && route.mode == CollaborationMode.FUSION) stringResource(R.string.collab_checking) else stewardSubtitle,
@@ -1412,15 +1455,17 @@ private fun ChatPageContent(
                                 else showCollaboration = true
                             },
                             enabled = board.viewLoaded,
+                            shape = MaterialTheme.shapes.small,
                             modifier = Modifier
-                                .size(width = 36.dp, height = 30.dp)
-                                .testTag("chat_input_collaboration"),
+                                .size(ComposerHeaderButtonSize)
+                                .testTag("chat_input_collaboration")
+                                .semantics { if (showCompanion) selected = stewardViewActive },
                         ) {
                             CompanionBotIcon(
+                                active = stewardViewActive,
                                 running = running,
                                 elapsedMillis = botClock,
                                 contentDescription = if (running) "$action · ${stringResource(R.string.collab_running)}" else action,
-                                tint = if (stewardViewActive || running) MaterialTheme.colorScheme.primary else LocalContentColor.current,
                             )
                         }
                     }
@@ -1481,8 +1526,11 @@ private fun ChatPageContent(
                         onCopy = boardCopy,
                         onBoundsChange = onBoardDockBoundsChange,
                     )
+                    WorkStrip(tasks, onOpen = { showWork = true }, onStop = ::stopWork, onTree = { treeRoot = it })
                     SpecialistMemoryReviews(conversation.id.toString())
                     if (stewardViewActive) {
+                        val activity = boardSteward.activity.collectAsStateWithLifecycle().value[stewardKey]
+                        val companionTask = tasks.find { it.id == activity?.taskId && it.status == WorkStatus.RUNNING }
                         val stewardCompressing = stewardActiveCompressState?.status == CompressStatus.RUNNING
                         if (stewardCompressing) {
                             CompressionStatusBar(
@@ -1496,6 +1544,8 @@ private fun ChatPageContent(
                             tools = inputTools,
                             hazeState = hazeState,
                             modelLabel = stewardSubtitle,
+                            modelId = if (route.usesAgy) cliRuntime?.currentModelId ?: conversation.cliSession?.modelId
+                                else route.apiModel?.modelId,
                             onOpenModel = { showCollaboration = true },
                             collaborationButton = collaborationButton,
                             companionTitle = companionTitle,
@@ -1503,14 +1553,25 @@ private fun ChatPageContent(
                             running = board.updating || stewardCompressing,
                             isAgy = stewardBackend is CompanionEngine.StewardBackend.Agy,
                             onMoreClick = { showFilesSheet = true },
+                            onLongStopClick = companionTask?.let { task -> { treeRoot = task } },
                             onStopClick = {
-                                if (!boardSteward.cancelCompression(conversation.id)) scope.launch { boardSteward.stop(conversation.id) }
+                                if (companionTask != null) stopWork(companionTask)
+                                else if (!boardSteward.cancelCompression(conversation.id)) scope.launch {
+                                    when {
+                                        activity?.background == true -> boardSteward.stopActivity(
+                                            conversation.id, activity.startedAt, activity.anchor, activity.taskId,
+                                        )
+                                        activity?.synchronous == true && activity.taskId != null ->
+                                            boardSteward.stopQuestion(conversation.id, activity.startedAt, activity.taskId)
+                                        else -> boardSteward.stop(conversation.id)
+                                    }
+                                }
                             },
                             onSendClick = { sendToCompanion() },
                         )
                     } else {
                         if (cliEnabled && !inputState.isEditing()) {
-                            CliCommandHint(inputState.textContent, cliRuntime, isAgy, ::openCliSheet)
+                            CliCommandHint(inputState.textContent, cliRuntime, isAgy, { openCliSheet(target = it) })
                         }
                         ChatInput(
                             collaborationButton = collaborationButton,
@@ -1537,7 +1598,7 @@ private fun ChatPageContent(
                                         cliSession = cli,
                                         catalogSnapshot = cliCatalogs,
                                         hostKey = cliWorkspaceId,
-                                        onClick = { openCliSheet() },
+                                        onClick = { openCliSheet(mode = CliSheetMode.QUICK) },
                                     )
                                 }
                             },
@@ -1552,7 +1613,12 @@ private fun ChatPageContent(
                             hazeState = hazeState,
                             completionProviders = completionProviders,
                             onCancelClick = {
-                                vm.stopGeneration()
+                                val main = tasks.singleOrNull { it.role == "main" && it.status == WorkStatus.RUNNING }
+                                if (main == null) vm.stopGeneration() else stopWork(main)
+                            },
+                            onLongCancelClick = {
+                                treeRoot = tasks.singleOrNull { it.role == "main" && it.status == WorkStatus.RUNNING }
+                                if (treeRoot == null) toaster.show(context.getString(R.string.work_no_children))
                             },
                             assistant = assistant,
                             onSendClick = rememberSendAction {
@@ -1600,7 +1666,7 @@ private fun ChatPageContent(
                                                     val agent = CliAgent.find(setting, conversation.cliSession.agentId)
                                                     navController.navigate(Screen.WorkspaceTerminal(workspace, agent?.loginCommand?.ifBlank { null }))
                                                 }
-                                                else -> openCliSheet(input.local)
+                                                else -> openCliSheet(target = input.local)
                                             }
                                             inputState.clearInput()
                                             return@rememberSendAction
@@ -1703,7 +1769,7 @@ private fun ChatPageContent(
                                 row.status == CompanionEngine.STATUS_INTERRUPTED) &&
                             stewardInbox.all { it.held } &&
                             (stewardDisplayItems.lastOrNull { it !is StewardDisplayItem.PendingInbox } as? StewardDisplayItem.Reply)?.seq == row.seq &&
-                            row.seq != continuedSeq && recipient != null && !sendingToCompanion && !board.updating &&
+                            recipient != null && !sendingToCompanion && !board.updating &&
                             loadingJob == null && stewardActiveCompressState?.status != CompressStatus.RUNNING
                     }
                     var confirming by remember(
@@ -1721,7 +1787,7 @@ private fun ChatPageContent(
                             },
                             confirmButton = {
                                 TextButton(onClick = {
-                                    if (!confirming || sendingToCompanion || continuedSeq == resumable.seq) return@TextButton
+                                    if (!confirming || sendingToCompanion) return@TextButton
                                     confirming = false
                                     sendingToCompanion = true
                                     val target = conversation.id
@@ -1730,7 +1796,6 @@ private fun ChatPageContent(
                                             val queued = boardSteward.continueLast(target, resumable.seq, recipient)
                                             if (latestConversation.id != target) return@launch
                                             if (queued) {
-                                                continuedSeq = resumable.seq
                                                 stewardListState.requestScrollToItem(stewardDisplayItems.size + 5)
                                             } else toaster.show(failure, type = ToastType.Error)
                                         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1856,7 +1921,7 @@ private fun ChatPageContent(
                 backend = stewardBackend,
                 focusInboxItem = focusInboxItem,
                 onOpenBoard = { board.sheet = BoardSheet.SETTINGS },
-                onOpenCli = { openCliSheet() },
+                onOpenCli = { openCliSheet(mode = CliSheetMode.FULL) },
                 onDismiss = {
                     showCollaboration = false
                     showPromptSheet = false
@@ -1927,6 +1992,7 @@ private fun ChatPageContent(
 
         if (showNotesSheet && routeActivity != null) {
             val targetId = conversation.id
+            val forSteward = stewardViewActive
             val notesSheetState = rememberBottomSheetState(
                 initialValue = SheetValue.Hidden,
                 enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
@@ -1936,15 +2002,25 @@ private fun ChatPageContent(
                 onDismissRequest = { showNotesSheet = false },
             ) {
                 Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).padding(16.dp)) {
-                    Text(stringResource(R.string.notes), style = MaterialTheme.typography.titleMedium)
                     NoteList(repository = koinInject(), onPaste = { paste ->
-                        if (stewardViewActive) {
-                            when (paste) {
-                                is NotePaste.Text -> stewardInputState.insertTextAtSelection(paste.text)
-                                is NotePaste.Files -> materialDraft.open(CompanionMaterialDraft.AddNotes(materialRecipient, paste))
+                        fun current() = showNotesSheet && latestConversation.id == targetId &&
+                            stewardViewActive == forSteward
+                        val accepted = when {
+                            !current() -> false
+                            !forSteward -> routeActivity.pasteNotes(targetId, paste, ::current)
+                            latestMaterialKey != materialRecipient?.key -> false
+                            else -> when (paste) {
+                                is NotePaste.Files -> materialDraft.pasteNotes(materialRecipient, paste) {
+                                    current() && latestMaterialKey == materialRecipient?.key
+                                }
+                                is NotePaste.Text -> {
+                                    stewardInputState.insertTextAtSelection(paste.text)
+                                    true
+                                }
                             }
-                        } else routeActivity.pasteNotes(targetId, paste)
-                        showNotesSheet = false
+                        }
+                        if (accepted) showNotesSheet = false
+                        accepted
                     })
                 }
             }
@@ -2180,7 +2256,10 @@ private fun ChatPageContent(
             AlertDialog(
                 onDismissRequest = { showClearContextConfirm = false },
                 title = { Text(stringResource(R.string.chat_page_context_clear_confirm_title)) },
-                text = { Text(stringResource(if (isAgy && !stewardViewActive) R.string.context_acy_clear_detail else R.string.chat_page_context_clear_confirm_message)) },
+                text = {
+                    Text(stringResource(if (isAgy && !stewardViewActive) R.string.context_acy_clear_detail else R.string.chat_page_context_clear_confirm_message) +
+                        "\n" + stringResource(R.string.work_rebuild))
+                },
                 confirmButton = {
                     TextButton(
                         onClick = {
@@ -2554,14 +2633,15 @@ private fun TopBar(
     }
 
     TopAppBar(
-        colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+        modifier = Modifier.titleSurface(),
+        colors = titleColors(),
         navigationIcon = {
             if (!bigScreen) {
                 IconButton(
                     onClick = onOpenDrawer,
-                    modifier = Modifier.testTag("chat_drawer_button"),
+                    modifier = Modifier.size(40.dp).testTag("chat_drawer_button"),
                 ) {
-                    Icon(HugeIcons.Menu03, "Messages")
+                    TitleGlyph(Glyphs.Menu, "Messages")
                 }
             }
         },
@@ -2578,7 +2658,7 @@ private fun TopBar(
                         Text(
                             text = companionTitle,
                             maxLines = 1,
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = MaterialTheme.typography.titleSmallEmphasized,
                             overflow = TextOverflow.Ellipsis,
                         )
                         if (!stewardSubtitle.isNullOrBlank()) {
@@ -2587,7 +2667,7 @@ private fun TopBar(
                                 overflow = TextOverflow.Ellipsis,
                                 maxLines = 1,
                                 color = LocalContentColor.current.copy(0.65f),
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                             )
                         }
                     } else {
@@ -2602,7 +2682,7 @@ private fun TopBar(
                     Text(
                         text = title.ifBlank { stringResource(R.string.chat_page_new_chat) },
                         maxLines = 1,
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.titleSmallEmphasized,
                         overflow = TextOverflow.Ellipsis,
                     )
                     val character = LocalActiveCharacter.current
@@ -2616,7 +2696,7 @@ private fun TopBar(
                             overflow = TextOverflow.Ellipsis,
                             maxLines = 1,
                             color = LocalContentColor.current.copy(0.65f),
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                         )
                     } else if (model != null && provider != null) {
                         Text(
@@ -2626,7 +2706,7 @@ private fun TopBar(
                             maxLines = 1,
                             color = LocalContentColor.current.copy(0.65f),
                             style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 8.sp,
+                                fontSize = 11.sp,
                             )
                         )
                     }
@@ -2659,22 +2739,24 @@ private fun TopBar(
             }
 
             IconButton(
+                modifier = Modifier.size(36.dp),
                 onClick = {
                     onClickMenu()
                 }
             ) {
-                Icon(if (previewMode) HugeIcons.Cancel01 else HugeIcons.LeftToRightListBullet, "Chat Options")
+                if (previewMode) Icon(HugeIcons.Cancel01, "Chat Options") else GlyphIcon(Glyphs.Options, "Chat Options")
             }
 
             IconButton(
+                modifier = Modifier.size(36.dp),
                 onClick = {
                     onNewChat()
                 }
             ) {
-                Icon(HugeIcons.MessageAdd01, "New Message")
+                GlyphIcon(Glyphs.NewChat, "New Message")
             }
         },
-        expandedHeight = AppTopBarHeight,
+        expandedHeight = 50.dp,
     )
     titleState.EditStateContent { title, onUpdate ->
         AlertDialog(

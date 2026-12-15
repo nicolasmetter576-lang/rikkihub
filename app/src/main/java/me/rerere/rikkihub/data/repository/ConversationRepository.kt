@@ -20,6 +20,9 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.datastore.ConversationSortOrder
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore
+import me.rerere.rikkihub.data.board.WorkArchive
+import me.rerere.rikkihub.data.board.WorkLedger
+import me.rerere.rikkihub.data.board.WorkStatus
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
@@ -98,6 +101,7 @@ class ConversationRepository(
         val ftsByNode: Map<String, Map<String, PersistedFtsEntry>>?,
     )
 
+    private val workLedger by lazy { WorkLedger(database) }
     private val baselineLock = Any()
     private var mutationSeq: Long = 0L
     private var lastGlobalClearSeq: Long = 0L
@@ -610,8 +614,11 @@ class ConversationRepository(
         ConversationVersion(0, conversation.generation, persistConversation(conversation))
 
     /** Returns the durable version after the write (callers holding memory state must adopt it). */
-    suspend fun updateConversation(conversation: Conversation): ConversationVersion =
-        ConversationVersion(0, conversation.generation, persistConversation(conversation))
+    suspend fun updateConversation(
+        conversation: Conversation,
+        deletedMessageIds: Set<Uuid> = emptySet(),
+    ): ConversationVersion =
+        ConversationVersion(0, conversation.generation, persistConversation(conversation, deletedMessageIds = deletedMessageIds))
 
     /**
      * Import of a conversation whose id may have been used before (backup importers derive stable
@@ -643,6 +650,7 @@ class ConversationRepository(
                     replaced = true
                     candidateLogs = collectSubagentLogNames(listOf(id))
                     candidateCodemodeLogs = collectCodemodeLogNames(listOf(id))
+                    workLedger.forgetConversation(id)
                     conversationDAO.delete(existing)
                     messageFtsManager.deleteConversationSync(id)
                     favoriteDAO.deleteOrphanNodeFavorites()
@@ -730,6 +738,7 @@ class ConversationRepository(
         conversation: Conversation,
         operationId: String = "",
         retainedFiles: List<AttachmentRetentionEntity> = emptyList(),
+        deletedMessageIds: Set<Uuid> = emptySet(),
     ): Long {
         val conversationId = conversation.id.toString()
         val dirty = conversationId in dirtyConversationIds
@@ -894,6 +903,17 @@ class ConversationRepository(
                         ftsByNode = nextFts,
                     )
                 }
+                if (!dirty && existing != null && deletedMessageIds.isNotEmpty()) {
+                    val deleted = deletedMessageIds.toMutableSet()
+                    for (node in conversation.messageNodes) for (message in node.messages) deleted.remove(message.id)
+                    if (deleted.isNotEmpty()) {
+                        for (task in WorkArchive(database).forgetMessages(conversationId, deleted)) {
+                            if (task.status != WorkStatus.COMPLETED && task.status != WorkStatus.STOPPED &&
+                                task.resumeStatus != WorkStatus.COMPLETED
+                            ) workLedger.invalidateHistory(task)
+                        }
+                    }
+                }
                 writeRetentionSync(retainedFiles)
                 if (operationId.isNotBlank()) {
                     writeReceipt(
@@ -925,8 +945,10 @@ class ConversationRepository(
         retentionTtlMillis: Long = RETENTION_TTL_MILLIS,
         retainRelativePaths: List<String> = emptyList(),
         retainSourceUrls: Map<String, String> = emptyMap(),
+        discardDocuments: Boolean = false,
         canDelete: ((Conversation) -> Boolean)? = null,
     ): Conversation = run {
+        require(!discardDocuments || expected != null) { "Deleting documents requires a versioned conversation" }
         val id = conversationId.toString()
         val (_, mySeq) = beginBaselineWrite(id)
         var restored: Conversation? = null
@@ -957,6 +979,8 @@ class ConversationRepository(
                         deletedAt = now,
                     ) == 1
                 ) { "soft-delete CAS lost the row for $id" }
+                if (discardDocuments) workLedger.forgetConversation(id, deleteVersions = true)
+                else workLedger.freezeDeletedChat(id)
                 messageFtsManager.deleteConversationSync(id)
                 writeRetentionSync(
                     retentionEntries(
@@ -1040,6 +1064,7 @@ class ConversationRepository(
                 for (id in expiredIds) {
                     val (_, seq) = beginBaselineWrite(id)
                     writeTokens.add(id to seq)
+                    workLedger.forgetConversation(id)
                 }
                 if (expiredIds.isNotEmpty()) {
                     candidateLogs = collectSubagentLogNames(expiredIds)
@@ -1088,6 +1113,7 @@ class ConversationRepository(
                 if (entity.deletedAt != null) {
                     candidateLogs = collectSubagentLogNames(listOf(id))
                     candidateCodemodeLogs = collectCodemodeLogNames(listOf(id))
+                    workLedger.forgetConversation(id)
                     conversationDAO.delete(entity)
                     messageFtsManager.deleteConversationSync(id)
                     favoriteDAO.deleteOrphanNodeFavorites()
@@ -1266,8 +1292,12 @@ class ConversationRepository(
     suspend fun deleteConversation(
         conversation: Conversation,
         expected: ConversationVersion? = null,
+        discardDocuments: Boolean = false,
         canDelete: ((Conversation) -> Boolean)? = null,
     ) {
+        val selection = expected ?: if (discardDocuments) {
+            ConversationVersion(0, conversation.generation, conversation.revision)
+        } else null
         // 获取完整的 Conversation（包含 messageNodes）以收集保留附件清单
         val fullConversation = if (conversation.messageNodes.isEmpty()) {
             getConversationById(conversation.id, seedBaseline = false) ?: conversation
@@ -1283,13 +1313,14 @@ class ConversationRepository(
         try {
             softDeleteConversation(
                 conversationId = conversation.id,
-                expected = expected,
+                expected = selection,
+                discardDocuments = discardDocuments,
                 retainRelativePaths = sources.keys.toList(),
                 retainSourceUrls = sources,
                 canDelete = canDelete,
             )
         } catch (e: MutationConflictException) {
-            if (expected != null) throw e
+            if (selection != null) throw e
             // 幂等：行不存在/已是 tombstone 均视为已删除，不重复报错。
             if (e.message?.contains("already deleted") == true ||
                 e.message?.contains("not found") == true

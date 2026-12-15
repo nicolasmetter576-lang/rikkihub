@@ -49,7 +49,6 @@ export interface CompanionSnapshot {
     creating: boolean;
     global: boolean;
     path: string;
-    remainingMs: number;
   }[];
   activity?: {
     state: {
@@ -57,6 +56,9 @@ export interface CompanionSnapshot {
       mode: CollaborationMode;
       name: string | null;
       synchronous: boolean;
+      taskId?: string | null;
+      ownerReplyId?: string | null;
+      background?: boolean;
       startedAt: number;
       active?: string[];
       queued?: number;
@@ -73,6 +75,9 @@ export interface CompanionSnapshot {
     id: string;
     kind: "FEED" | "USER" | "STEWARD" | "CHECKPOINT";
     status: string | null;
+    source?: string | null;
+    name?: string | null;
+    toolCount?: number;
     text: string;
     images: number;
     createdAt: number;
@@ -107,6 +112,8 @@ interface CompanionCommand {
   selected?: number[];
   startedAt?: number;
   anchor?: string;
+  taskId?: string;
+  synchronous?: boolean;
   seq?: number;
 }
 
@@ -226,7 +233,7 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
         compactAttempt.current = null;
         toast.success(t("conversations.compress.succeeded"));
       } else {
-        await api.post(path, { ...command, imageIds, identity: data.identity }, { retry: 0, timeout: 180_000 });
+        await api.post(path, { ...command, imageIds, identity: data.identity }, { retry: 0, timeout: false });
       }
       if (command.action === "material") toast.success(t("companion.delivered", { role }));
       if (command.action === "retry") toast.success(t("companion.queued"));

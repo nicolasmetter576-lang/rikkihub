@@ -61,7 +61,6 @@
     <string name="specialist_preview_off">In dieser Runde kann der Hauptchat keine Fachkräfte direkt aufrufen</string>
     <string name="specialist_preview_no_request">In dieser Runde kann der Hauptchat keine Hilfe anfordern</string>
     <string name="specialist_memory_review">Prüfen (%1$d)</string>
-    <string name="specialist_memory_time">Noch %1$d s</string>
     <string name="specialist_memory_current">Eigener Speicher des Assistenten</string>
     <string name="specialist_memory_global">Globaler Speicher</string>
     <string name="specialist_memory_shared">Diese Änderung betrifft alle Assistenten mit globalem Speicher.</string>

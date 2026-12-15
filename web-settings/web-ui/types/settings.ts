@@ -120,6 +120,7 @@ export interface LocalToolOption {
 
 export interface AssistantProfile {
   id: string;
+  cardNote?: string;
   chatModelId?: string | null;
   reasoningLevel?: ReasoningLevel | string | null;
   enableWebSearch?: boolean;

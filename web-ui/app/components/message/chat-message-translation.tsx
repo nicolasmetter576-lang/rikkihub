@@ -1,3 +1,4 @@
+import { AppearanceIcon } from "~/components/appearance-icon";
 import * as React from "react";
 
 import { ChevronDown, ChevronUp, Languages, LoaderCircle, Trash2 } from "lucide-react";
@@ -65,7 +66,7 @@ export function TranslateActionsButton({
           type="button"
           variant="ghost"
         >
-          <Languages className="size-3.5" />
+          <AppearanceIcon slot="action/translate" className="size-3.5" />
         </Button>
       </PopoverTrigger>
       <PopoverContent align={alignRight ? "end" : "start"} className="w-44 p-1">

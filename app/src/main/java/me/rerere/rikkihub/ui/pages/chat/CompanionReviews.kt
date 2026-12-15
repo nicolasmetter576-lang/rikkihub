@@ -15,11 +15,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Checkbox
+import me.rerere.rikkihub.ui.components.ui.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
+import me.rerere.rikkihub.ui.components.ui.FilterChip
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.core.MessageRole
@@ -53,6 +54,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.board.CompanionActivity
 import me.rerere.rikkihub.data.board.CompanionEngine
 import me.rerere.rikkihub.data.board.CompanionReport
@@ -66,7 +68,10 @@ import me.rerere.rikkihub.ui.components.message.tools.SpecialistRunSheet
 import me.rerere.rikkihub.ui.components.message.tools.subagentStatusColor
 import me.rerere.rikkihub.ui.components.message.tools.subagentStatusLabel
 import me.rerere.rikkihub.ui.components.richtext.MarkdownBlock
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.context.LocalToaster
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 
@@ -84,9 +89,16 @@ internal fun CompanionReviews(
 ) {
     RevisionBadge(conversation, node, replyMessageId.takeIf { loading }, loading)
     if (activity != null) {
-        val scope = rememberCoroutineScope()
-        var stopping by remember(activity.startedAt) { mutableStateOf(false) }
+        val scope = koinInject<AppScope>()
+        val taskId = activity.taskId
+        var stopping by remember(activity.startedAt, taskId, activity.synchronous) { mutableStateOf(false) }
         val role = activity.name ?: stringResource(R.string.board_steward_title)
+        val label = when {
+            activity.background -> stringResource(R.string.companion_in_background, role)
+            activity.synchronous -> stringResource(R.string.specialist_working, role)
+            else -> stringResource(R.string.review_running, role)
+        }
+        val work = activity.active.joinToString(" · ")
         Row(
             Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -101,7 +113,12 @@ internal fun CompanionReviews(
             ) {
                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                 Text(
-                    activity.active.joinToString(" · ").ifEmpty { stringResource(R.string.review_running, role) },
+                    when {
+                        work.isEmpty() -> label
+                        activity.background -> "$label · $work"
+                        activity.synchronous -> stringResource(R.string.specialist_delegating, role, work)
+                        else -> work
+                    },
                     Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, maxLines = 2,
                     overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.primary,
                 )
@@ -109,13 +126,26 @@ internal fun CompanionReviews(
                     stringResource(R.string.review_waiting, activity.queued), style = MaterialTheme.typography.labelSmall,
                 )
             }
+            if (activity.ownerReplyId != null) {
+                val elapsed by produceState(0L, activity.startedAt) {
+                    while (true) {
+                        value = ((System.currentTimeMillis() - activity.startedAt) / 1000L).coerceAtLeast(0L)
+                        delay(1000)
+                    }
+                }
+                Text("${elapsed}s", style = MaterialTheme.typography.labelSmall)
+            }
             TextButton(
                 enabled = !stopping,
                 onClick = {
                     stopping = true
                     scope.launch {
                         try {
-                            engine.stopActivity(conversation.id, activity.startedAt, activity.anchor)
+                            if (activity.synchronous) {
+                                engine.stopQuestion(conversation.id, activity.startedAt, taskId = taskId)
+                            } else {
+                                engine.stopActivity(conversation.id, activity.startedAt, activity.anchor, taskId = taskId)
+                            }
                         } finally {
                             stopping = false
                         }

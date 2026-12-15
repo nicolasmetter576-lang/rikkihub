@@ -6,6 +6,13 @@ import androidx.room.RoomDatabase
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
 import me.rerere.ai.core.TokenUsage
+import me.rerere.rikkihub.data.board.WorkAttempt
+import me.rerere.rikkihub.data.board.WorkBlock
+import me.rerere.rikkihub.data.board.WorkDelivery
+import me.rerere.rikkihub.data.board.WorkOperation
+import me.rerere.rikkihub.data.board.WorkReference
+import me.rerere.rikkihub.data.board.WorkTask
+import me.rerere.rikkihub.data.board.WorkVersion
 import me.rerere.rikkihub.data.db.dao.CharacterDAO
 import me.rerere.rikkihub.data.db.dao.ConversationDAO
 import me.rerere.rikkihub.data.db.dao.FavoriteDAO
@@ -25,6 +32,7 @@ import me.rerere.rikkihub.data.db.dao.OperationReceiptDAO
 import me.rerere.rikkihub.data.db.dao.SubagentPresetLibraryDAO
 import me.rerere.rikkihub.data.db.dao.TranslationHistoryDAO
 import me.rerere.rikkihub.data.db.dao.UsageRecordDAO
+import me.rerere.rikkihub.data.db.dao.WorkDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceDeviceMountDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO
@@ -68,7 +76,7 @@ import me.rerere.rikkihub.data.db.migrations.Migration_22_23
 import me.rerere.rikkihub.data.db.migrations.Migration_8_9
 import me.rerere.rikkihub.utils.JsonInstant
 
-internal const val APP_DATABASE_VERSION = 58
+internal const val APP_DATABASE_VERSION = 59
 
 @Database(
     entities = [
@@ -108,6 +116,13 @@ internal const val APP_DATABASE_VERSION = 58
         BoardStewardMessageEntity::class,
         BoardStewardInboxEntity::class,
         BoardStewardMailEntity::class,
+        WorkTask::class,
+        WorkAttempt::class,
+        WorkOperation::class,
+        WorkDelivery::class,
+        WorkVersion::class,
+        WorkBlock::class,
+        WorkReference::class,
     ],
     version = APP_DATABASE_VERSION,
     autoMigrations = [
@@ -161,6 +176,7 @@ internal const val APP_DATABASE_VERSION = 58
         AutoMigration(from = 55, to = 56),
         AutoMigration(from = 56, to = 57),
         AutoMigration(from = 57, to = 58),
+        AutoMigration(from = 58, to = 59),
     ]
 )
 @TypeConverters(TokenUsageConverter::class)
@@ -210,6 +226,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun boardDao(): BoardDAO
 
     abstract fun boardStewardDao(): BoardStewardDAO
+
+    abstract fun workDao(): WorkDAO
 
     companion object {
         const val VERSION = APP_DATABASE_VERSION

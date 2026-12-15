@@ -64,7 +64,6 @@
     <string name="collab_status_access_changed">The role, permissions or chat changed. Submit again.</string>
     <string name="collab_status_tool_names">Two tools share a name. Rename one.</string>
     <string name="collab_status_approval">Background tasks cannot approve on your behalf.</string>
-    <string name="collab_status_sync_timeout">The request timed out after 150 seconds and was cancelled.</string>
     <string name="collab_status_busy">The companion is running. Try again later.</string>
     <string name="collab_status_compress_cli">Could not apply the current agy model and options. No summary was saved.</string>
     <string name="collab_status_no_messages">No new messages to compress.</string>

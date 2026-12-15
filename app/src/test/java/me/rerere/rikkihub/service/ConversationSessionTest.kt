@@ -31,6 +31,55 @@ import kotlin.uuid.Uuid
 
 class ConversationSessionTest {
     @Test
+    fun `a user turn taking the slot before delivery keeps the queued work unclaimed`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val id = Uuid.random()
+        val session = ConversationSession(id, Conversation.ofId(id), scope, {})
+        try {
+            val current = scope.launch { awaitCancellation() }
+            session.setJob(current)
+            val userReply = Uuid.random()
+            session.replyMessageId.value = userReply
+            val waiting = scope.launch(start = CoroutineStart.LAZY) { awaitCancellation() }
+            assertFalse(session.tryResumeWork(waiting))
+            assertSame(current, session.getJob())
+            assertEquals(userReply, session.replyMessageId.value)
+            current.cancel()
+            current.join()
+            assertTrue(session.tryResumeWork(waiting))
+            assertSame(waiting, session.getJob())
+            assertNull(session.replyMessageId.value)
+        } finally {
+            session.cleanup()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `wake keeps the previous dispatch in the authorized branch across the first reply chunk`() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val previous = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("dispatch")))
+        val id = Uuid.random()
+        val branch = Conversation.ofId(id).copy(messageNodes = listOf(UIMessage.user("request").toMessageNode(), previous.toMessageNode()))
+        val session = ConversationSession(id, branch, scope, {})
+        try {
+            session.setJob(scope.launch { awaitCancellation() })
+            assertSame(branch, session.collaborationBranch(branch))
+            val answer = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("reply")))
+            session.replyMessageId.value = answer.id
+            val live = branch.copy(messageNodes = branch.messageNodes + answer.toMessageNode())
+            assertEquals(branch.messageNodes, session.collaborationBranch(live).messageNodes)
+            val edited = branch.copy(messageNodes = branch.messageNodes.take(1) + previous.copy(parts = emptyList()).toMessageNode())
+            assertSame(edited, session.collaborationBranch(edited))
+            session.replyMessageId.value = previous.id
+            assertEquals(branch.messageNodes.take(1), session.collaborationBranch(branch).messageNodes)
+        } finally {
+            session.cleanup()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun `stop does not resume queued approval when predecessor cancels immediately`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val id = Uuid.random()

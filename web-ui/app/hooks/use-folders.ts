@@ -1,6 +1,7 @@
 import * as React from "react";
 
 import api from "~/services/api";
+import { useChatInputStore } from "~/stores";
 import { EVENT_FOLDERS, subscribeToEvent } from "~/services/events";
 import type { FolderDto, FolderListEventDto } from "~/types";
 
@@ -24,14 +25,26 @@ export interface UseFoldersResult {
  */
 export function useFolders(currentAssistantId: string | null): UseFoldersResult {
   const [folders, setFolders] = React.useState<FolderDto[]>([]);
-  const [selectedFolderId, setSelectedFolderId] = React.useState<string | null>(null);
+  const [selectedFolderId, setSelectedFolderId] = React.useState(() => {
+    const saved = useChatInputStore.getState().chatFolder;
+    return saved?.assistantId === currentAssistantId ? saved.folderId : null;
+  });
   const [loading, setLoading] = React.useState(false);
   const requestEpochRef = React.useRef(0);
   const currentAssistantIdRef = React.useRef<string | null>(currentAssistantId);
 
   React.useEffect(() => {
-    currentAssistantIdRef.current = currentAssistantId;
-  }, [currentAssistantId]);
+    if (currentAssistantIdRef.current !== currentAssistantId) {
+      currentAssistantIdRef.current = currentAssistantId;
+      setSelectedFolderId(null);
+      useChatInputStore.setState({ chatFolder: null });
+    } else {
+      useChatInputStore.setState({
+        chatFolder: currentAssistantId && selectedFolderId
+          ? { assistantId: currentAssistantId, folderId: selectedFolderId } : null,
+      });
+    }
+  }, [currentAssistantId, selectedFolderId]);
 
   const refreshFolders = React.useCallback(async () => {
     const epoch = ++requestEpochRef.current;
@@ -40,6 +53,7 @@ export function useFolders(currentAssistantId: string | null): UseFoldersResult 
       const data = await api.get<FolderDto[]>("folders");
       if (epoch !== requestEpochRef.current) return;
       setFolders(data);
+      setSelectedFolderId(current => current && data.some(folder => folder.id === current) ? current : null);
     } finally {
       if (epoch === requestEpochRef.current) {
         setLoading(false);
@@ -49,7 +63,6 @@ export function useFolders(currentAssistantId: string | null): UseFoldersResult 
 
   // Reset selection and reload folders whenever the assistant changes.
   React.useEffect(() => {
-    setSelectedFolderId(null);
     void refreshFolders();
   }, [currentAssistantId, refreshFolders]);
 
@@ -58,6 +71,7 @@ export function useFolders(currentAssistantId: string | null): UseFoldersResult 
     return subscribeToEvent<FolderListEventDto>(EVENT_FOLDERS, (data) => {
       if (data.assistantId !== currentAssistantIdRef.current) return;
       setFolders(data.folders);
+      setSelectedFolderId(current => current && data.folders.some(folder => folder.id === current) ? current : null);
     });
   }, []);
 

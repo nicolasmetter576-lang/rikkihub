@@ -90,27 +90,7 @@ class SkillManager internal constructor(
      */
     fun listSkillFiles(selection: SkillMetadata, limit: Int = 2000): List<SkillFileEntry>? {
         if (!isCurrentSelection(selection)) return null
-        val rootPath = selection.skillDir.toPath()
-        if (java.nio.file.Files.isSymbolicLink(rootPath)) return emptyList()
-        val root = selection.skillDir.canonicalFile
-        val seen = HashSet<String>()
-        val result = mutableListOf<SkillFileEntry>()
-        fun walk(dir: File) {
-            if (!seen.add(dir.canonicalPath) || result.size >= limit) return
-            val items = dir.listFiles().orEmpty().filter {
-                !java.nio.file.Files.isSymbolicLink(it.toPath()) &&
-                    it.canonicalFile == it.absoluteFile.normalize() &&
-                    it.canonicalPath.startsWith(root.canonicalPath + File.separator)
-            }.sortedBy { it.name }
-            items.filter { it.isFile }.forEach { file ->
-                if (result.size < limit) {
-                    result += SkillFileEntry(file.relativeTo(root).invariantSeparatorsPath, file.length(), file)
-                }
-            }
-            items.filter { it.isDirectory }.forEach(::walk)
-        }
-        walk(root)
-        return result
+        return selection.filesForProjection(limit)
     }
 
     /** Copies a builtin skill into user storage so it can be edited; the copy overrides the builtin. */
@@ -349,3 +329,28 @@ data class InvalidSkillDir(val dirName: String, val reason: InvalidSkillReason)
 enum class InvalidSkillReason { MissingSkillMd, MissingName, MissingDescription, ReadFailed }
 
 data class SkillFileEntry(val path: String, val size: Long, val file: File)
+
+/** Read-only enumeration after the caller has selected a specific catalogue entry. */
+internal fun SkillMetadata.filesForProjection(limit: Int): List<SkillFileEntry> {
+    val rootPath = skillDir.toPath()
+    if (java.nio.file.Files.isSymbolicLink(rootPath)) return emptyList()
+    val root = skillDir.canonicalFile
+    val seen = HashSet<String>()
+    val result = mutableListOf<SkillFileEntry>()
+    fun walk(dir: File) {
+        if (!seen.add(dir.canonicalPath) || result.size >= limit) return
+        val items = dir.listFiles().orEmpty().filter {
+            !java.nio.file.Files.isSymbolicLink(it.toPath()) &&
+                it.canonicalFile == it.absoluteFile.normalize() &&
+                it.canonicalPath.startsWith(root.canonicalPath + File.separator)
+        }.sortedBy { it.name }
+        items.filter { it.isFile }.forEach { file ->
+            if (result.size < limit) {
+                result += SkillFileEntry(file.relativeTo(root).invariantSeparatorsPath, file.length(), file)
+            }
+        }
+        items.filter { it.isDirectory }.forEach(::walk)
+    }
+    walk(root)
+    return result
+}

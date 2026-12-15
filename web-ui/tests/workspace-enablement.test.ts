@@ -77,6 +77,13 @@ test("wire name: override.name 生效，空白名回退", () => {
   );
 });
 
+test("wire name: the task coordination name stays reserved after AGY normalization", () => {
+  for (const name of ["coordinate", " coordinate ", "__coordinate!"]) {
+    assert.equal(resolveWorkspaceToolWireName("bash", { bash: { name } }), "bash");
+  }
+  assert.equal(resolveWorkspaceToolWireName("bash", { bash: { name: "coordinate_file" } }), "coordinate_file");
+});
+
 /* ---------- React Query keys / 功能开关 ---------- */
 
 test("query keys: detail 是 all 的子前缀（invalidate all 同时覆盖 detail）", () => {

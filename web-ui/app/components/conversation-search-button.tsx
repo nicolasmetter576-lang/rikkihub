@@ -12,7 +12,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
-import { ScrollArea } from "~/components/ui/scroll-area";
+import { useChatInputStore } from "~/stores";
 import { ToggleGroup, ToggleGroupItem } from "~/components/ui/toggle-group";
 import {
   SIDEBAR_ICON_MODE_BUTTON_CLASS,
@@ -33,7 +33,7 @@ const SORT_OPTIONS: Array<{ value: ConversationSearchSort; labelKey: string }> =
 ];
 
 export interface ConversationSearchButtonProps {
-  onSelect: (id: string, nodeId?: string) => void;
+  onSelect: (id: string, nodeId?: string, messageId?: string, query?: string) => void;
   /**
    * Assistant whose conversations the "current assistant" scope searches.
    * When omitted, that scope is unavailable.
@@ -70,7 +70,7 @@ function SnippetText({ snippet }: { snippet: string }) {
   return <>{parts}</>;
 }
 
-export function formatRelativeTime(updateAt: number, t: (key: string) => string): string {
+export function formatRelativeTime(updateAt: number, t: (key: string) => string, locale: string): string {
   const date = dayjs(updateAt);
   const today = dayjs().startOf("day");
   const yesterday = today.subtract(1, "day");
@@ -78,7 +78,7 @@ export function formatRelativeTime(updateAt: number, t: (key: string) => string)
   if (date.isSame(yesterday, "day")) return t("conversation_sidebar.yesterday");
   const sameYear = date.year() === today.year();
   const native = date.toDate();
-  return new Intl.DateTimeFormat(undefined, {
+  return new Intl.DateTimeFormat(locale, {
     month: "short",
     day: "numeric",
     ...(sameYear ? {} : { year: "numeric" }),
@@ -89,24 +89,32 @@ export function ConversationSearchButton({
   onSelect,
   assistantId = null,
 }: ConversationSearchButtonProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [open, setOpen] = React.useState(false);
-  const [query, setQuery] = React.useState("");
+  const saved = useChatInputStore.getState().search;
+  const [query, setQuery] = React.useState(saved?.query ?? "");
+  const scrollTop = React.useRef(saved?.scrollTop ?? 0);
+  const viewport = React.useRef<HTMLDivElement>(null);
   const [scope, setScope] = React.useState<ConversationSearchScope>(
-    assistantId ? "current" : "all",
+    saved?.scope ?? (assistantId ? "current" : "all"),
   );
-  const [sort, setSort] = React.useState<ConversationSearchSort>("RELEVANCE");
+  const [sort, setSort] = React.useState<ConversationSearchSort>(saved?.sort ?? "RELEVANCE");
   const [searching, setSearching] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [results, setResults] = React.useState<MessageSearchResultDto[]>([]);
   const requestIdRef = React.useRef(0);
 
   const canScopeCurrent = Boolean(assistantId);
+  const close = (next: boolean) => {
+    if (!next) useChatInputStore.setState({ search: { query, scope, sort, scrollTop: scrollTop.current } });
+    setOpen(next);
+  };
+  React.useLayoutEffect(() => {
+    if (open && !searching && viewport.current) viewport.current.scrollTop = scrollTop.current;
+  }, [open, results, searching]);
 
   React.useEffect(() => {
     if (!open) {
-      setQuery("");
-      setResults([]);
       setError(null);
       setSearching(false);
       return;
@@ -122,10 +130,9 @@ export function ConversationSearchButton({
     }
 
     const requestId = ++requestIdRef.current;
+    setSearching(true);
+    setError(null);
     const timer = window.setTimeout(() => {
-      setSearching(true);
-      setError(null);
-
       api
         .get<MessageSearchResultDto[]>("conversations/search", {
           searchParams: {
@@ -153,12 +160,13 @@ export function ConversationSearchButton({
     }, 250);
 
     return () => {
+      ++requestIdRef.current;
       window.clearTimeout(timer);
     };
   }, [open, query, scope, sort, assistantId, canScopeCurrent, t]);
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={close}>
       <SidebarIconTooltip label={t("conversation_search.search_conversations")} collapsedOnly>
         <DialogTrigger asChild>
           <Button
@@ -186,6 +194,7 @@ export function ConversationSearchButton({
             className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
             value={query}
             onChange={(event) => {
+              scrollTop.current = 0;
               setQuery(event.target.value);
             }}
             placeholder={t("conversation_search.input_placeholder")}
@@ -201,6 +210,7 @@ export function ConversationSearchButton({
             value={scope}
             onValueChange={(value) => {
               if (value === "current" || value === "all") {
+                scrollTop.current = 0;
                 setScope(value);
               }
             }}
@@ -232,7 +242,7 @@ export function ConversationSearchButton({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-44">
               {SORT_OPTIONS.map((option) => (
-                <DropdownMenuItem key={option.value} onClick={() => setSort(option.value)}>
+                <DropdownMenuItem key={option.value} onClick={() => { scrollTop.current = 0; setSort(option.value); }}>
                   <span className="flex-1">{t(option.labelKey)}</span>
                   <Check className={option.value === sort ? "size-4" : "size-4 opacity-0"} />
                 </DropdownMenuItem>
@@ -241,7 +251,8 @@ export function ConversationSearchButton({
           </DropdownMenu>
         </div>
 
-        <ScrollArea className="h-[420px]">
+        <div ref={viewport} className="max-h-[min(420px,50svh)] overflow-y-auto"
+          onScroll={event => { if (!searching && results.length) scrollTop.current = event.currentTarget.scrollTop; }}>
           <div className="p-2">
             {searching ? (
               <div className="px-2 py-6 text-center text-sm text-muted-foreground">
@@ -273,8 +284,8 @@ export function ConversationSearchButton({
                   type="button"
                   className="flex w-full items-start gap-3 rounded-md px-2 py-2 text-left transition hover:bg-muted"
                   onClick={() => {
-                    onSelect(item.conversationId, item.nodeId);
-                    setOpen(false);
+                    close(false);
+                    onSelect(item.conversationId, item.nodeId, item.messageId, query.trim());
                   }}
                 >
                   <div className="min-w-0 flex-1">
@@ -283,7 +294,7 @@ export function ConversationSearchButton({
                         {item.title || t("conversation_search.unnamed_conversation")}
                       </span>
                       <span className="shrink-0 text-xs text-muted-foreground">
-                        {formatRelativeTime(item.updateAt, t)}
+                        {formatRelativeTime(item.updateAt, t, i18n.language)}
                       </span>
                     </div>
                     <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
@@ -293,7 +304,7 @@ export function ConversationSearchButton({
                 </button>
               ))}
           </div>
-        </ScrollArea>
+        </div>
       </DialogContent>
     </Dialog>
   );

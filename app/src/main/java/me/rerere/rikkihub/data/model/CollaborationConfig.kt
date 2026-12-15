@@ -22,6 +22,12 @@ data class CollaborationConfig(
     /** null follows the enabled library roles. An empty set explicitly selects none. */
     val enabledSpecialistIds: Set<String>? = null,
     val instructions: String = "",
+    val autoWake: Boolean = true,
+    val activeWake: Boolean = false,
+    val peerMessaging: Boolean = false,
+    val allowRedispatch: Boolean = false,
+    val companionSubagents: Boolean = false,
+    val autoContinue: Boolean = false,
 )
 
 fun Conversation.resolveCollaboration(assistant: Assistant, boardSettings: BoardSettings?): CollaborationConfig {

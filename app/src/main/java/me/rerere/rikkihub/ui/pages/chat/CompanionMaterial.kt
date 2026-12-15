@@ -19,12 +19,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.SheetValue
@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -49,6 +50,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessagePart
@@ -57,7 +59,6 @@ import me.rerere.rikkihub.data.ai.transformers.DocumentAsPromptTransformer
 import me.rerere.rikkihub.data.board.CompanionEngine
 import me.rerere.rikkihub.data.board.CompanionRoute
 import me.rerere.rikkihub.data.files.FilesManager
-import me.rerere.rikkihub.data.repository.NoteTitle
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceImageContext
 import me.rerere.rikkihub.data.workspace.workspaceImageContext
@@ -83,7 +84,7 @@ internal data class MaterialRecipient(val identity: String, val key: String, val
 internal class CompanionMaterialDraft(val scope: CoroutineScope) {
     sealed class Addition(val recipient: MaterialRecipient?)
     class PickFiles(recipient: MaterialRecipient?, val mime: String) : Addition(recipient)
-    class AddNotes(recipient: MaterialRecipient?, val paste: NotePaste.Files) : Addition(recipient)
+    private class AddNotes(recipient: MaterialRecipient?) : Addition(recipient)
 
     val input = ChatInputState()
     var instructions by mutableStateOf("")
@@ -103,6 +104,27 @@ internal class CompanionMaterialDraft(val scope: CoroutineScope) {
         // A previous draft keeps its recipient until the user explicitly changes it in the sheet.
         addition = request
         visible = true
+    }
+
+    suspend fun pasteNotes(recipient: MaterialRecipient?, paste: NotePaste.Files, isCurrent: () -> Boolean): Boolean {
+        if (!isCurrent()) return false
+        val request = AddNotes(recipient)
+        open(request)
+        if (addition !== request) return false
+        try {
+            // An existing draft can require an explicit change of recipient in MaterialSheet.
+            snapshotFlow {
+                !visible || addition !== request || !isCurrent() || destination?.key == recipient?.key
+            }.first { it }
+            if (!visible || addition !== request || !isCurrent() || destination?.key != recipient?.key ||
+                busy || pickingDocuments || input.savingSketch
+            ) return false
+            input.addFiles(paste.documents)
+            problem = null
+            return true
+        } finally {
+            if (addition === request) addition = null
+        }
     }
 
     fun clear(files: FilesManager) {
@@ -272,10 +294,6 @@ internal fun MaterialSheet(
             }
         }
     }
-    fun attachNotes(paste: NotePaste.Files) = attach {
-        val contents = paste.notes.map { it.content }
-        files.createChatMarkdownAttachments(NoteTitle.attachmentNames(contents).zip(contents)).map { it.part }
-    }
     val openDocuments = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (!draft.pickingDocuments) return@rememberLauncherForActivityResult
         draft.pickingDocuments = false
@@ -321,12 +339,9 @@ internal fun MaterialSheet(
         }
     }
     LaunchedEffect(draft, addition, adding) {
-        if (addition == null || !adding) return@LaunchedEffect
+        if (addition !is CompanionMaterialDraft.PickFiles || !adding) return@LaunchedEffect
         draft.addition = null
-        when (addition) {
-            is CompanionMaterialDraft.PickFiles -> pickDocuments(addition.mime)
-            is CompanionMaterialDraft.AddNotes -> attachNotes(addition.paste)
-        }
+        pickDocuments(addition.mime)
     }
     fun dismiss() {
         draft.addition = null
@@ -386,7 +401,7 @@ internal fun MaterialSheet(
                 Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
             ) {
-                OutlinedTextField(
+                androidx.compose.material3.OutlinedTextField(
                     state = input.textContent,
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text(stringResource(R.string.collab_paste)) },
@@ -400,7 +415,7 @@ internal fun MaterialSheet(
                     TextButton(enabled = !busy, onClick = { pickDocuments("image/*") }) {
                         Text(stringResource(R.string.photo))
                     }
-                    TextButton(enabled = !busy, onClick = { notes = true }) { Text(stringResource(R.string.notes)) }
+                    TextButton(enabled = !busy && addition == null, onClick = { notes = true }) { Text(stringResource(R.string.notes)) }
                     if (workspace != null) {
                         TextButton(enabled = !busy, onClick = { browsing = true }) { Text(stringResource(R.string.collab_workspace)) }
                     }
@@ -464,10 +479,16 @@ internal fun MaterialSheet(
             ),
         ) {
             NoteList(repository = koinInject(), onPaste = { paste ->
-                notes = false
-                when (paste) {
-                    is NotePaste.Text -> input.appendText(paste.text)
-                    is NotePaste.Files -> attachNotes(paste)
+                if (!notes || !draft.visible || draft.busy || input.savingSketch || draft.pickingDocuments ||
+                    draft.destination?.key != selected?.key || latestRecipient?.key != recipient?.key
+                ) false else {
+                    when (paste) {
+                        is NotePaste.Text -> input.appendText(paste.text)
+                        is NotePaste.Files -> input.addFiles(paste.documents)
+                    }
+                    draft.problem = null
+                    notes = false
+                    true
                 }
             })
         }

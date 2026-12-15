@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.components.sketch
 
+import me.rerere.rikkihub.ui.components.ui.FilledTonalIconButton
+import androidx.compose.material3.IconButtonDefaults
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -18,8 +20,7 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -225,7 +226,7 @@ private fun SketchTopBar(
         }
         if (onChooseImage != null) SketchPaperMenu(state = state, onChooseImage = onChooseImage)
         Spacer(Modifier.weight(1f))
-        FilledIconButton(onClick = onConfirm, enabled = !state.isBlank) {
+        FilledTonalIconButton(colors = IconButtonDefaults.filledIconButtonColors(), onClick = onConfirm, enabled = !state.isBlank) {
             Icon(HugeIcons.Tick02, contentDescription = stringResource(android.R.string.ok))
         }
     }

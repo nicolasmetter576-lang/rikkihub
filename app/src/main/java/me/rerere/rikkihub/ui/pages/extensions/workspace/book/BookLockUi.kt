@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace.book
 
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import android.content.Context
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,9 +17,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -167,7 +168,7 @@ private fun LockNoticeRow(notice: LockNotice, title: String, vm: BookVM, onView:
         }
     }
     if (confirmKeep) {
-        androidx.compose.material3.AlertDialog(
+        AlertDialog(
             onDismissRequest = { confirmKeep = false },
             title = { Text(stringResource(R.string.book_lock_keep_change)) },
             text = { Text(stringResource(R.string.book_lock_keep_change_confirm)) },
@@ -245,7 +246,7 @@ internal fun ConversationLockCard(
         }
     }
     keeping?.let { notice ->
-        androidx.compose.material3.AlertDialog(
+        AlertDialog(
             onDismissRequest = { keeping = null },
             title = { Text(stringResource(R.string.book_lock_keep_change)) },
             text = { Text(stringResource(R.string.book_lock_keep_change_confirm)) },

@@ -26,22 +26,20 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.AssistChip
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
@@ -503,34 +501,14 @@ private fun ColumnScope.ModelList(
 
     val providerPositions = visibilityProjection.providerPositions
 
-    Surface(
-        shape = RoundedCornerShape(50),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp),
-    ) {
-        OutlinedTextField(
-            value = searchKeywords,
-            onValueChange = { searchKeywords = it },
-            modifier = Modifier.fillMaxWidth(),
-            placeholder = {
-                Text(
-                    text = stringResource(R.string.model_list_search_placeholder),
-                )
-            },
-            shape = RoundedCornerShape(50),
-            colors = TextFieldDefaults.colors(
-                unfocusedIndicatorColor = Color.Transparent,
-                focusedIndicatorColor = Color.Transparent,
-                focusedContainerColor = Color.Transparent,
-                unfocusedContainerColor = Color.Transparent,
-            ),
-            leadingIcon = {
-                Icon(HugeIcons.Search01, null)
-            },
-            maxLines = 1,
-        )
-    }
+    OutlinedTextField(
+        value = searchKeywords,
+        onValueChange = { searchKeywords = it },
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+        placeholder = { Text(stringResource(R.string.model_list_search_placeholder)) },
+        leadingIcon = { Icon(HugeIcons.Search01, null) },
+        maxLines = 1,
+    )
 
     LazyColumn(
         state = lazyListState,
@@ -913,6 +891,7 @@ private fun DisabledProviderItem(
             Switch(
                 checked = false,
                 onCheckedChange = { onEnable() },
+                contentDescription = provider.name,
             )
         }
     }
@@ -1076,7 +1055,7 @@ fun ModelAbilityTag(model: Model) {
                 Tag(
                     type = TagType.INFO
                 ) {
-                    Icon(
+                    androidx.compose.material3.Icon(
                         painter = painterResource(R.drawable.deepthink),
                         contentDescription = null,
                         modifier = Modifier.size(LocalTextStyle.current.lineHeight.toDp()),

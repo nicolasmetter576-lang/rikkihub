@@ -56,8 +56,6 @@ class GenerationTextsTest {
             invalid.getValue("message").jsonPrimitive.content,
         )
         assertEquals(EMPTY_TOOL_OUTPUT, default.text("result.f09"))
-        assertEquals(PARALLEL_TOOL_CALLS_PROMPT, default.text("prompt.f10"))
-        assertEquals(PARALLEL_SUBAGENTS_PROMPT, default.text("prompt.f27"))
         assertEquals("Tool execution denied by user. Reason: no", default.text("result.f01", "reason" to "no"))
         assertEquals("No reason provided", default.text("fragment.f28.no_reason"))
     }

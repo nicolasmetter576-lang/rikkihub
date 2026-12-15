@@ -1,5 +1,15 @@
 package me.rerere.rikkihub.ui.floating.assistive
 
+import me.rerere.rikkihub.ui.components.ui.keySurface
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.composerSurface
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import androidx.compose.ui.graphics.Color
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,9 +22,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -135,8 +144,8 @@ internal fun AssistiveGridMenu(
     onAdd: (() -> Unit)? = null,
     scrollable: Boolean = true,
 ) {
-    val shape = RoundedCornerShape(18.dp)
-    val contentModifier = Modifier.fillMaxWidth()
+    val shape = MaterialTheme.shapes.medium
+    val contentModifier = Modifier.fillMaxWidth().composerSurface(shape)
         .let { if (scrollable) it.verticalScroll(rememberScrollState()) else it }
         .padding(8.dp)
     Surface(
@@ -144,8 +153,8 @@ internal fun AssistiveGridMenu(
             .clickable(interactionSource = null, indication = null) {}
             .testTag("assistive_grid"),
         shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        shadowElevation = 8.dp,
+        color = Color.Transparent,
+        shadowElevation = 6.dp,
     ) {
         Column(
             contentModifier,
@@ -199,20 +208,37 @@ private fun AssistiveMenuCell(
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
+    val face = LocalFinishes.current
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val shape = MaterialTheme.shapes.small
     Surface(
         onClick = onClick,
         enabled = enabled,
+        interactionSource = source,
         modifier = Modifier.fillMaxSize().heightIn(min = 48.dp)
             .let { if (enabled) it else it.graphicsLayer { alpha = 0.6f } },
-        shape = RoundedCornerShape(12.dp),
-        color = if (highlighted) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+        shape = shape,
+        color = Color.Transparent,
+        contentColor = if (highlighted) face.actionInk else MaterialTheme.colorScheme.onSurface,
     ) {
         Column(
-            Modifier.padding(horizontal = 2.dp),
+            Modifier.fillMaxSize().keySurface(
+                color = if (highlighted) face.action else MaterialTheme.colorScheme.surfaceContainer,
+                shape = shape,
+                pressed = pressed,
+                surface = face.control.takeUnless { highlighted },
+            ).padding(horizontal = 2.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            Icon(icon, contentDescription = null, modifier = Modifier.size(21.dp))
+            when (icon) {
+                HugeIcons.Settings03 -> GlyphIcon(Glyphs.Settings, null, size = 23.dp)
+                HugeIcons.File02 -> GlyphIcon(Glyphs.DrawerNotes, null, size = 23.dp)
+                HugeIcons.ImageToVideo -> GlyphIcon(Glyphs.Media, null, size = 23.dp)
+                HugeIcons.Translate -> GlyphIcon(Glyphs.Translator, null, size = 23.dp)
+                else -> Icon(icon, contentDescription = null, modifier = Modifier.size(21.dp))
+            }
             Text(
                 title,
                 style = MaterialTheme.typography.labelSmall,

@@ -116,25 +116,26 @@
     "delete_remote_confirm": "确定删除工作区「{{name}}」？只会移除手机端的连接配置、密钥和本地镜像缓存，绝不会删除或修改电脑上的任何文件。",
     "open": "打开",
     "storage_source": "存储位置",
-    "storage_local": "手机本机存储",
+    "storage_local": "本机存储",
     "storage_local_desc": "在手机沙箱目录中保存工作区文件。",
-    "storage_remote": "电脑网络直连（SSH / SFTP）",
-    "storage_remote_desc": "通过局域网或 Tailscale / ZeroTier 等内网穿透直连电脑文件夹与终端，无需在电脑端安装额外程序。",
+    "storage_remote": "电脑 SSH",
+    "storage_remote_desc": "直连电脑文件夹和终端，无需在电脑上安装额外程序。",
     "next_remote_setup": "下一步：配置电脑连接",
     "mode": {
       "normal": "标准",
       "book": "作品",
-      "minimal": "DeepSeek Harness 工具"
+      "minimal": "DSH"
     },
     "mode_desc": {
       "normal": "在 Linux 环境里用文件、命令行和子代理工具。",
-      "book": "写书用：目录、章节、字数，工具和提示词偏向写作。不装 Linux 也能用。",
-      "minimal": "屏蔽工作区自带的 read/write/edit/shell，仅保留持久 bash 与 str_replace_editor。"
+      "book": "按章节写作、统计字数，无需安装 Linux。",
+      "minimal": "用持续运行的 Bash 与文本编辑工具替代内置文件和命令工具。"
     },
     "mode_badge": {
       "book": "作品",
       "minimal": "Harness 工具"
-    }
+    },
+    "mode_title": "模式"
   },
   "remote": {
     "card_title": "电脑网络直连（SSH / SFTP）",
@@ -343,6 +344,7 @@
     "terminal": "终端",
     "not_found": "找不到这个工作区",
     "refresh": "刷新",
+    "refresh_failed": "工作区刷新失败，当前显示上次加载的内容。",
     "subagent": "高级 · 旧版子代理资源权限",
     "subagent_desc": "通用子代理在助手页配置，具名专家在协作模式中选择。这里保留旧工作区的角色、工具和审批设置。",
     "subagent_model": "旧版工作区默认模型",
@@ -391,7 +393,8 @@
     },
     "first_message_snapshot_depth": "列表层数",
     "first_message_snapshot_depth_desc": "1 层只列工作目录本身；更多层按缩进列出子文件夹。总共最多 200 项，.git 和 node_modules 不展开。",
-    "first_message_snapshot_depth_value": "{{count}} 层"
+    "first_message_snapshot_depth_value": "{{count}} 层",
+    "settings": "设置"
   },
   "files": {
     "upload_folder": "导入文件夹",
@@ -668,7 +671,7 @@
     "hint": {
       "SOLO": "主会话按需调用专家。",
       "FUSION": "固定一位专属助手，可单独交谈或让它跟进主会话。",
-      "TRINE": "总管跟进主会话，按任务安排专家。"
+      "TRINE": "主聊只向总管委派。总管负责安排专家。"
     },
     "board": {
       "SOLO": "需要更新看板时，由看板专员执行单次任务。",
@@ -680,6 +683,17 @@
     "unavailable": "当前专家已停用或被移除，请重新选择。",
     "model": "协作模型",
     "model_chat": "跟随主代理模型",
+    "controls": "委派、唤醒与续写",
+    "autoWake": "等待条件满足时自动唤醒",
+    "activeWake": "允许角色主动请求唤醒",
+    "peerMessaging": "允许同级专家直接通信",
+    "allowRedispatch": "允许下级继续派发",
+    "companionSubagents": "允许助手或总管派发临时子代理",
+    "autoContinue": "确认长度截断后自动续写",
+    "aiWake": "任务完成后仅按角色的主动请求或手动操作唤醒。",
+    "manualWake": "只有用户手动操作才能唤醒。",
+    "independent": "独立评审在各自形成结论前仍保持隔离。",
+    "continueHint": "仅在明确因长度截断且能核对续接位置时生效。",
     "autoFollow": "自动跟进主会话",
     "mainAware": "允许主会话呼叫和收信",
     "hidden": "主会话停止接收后台信件和看板记录，已有历史保留。",

@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.datastore
 
+import me.rerere.rikkihub.ui.theme.Appearance
 import me.rerere.rikkihub.data.ai.ProviderSpendLimit
 import android.content.Context
 import android.util.Log
@@ -234,6 +235,7 @@ class SettingsStore private constructor(
         // UI设置
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val THEME_ID = stringPreferencesKey("theme_id")
+        val APPEARANCE = stringPreferencesKey("appearance")
         val CUSTOM_THEMES = stringPreferencesKey("custom_themes")
         val ASSISTIVE_BALL_CONFIG = stringPreferencesKey("assistive_ball_config")
         val DISPLAY_SETTING = stringPreferencesKey("display_setting")
@@ -393,6 +395,8 @@ class SettingsStore private constructor(
                     preferences[DYNAMIC_COLOR] = settings.dynamicColor
                 if (old == null || old.themeId != settings.themeId)
                     preferences[THEME_ID] = settings.themeId
+                if (old == null || old.appearance != settings.appearance)
+                    preferences[APPEARANCE] = JsonInstant.encodeToString(settings.appearance)
                 if (old == null || old.customThemes != settings.customThemes)
                     preferences[CUSTOM_THEMES] = JsonInstant.encodeToString(settings.customThemes)
                 if (old == null || old.developerMode != settings.developerMode)
@@ -615,6 +619,9 @@ class SettingsStore private constructor(
     private val promptTemplatesMemo = RawJsonMemo<List<PromptTemplate>> {
         runCatching { JsonInstant.decodeFromString(PromptTemplateListSerializer, it) }.getOrDefault(emptyList())
     }
+    private val appearanceMemo = RawJsonMemo<Appearance> { raw ->
+        runCatching { JsonInstant.decodeFromString<Appearance>(raw) }.getOrDefault(Appearance())
+    }
     private val ledgerMemo = RawJsonMemo<SettingsLedger> { JsonInstant.decodeFromString(it) }
 
     // No consumer observes an unnormalized/unversioned legacy snapshot.
@@ -752,6 +759,12 @@ class SettingsStore private constructor(
         preferences[SETTINGS_MUTATION_LEDGER]?.let { ledgerMemo.get(it) }
             ?: SettingsLedger()
 
+    private fun Settings.stamped(ledger: SettingsLedger, epoch: Long): Settings = copy(
+        readRevision = ledger.commitRevision,
+        readEpoch = epoch,
+        mcpRevisions = ledger.collections.filterKeys { it.startsWith("mcpGrant:") || it.startsWith("mcpBinding:") },
+    )
+
     private suspend fun stamped(preferences: Preferences): Settings {
         val currentEpoch = mutationRuntime.epochs.epoch(MutationDomain.SETTINGS)
         val cached = lastCommitted
@@ -761,10 +774,7 @@ class SettingsStore private constructor(
         val decoded = preferences.decodeSettings()
             .withDefaultBackfill()
             .normalizedForPersistence()
-            .copy(
-                readRevision = readLedger(preferences).commitRevision,
-                readEpoch = currentEpoch,
-            )
+            .stamped(readLedger(preferences), currentEpoch)
         lastCommitted = preferences to decoded
         return decoded
     }
@@ -833,7 +843,7 @@ class SettingsStore private constructor(
                 }
                 ledger.assertExpected(epoch, expected)
                 val base = preferences.decodeSettings().withDefaultBackfill().normalizedForPersistence()
-                    .copy(readRevision = ledger.commitRevision, readEpoch = epoch)
+                    .stamped(ledger, epoch)
                 val proposed = block(base)
                 require(!proposed.init) { "Cannot update dummy settings" }
                 require(proposed.toolOverrides.values.none { it.name?.startsWith("creator_") == true }) {
@@ -873,7 +883,7 @@ class SettingsStore private constructor(
                 persistSettingsIn(preferences, next, cleanBase)
                 preferences[SETTINGS_MUTATION_LEDGER] = JsonInstant.encodeToString(
                     nextLedger.copy(receipts = retainedReceipts(ledger.receipts, committed, actor, requestFingerprint)))
-                publication = next.copy(readRevision = nextLedger.commitRevision, readEpoch = epoch)
+                publication = next.stamped(nextLedger, epoch)
             }
             // Publish before releasing the writer lock. No older writer can
             // overtake a newer commit and install its obsolete snapshot.
@@ -1061,6 +1071,7 @@ class SettingsStore private constructor(
                 assistants = preferences[ASSISTANTS]?.let { assistantsMemo.get(it) } ?: emptyList(),
                 dynamicColor = preferences[DYNAMIC_COLOR] != false,
                 themeId = preferences[THEME_ID] ?: PresetThemes[0].id,
+                appearance = preferences[APPEARANCE]?.let { appearanceMemo.get(it) } ?: Appearance(),
                 customThemes = preferences[CUSTOM_THEMES]?.let {
                     JsonInstant.decodeFromString(it)
                 } ?: emptyList(),
@@ -1542,6 +1553,7 @@ data class Settings(
     val init: Boolean = false,
     val dynamicColor: Boolean = true,
     val themeId: String = PresetThemes[0].id,
+    val appearance: Appearance = Appearance(),
     val customThemes: List<CustomTheme> = emptyList(),
     val developerMode: Boolean = false,
     val displaySetting: DisplaySetting = DisplaySetting(),
@@ -1582,6 +1594,7 @@ data class Settings(
     val deletedAssistantIds: Set<Uuid> = emptySet(),
     @Transient val readRevision: Long = -1,
     @Transient val readEpoch: Long = -1,
+    @Transient internal val mcpRevisions: Map<String, Long> = emptyMap(),
     val searchServices: List<SearchServiceOptions> = listOf(SearchServiceOptions.DEFAULT),
     val searchCommonOptions: SearchCommonOptions = SearchCommonOptions(),
     val searchServiceSelected: Int = 0,

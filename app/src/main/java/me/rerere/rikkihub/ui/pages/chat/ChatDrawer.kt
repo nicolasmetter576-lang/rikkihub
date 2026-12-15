@@ -1,5 +1,19 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+import me.rerere.rikkihub.ui.components.ui.keySurface
+import me.rerere.rikkihub.ui.theme.LocalIconPack
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Color
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.finish
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.foundation.BorderStroke
 import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
 import me.rerere.rikkihub.ui.theme.amoledOutline
@@ -23,19 +37,17 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.TextAutoSize
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import androidx.compose.material3.DrawerDefaults
 import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.contentColorFor
@@ -72,19 +84,15 @@ import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.CheckList
-import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.Forward02
 import me.rerere.hugeicons.stroke.Refresh01
-import me.rerere.hugeicons.stroke.ChartColumn
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.FolderAdd
 import me.rerere.hugeicons.stroke.InLove
-import me.rerere.hugeicons.stroke.LanguageCircle
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.rikkihub.ui.pages.search.MessageSearchContent
 import me.rerere.rikkihub.ui.pages.search.SearchVM
-import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.Settings
@@ -113,7 +121,6 @@ import kotlin.uuid.Uuid
 import me.rerere.rikkihub.data.datastore.ConversationSortOrder
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Sorting01
-import me.rerere.hugeicons.stroke.ImageToVideo
 import me.rerere.rikkihub.ui.theme.AppSpacing
 
 private class DrawerSelection(val assistantId: Uuid, val filter: DrawerFilter) {
@@ -217,9 +224,18 @@ fun ChatDrawerContent(
 
     if (!contentVisible) return
 
+    val face = LocalFinishes.current
+    val statusHeight = WindowInsets.statusBars.getTop(LocalDensity.current).toFloat()
     ModalDrawerSheet(
-        // AMOLED 强劲模式下侧边栏和页面同为纯黑，描边分出右侧边界
-        modifier = modifier.amoledOutline(DrawerDefaults.shape)
+        modifier = modifier.amoledOutline(MaterialTheme.shapes.medium).drawWithContent {
+            drawContent()
+            if (face.control != null && statusHeight > 0f) {
+                drawRect(face.bar, size = Size(size.width, statusHeight))
+            }
+        },
+        drawerShape = MaterialTheme.shapes.medium,
+        drawerContainerColor = face.linen,
+        drawerContentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         ChatDrawerBody(
             navController = navController,
@@ -249,6 +265,12 @@ private fun ChatDrawerBody(
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val repo = koinInject<ConversationRepository>()
+    val work = koinInject<me.rerere.rikkihub.service.ChatService>().work
+    val hasWork by remember(work) { work?.ledger?.hasWork() ?: kotlinx.coroutines.flow.flowOf(false) }
+        .collectAsStateWithLifecycle(initialValue = false)
+    var showWork by remember { mutableStateOf(false) }
+    if (work != null && showWork) WorkPanel(work, currentId.toString(), global = true, onInspect = null) { showWork = false }
+    var removing by remember(selection) { mutableStateOf<Conversation?>(null) }
 
     val folders by drawerVm.folders.collectAsStateWithLifecycle()
     val selectedFolderId = (selection.filter as? DrawerFilter.Folder)?.id
@@ -315,9 +337,10 @@ private fun ChatDrawerBody(
         return
     }
 
+    val face = LocalFinishes.current
     Column(
-        modifier = Modifier.padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.finish(SolidColor(face.linen), grain = face.grain).padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (batch != null) {
             BatchProgress(batch)
@@ -370,7 +393,7 @@ private fun ChatDrawerBody(
                         focusManager.clearFocus(force = true)
                         selection.active = true
                     },
-                    shape = CircleShape,
+                    shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                     modifier = Modifier.testTag("drawer_select_chats"),
                 ) {
@@ -415,7 +438,7 @@ private fun ChatDrawerBody(
             onRegenerateTitle = {
                 vm.generateTitle(it, true)
             },
-            onDelete = { drawerVm.runBatch(listOf(it), DrawerBatchAction.Delete) },
+            onDelete = { removing = it },
             onPin = {
                 vm.updatePinnedStatus(it)
             },
@@ -470,10 +493,19 @@ private fun ChatDrawerBody(
                     },
                 )
 
+                if (hasWork) {
+                    val label = stringResource(R.string.work_access)
+                    Surface(
+                        onClick = { showWork = true }, shape = MaterialTheme.shapes.medium, color = Color.Transparent,
+                        modifier = Modifier.size(44.dp).testTag("drawer_work"),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) { GlyphIcon(Glyphs.File, label, size = 25.dp) }
+                    }
+                }
                 DrawerAction(
                     modifier = Modifier.testTag("drawer_settings_button"),
                     icon = {
-                        Icon(HugeIcons.Settings03, stringResource(R.string.settings))
+                        GlyphIcon(Glyphs.Settings, size = 25.dp)
                     },
                     label = { Text(stringResource(R.string.settings)) },
                     onClick = {
@@ -491,10 +523,7 @@ private fun ChatDrawerBody(
             ) {
                 DrawerAction(
                     icon = {
-                        Icon(
-                            imageVector = HugeIcons.LanguageCircle,
-                            contentDescription = stringResource(R.string.chat_page_menu_ai_translator)
-                        )
+                        GlyphIcon(Glyphs.Translator, size = 25.dp)
                     },
                     label = {
                         Text(stringResource(R.string.chat_page_menu_ai_translator))
@@ -506,10 +535,7 @@ private fun ChatDrawerBody(
 
                 DrawerAction(
                     icon = {
-                        Icon(
-                            imageVector = HugeIcons.ImageToVideo,
-                            contentDescription = stringResource(R.string.media_creation_title)
-                        )
+                        GlyphIcon(Glyphs.Media, size = 25.dp)
                     },
                     label = {
                         Text(stringResource(R.string.media_creation_title))
@@ -521,7 +547,14 @@ private fun ChatDrawerBody(
 
                 DrawerAction(
                     icon = {
-                        Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title))
+                        if (LocalIconPack.current.id == "physical") {
+                            Box(
+                                Modifier.size(24.dp).keySurface(Color(0xFF9A4E60), RoundedCornerShape(5.dp), pressed = false),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title), Modifier.size(17.dp), Color(0xFFFFF1D8))
+                            }
+                        } else Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title))
                     },
                     label = {
                         Text(stringResource(R.string.favorite_page_title))
@@ -533,7 +566,7 @@ private fun ChatDrawerBody(
 
                 DrawerAction(
                     icon = {
-                        Icon(HugeIcons.ChartColumn, stringResource(R.string.stats_page_title))
+                        GlyphIcon(Glyphs.Statistics, size = 25.dp)
                     },
                     label = {
                         Text(stringResource(R.string.stats_page_title))
@@ -544,7 +577,7 @@ private fun ChatDrawerBody(
                 )
 
                 DrawerAction(
-                    icon = { Icon(HugeIcons.File02, stringResource(R.string.notes)) },
+                    icon = { GlyphIcon(Glyphs.DrawerNotes, size = 25.dp) },
                     label = { Text(stringResource(R.string.notes)) },
                     onClick = { navController.navigate(Screen.Notes) },
                 )
@@ -574,9 +607,20 @@ private fun ChatDrawerBody(
         )
     }
 
+    if (removing != null || dialog == DrawerDialog.Delete) {
+        val targets = remember(selection, removing) { removing?.let { listOf(it) } ?: selection.items.values.toList() }
+        fun closeRemoval() {
+            removing = null
+            dialog = null
+        }
+        ConfirmChatRemoval(targets, alwaysConfirm = removing == null, onDismiss = ::closeRemoval) { discard ->
+            drawerVm.runBatch(targets, DrawerBatchAction.Delete, discard)
+            closeRemoval()
+        }
+    }
+
     val target = targetAssistant
     val confirm = when {
-        dialog == DrawerDialog.Delete -> DrawerBatchAction.Delete
         dialog == DrawerDialog.Regenerate -> DrawerBatchAction.RegenerateTitles
         target != null -> DrawerBatchAction.MoveToAssistant(target.id)
         else -> null
@@ -598,18 +642,13 @@ private fun ChatDrawerBody(
                         count,
                         target.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) },
                     )
-                    confirm == DrawerBatchAction.Delete -> stringResource(R.string.chat_batch_delete_confirm, count)
                     else -> stringResource(R.string.chat_batch_titles_confirm, count)
                 }
                 Text(message, modifier = Modifier.verticalScroll(rememberScrollState()))
             },
             confirmButton = {
                 TextButton(onClick = { submit(confirm, targets) }, enabled = !busy && count > 0) {
-                    if (confirm == DrawerBatchAction.Delete) {
-                        Text(stringResource(R.string.chat_page_delete), color = MaterialTheme.colorScheme.error)
-                    } else {
-                        Text(stringResource(R.string.common_confirm))
-                    }
+                    Text(stringResource(R.string.common_confirm))
                 }
             },
             dismissButton = {
@@ -1037,15 +1076,13 @@ private fun DrawerAction(
     label: @Composable () -> Unit,
     onClick: () -> Unit,
 ) {
-    // AMOLED 强劲模式下按钮底色也是纯黑，靠细描边区分
-    val strong = LocalAmoledStrong.current
+    val face = LocalFinishes.current
     Surface(
         onClick = onClick,
-        modifier = modifier.size(48.dp),
-        color = if (strong) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.primaryContainer,
-        shape = CircleShape,
+        modifier = modifier.size(44.dp).finish(face.group, MaterialTheme.shapes.medium, rim = face.rim, light = face.light),
+        color = Color.Transparent,
+        shape = MaterialTheme.shapes.medium,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        border = if (strong) BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant) else null,
     ) {
         Tooltip(
             tooltip = {
@@ -1056,7 +1093,7 @@ private fun DrawerAction(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
-                Box(modifier = Modifier.size(20.dp)) {
+                Box(modifier = Modifier.size(26.dp), contentAlignment = Alignment.Center) {
                     icon()
                 }
             }
@@ -1151,7 +1188,7 @@ private fun ConversationSortButton(
     Box {
         Surface(
             onClick = { menuExpanded = true },
-            shape = CircleShape,
+            shape = MaterialTheme.shapes.small,
             color = MaterialTheme.colorScheme.surfaceContainerLow,
         ) {
             Tooltip(
@@ -1213,12 +1250,12 @@ private fun FolderChip(
         MaterialTheme.colorScheme.surfaceContainerLow
     }
     Surface(
-        shape = CircleShape,
+        shape = MaterialTheme.shapes.small,
         color = containerColor,
         contentColor = if (strongSelected) MaterialTheme.colorScheme.primary else contentColorFor(containerColor),
         border = if (strongSelected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
         modifier = Modifier
-            .clip(CircleShape)
+            .clip(MaterialTheme.shapes.small)
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick,

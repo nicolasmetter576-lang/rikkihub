@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.backup.tabs
 
+import me.rerere.rikkihub.ui.pages.backup.BackupItemChoices
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -8,14 +9,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material3.CircularWavyProgressIndicator
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MultiChoiceSegmentedButtonRow
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
+import me.rerere.rikkihub.ui.components.ui.LoadingRing
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,6 +29,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.composables.icons.lucide.Key
 import com.composables.icons.lucide.Lock
 import com.composables.icons.lucide.Lucide
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.File01
@@ -45,7 +43,6 @@ import me.rerere.rikkihub.ui.components.ui.StickyHeader
 import me.rerere.rikkihub.ui.components.ui.switchItem
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalToaster
-import me.rerere.rikkihub.ui.pages.backup.BackupPasswordResolution
 import me.rerere.rikkihub.ui.pages.backup.BackupVM
 import me.rerere.rikkihub.ui.pages.backup.WorkspaceBackupNotice
 import me.rerere.rikkihub.ui.pages.backup.components.BackupPasswordPromptDialog
@@ -66,7 +63,7 @@ fun ImportExportTab(
     val hasRememberedPwd by vm.hasRememberedPassword.collectAsStateWithLifecycle()
     val encryptionConfig = deviceState.encryption
 
-    var isExporting by remember { mutableStateOf(false) }
+    var isExporting by remember { mutableStateOf(vm.pendingLocalExport != null) }
     var isImportingThirdParty by remember { mutableStateOf(false) }
     var thirdPartyType by remember { mutableStateOf("") }
     var showImportConfirmDialog by remember { mutableStateOf(false) }
@@ -77,67 +74,74 @@ fun ImportExportTab(
     var showRememberPasswordPrompt by remember { mutableStateOf(false) }
     var rememberPromptError by remember { mutableStateOf<String?>(null) }
 
-    var pendingExportPassword by remember { mutableStateOf<String?>(null) }
-    var showExportPasswordPrompt by remember { mutableStateOf(false) }
-    var exportPasswordPromptError by remember { mutableStateOf<String?>(null) }
-    var exportKeystoreWarning by remember { mutableStateOf(false) }
-
-    fun launchPlainExport(launcher: androidx.activity.result.ActivityResultLauncher<String>) {
-        val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-        pendingExportPassword = null
-        launcher.launch("rikkihub_backup_$timestamp.zip")
-    }
-
-    fun launchEncryptedExport(
-        launcher: androidx.activity.result.ActivityResultLauncher<String>,
-        password: String,
-    ) {
-        val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-        pendingExportPassword = password
-        launcher.launch("rikkihub_backup_$timestamp.${BackupEncryption.EXTENSION}")
-    }
-
-    fun handleExportUri(uri: Uri?, password: String?) {
-        val targetUri = uri ?: run {
-            pendingExportPassword = null
+    fun handleExportUri(uri: Uri?, encrypted: Boolean) {
+        val request = vm.pendingLocalExport
+        vm.pendingLocalExport = null
+        isExporting = false
+        if (uri == null) return
+        if (request == null || request.encrypted != encrypted) {
+            toaster.show(context.getString(R.string.backup_page_selection_expired), type = ToastType.Error)
             return
         }
+        isExporting = true
         scope.launch {
-            isExporting = true
-            runCatching {
-                vm.exportToUri(targetUri, password)
+            try {
+                vm.exportToUri(uri, request)
                 toaster.show(
                     context.getString(R.string.backup_page_backup_success),
                     type = ToastType.Success,
                 )
-            }.onFailure { e ->
-                e.printStackTrace()
-                toaster.show(
-                    e.message ?: context.getString(R.string.backup_page_unknown_error),
-                    type = ToastType.Error,
-                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toaster.show(e.message ?: context.getString(R.string.backup_page_unknown_error), type = ToastType.Error)
+            } finally {
+                isExporting = false
             }
-            pendingExportPassword = null
-            isExporting = false
         }
     }
 
     val createPlainDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/zip")
-    ) { uri -> handleExportUri(uri, null) }
+    ) { uri -> handleExportUri(uri, encrypted = false) }
 
     val createEncryptedDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
-    ) { uri -> handleExportUri(uri, pendingExportPassword) }
+    ) { uri -> handleExportUri(uri, encrypted = true) }
+
+    val export = rememberBackupAction(vm, { vm.localBackupItems.value }) { items, password ->
+        if (isExporting) return@rememberBackupAction
+        val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
+        vm.pendingLocalExport = BackupVM.LocalExport(items, password)
+        isExporting = true
+        try {
+            if (password == null) {
+                createPlainDocumentLauncher.launch("rikkihub_backup_$stamp.zip")
+            } else {
+                createEncryptedDocumentLauncher.launch("rikkihub_backup_$stamp.${BackupEncryption.EXTENSION}")
+            }
+        } catch (failure: Exception) {
+            vm.pendingLocalExport = null
+            isExporting = false
+            throw failure
+        }
+    }
+    val busy = isExporting || export == null
 
     val openLocalBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
+        val items = vm.pendingRestoreItems
+        vm.pendingRestoreItems = null
         val sourceUri = uri ?: return@rememberLauncherForActivityResult
+        if (items == null) {
+            toaster.show(context.getString(R.string.backup_page_selection_expired), type = ToastType.Error)
+            return@rememberLauncherForActivityResult
+        }
         scope.launch {
             runCatching {
                 val displayName = resolveDisplayName(context, sourceUri) ?: "backup"
-                vm.startLocalRestoreFromUri(sourceUri, displayName)
+                vm.startLocalRestoreFromUri(sourceUri, displayName, items)
             }.onFailure { e ->
                 e.printStackTrace()
                 toaster.show(
@@ -203,59 +207,27 @@ fun ImportExportTab(
                 item(
                     headlineContent = { Text(stringResource(R.string.backup_page_backup_items)) },
                     supportingContent = {
-                        MultiChoiceSegmentedButtonRow(
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            WebDavConfig.BackupItem.entries.forEachIndexed { index, item ->
-                                SegmentedButton(
-                                    shape = SegmentedButtonDefaults.itemShape(
-                                        index = index,
-                                        count = WebDavConfig.BackupItem.entries.size
-                                    ),
-                                    onCheckedChange = { checked ->
-                                        val newItems = if (checked) {
-                                            selectedBackupItems + item
-                                        } else {
-                                            selectedBackupItems - item
-                                        }
-                                        vm.updateLocalBackupItems(newItems)
-                                    },
-                                    checked = item in selectedBackupItems
-                                ) {
-                                    Text(
-                                        when (item) {
-                                            WebDavConfig.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
-                                            WebDavConfig.BackupItem.FILES -> stringResource(R.string.backup_page_attachments)
-                                        }
-                                    )
-                                }
+                        BackupItemChoices(
+                            records = WebDavConfig.BackupItem.DATABASE,
+                            attachments = WebDavConfig.BackupItem.FILES,
+                            selected = selectedBackupItems,
+                        ) { item, checked ->
+                            val newItems = if (checked) {
+                                selectedBackupItems + item
+                            } else {
+                                selectedBackupItems - item
                             }
+                            vm.updateLocalBackupItems(newItems)
                         }
                         WorkspaceBackupNotice()
                     },
                 )
                 item(
-                    onClick = if (!isExporting) {
-                        {
-                            scope.launch {
-                                when (val res = vm.resolveBackupPassword()) {
-                                    BackupPasswordResolution.NotEncrypted ->
-                                        launchPlainExport(createPlainDocumentLauncher)
-                                    is BackupPasswordResolution.Resolved ->
-                                        launchEncryptedExport(createEncryptedDocumentLauncher, res.password)
-                                    is BackupPasswordResolution.NeedPrompt -> {
-                                        exportKeystoreWarning = res.showKeystoreWarning
-                                        exportPasswordPromptError = null
-                                        showExportPasswordPrompt = true
-                                    }
-                                }
-                            }
-                        }
-                    } else null,
+                    onClick = export.takeUnless { isExporting },
                     headlineContent = { Text(stringResource(R.string.backup_page_local_backup_export)) },
                     supportingContent = {
                         Text(
-                            if (isExporting) {
+                            if (busy) {
                                 stringResource(R.string.backup_page_exporting)
                             } else {
                                 stringResource(R.string.backup_page_export_desc)
@@ -263,8 +235,8 @@ fun ImportExportTab(
                         )
                     },
                     leadingContent = {
-                        if (isExporting) {
-                            CircularWavyProgressIndicator(modifier = Modifier.size(24.dp))
+                        if (busy) {
+                            LoadingRing(modifier = Modifier.size(24.dp))
                         } else {
                             Icon(HugeIcons.File01, null)
                         }
@@ -358,7 +330,7 @@ fun ImportExportTab(
                     supportingContent = { Text(stringResource(R.string.backup_page_import_chatbox_desc)) },
                     leadingContent = {
                         if (isImportingThirdParty && thirdPartyType == "chatbox") {
-                            CircularWavyProgressIndicator(modifier = Modifier.size(24.dp))
+                            LoadingRing(modifier = Modifier.size(24.dp))
                         } else {
                             Icon(HugeIcons.FileImport, null)
                         }
@@ -376,7 +348,7 @@ fun ImportExportTab(
                     supportingContent = { Text(stringResource(R.string.backup_page_import_cherry_studio_desc)) },
                     leadingContent = {
                         if (isImportingThirdParty && thirdPartyType == "cherry") {
-                            CircularWavyProgressIndicator(modifier = Modifier.size(24.dp))
+                            LoadingRing(modifier = Modifier.size(24.dp))
                         } else {
                             Icon(HugeIcons.FileImport, null)
                         }
@@ -396,6 +368,7 @@ fun ImportExportTab(
                     onClick = {
                         showImportConfirmDialog = false
                         // 使用 */* 以允许选择 .rkbackup 加密备份与 .zip 备份
+                        vm.pendingRestoreItems = selectedBackupItems
                         openLocalBackupLauncher.launch(arrayOf("*/*"))
                     }
                 ) {
@@ -479,28 +452,6 @@ fun ImportExportTab(
                         showRememberPasswordPrompt = false
                     } else {
                         rememberPromptError = context.getString(R.string.backup_enc_wrong_password)
-                    }
-                }
-            },
-        )
-    }
-
-    if (showExportPasswordPrompt) {
-        BackupPasswordPromptDialog(
-            title = stringResource(R.string.backup_enc_enter_password_title),
-            description = stringResource(
-                if (exportKeystoreWarning) R.string.backup_enc_keystore_unavailable
-                else R.string.backup_enc_enter_password_encrypt_desc
-            ),
-            errorMessage = exportPasswordPromptError,
-            onDismiss = { showExportPasswordPrompt = false },
-            onConfirm = { password ->
-                scope.launch {
-                    if (vm.verifyEnteredBackupPassword(password)) {
-                        showExportPasswordPrompt = false
-                        launchEncryptedExport(createEncryptedDocumentLauncher, password)
-                    } else {
-                        exportPasswordPromptError = context.getString(R.string.backup_enc_wrong_password)
                     }
                 }
             },

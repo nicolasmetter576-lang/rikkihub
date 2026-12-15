@@ -34,6 +34,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
+import me.rerere.rikkihub.data.ai.mcp.LiveMcpToolPolicy
 import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
@@ -88,10 +89,7 @@ data class CodemodeCallableEntry(
     val parameters: InputSchema?,
     val tool: Tool,
     val deferred: Boolean = false,
-    val isMcp: Boolean = false,
-    val mcpServerId: Uuid? = null,
-    val mcpRawToolName: String? = null,
-    val mcpReadOnlyHint: Boolean = false,
+    val mcp: LiveMcpToolPolicy? = null,
     val isSubagent: Boolean = false,
 ) {
     internal val textOnlySubagent: Boolean get() = isSubagent && namespace == "local"
@@ -186,7 +184,7 @@ object CodemodeToolClassifier {
         stableId == BuiltinToolIds.STR_REPLACE_EDITOR && isWorkspaceEditorView(args)
 
     fun isSideEffecting(entry: CodemodeCallableEntry, args: JsonElement): Boolean {
-        if (entry.isMcp) return !entry.mcpReadOnlyHint
+        if (entry.mcp != null) return true
         if (entry.isSubagent) return true // Paid model call + potential child edits
         if (entry.stableId in READ_ONLY_BUILTIN_IDS) return false
         if (isReadOnlyEditorView(entry.stableId, args)) return false
@@ -194,7 +192,7 @@ object CodemodeToolClassifier {
     }
 
     fun isHardExclusive(entry: CodemodeCallableEntry, args: JsonElement, subagentWritable: Boolean = true): Boolean {
-        if (entry.isMcp) return !entry.mcpReadOnlyHint
+        if (entry.mcp != null) return entry.mcp.tool.readOnlyHint != true
         if (entry.isSubagent) return subagentWritable
         if (entry.stableId in READ_ONLY_BUILTIN_IDS) return false
         if (isReadOnlyEditorView(entry.stableId, args)) return false
@@ -207,7 +205,7 @@ object CodemodeToolClassifier {
     fun isShell(entry: CodemodeCallableEntry): Boolean = entry.stableId in SHELL_IDS
 
     fun isExternalNetwork(entry: CodemodeCallableEntry): Boolean =
-        entry.isMcp || entry.stableId in EXTERNAL_NET_IDS
+        entry.mcp != null || entry.stableId in EXTERNAL_NET_IDS
 }
 
 /**
@@ -311,20 +309,16 @@ class CodemodeToolRunner(
         for (e in currentEntries.sortedBy { it.stableId }) {
             val gated = isEntryApprovalGated(e, entity)
             if (e.textOnlySubagent) sb.append("text:")
+            e.mcp?.let { sb.append(it.serverId).append(':').append(it.authorization).append(':') }
             sb.append(e.stableId).append('=').append(if (gated) '1' else '0').append(';')
         }
         return CodemodeSourceParser.sha256Hex(sb.toString())
     }
 
     private fun isEntryApprovalGated(entry: CodemodeCallableEntry, entity: WorkspaceEntity): Boolean {
-        if (entry.isMcp) {
-            val serverId = entry.mcpServerId
-            val rawName = entry.mcpRawToolName
-            if (serverId != null && rawName != null && mcpManager != null) {
-                val live = mcpManager.findLiveToolPolicy(serverId, rawName, assistantId)
-                return live?.needsApproval ?: true // fail-closed if disappeared
-            }
-            return runCatching { entry.tool.needsApproval(JsonObject(emptyMap())) }.getOrDefault(true)
+        entry.mcp?.let { issued ->
+            val live = mcpManager?.findLiveToolPolicy(issued.serverId, issued.tool.name, assistantId)
+            return live != issued || issued.needsApproval
         }
         if (entry.isSubagent && entry.tool.needsApproval(JsonObject(emptyMap()))) return true
         if (!entry.textOnlySubagent && entry.stableId in WorkspaceToolEnablement.configurableIds) {
@@ -845,12 +839,11 @@ class CodemodeToolRunner(
         }
 
         suspend fun runBody(): NestedCallOutcome {
-            if (entry.isMcp && entry.mcpServerId != null && entry.mcpRawToolName != null && mcpManager != null) {
+            if (entry.mcp != null && mcpManager != null) {
                 val obj = (callArgs as? JsonObject) ?: JsonObject(emptyMap())
                 val mcpRes = try {
                     mcpManager.callToolStructured(
-                        serverId = entry.mcpServerId,
-                        toolName = entry.mcpRawToolName,
+                        issued = entry.mcp,
                         args = obj,
                         assistantId = assistantId,
                     )
@@ -870,7 +863,8 @@ class CodemodeToolRunner(
                     runCatching { vault.stageBytes(img.bytes, img.mimeType) }.getOrNull()
                 }
                 if (mcpRes.isError) {
-                    val errText = mcpRes.texts.joinToString("\n").ifBlank { "MCP tool returned isError=true" }
+                    val errText = (mcpRes.texts + listOfNotNull(mcpRes.structuredContent?.toString()) + mcpRes.warnings)
+                        .distinct().joinToString("\n").ifBlank { "MCP tool returned isError=true" }
                     return NestedCallOutcome(
                         callResult = CodemodeToolCallResult(ok = false, error = errText, code = "MCP_ERROR"),
                         stepStatus = "error",
@@ -1032,6 +1026,11 @@ class CodemodeToolRunner(
             CodemodeApprovalPolicy.FOLLOW_TOOLS -> isEntryApprovalGated(entry, latestWs) ||
                 (entry.isSubagent && subagentGatedChildIds(latestWs).isNotEmpty())
             CodemodeApprovalPolicy.NEVER -> entry.isSubagent && isEntryApprovalGated(entry, latestWs)
+        }
+        if (entry.mcp != null && grant != null &&
+            grant.dynamicApprovedCapabilityDigest != computeCapabilityDigest(latestWs, workspaceRuntimeGate.currentEpoch(latestWs.id))
+        ) {
+            return "MCP authorization changed after approval. The previous grant is no longer valid."
         }
         if (!requiresGrant) return null
         if (grant == null) {

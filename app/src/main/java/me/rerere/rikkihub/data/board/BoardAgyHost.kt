@@ -4,8 +4,10 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
 import android.util.Log
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import me.rerere.rikkihub.service.WorkRun
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -25,8 +27,10 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import me.rerere.rikkihub.AppScope
 import me.rerere.ai.ui.ModelSnapshot
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AcpOpenResult
+import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.cli.AcpPermissionOutcome
 import me.rerere.rikkihub.data.cli.AcpPermissionRequest
 import me.rerere.rikkihub.data.cli.AcpPromptResult
@@ -35,6 +39,7 @@ import me.rerere.rikkihub.data.cli.AcpSessionManager
 import me.rerere.rikkihub.data.cli.ActiveTurnContext
 import me.rerere.rikkihub.data.cli.AgyGuardConfig
 import me.rerere.rikkihub.data.cli.AgyGuardEvalContext
+import me.rerere.rikkihub.data.cli.AgyGuardEvaluator
 import me.rerere.rikkihub.data.cli.AgyProfileStore
 import me.rerere.rikkihub.data.cli.AgyReconstruction
 import me.rerere.rikkihub.data.cli.AgyTurnRecord
@@ -44,6 +49,9 @@ import me.rerere.rikkihub.data.cli.CliHistory
 import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.data.cli.CliLaunch
 import me.rerere.rikkihub.data.cli.ConversationCliSession
+import me.rerere.rikkihub.data.cli.arr
+import me.rerere.rikkihub.data.cli.obj
+import me.rerere.rikkihub.data.cli.str
 import me.rerere.rikkihub.data.db.dao.BoardStewardDAO
 import me.rerere.rikkihub.service.applyCliChoices
 import me.rerere.rikkihub.service.ContextRun
@@ -53,7 +61,6 @@ import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.WorkspaceSafeDelete
 import java.io.File
-import java.security.MessageDigest
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.uuid.Uuid
@@ -62,19 +69,25 @@ import kotlin.uuid.Uuid
  * The board process: one `agy` process, apart from the chats' own, that runs every conversation's
  * `agy` steward and board worker sessions. It uses a neutral agent without MCP servers, so each session sees only the
  * bridge route it was opened with, and its own long-lived profile under `board-agy/profile`, with login and settings
- * copied from the chat's `agy` before each start. Work in it is done under a [lease]: one steward turn (with the workers it
- * dispatches) at a time; it goes away when idle.
+ * copied from the chat's `agy` before each start. Compatible leases use independent ACP channels.
  */
 class BoardAgyHost internal constructor(
     private val root: File,
     private val stewards: BoardStewardDAO,
     private val scope: CoroutineScope,
+    private val protectedSessions: suspend () -> Set<String> = { emptySet() },
     private val start: suspend (Target, File) -> Process,
 ) {
-    constructor(context: Context, manager: AcpSessionManager, stewards: BoardStewardDAO, appScope: AppScope) : this(
+    constructor(
+        context: Context, manager: AcpSessionManager, stewards: BoardStewardDAO, appScope: AppScope,
+        work: me.rerere.rikkihub.data.db.dao.WorkDAO,
+    ) : this(
         root = File(context.filesDir, DIR),
         stewards = stewards,
         scope = appScope,
+        protectedSessions = {
+            work.active().flatMap { task -> work.attempts(task.id).mapNotNull { it.sessionId } }.toSet()
+        },
         start = { target, profile -> ManagedProcess(manager, manager.startSide(target.launch(profile, File(context.filesDir, "$DIR/$WORKSPACE_DIR")))) },
     ) {
         context.applicationContext.registerComponentCallbacks(object : ComponentCallbacks2 {
@@ -152,9 +165,10 @@ class BoardAgyHost internal constructor(
         val access: String? = null,
     )
 
-    /** [target] follows the latest lease: the chat's model choices may change while the process stays. */
-    internal class Running(val process: Process, var target: Target) {
-        val stewards = HashMap<String, Session>()
+    internal class Running(val process: Process, val target: Target) {
+        val stewards = java.util.concurrent.ConcurrentHashMap<String, Session>()
+        var users = 0
+        var drained = CompletableDeferred<Unit>()
     }
 
     private class Held(val host: BoardAgyHost, val lease: Lease) : AbstractCoroutineContextElement(Held) {
@@ -167,20 +181,41 @@ class BoardAgyHost internal constructor(
     private var idle: Job? = null
     @Volatile private var background = false
 
-    /**
-     * Runs [block] with the board process for [target], started if needed. Leases are served first come first served; a
-     * lease taken inside another (a steward turn dispatching a worker) is the same lease, so it never waits for itself.
-     */
+    /** Only take the process lock to borrow or retire it. Never keep it over model IO. */
     suspend fun <T> lease(target: Target, block: suspend (Lease) -> T): T {
         currentCoroutineContext()[Held]?.takeIf { it.host === this }?.let { return block(it.lease) }
-        return leases.withLock {
-            idle?.cancel()
+        while (true) {
+            var wait: CompletableDeferred<Unit>? = null
+            val current = leases.withLock {
+                val previous = running
+                if (previous != null && previous.users > 0 && (!previous.process.isAlive ||
+                        previous.target.hostKey != target.hostKey || previous.target.agent != target.agent)
+                ) {
+                    wait = previous.drained
+                    null
+                } else {
+                    idle?.cancel()
+                    ensure(target).also {
+                        if (it.users++ == 0) it.drained = CompletableDeferred()
+                    }
+                }
+            }
+            if (current == null) {
+                checkNotNull(wait).await()
+                continue
+            }
             try {
-                val current = ensure(target)
-                val lease = Lease(current)
-                withContext(Held(this, lease)) { current.process.operation { block(lease) } }
+                val lease = Lease(current, target)
+                return withContext(Held(this, lease)) { current.process.operation { block(lease) } }
             } finally {
-                scheduleIdle()
+                withContext(NonCancellable) {
+                    leases.withLock {
+                        if (--current.users == 0) {
+                            current.drained.complete(Unit)
+                            scheduleIdle()
+                        }
+                    }
+                }
             }
         }
     }
@@ -207,7 +242,7 @@ class BoardAgyHost internal constructor(
                 val modelId = runtime.configOptions.firstOrNull { it.category == "model" }?.currentValue
                     ?: runtime.currentModelId ?: target.cli.modelId ?: target.agent.id
                 beforePrompt(modelId)
-                val result = session.prompt(blocks, directCommand = null, onPermission = onPermission, onUpdate = onUpdate)
+                val result = session.prompt(blocks, directCommand = null, limitError = limitError, onPermission = onPermission, onUpdate = onUpdate)
                 val finalRuntime = session.channel.runtime.value
                 val finalId = finalRuntime.configOptions.firstOrNull { it.category == "model" }?.currentValue
                     ?: finalRuntime.currentModelId ?: modelId
@@ -233,7 +268,7 @@ class BoardAgyHost internal constructor(
     /** Foreground and background use the chats' idle times. */
     fun onAppBackgroundChanged(inBackground: Boolean) {
         background = inBackground
-        if (!leases.isLocked) scheduleIdle()
+        scope.launch { leases.withLock { if (running?.users == 0) scheduleIdle() } }
     }
 
     private fun scheduleIdle() {
@@ -249,7 +284,7 @@ class BoardAgyHost internal constructor(
     private suspend fun retireIfIdle() {
         if (!leases.tryLock()) return
         try {
-            retire()
+            if (running?.users == 0) retire()
         } finally {
             leases.unlock()
         }
@@ -263,12 +298,12 @@ class BoardAgyHost internal constructor(
 
     private suspend fun ensure(target: Target): Running {
         running?.takeIf { it.process.isAlive && it.target.hostKey == target.hostKey && it.target.agent == target.agent }
-            ?.let { return it.apply { this.target = target } }
+            ?.let { return it }
         retire()
         val profile = withContext(Dispatchers.IO) {
             prepare()
             val referenced = stewards.getStewards().mapNotNull { decodeSaved(it.cliSession)?.acpSessionId }.toSet()
-            sweep(profileDir, referenced, stewards.getStewards().map { it.conversationId }.toSet())
+            sweep(profileDir, referenced + protectedSessions(), stewards.getStewards().map { it.conversationId }.toSet())
             profileDir.canonicalFile
         }
         val process = start(target, profile)
@@ -302,8 +337,7 @@ class BoardAgyHost internal constructor(
     fun historyFile(conversationId: String) = File(profileDir, "$HISTORY_DIR/$conversationId.md")
 
     /** One lease of the board process. */
-    inner class Lease internal constructor(private val current: Running) {
-        val target: Target get() = current.target
+    inner class Lease internal constructor(private val current: Running, val target: Target) {
 
         /** The steward session of [conversationId] open in this process with [promptHash]; one with another prompt is closed. */
         suspend fun keptSteward(conversationId: String, promptHash: String): Session? {
@@ -337,17 +371,17 @@ class BoardAgyHost internal constructor(
             val bridge = current.process.bridge
             val record = AgyTurnRecord(currentCoroutineContext()[ContextRun])
             val route = bridge.openRoute(serverName, ActiveTurnContext(
-                tools, isolatedGuard(current.target, serverName, tools.keys, emptyList()), onMcpResponse = record.onMcpResponse,
+                tools, isolatedGuard(target, serverName, tools.keys, emptyList()), onMcpResponse = record.onMcpResponse,
             ))
             val meta = buildJsonObject { putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", fullSystem(system, serverName, tools)) } } }
             val opened = try {
-                current.process.session.open(saved, WorkspaceManager.ROOTFS_WORKSPACE_DIR, meta, JsonArray(listOf(route.toAcpMcpServerJson())), reopenMeta = meta)
+                current.process.session.open(saved, WorkspaceManager.ROOTFS_WORKSPACE_DIR, meta, JsonArray(if (tools.isEmpty()) emptyList() else listOf(route.toAcpMcpServerJson())), reopenMeta = meta)
             } catch (t: Throwable) {
                 route.close()
                 throw t
             }
             val session = Session(opened.channel, opened.result, route, serverName, promptHash(system, serverName, tools),
-                readable(opened.result.sessionId), current.target, File(profileDir, DATA_DIR))
+                readable(opened.result.sessionId), target, File(profileDir, DATA_DIR))
             session.bind(tools)
             bridge.bindHooks(opened.result.sessionId, route)
             return session
@@ -377,14 +411,19 @@ class BoardAgyHost internal constructor(
             )
         }
 
+        internal suspend fun deliveryBlock(work: WorkRun, context: String? = null): JsonObject =
+            work.project(target.agent, checkNotNull(dataDir.parentFile), context)
+
         /** Sends [text] as one prompt; permission requests are answered by the session's guard rules, never by the user. */
-        suspend fun prompt(text: String, onUpdate: (JsonObject) -> Unit): AcpPromptResult =
-            prompt(listOf(cliTextBlock(text)), directCommand = null, onUpdate = onUpdate)
+        suspend fun prompt(text: String, limitError: String, onUpdate: (JsonObject) -> Unit): AcpPromptResult =
+            prompt(listOf(cliTextBlock(text)), directCommand = null, limitError = limitError, onUpdate = onUpdate)
 
         internal suspend fun prompt(
             blocks: List<JsonObject>,
             directCommand: String?,
+            limitError: String,
             onPermission: () -> Unit = {},
+            onCancel: () -> Unit = {},
             onUpdate: (JsonObject) -> Unit,
         ): AcpPromptResult = try {
             val run = currentCoroutineContext()[ContextRun]?.takeIf { it.source == "agy" }
@@ -394,14 +433,30 @@ class BoardAgyHost internal constructor(
                 channel.systemAppend?.let { run.add("prompt", "AGY · 会话系统提示与工具速查表", it, "systemPrompt.append") }
             }
             // An idle, kept route must not leave a SupervisorJob attached to the completed prompt.
+            val work = currentCoroutineContext()[WorkRun]
             route.context = route.context.copy(
+                guardContext = route.context.guardContext?.copy(readablePaths = readable + work?.documentPaths.orEmpty()),
                 historySource = me.rerere.rikkihub.data.book.history.BookHistory.currentSource(),
                 owner = currentCoroutineContext()[Job],
+                sessionId = { channel.sessionId },
                 onMcpResponse = record.onMcpResponse,
-                recordContext = run ?: kotlin.coroutines.EmptyCoroutineContext,
+                recordContext = (run ?: kotlin.coroutines.EmptyCoroutineContext) +
+                    (currentCoroutineContext()[WorkRun] ?: kotlin.coroutines.EmptyCoroutineContext),
             )
             // agy scans the first text block for commands, including words inside archived messages.
-            val wire = if (directCommand == null) CliInput.neutralizeAgyContext(blocks) else blocks
+            val wire = when {
+                directCommand != null -> blocks
+                work != null && blocks.singleOrNull()?.obj("resource")?.str("uri") == work.resourceUri &&
+                    work.documentPaths.isEmpty() && work.needsDocument(target.agent) -> {
+                    val block = deliveryBlock(work)
+                    route.context = route.context.copy(guardContext = route.context.guardContext?.copy(
+                        readablePaths = readable + work.documentPaths,
+                    ))
+                    listOf(block)
+                }
+                else -> CliInput.neutralizeAgyContext(blocks)
+            }
+            check(cliPromptOverCap(target.agent, channel.systemAppend.orEmpty(), wire) == null) { limitError }
             record.withTranscript(dataDir, channel, profile = {
                 AgyReconstruction.Profile(
                     agentBody = AGENT_MARKDOWN.substringAfter("\n---\n"),
@@ -410,10 +465,10 @@ class BoardAgyHost internal constructor(
                     board = true,
                 )
             }) {
-                channel.prompt(wire, onUpdate) {
+                channel.prompt(wire, onUpdate, onCancel) {
                     onPermission()
                     answer(it)
-                }
+                }.let { route.turn.finish(it) }
             }
         } finally {
             withContext(kotlinx.coroutines.NonCancellable) { route.endTurn() }
@@ -422,7 +477,8 @@ class BoardAgyHost internal constructor(
         private fun answer(request: AcpPermissionRequest): AcpPermissionOutcome {
             val allow = request.options.firstOrNull { it.kind == "allow_once" } ?: request.options.firstOrNull { it.kind.startsWith("allow") }
             val reject = request.options.firstOrNull { it.kind == "reject_once" } ?: request.options.firstOrNull { it.kind.startsWith("reject") }
-            val allowed = isOwnToolCall(request.toolCall) || readable.any { CliHistory.isReadInside(request.toolCall, it) }
+            val allowed = isOwnToolCall(request.toolCall) ||
+                route.context.guardContext?.readablePaths.orEmpty().any { CliHistory.isReadInside(request.toolCall, it) }
             val option = if (allowed) allow else reject
             return option?.let { AcpPermissionOutcome.Selected(it.optionId) } ?: AcpPermissionOutcome.Cancelled
         }
@@ -456,7 +512,19 @@ class BoardAgyHost internal constructor(
         /** Where the board profile is mounted in the guest. */
         private const val GUEST_DIR = AgyProfileStore.GUEST_DIR
 
-        fun historyGuestPath(conversationId: String) = "$GUEST_DIR/$HISTORY_DIR/$conversationId.md"
+        private const val GUEST_HISTORY_DIR = "$GUEST_DIR/$HISTORY_DIR"
+
+        fun historyGuestPath(conversationId: String) = "$GUEST_HISTORY_DIR/$conversationId.md"
+
+        internal fun isHistoryRead(tool: UIMessagePart.Tool): Boolean {
+            val acp = tool.metadata?.obj(AcpParts.META_KEY) ?: return false
+            if (tool.toolName != "acp_read_file" && acp.str("kind") != "read") return false
+            fun historyPath(path: String) = path.startsWith('/') &&
+                File(path.trim().replace('\\', '/')).normalize().parent == GUEST_HISTORY_DIR
+            val path = (tool.inputAsJson() as? JsonObject)?.let(AgyGuardEvaluator::argPath)
+            return path?.let(::historyPath) == true ||
+                acp.arr("locations").any { (it as? JsonObject)?.str("path")?.let(::historyPath) == true }
+        }
 
         fun brainGuestPath(sessionId: String) = "$GUEST_DIR/$DATA_DIR/brain/$sessionId"
 
@@ -498,18 +566,13 @@ class BoardAgyHost internal constructor(
         )
 
         private fun fullSystem(system: String, serverName: String, tools: Map<String, BridgeTool>): String {
-            val cheatSheet = AcpLocalBridge.buildToolCheatSheet(tools, serverName)
+            val cheatSheet = AcpLocalBridge.buildToolCheatSheet(tools, serverName, managed = true)
             return if (cheatSheet.isBlank()) system else "$system\n\n$cheatSheet"
         }
 
         /** Hash of what a session is opened with, as sent: the appended system prompt (with the tool sheet) and the tool definitions. */
-        fun promptHash(system: String, serverName: String, tools: Map<String, BridgeTool>): String {
-            val text = buildString {
-                append(fullSystem(system, serverName, tools))
-                tools.forEach { (name, tool) -> append("\n$name\n${tool.description.orEmpty()}\n${tool.inputSchema}") }
-            }
-            return MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
-        }
+        fun promptHash(system: String, serverName: String, tools: Map<String, BridgeTool>): String =
+            AcpLocalBridge.catalogueHash(fullSystem(system, serverName, tools), tools)
 
         fun decodeSaved(json: String): SavedSession? =
             json.takeIf { it.isNotBlank() }?.let { runCatching { JsonInstant.decodeFromString(SavedSession.serializer(), it) }.getOrNull() }

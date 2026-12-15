@@ -1,5 +1,11 @@
 package me.rerere.rikkihub.ui.components.message
 
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.LocalDarkMode
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.finish
+import androidx.compose.ui.graphics.lerp
 import android.content.Intent
 import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
@@ -31,10 +37,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
@@ -90,14 +96,12 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyUIMessage
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert01
-import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.board.isSynchronousCompanionRequest
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.text.selection.SelectionContainer
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.rikkihub.data.ai.dice.DiceRecord
@@ -178,6 +182,7 @@ fun ChatMessage(
         fontFamily = chatFontFamily
     )
     var showActionsSheet by remember { mutableStateOf(false) }
+    var savingDocument by remember(message.id) { mutableStateOf(false) }
     var showSelectCopySheet by remember { mutableStateOf(false) }
     var showActivations by remember { mutableStateOf(false) }
     val activations = remember(message.parts) { ActivationRecord.of(message) }
@@ -302,8 +307,15 @@ fun ChatMessage(
         }
 
     }
+    if (savingDocument && conversationId != null) {
+        me.rerere.rikkihub.ui.pages.chat.SaveWorkDialog(
+            conversationId.toString(),
+            remember(message) { message.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text } },
+        ) { savingDocument = false }
+    }
     if (showActionsSheet) {
         ChatMessageActionsSheet(
+            onSaveDocument = if (!loading && conversationId != null) ({ savingDocument = true }) else null,
             message = message,
             onOpenContextRecords = onOpenContextBreakdown,
             onEdit = onEdit,
@@ -669,11 +681,21 @@ internal fun MessagePartsBlock(
                             if (role == MessageRole.USER) {
                                 Surface(
                                     modifier = if (!loading) Modifier.animateContentSize() else Modifier,
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = settings.displaySetting.bubbleOpacity),
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = Color.Transparent,
+                                    contentColor = MaterialTheme.colorScheme.onSurface,
                                     onClick = { onUserMessageClick?.invoke() },
                                 ) {
-                                    Column(modifier = Modifier.padding(8.dp)) {
+                                    val face = LocalFinishes.current
+                                    val opacity = settings.displaySetting.bubbleOpacity
+                                    val accent = lerp(face.paper, MaterialTheme.colorScheme.secondary, if (LocalDarkMode.current) .27f else .17f)
+                                    val top = if (face.light.alpha == 0f) accent else lerp(accent, face.paper, .48f)
+                                    Column(
+                                        Modifier.finish(
+                                            Brush.verticalGradient(listOf(top.copy(alpha = opacity), accent.copy(alpha = opacity))),
+                                            MaterialTheme.shapes.medium, rim = face.rim, light = face.light,
+                                        ).padding(horizontal = 12.dp, vertical = 8.dp)
+                                    ) {
                                         val body = @Composable {
                                             ChatMessageBody(
                                                 content = displayText,
@@ -694,7 +716,7 @@ internal fun MessagePartsBlock(
                                 if (settings.displaySetting.showAssistantBubble) {
                                     Surface(
                                         modifier = if (!loading) Modifier.animateContentSize() else Modifier,
-                                        shape = RoundedCornerShape(16.dp),
+                                        shape = MaterialTheme.shapes.medium,
                                         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
                                     ) {
                                         Column(modifier = Modifier.padding(8.dp)) {
@@ -767,7 +789,7 @@ internal fun MessagePartsBlock(
                                 context.startActivity(chooserIndent)
                             },
                             modifier = Modifier,
-                            shape = RoundedCornerShape(50),
+                            shape = MaterialTheme.shapes.small,
                             color = MaterialTheme.colorScheme.secondaryContainer
                         ) {
                             ProvideTextStyle(MaterialTheme.typography.labelSmall) {
@@ -823,8 +845,8 @@ internal fun MessagePartsBlock(
                                 context.startActivity(chooserIndent)
                             },
                             modifier = Modifier,
-                            shape = RoundedCornerShape(50),
-                            color = MaterialTheme.colorScheme.tertiaryContainer
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.secondaryContainer
                         ) {
                             ProvideTextStyle(MaterialTheme.typography.labelSmall) {
                                 Row(
@@ -834,7 +856,7 @@ internal fun MessagePartsBlock(
                                 ) {
                                     when (part.mime) {
                                         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> {
-                                            Icon(
+                                            androidx.compose.material3.Icon(
                                                 painter = painterResource(R.drawable.docx),
                                                 contentDescription = null,
                                                 modifier = Modifier.size(20.dp)
@@ -842,7 +864,7 @@ internal fun MessagePartsBlock(
                                         }
 
                                         "application/pdf" -> {
-                                            Icon(
+                                            androidx.compose.material3.Icon(
                                                 painter = painterResource(R.drawable.pdf),
                                                 contentDescription = null,
                                                 modifier = Modifier.size(20.dp)
@@ -850,8 +872,8 @@ internal fun MessagePartsBlock(
                                         }
 
                                         else -> {
-                                            Icon(
-                                                imageVector = HugeIcons.File02,
+                                            GlyphIcon(
+                                                icon = Glyphs.Attachment,
                                                 contentDescription = null,
                                                 modifier = Modifier.size(20.dp)
                                             )

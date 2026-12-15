@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace.book
 
+import me.rerere.rikkihub.ui.components.ui.Button
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,19 +20,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Checkbox
+import me.rerere.rikkihub.ui.components.ui.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -153,7 +154,7 @@ private fun BookUnavailable(state: BookUiState, vm: BookVM, modifier: Modifier) 
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (uninitialized) {
-                androidx.compose.material3.Button(onClick = vm::initializeBook, shape = MaterialTheme.shapes.medium) {
+                Button(onClick = vm::initializeBook, shape = MaterialTheme.shapes.medium) {
                     Text(stringResource(R.string.book_initialize_action))
                 }
             }
@@ -1111,7 +1112,7 @@ private fun EditChapterDialog(
                         SegmentedButton(
                             selected = status == value,
                             onClick = { status = value },
-                            shape = SegmentedButtonDefaults.itemShape(index, ChapterStatus.entries.size),
+                            shape = segmentShape(index, ChapterStatus.entries.size),
                         ) { Text(statusText(value), maxLines = 1) }
                     }
                 }

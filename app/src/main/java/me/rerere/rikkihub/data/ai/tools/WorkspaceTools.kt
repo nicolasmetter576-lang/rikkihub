@@ -35,6 +35,8 @@ import me.rerere.rikkihub.data.repository.WorkspaceTextWindow
 import me.rerere.rikkihub.data.workspace.UpstreamCaptureTruncation
 import me.rerere.rikkihub.utils.generateUnifiedDiff
 import me.rerere.rikkihub.data.model.GenericSubagentDefaults
+import me.rerere.rikkihub.service.WorkRun
+import java.security.MessageDigest
 import me.rerere.workspace.MAX_OUTPUT_CHARS
 import me.rerere.workspace.WORKSPACE_TEMP_FILE_GLOB
 import me.rerere.workspace.WORKSPACE_TEMP_FILE_MAX_AGE_MINUTES
@@ -369,14 +371,18 @@ private fun createReadFileTool(
                 val maxChars = requestedMaxChars?.coerceAtMost(hardLimit.toLong())?.toInt()
                     ?: defaultMax
                 val start = offset?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt() ?: 0
-                val window = repo.readRootfsTextWindow(
-                    workspace.id,
-                    path,
-                    MAX_READ_FILE_BYTES,
-                    start,
-                    if (paginated) maxChars else hardLimit,
-                    filesScope,
-                )
+                val review = currentCoroutineContext()[WorkRun]?.takeIf { it.task.independent }
+                val window = if (review == null) {
+                    repo.readRootfsTextWindow(
+                        workspace.id, path, MAX_READ_FILE_BYTES, start, if (paginated) maxChars else hardLimit, filesScope,
+                    )
+                } else {
+                    // Pin the whole byte stream, not a requested page or a mutable filename.
+                    val bytes = repo.readRootfsBytesBounded(workspace.id, path, MAX_READ_FILE_BYTES, filesScope)
+                    review.checkReviewSource(workspace.id, path, MessageDigest.getInstance("SHA-256").digest(bytes).toHexString())
+                    val text = bytes.toString(Charsets.UTF_8)
+                    WorkspaceTextWindow(0, text, text.length)
+                }
                 listOf(UIMessagePart.Text(formatReadFileJson(path, window, start, maxChars, allowWholeFile = !paginated, budget = hardLimit)))
             }
         } catch (e: WorkspaceFileReadLimitExceededException) {
@@ -766,6 +772,7 @@ internal fun createGenericSubagentTool(
             toolContext = progress,
             texts = host.texts.withToolNames { it },
             genericCapabilities = defaults.capabilities,
+            workerTools = host.workerTools,
             additionalTools = { host.genericTools?.invoke(defaults).orEmpty() },
             dispatchCurrent = host.dispatchCurrent,
         )
@@ -773,7 +780,7 @@ internal fun createGenericSubagentTool(
     return Tool(
         name = BuiltinToolIds.SUBAGENT,
         description = "Delegate a self-contained task. The worker has no workspace files or chat history. It may use tools enabled by the assistant if its model supports them.",
-        parameters = { subagentParameters(defaults.allowContext, withoutWorkspace = true) },
+        parameters = { subagentParameters(defaults.allowContext, withoutWorkspace = true, managed = host.workerTools != null) },
         needsApproval = { defaults.requireApproval },
         execute = { dispatch(it, null) },
         executeWithContext = ::dispatch,
@@ -802,7 +809,7 @@ private fun createSubagentTool(
     parameters = {
         val acceptContext = catalog.allowGeneric && catalog.genericDefaults.allowContext ||
             catalog.allowContext && catalog.available.any { it.acceptContext }
-        subagentParameters(acceptContext, catalog.available, catalog.allowGeneric)
+        subagentParameters(acceptContext, catalog.available, catalog.allowGeneric, managed = host.workerTools != null)
     },
     needsApproval = { args ->
         needsApproval(BuiltinToolIds.SUBAGENT) ||
@@ -902,6 +909,7 @@ private suspend fun dispatchSubagent(
             childToolSnapshotProvider = snapshot,
             preset = preset,
             genericCapabilities = catalog.genericDefaults.capabilities,
+            workerTools = host.workerTools,
             additionalTools = if (preset == null) {
                 { host.genericTools?.invoke(catalog.genericDefaults).orEmpty() }
             } else null,
@@ -1052,6 +1060,13 @@ internal fun oversizedFileReadMessage(
     }
 }
 
+internal suspend fun WorkRun.checkReviewSource(workspaceId: String, path: String, digest: String) {
+    val canonical = path.split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/")
+    check(ledger.pinReviewRead(task, target.parentAttempt, "$workspaceId/$canonical", digest)) {
+        "The review source changed. This version was not delivered."
+    }
+}
+
 private suspend fun WorkspaceRepository.readImageInRootfs(
     workspaceId: String,
     path: String,
@@ -1059,6 +1074,7 @@ private suspend fun WorkspaceRepository.readImageInRootfs(
 ): List<UIMessagePart> {
     val vault = currentCoroutineContext()[CodemodeImageVaultElement]?.vault
     val bytes = readRootfsBytesBounded(workspaceId, path, MAX_READ_FILE_BYTES, filesScope)
+    currentCoroutineContext()[WorkRun]?.takeIf { it.task.independent }?.checkReviewSource(workspaceId, path, MessageDigest.getInstance("SHA-256").digest(bytes).toHexString())
     if (vault != null) {
         val mime = when (path.substringAfterLast('.', "").lowercase()) {
             "png" -> "image/png"
@@ -1126,7 +1142,9 @@ private suspend fun WorkspaceRepository.writeToolText(
     if (!latest.shellReady) {
         return writeRootfsText(latest.id, path, text, overwrite, filesScope, createMissingParents = true)
     }
-    return writeTextInRootfs(latest.id, path, text, overwrite, filesScope)
+    return writeTextInRootfs(latest.id, path, text, overwrite, filesScope).also { entry ->
+        currentCoroutineContext()[WorkRun]?.files?.written(latest.id, path, text, filesScope, entry)
+    }
 }
 
 // Different tools and workspaces can mount the same FUSE directory under different aliases.

@@ -1,7 +1,8 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.components.ui.switchItem
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,13 +18,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,9 +53,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.network.toProxyOrNull
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
-import me.rerere.rikkihub.ui.components.ui.Switch
 import me.rerere.rikkihub.ui.context.LocalToaster
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -255,14 +254,12 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.setting_page_preferences_network)) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { contentPadding ->
         LazyColumn(
             state = rememberSettingSearchListState(),
@@ -276,45 +273,37 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                 CardGroup(
                     modifier = Modifier.padding(horizontal = AppSpacing.xxs),
                 ) {
-                    item(
+                    switchItem(
                         headlineContent = {
                             Text(stringResource(R.string.setting_page_preferences_network_auto_retry))
                         },
                         supportingContent = {
                             Text(stringResource(R.string.setting_page_preferences_network_auto_retry_desc))
                         },
-                        trailingContent = {
-                            Switch(
-                                checked = settings.networkSetting.enableAutoRetry,
-                                onCheckedChange = { enabled ->
-                                    vm.updateSettings { latest -> latest.copy(
-                                            networkSetting = latest.networkSetting.copy(
-                                                enableAutoRetry = enabled,
-                                            ),
-                                        ) }
-                                },
-                            )
+                        checked = settings.networkSetting.enableAutoRetry,
+                        onCheckedChange = { enabled ->
+                            vm.updateSettings { latest -> latest.copy(
+                                    networkSetting = latest.networkSetting.copy(
+                                        enableAutoRetry = enabled,
+                                    ),
+                                ) }
                         },
                         searchKey = R.string.setting_page_preferences_network_auto_retry,
                     )
-                    item(
+                    switchItem(
                         headlineContent = {
                             Text(stringResource(R.string.setting_page_preferences_network_rate_limit_retry))
                         },
                         supportingContent = {
                             Text(stringResource(R.string.setting_page_preferences_network_rate_limit_retry_desc))
                         },
-                        trailingContent = {
-                            Switch(
-                                checked = settings.networkSetting.enableRateLimitRetry,
-                                onCheckedChange = { enabled ->
-                                    vm.updateSettings { latest -> latest.copy(
-                                            networkSetting = latest.networkSetting.copy(
-                                                enableRateLimitRetry = enabled,
-                                            ),
-                                        ) }
-                                },
-                            )
+                        checked = settings.networkSetting.enableRateLimitRetry,
+                        onCheckedChange = { enabled ->
+                            vm.updateSettings { latest -> latest.copy(
+                                    networkSetting = latest.networkSetting.copy(
+                                        enableRateLimitRetry = enabled,
+                                    ),
+                                ) }
                         },
                         searchKey = R.string.setting_page_preferences_network_rate_limit_retry,
                     )

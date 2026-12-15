@@ -11,13 +11,27 @@ export function getConversationMessageAnchorId(messageId: string): string {
   return `message-anchor-${messageId}`;
 }
 
+export function scrollToMatch(root: HTMLElement, query: string): boolean {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const term = query.toLocaleLowerCase();
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!node.textContent?.toLocaleLowerCase().includes(term)) continue;
+    const element = node.parentElement;
+    if (!element?.getClientRects().length) continue;
+    element.scrollIntoView({ block: "center" });
+    element.animate([{ backgroundColor: "var(--accent)" }, { backgroundColor: "transparent" }], 1600);
+    return true;
+  }
+  return false;
+}
+
 /**
  * Scroll to a rendered message by message id. Retries briefly while the
  * conversation timeline mounts (e.g. right after a route change).
  */
 export function scrollToConversationMessage(
   messageId: string,
-  options?: { attempts?: number; behavior?: ScrollBehavior },
+  options?: { attempts?: number; behavior?: ScrollBehavior; query?: string },
 ): void {
   if (typeof document === "undefined") return;
   const attempts = options?.attempts ?? 20;
@@ -26,7 +40,7 @@ export function scrollToConversationMessage(
   const tryScroll = (remaining: number) => {
     const anchor = document.getElementById(getConversationMessageAnchorId(messageId));
     if (anchor) {
-      anchor.scrollIntoView({ behavior, block: "start" });
+      if (!options?.query || !scrollToMatch(anchor, options.query)) anchor.scrollIntoView({ behavior, block: "start" });
       return;
     }
     if (remaining <= 0) return;

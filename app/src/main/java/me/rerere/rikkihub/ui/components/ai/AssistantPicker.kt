@@ -27,8 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import androidx.compose.material3.Surface
@@ -81,7 +80,7 @@ fun AssistantPicker(
     Surface(
         onClick = { showPicker = true },
         modifier = modifier.height(48.dp),
-        shape = CircleShape,
+        shape = MaterialTheme.shapes.small,
         color = if (strong) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainerLow,
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = amoledOutlineBorder(),
@@ -195,12 +194,12 @@ private fun AssistantPickerSheet(
                     items(settings.assistantTags, key = { tag -> tag.id }) { tag ->
                         val selected = tag.id in selectedTagIds
                         Surface(
-                            shape = CircleShape,
+                            shape = MaterialTheme.shapes.small,
                             color = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
                             contentColor = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                             border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             modifier = Modifier
-                                .clip(CircleShape)
+                                .clip(MaterialTheme.shapes.small)
                                 .selectable(
                                     selected = selected,
                                     role = Role.Checkbox,
@@ -291,7 +290,7 @@ internal fun PickerToolbar(
     onManage: () -> Unit,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Surface(Modifier.weight(1f), shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+        Surface(Modifier.weight(1f), shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
             Row(Modifier.heightIn(min = 40.dp).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(HugeIcons.Search01, null, Modifier.size(17.dp))
                 BasicTextField(

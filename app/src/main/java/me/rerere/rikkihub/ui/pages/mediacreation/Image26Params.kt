@@ -1,5 +1,23 @@
 package me.rerere.rikkihub.ui.pages.mediacreation
 
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
+import me.rerere.rikkihub.ui.components.ui.inputSurface
+import me.rerere.rikkihub.ui.components.ui.keySurface
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalConfiguration
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.Dp
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,8 +36,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -43,7 +60,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.MinusSign
 import me.rerere.hugeicons.stroke.PlusSign
 import me.rerere.rikkihub.R
@@ -54,6 +70,7 @@ import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceLabel
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.Select
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ColumnScope.Image26Params(
     modelId: String,
@@ -66,6 +83,16 @@ internal fun ColumnScope.Image26Params(
     val auto = stringResource(R.string.reasoning_auto)
     val focus = LocalFocusManager.current
     val error = params.image26Error()
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    var measured by remember { mutableStateOf(Dp.Unspecified) }
+    var countHeight by remember(
+        options.format, density, configuration.screenWidthDp, configuration.screenHeightDp, WindowInsets.isImeVisible,
+    ) {
+        mutableStateOf(Dp.Unspecified)
+    }
+    val canPreview = options.format != "gif" && options.format != "svg"
+    val single = (params.count ?: 1) == 1
     fun change(value: Image26, count: Int? = params.count) {
         update(params.copy(count = count, image26 = value.takeUnless { it == Image26() }))
     }
@@ -81,14 +108,20 @@ internal fun ColumnScope.Image26Params(
             enabled = params != MediaCreationParams(),
             onClick = {
                 focus.clearFocus()
+                countHeight = Dp.Unspecified
                 update(MediaCreationParams())
             },
         ) { Text(stringResource(R.string.media_creation_page_params_reset)) }
     }
 
     Column(
-        modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.weight(1f, fill = false)
+            .height(countHeight)
+            .onSizeChanged { measured = with(density) { it.height.toDp() } }
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = if (!single && countHeight != Dp.Unspecified) {
+            Arrangement.SpaceBetween
+        } else Arrangement.spacedBy(6.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Column(Modifier.weight(1.18f)) {
@@ -107,13 +140,10 @@ internal fun ColumnScope.Image26Params(
                         },
                     )
                     Box {
-                        IconButton(
-                            onClick = {
-                                focus.clearFocus()
-                                expanded = true
-                            },
-                            modifier = Modifier.size(40.dp),
-                        ) { Icon(HugeIcons.ArrowDown01, label, Modifier.size(18.dp)) }
+                        ParameterKey(onClick = {
+                            focus.clearFocus()
+                            expanded = true
+                        }) { GlyphIcon(Glyphs.Expand, label, size = 16.dp) }
                         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                             for (size in sizes) {
                                 DropdownMenuItem(
@@ -133,6 +163,10 @@ internal fun ColumnScope.Image26Params(
                     stringResource(R.string.media_creation_page_param_count),
                     params.count, 1, 1..10, Modifier.weight(1f),
                 ) { count ->
+                    // 数量切换时固定本次面板高度，预览选项在下面滚动，不挪动手指下的按键。
+                    if (canPreview && single != ((count ?: 1) == 1) && countHeight == Dp.Unspecified) {
+                        countHeight = measured
+                    }
                     change(options.copy(partialImages = options.partialImages.takeIf { (count ?: 1) == 1 }), count)
                 }
             }
@@ -215,7 +249,7 @@ internal fun ColumnScope.Image26Params(
         Choices(R.string.media_image26_moderation, listOf(null, "low"), options.moderation, levelLabel) {
             change(options.copy(moderation = it))
         }
-        if ((params.count ?: 1) == 1 && options.format != "gif" && options.format != "svg") {
+        if (single && canPreview) {
             val off = stringResource(R.string.reasoning_off)
             Choices(R.string.media_image26_preview, listOf(null, 1, 2, 3), options.partialImages, { it?.toString() ?: off }) {
                 change(options.copy(partialImages = it))
@@ -308,29 +342,48 @@ private fun NumericInput(
 ) {
     val number = value ?: default
     InputRow(modifier) {
-        IconButton(
+        ParameterKey(
             onClick = { onChange((number - step).coerceIn(range)) },
             enabled = number > range.first,
-            modifier = Modifier.size(40.dp),
         ) { Icon(HugeIcons.MinusSign, "− $label", Modifier.size(16.dp)) }
         InlineInput(label, value?.toString().orEmpty(), default.toString(), KeyboardType.Number) { text ->
             if (text.length <= range.last.toString().length && text.all(Char::isDigit)) {
                 onChange(text.toIntOrNull())
             }
         }
-        IconButton(
+        ParameterKey(
             onClick = { onChange((number + step).coerceIn(range)) },
             enabled = number < range.last,
-            modifier = Modifier.size(40.dp),
         ) { Icon(HugeIcons.PlusSign, "+ $label", Modifier.size(16.dp)) }
+    }
+}
+
+@Composable
+private fun ParameterKey(
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val face = LocalFinishes.current
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val colors = MaterialTheme.colorScheme
+    val ink = colors.onSurface.copy(alpha = if (enabled) 1f else .38f)
+    Box(
+        Modifier.size(40.dp)
+            .clickable(enabled = enabled, role = Role.Button, interactionSource = source, onClick = onClick)
+            .padding(3.dp)
+            .keySurface(colors.surfaceContainerHigh, MaterialTheme.shapes.small, pressed, face.control),
+        contentAlignment = Alignment.Center,
+    ) {
+        CompositionLocalProvider(LocalContentColor provides ink, content = content)
     }
 }
 
 @Composable
 private fun InputRow(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
     Row(
-        modifier = modifier.fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.shapes.large),
+        modifier = modifier.fillMaxWidth().inputSurface(),
         verticalAlignment = Alignment.CenterVertically,
         content = content,
     )

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import { CharacterAvatar } from "@overlay/components/tavern/character-avatar";
 import { ActiveCharacterContext } from "@overlay/hooks/use-active-character";
+import Logo from "~/components/logo";
 import { AIIcon } from "~/components/ui/ai-icon";
 import { UIAvatar } from "~/components/ui/ui-avatar";
 import { useSettingsStore } from "~/stores";
@@ -65,13 +66,13 @@ export function ChatMessageAvatarRow({
     return (
       <div className="flex w-full justify-end">
         <div className="flex items-center gap-2">
-          <div className="min-w-0 text-right">
+          <div className="flex min-w-0 flex-wrap items-baseline justify-end gap-x-2 text-right">
             <div className="truncate text-sm font-medium text-foreground/90">{userName}</div>
             {createdAtLabel ? (
-              <div className="truncate text-xs text-muted-foreground/80">{createdAtLabel}</div>
+              <div className="truncate text-xs text-muted-foreground">{createdAtLabel}</div>
             ) : null}
           </div>
-          <UIAvatar name={userName} avatar={displaySetting.userAvatar} className="size-9" />
+          <UIAvatar name={userName} avatar={displaySetting.userAvatar} className="size-7" />
         </div>
       </div>
     );
@@ -95,16 +96,19 @@ export function ChatMessageAvatarRow({
   // 和角色聊天：头像与名字是角色的，不是模型的
   const title = character ? character.name : useAssistantAvatar ? assistantName : modelName;
 
+  const brand = <Logo className="size-[78%]" stroke="currentColor" strokeWidth="18" strokeLinejoin="round" aria-hidden />;
   const icon = !showModelIcon ? null : character ? (
-    <CharacterAvatar name={character.name} avatarUrl={character.avatarUrl} className="size-9" />
+    <CharacterAvatar name={character.name} avatarUrl={character.avatarUrl} className="size-7" />
   ) : useAssistantAvatar ? (
-    <UIAvatar name={assistantName} avatar={assistant?.avatar} className="size-9" />
+    assistant?.avatar?.url || assistant?.avatar?.content
+      ? <UIAvatar name={assistantName} avatar={assistant.avatar} className="size-7" />
+      : <span className="rk-model-avatar inline-flex size-7 shrink-0 items-center justify-center">{brand}</span>
   ) : modelInfo ? (
     <AIIcon
       name={modelInfo.modelId}
-      size={36}
+      size={28}
       loading={loading}
-      className="bg-secondary"
+      className="rk-model-avatar bg-secondary"
       imageClassName="h-[72%] w-[72%]"
     />
   ) : null;
@@ -122,13 +126,13 @@ export function ChatMessageAvatarRow({
       <div className="flex min-w-0 items-center gap-2">
         {icon}
         {showModelName ? (
-          <div className="min-w-0">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
             <div className="flex min-w-0 items-baseline gap-2">
               <div className="truncate text-sm font-medium text-foreground/90">{title}</div>
               {turnTitleLabel}
             </div>
             {createdAtLabel ? (
-              <div className="truncate text-xs text-muted-foreground/80">{createdAtLabel}</div>
+              <div className="truncate text-xs text-muted-foreground">{createdAtLabel}</div>
             ) : null}
           </div>
         ) : (

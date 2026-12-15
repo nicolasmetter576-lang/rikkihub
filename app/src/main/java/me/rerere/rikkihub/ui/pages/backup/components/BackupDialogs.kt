@@ -11,16 +11,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
+import me.rerere.rikkihub.ui.components.ui.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularWavyProgressIndicator
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.Checkbox
+import me.rerere.rikkihub.ui.components.ui.LoadingRing
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,8 +32,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.unit.dp
 import com.composables.icons.lucide.Lock
 import com.composables.icons.lucide.Lucide
@@ -108,7 +113,10 @@ fun SetBackupPasswordDialog(
                     visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
                         IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                            Icon(if (passwordVisible) HugeIcons.ViewOff else HugeIcons.View, contentDescription = null)
+                            Icon(
+                                if (passwordVisible) HugeIcons.ViewOff else HugeIcons.View,
+                                contentDescription = stringResource(if (passwordVisible) R.string.hide_password else R.string.show_password),
+                            )
                         }
                     },
                     singleLine = true,
@@ -187,6 +195,7 @@ fun BackupPasswordPromptDialog(
     title: String,
     description: String,
     errorMessage: String? = null,
+    checking: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
@@ -209,12 +218,16 @@ fun BackupPasswordPromptDialog(
                 OutlinedTextField(
                     modifier = Modifier.fillMaxWidth(),
                     value = password,
+                    readOnly = checking,
                     onValueChange = { password = it },
                     label = { Text(stringResource(R.string.backup_enc_password_label)) },
                     visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
                         IconButton(onClick = { visible = !visible }) {
-                            Icon(if (visible) HugeIcons.ViewOff else HugeIcons.View, contentDescription = null)
+                            Icon(
+                                if (visible) HugeIcons.ViewOff else HugeIcons.View,
+                                contentDescription = stringResource(if (visible) R.string.hide_password else R.string.show_password),
+                            )
                         }
                     },
                     singleLine = true,
@@ -232,10 +245,11 @@ fun BackupPasswordPromptDialog(
         confirmButton = {
             Button(
                 onClick = { onConfirm(password) },
-                enabled = password.isNotEmpty(),
+                enabled = !checking && password.isNotEmpty(),
                 shape = MaterialTheme.shapes.medium,
             ) {
-                Text(stringResource(R.string.confirm))
+                if (checking) LoadingRing(Modifier.size(18.dp))
+                else Text(stringResource(R.string.confirm))
             }
         },
         dismissButton = {
@@ -262,11 +276,26 @@ fun RestoreBusyDialog(stage: RestoreStage) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                CircularWavyProgressIndicator(modifier = Modifier.size(28.dp))
+                LoadingRing(modifier = Modifier.size(28.dp))
                 Text(stringResource(labelRes), style = MaterialTheme.typography.bodyMedium)
             }
         },
         confirmButton = {},
+    )
+}
+
+@Composable
+internal fun BackupFileName(
+    name: String,
+    modifier: Modifier = Modifier,
+    style: TextStyle = MaterialTheme.typography.titleSmall,
+) {
+    // Let the date or time move to the next line without changing the name read by accessibility services.
+    val wrapped = remember(name) { name.replace("_", "_\u200B") }
+    Text(
+        text = wrapped,
+        modifier = modifier.clearAndSetSemantics { text = AnnotatedString(name) },
+        style = style.copy(lineBreak = LineBreak.Heading),
     )
 }
 
@@ -307,10 +336,7 @@ fun RestorePrecheckDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = displayName,
-                    style = MaterialTheme.typography.titleSmall,
-                )
+                BackupFileName(displayName)
 
                 val manifest = report.manifest
                 if (manifest != null) {

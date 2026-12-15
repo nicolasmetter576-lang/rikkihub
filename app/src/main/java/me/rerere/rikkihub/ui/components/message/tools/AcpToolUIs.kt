@@ -68,8 +68,10 @@ object AcpToolUI : ToolUIRenderer {
 
     @Composable
     override fun title(context: ToolUIContext): String {
-        val friendly = friendlyBridgeTitle(context.tool)
-        return friendly ?: AcpParts.titleOf(context.tool)
+        val title = friendlyBridgeTitle(context.tool) ?: AcpParts.titleOf(context.tool)
+        return if (AcpParts.status(context.tool) == "cancelled") {
+            "${stringResource(R.string.cli_tool_cancelled)} · $title"
+        } else title
     }
 
     @Composable
@@ -80,14 +82,31 @@ object AcpToolUI : ToolUIRenderer {
         } ?: return null
         val server = (argsObj["ServerName"] ?: argsObj["serverName"] ?: argsObj["server_name"])
             ?.let { (it as? JsonPrimitive)?.contentOrNull } ?: return null
-        if (server != AcpLocalBridge.SERVER_NAME) return null
         val exposed = (argsObj["ToolName"] ?: argsObj["toolName"] ?: argsObj["tool_name"])
             ?.let { (it as? JsonPrimitive)?.contentOrNull } ?: return null
         val innerArgs = (argsObj["Arguments"] ?: argsObj["arguments"]) as? JsonObject
+        if (server == AcpLocalBridge.SERVER_NAME || server.startsWith("rikkihub-steward-") ||
+            server.startsWith("rikkihub-board-") || server.startsWith("rikkihub-specialist-")
+        ) {
+            when (exposed) {
+                AcpLocalBridge.WAIT_NAME -> return stringResource(R.string.companion_wait_task)
+                "rk__read_result" -> {
+                    val page = (innerArgs?.get("page") as? JsonPrimitive)?.intOrNull ?: return null
+                    return stringResource(R.string.companion_read_result, page)
+                }
+                "rk__tool_info" -> return stringResource(R.string.companion_tool_info, innerArgs?.text("name") ?: return null)
+            }
+        }
+        if (server.startsWith("rikkihub-steward-") && exposed == "rk__workspace_read_file") {
+            val path = innerArgs?.text("path") ?: return null
+            return "RikkiHub · ${stringResource(R.string.tool_ui_read_file, path)}"
+        }
+        if (server != AcpLocalBridge.SERVER_NAME) return null
         if (exposed.startsWith(AcpLocalBridge.NATIVE_PREFIX)) {
             val raw = exposed.removePrefix(AcpLocalBridge.NATIVE_PREFIX)
             val path = innerArgs?.text("path").orEmpty()
             return when {
+                raw == "companion_request" -> stringResource(R.string.setting_page_tools_companion_request)
                 raw == "memory_read" -> stringResource(R.string.cli_tool_rk_memory_read, path.ifBlank { "/" })
                 raw in setOf("memory_write", "memory_str_replace", "memory_append") ->
                     stringResource(R.string.cli_tool_rk_memory_write, path.ifBlank { "/" })
@@ -150,6 +169,14 @@ object AcpToolUI : ToolUIRenderer {
 
     @Composable
     override fun Preview(context: ToolUIContext, onDismissRequest: () -> Unit) {
+        if (context.tool.toolName in setOf("acp_invoke_subagent", "acp_manage_subagents", "acp_send_message")) {
+            Column(Modifier.fillMaxHeight(0.8f).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(title(context), style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.work_native_limits), style = MaterialTheme.typography.bodySmall)
+                DefaultToolPreview(context = context)
+            }
+            return
+        }
         val diff = remember(context) { AcpParts.unifiedDiffOf(context.tool) }
         val text = outputText(context)
         if (diff == null && text.isBlank()) {

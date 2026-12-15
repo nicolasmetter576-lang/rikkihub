@@ -1,17 +1,27 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+import me.rerere.rikkihub.ui.components.ai.ComposerHeaderIconSize
+import me.rerere.rikkihub.ui.components.ui.keySurface
+import me.rerere.rikkihub.ui.components.ui.selectionEdge
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.Alignment
+import me.rerere.rikkihub.ui.theme.LocalIconPack
+import me.rerere.rikkihub.ui.theme.LocalAppearance
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.GlyphIcon
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.EaseInOutSine
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -57,13 +67,51 @@ internal fun rememberCompanionBotClock(conversationId: Uuid, running: Boolean): 
 
 @Composable
 internal fun CompanionBotIcon(
+    active: Boolean,
     running: Boolean,
     elapsedMillis: State<Float>,
     contentDescription: String,
-    tint: Color,
 ) {
-    val expression by animateFloatAsState(if (running) 1f else 0f, tween(180), label = "botExpression")
-    val sparkle = MaterialTheme.colorScheme.tertiary
+    val expression = animateFloatAsState(if (running) 1f else 0f, tween(180), label = "botExpression")
+    val face = LocalFinishes.current
+    val shape = MaterialTheme.shapes.small
+    val plate = if (active) {
+        Modifier.keySurface(face.action, shape, pressed = true).selectionEdge(active, shape)
+    } else Modifier
+    val tint = when {
+        active -> face.actionInk
+        running -> MaterialTheme.colorScheme.primary
+        else -> LocalContentColor.current
+    }
+    val sparkle = if (active) face.actionInk else MaterialTheme.colorScheme.tertiary
+    val replaced = Glyphs.Companion.id in LocalAppearance.current.replacements
+    Box(Modifier.size(32.dp, 30.dp).then(plate), contentAlignment = Alignment.Center) {
+        if (running && LocalIconPack.current.id == "line" && !replaced) {
+            AnimatedBotFace(expression, elapsedMillis, contentDescription, tint, sparkle)
+        } else {
+            GlyphIcon(
+                Glyphs.Companion, contentDescription, size = ComposerHeaderIconSize, tint = tint,
+                modifier = Modifier.drawWithCache {
+                    onDrawWithContent {
+                        drawContent()
+                        if (running) {
+                            drawArc(sparkle, elapsedMillis.value * .2f, 110f, false, style = Stroke(1.5.dp.toPx()))
+                        }
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun AnimatedBotFace(
+    expression: State<Float>,
+    elapsedMillis: State<Float>,
+    contentDescription: String,
+    tint: Color,
+    sparkle: Color,
+) {
     Icon(
         imageVector = HugeIcons.Bot,
         contentDescription = contentDescription,
@@ -89,7 +137,7 @@ internal fun CompanionBotIcon(
                 quadraticTo(-0.16f, -0.16f, 0f, -1f)
             }
             onDrawWithContent {
-                val strength = expression
+                val strength = expression.value
                 val time = elapsedMillis.value
                 if (strength == 0f || time == 0f || time >= MotionMillis) {
                     drawContent()

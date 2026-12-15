@@ -1,3 +1,4 @@
+import { useChatInputStore } from "~/stores";
 import * as React from "react";
 
 import { Link } from "react-router";
@@ -87,6 +88,7 @@ function formatHistoryTime(createAt: number): string {
 }
 
 export default function TranslatorPage() {
+  const chatPath = useChatInputStore(state => state.chatPath);
   const { t } = useTranslation("translator");
 
   const settings = useSettingsStore((state) => state.settings);
@@ -337,11 +339,11 @@ export default function TranslatorPage() {
   }, [displayText, t]);
 
   return (
-    <div className="flex min-h-svh flex-col bg-background">
-      <header className="sticky top-0 z-20 border-b bg-background/90 backdrop-blur">
-        <div className="mx-auto flex w-full max-w-6xl items-center gap-3 px-4 py-3">
+    <div className="rk-management flex min-h-svh flex-col">
+      <header className="rk-tool-bar sticky top-0 z-20">
+        <div className="mx-auto flex w-full max-w-[1440px] items-center gap-3 px-4 py-2">
           <Button variant="ghost" size="sm" asChild>
-            <Link to="/">
+            <Link to={chatPath}>
               <ArrowLeft className="size-4" />
               {t("nav.back_to_chat")}
             </Link>
@@ -351,7 +353,7 @@ export default function TranslatorPage() {
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6">
+      <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-4">
         <div className="space-y-6">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
             <div className="space-y-1">

@@ -197,7 +197,7 @@ class AgyGuardEvaluatorTest {
         )
         assertEquals("deny", readResp.str("decision"))
 
-        // Reading .antihistory and rikkihub-mcp schemas remains allowed even under filesScope.
+        // Only the scoped history directory is trusted. The shared schema may belong to a prior session.
         assertEquals(
             "allow",
             AgyGuardEvaluator.evaluate(
@@ -206,7 +206,7 @@ class AgyGuardEvaluatorTest {
             ).str("decision"),
         )
         assertEquals(
-            "allow",
+            "deny",
             AgyGuardEvaluator.evaluate(
                 preTool("read_file", buildJsonObject { put("Path", "/root/.gemini/mcp/rikkihub-mcp/rk__memory_read.json") }, cwd = "/workspace/sub"),
                 ctx,
@@ -465,5 +465,44 @@ class AgyGuardEvaluatorTest {
         assertEquals(report.total, report.passed)
         assertTrue(report.total >= 10)
         assertTrue(logged.isEmpty())
+    }
+
+    @Test
+    fun customAllowListCannotOverrideDisabledFileToolOrAlias() {
+        val ctx = baseContext(
+            allowedTools = emptySet(),
+            config = AgyGuardConfig(customAllowedTools = listOf("view_file", "read_file", "write_file")),
+        )
+        for (name in listOf("read_file", "view_file", "write_file")) {
+            val input = preTool(name, buildJsonObject { put("Path", "/workspace/notes.txt") })
+            assertEquals(name, "deny", AgyGuardEvaluator.evaluate(input, ctx).str("decision"))
+        }
+    }
+
+    @Test
+    fun legacyMetadataPathsAreNotProofOfCurrentSessionOwnership() {
+        val ctx = baseContext()
+        for (dir in listOf("/root/.gemini", "/root/.gemini/antigravity-cli", "/.rikkihub-agy/antigravity-cli")) {
+            val input = preTool("read_file", buildJsonObject { put("Path", "$dir/mcp/rikkihub-mcp/rk__memory_read.json") })
+            assertEquals(dir, "deny", AgyGuardEvaluator.evaluate(input, ctx).str("decision"))
+        }
+    }
+
+    @Test
+    fun projectedSkillsAllowOnlyRealFilesInsideTheMountedVersion() {
+        val root = tempFolder.newFolder()
+        val skill = File(root, "alpha/SKILL.md").apply { parentFile!!.mkdirs(); writeText("read me") }
+        Files.createSymbolicLink(File(root, "escape").toPath(), tempFolder.newFile().toPath())
+        val ctx = baseContext(filesScope = "demo").copy(skillRoot = root)
+        fun read(path: String) = AgyGuardEvaluator.evaluate(
+            preTool("read_file", buildJsonObject { put("Path", "${CliSkills.NATIVE_GUEST_DIR}/$path") }), ctx,
+        ).str("decision")
+        assertEquals("allow", read(skill.relativeTo(root).invariantSeparatorsPath))
+        assertEquals("deny", read("escape"))
+        assertEquals("deny", read("../runtime.env"))
+        assertEquals("deny", read("disabled/SKILL.md"))
+        assertEquals("deny", AgyGuardEvaluator.evaluate(preTool("write_file", buildJsonObject {
+            put("Path", "${CliSkills.NATIVE_GUEST_DIR}/alpha/SKILL.md")
+        }), ctx).str("decision"))
     }
 }

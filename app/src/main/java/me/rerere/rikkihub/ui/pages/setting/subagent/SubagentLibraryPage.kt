@@ -1,6 +1,11 @@
 package me.rerere.rikkihub.ui.pages.setting.subagent
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.pages.setting.SettingSearchField
+import androidx.activity.compose.BackHandler
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,8 +21,8 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.components.ui.FilterChip
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.text.style.TextOverflow
 import me.rerere.hugeicons.HugeIcons
@@ -35,18 +40,17 @@ import sh.calvin.reorderable.rememberReorderableLazyGridState
 import me.rerere.rikkihub.ui.pages.extensions.workspace.specialistCapabilitiesText
 import androidx.compose.foundation.text.selection.SelectionContainer
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.Checkbox
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.Card
+import me.rerere.rikkihub.ui.components.ui.Checkbox
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -115,16 +119,30 @@ fun SubagentLibraryPage(presetId: String? = null, vm: SubagentLibraryVM = koinVi
     LaunchedEffect(filter, query) {
         if (grid.firstVisibleItemIndex > 0) grid.scrollToItem(0)
     }
+    var searching by rememberSaveable { mutableStateOf(false) }
+    val closeSearch = { query = ""; searching = false }
+    BackHandler(enabled = searching && state.draft == null, onBack = closeSearch)
     if (state.draft == null) Scaffold(
-        topBar = { TopAppBar(title = { Text(stringResource(R.string.subagent_library_page_title)) },
-            navigationIcon = { BackButton() },
-            actions = {
-                Text("${presets.size} / $SUBAGENT_LIBRARY_UI_LIMIT", style = MaterialTheme.typography.labelMedium)
-                IconButton(onClick = { vm.edit() }, enabled = canCreate) {
-                    Icon(HugeIcons.Add01, stringResource(R.string.specialist_new))
-                }
-            }, colors = CustomColors.topBarColors, expandedHeight = AppTopBarHeight) },
-        containerColor = CustomColors.topBarColors.containerColor,
+        topBar = {
+            AppTopBar(
+                title = {
+                    if (searching) SettingSearchField(query, { query = it }, stringResource(R.string.specialist_search))
+                    else Text(stringResource(R.string.subagent_library_page_title), style = MaterialTheme.typography.titleMediumEmphasized)
+                },
+                navigationIcon = { BackButton(onClick = if (searching) closeSearch else null) },
+                actions = {
+                    if (!searching) Text("${presets.size} / $SUBAGENT_LIBRARY_UI_LIMIT", style = MaterialTheme.typography.labelMedium)
+                    IconButton(onClick = { if (searching) closeSearch() else searching = true }) {
+                        if (searching) Icon(HugeIcons.Cancel01, stringResource(R.string.setting_page_search_clear))
+                        else GlyphIcon(Glyphs.Find, stringResource(R.string.specialist_search))
+                    }
+                    IconButton(onClick = { vm.edit() }, enabled = canCreate) {
+                        Icon(HugeIcons.Add01, stringResource(R.string.specialist_new))
+                    }
+                },
+            )
+        },
+        containerColor = LocalFinishes.current.linen,
     ) { padding ->
         LazyVerticalGrid(
             columns = GridCells.Fixed(2), state = grid, modifier = Modifier.fillMaxSize(),
@@ -134,11 +152,6 @@ fun SubagentLibraryPage(presetId: String? = null, vm: SubagentLibraryVM = koinVi
         ) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
-                    OutlinedTextField(
-                        value = query, onValueChange = { query = it }, singleLine = true,
-                        placeholder = { Text(stringResource(R.string.specialist_search)) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                     if (state.loading || state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     LibraryError(state, vm::dismissError)
                     if (!state.loading && state.error == R.string.subagent_library_page_load_failed) {
@@ -261,14 +274,13 @@ fun SubagentLibraryPage(presetId: String? = null, vm: SubagentLibraryVM = koinVi
                                 }
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        specialistCapabilitiesText(preset.capabilities),
+                                        specialistCapabilitiesText(preset.capabilities).replace(" · ", "\u00a0· "),
                                         Modifier.weight(1f), style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary,
-                                        maxLines = 2, overflow = TextOverflow.Ellipsis,
                                     )
                                     val label = stringResource(R.string.specialist_enabled, preset.name)
                                     Switch(checked = preset.enabled, enabled = enabled,
-                                        modifier = Modifier.scale(0.82f).semantics { contentDescription = label },
+                                        modifier = Modifier.semantics { contentDescription = label },
                                         onCheckedChange = { vm.setEnabled(preset, it) })
                                 }
                             }

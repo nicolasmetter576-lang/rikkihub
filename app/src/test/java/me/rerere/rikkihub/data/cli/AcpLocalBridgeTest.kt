@@ -1,6 +1,10 @@
 package me.rerere.rikkihub.data.cli
 
 import io.ktor.http.HttpHeaders
+import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
+import io.modelcontextprotocol.kotlin.sdk.types.ImageContent
+import io.modelcontextprotocol.kotlin.sdk.types.TextContent
+import me.rerere.rikkihub.data.ai.mcp.toMessageParts
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -360,9 +364,140 @@ class AcpLocalBridgeTest {
     }
 
     @Test
+    fun managedDirectoryHasOnlyNamesAndPurposesWithNoPollingOrPaging() {
+        val exposed = AcpLocalBridge.withManagedTools(AcpLocalBridge.buildExposedTools(listOf(
+            tool("companion_request").copy(description = "联系总管。后续说明按需查看。", inputSchema = InputSchema.Obj(
+                properties = buildJsonObject { putJsonObject("request") { put("type", "string") } },
+            )),
+        )), emptySet())
+        val sheet = AcpLocalBridge.buildToolCheatSheet(exposed, managed = true)
+        assertFalse(sheet, "rk__wait_for_task" in exposed || "rk__read_result" in exposed)
+        assertTrue(sheet, "rk__companion_request" in sheet && "联系总管。" in sheet)
+        assertFalse(sheet, "request:" in sheet || "后续说明" in sheet || "Skip" in sheet)
+        assertTrue(AcpLocalBridge.withManagedTools(emptyMap(), emptySet()).isEmpty())
+    }
+
+    @Test
+    fun unknownSessionCannotBorrowTheCurrentMainHooks() = runBlocking {
+        val guard = AgyGuardEvalContext(
+            workspaceId = "ws", hostFilesDir = null, usesSharedWorkspace = true,
+            currentAcpSessionIdProvider = { "current" }, allowedMcpToolNames = setOf("rk__s"),
+        )
+        val bridge = AcpLocalBridge(ActiveTurnContext(guardContext = guard)).start()
+        try {
+            fun decide(id: String) = Json.parseToJsonElement(post(bridge.hookEndpointUrl,
+                """{"hookEventName":"PreToolUse","conversationId":"$id","toolCall":{"id":"1","name":"call_mcp_tool","args":{"ServerName":"rikkihub-mcp","ToolName":"rk__s"}}}""",
+                "Bearer ${bridge.hookToken}").second).jsonObject.str("decision")
+            assertEquals("allow", decide("current"))
+            assertEquals("deny", decide("other"))
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
     fun `cheat sheet names the session's server`() {
         val sheet = AcpLocalBridge.buildToolCheatSheet(AcpLocalBridge.buildExposedTools(listOf(tool("s"))), "rikkihub-steward-a1")
         assertTrue(sheet, sheet.contains("ServerName=\"rikkihub-steward-a1\""))
         assertFalse(sheet.contains(AcpLocalBridge.SERVER_NAME))
+    }
+
+    @Test
+    fun remappingAndRemovingCollidingServicesCannotRestoreADisabledAlias() {
+        val first = BridgeTool.ExternalMcp(
+            Uuid.parse("11111111-1111-1111-1111-111111111111"), "demo A", McpTool(name = "read"),
+        ) { emptyList() }
+        val second = first.copy(serverId = Uuid.parse("22222222-2222-2222-2222-222222222222"), serverName = "demo_A")
+        val initial = AcpLocalBridge.buildExposedTools(externalTools = listOf(first, second))
+        val name = initial.entries.single { it.value == second }.key
+        for (services in listOf(listOf(first, second), listOf(second, first), listOf(second))) {
+            val current = AcpLocalBridge.buildExposedTools(externalTools = services)
+            val enabled = AcpLocalBridge.withManagedTools(current, setOf(name))
+            assertFalse(second in enabled.values)
+            assertEquals(first in services, first in enabled.values)
+        }
+    }
+
+    @Test
+    fun localizedPurposeKeepsOnlyTheActualRoleDirectory() {
+        val worker = tool("invoke_specialist").copy(
+            description = "用 agent 指定一位专家。其他说明按需查看。\nalpha — 评审员。 Tools: search.\nbeta — 审核者。\nold — 已撤销。",
+            inputSchema = InputSchema.Obj(properties = buildJsonObject {
+                putJsonObject("agent") { put("enum", Json.parseToJsonElement("""["alpha","beta"]""")) }
+            }),
+        )
+        val guide = AcpLocalBridge.buildToolCheatSheet(AcpLocalBridge.buildExposedTools(listOf(worker)), managed = true)
+        assertTrue(guide, "alpha — 评审员。" in guide && "beta — 审核者。" in guide)
+        assertFalse(guide, "old" in guide || "Tools:" in guide || "其他说明" in guide)
+    }
+
+    @Test
+    fun managedMcpChecksTheSessionAndWithholdsRevokedFailureDetails() = runBlocking {
+        var enabled = true
+        var dispatched = 0
+        val issued = BridgeTool.ExternalMcp(
+            Uuid.random(), "demo", McpTool(name = "read"), isCurrent = { enabled },
+        ) {
+            dispatched++
+            enabled = false
+            error("PRIVATE_DETAIL")
+        }
+        val bridge = AcpLocalBridge(ActiveTurnContext(
+            exposedTools = mapOf("ext__demo__read" to issued), sessionId = { "own" },
+        )).start()
+        try {
+            val auth = bridge.toAcpMcpServerJson()["headers"]!!.jsonArray.first().jsonObject.str("value")
+            fun request(id: String): String = post(bridge.mcpEndpointUrl,
+                """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ext__demo__read","_meta":$id}}""",
+                auth,
+            ).second
+            assertTrue(request("{}").contains("isError"))
+            assertTrue(request("""{"antigravity.google/conversation_id":"other"}""").contains("isError"))
+            assertEquals(0, dispatched)
+            val response = request("""{"antigravity.google/conversation_id":"own"}""")
+            assertEquals(1, dispatched)
+            assertFalse(response, "PRIVATE_DETAIL" in response)
+            assertTrue(response, "withheld" in response)
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun imagesReachTheClientAsBytesAndUntrustedUrisAreNeverOpened() = runBlocking {
+        val native = BridgeTool.ExternalMcp(Uuid.random(), "demo", McpTool(name = "read")) {
+            val raw = CallToolResult(content = listOf(TextContent("picture"), ImageContent(data = "aGVsbG8=", mimeType = "image/png")))
+            raw.toMessageParts { image -> UIMessagePart.Image("data:${image.mimeType};base64,${image.data}") } +
+                UIMessagePart.Image("content://other/private/path")
+        }
+        val bridge = AcpLocalBridge(ActiveTurnContext(exposedTools = mapOf("image" to native))).start()
+        try {
+            val auth = bridge.toAcpMcpServerJson()["headers"]!!.jsonArray.first().jsonObject.str("value")
+            val response = post(bridge.mcpEndpointUrl,
+                """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"image"}}""",
+                auth,
+            ).second
+            assertFalse(response, "content://" in response || "private/path" in response)
+            val parts = Json.parseToJsonElement(response).jsonObject["result"]!!.jsonObject["content"]!!.jsonArray
+            assertEquals("picture", parts.first().jsonObject.str("text"))
+            assertEquals("image", parts[1].jsonObject.str("type"))
+            assertEquals("image/png", parts[1].jsonObject.str("mimeType"))
+            assertEquals("aGVsbG8=", parts[1].jsonObject.str("data"))
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun structuredOnlyAndErrorResponsesRemainVisibleToOrdinaryApiCallers() = runBlocking {
+        val structured = buildJsonObject { put("value", 12) }
+        val content = CallToolResult(content = emptyList(), structuredContent = structured)
+        val success = content.toMessageParts { error("no images") }
+        assertEquals(structured.toString(), (success.single() as UIMessagePart.Text).text)
+        val failed = CallToolResult(content = listOf(TextContent("declined")), isError = true)
+        val returned = failed.toMessageParts { error("no images") }
+        val payload = Json.parseToJsonElement((returned.single() as UIMessagePart.Text).text).jsonObject
+        assertEquals("true", payload["isError"].toString())
+        assertEquals("declined", payload.str("error"))
     }
 }

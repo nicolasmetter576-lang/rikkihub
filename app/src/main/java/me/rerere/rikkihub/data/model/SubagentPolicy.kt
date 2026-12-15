@@ -108,11 +108,12 @@ internal fun Conversation.specialistDispatch(assistant: Assistant): Boolean {
 
 fun Conversation.allowsGenericSubagent(assistant: Assistant): Boolean {
     if (CreatorAssistantDefinition.isCreator(assistantId) || CreatorAssistantDefinition.isCreator(assistant.id)) return false
+    if (dispatchMode(assistant) == CollaborationMode.TRINE) return false
     return assistant.subagents.genericToolEnabled ?: CollaborationMode.entries.all { legacyGenericEnabled(assistant, it) }
 }
 
 fun Conversation.canDispatchSubagents(assistant: Assistant): Boolean =
-    specialistDispatch(assistant) || allowsGenericSubagent(assistant)
+    dispatchMode(assistant) != CollaborationMode.TRINE && (specialistDispatch(assistant) || allowsGenericSubagent(assistant))
 
 @Serializable
 internal data class SubagentState(

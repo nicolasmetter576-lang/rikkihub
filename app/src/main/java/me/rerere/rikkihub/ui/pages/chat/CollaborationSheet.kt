@@ -4,8 +4,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -13,18 +17,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -42,9 +45,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,6 +60,8 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.ModelType
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Tick02
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.ai.tools.isToolCapableChatModel
@@ -76,13 +83,18 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.ui.components.ai.ModelListSheet
 import me.rerere.rikkihub.ui.components.ai.rememberModelListState
+import me.rerere.rikkihub.ui.components.ui.ChoiceButton
+import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceLabel
 import me.rerere.rikkihub.ui.components.ui.FormSwitch
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.AppSpacing
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.ui.theme.formLabel
 import me.rerere.rikkihub.utils.writeClipboardText
@@ -105,6 +117,8 @@ internal val CollaborationMode.label: String
     }
 
 private enum class Editor { SPECIALIST, POOL, INSTRUCTIONS }
+
+private class SpecialistRepair(val reason: String, val onRepair: () -> Unit)
 
 @Composable
 private fun currentPreview(route: CompanionRoute, includeUnselected: Boolean, refresh: Int): Result<CompanionPreview>? {
@@ -268,8 +282,8 @@ internal fun CollaborationSheet(
                 Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = AppSpacing.md),
                 verticalArrangement = Arrangement.spacedBy(AppSpacing.xxs),
             ) {
-                Choices(CollaborationMode.entries.map { it.label }, if (route == null && explicit == null) -1 else mode.ordinal, editable) {
-                    save(config.copy(mode = CollaborationMode.entries[it]))
+                ModeChoices(if (route == null && explicit == null) null else mode, editable) {
+                    save(config.copy(mode = it))
                 }
                 Hint(stringResource(when {
                     legacy && enabled -> R.string.collab_preview_legacy
@@ -304,9 +318,10 @@ internal fun CollaborationSheet(
                         else -> Hint(stringResource(R.string.collab_board_trine))
                     }
                 }
+                val repairs = mutableListOf<SpecialistRepair>()
                 when {
                     library == null -> CircularProgressIndicator(Modifier.size(22.dp))
-                    presets == null -> RepairRow(stringResource(R.string.collab_corrupt), editable) {
+                    presets == null -> repairs += SpecialistRepair(stringResource(R.string.collab_corrupt)) {
                         open(Screen.SettingSubagentPresets())
                     }
                     else -> {
@@ -316,12 +331,6 @@ internal fun CollaborationSheet(
                                 specialist?.name ?: specialistId,
                                 editable,
                             ) { editor = Editor.SPECIALIST }
-                            if (missingFusion) {
-                                RepairRow(stringResource(if (specialist?.builtinKind != null)
-                                    R.string.collab_preview_board_only else R.string.collab_status_role_missing), editable) {
-                                    editor = Editor.SPECIALIST
-                                }
-                            }
                         } else if (specialistsEnabled && legacy) {
                             ActionRow(
                                 stringResource(R.string.collab_preview_activate),
@@ -336,29 +345,41 @@ internal fun CollaborationSheet(
                                 editable,
                             ) { editor = Editor.POOL }
                         }
-                        if (route != null && !legacy && !inactiveSolo && !missingFusion) {
-                            when {
-                                previewResult == null -> Hint(stringResource(R.string.collab_checking))
-                                preview == null -> RepairRow(stringResource(R.string.collab_preview_failed), editable) { refresh++ }
-                                else -> {
-                                    if ((specialistsEnabled || mode == CollaborationMode.FUSION) &&
-                                        "*" !in reasons && "companion" !in reasons && "agy" !in reasons && (mode == CollaborationMode.SOLO ||
-                                            backend !is CompanionEngine.StewardBackend.Unavailable)
-                                    ) {
-                                        PreviewSummary(route, preview, editable) { id ->
+                        when {
+                            missingFusion -> repairs += SpecialistRepair(stringResource(if (specialist?.builtinKind != null)
+                                R.string.collab_preview_board_only else R.string.collab_status_role_missing)) {
+                                editor = Editor.SPECIALIST
+                            }
+                            route == null || legacy || inactiveSolo -> Unit
+                            previewResult == null -> Hint(stringResource(R.string.collab_checking))
+                            preview == null -> repairs += SpecialistRepair(stringResource(R.string.collab_preview_failed)) { refresh++ }
+                            else -> {
+                                if ((specialistsEnabled || mode == CollaborationMode.FUSION) &&
+                                    "*" !in reasons && "companion" !in reasons && "agy" !in reasons && (mode == CollaborationMode.SOLO ||
+                                        backend !is CompanionEngine.StewardBackend.Unavailable)
+                                ) {
+                                    val blocked = preview.unavailable.filterKeys { it !in previewGlobalKeys }
+                                    PreviewSummary(route, preview, blocked.isNotEmpty())
+                                    blocked.entries.groupBy { it.value }.forEach { (reason, rows) ->
+                                        val roles = rows.mapNotNull { item -> route.presets.find { it.key == item.key } }
+                                        val names = roles.joinToString { it.name }
+                                        repairs += SpecialistRepair(if (names.isBlank()) reason else "$names · $reason") {
+                                            val id = roles.singleOrNull()?.id
                                             if (id != null) open(Screen.SettingSubagentPresets(id))
                                             else editor = if (mode == CollaborationMode.FUSION) Editor.SPECIALIST else Editor.POOL
                                         }
                                     }
-                                    (reasons["*"] ?: reasons["workspace"] ?: reasons["main"] ?: reasons["agy"]?.takeIf { mode == CollaborationMode.SOLO })?.let {
-                                        RepairRow(it, editable) {
-                                            when {
-                                                "*" in reasons -> refresh++
-                                                preview.codes["workspace"] == "access" -> open(Screen.SettingSubagentPresets(specialistId))
-                                                "workspace" in reasons -> open(assistant.workspaceId?.let { id -> Screen.WorkspaceDetail(id.toString()) }
-                                                    ?: Screen.AssistantBasic(assistant.id.toString()))
-                                                else -> repairModel()
-                                            }
+                                }
+                                val issue = reasons["*"] ?: reasons["workspace"] ?: reasons["main"]
+                                    ?: reasons["agy"]?.takeIf { mode == CollaborationMode.SOLO }
+                                issue?.let { reason ->
+                                    repairs += SpecialistRepair(reason) {
+                                        when {
+                                            "*" in reasons -> refresh++
+                                            preview.codes["workspace"] == "access" -> open(Screen.SettingSubagentPresets(specialistId))
+                                            "workspace" in reasons -> open(assistant.workspaceId?.let { id -> Screen.WorkspaceDetail(id.toString()) }
+                                                ?: Screen.AssistantBasic(assistant.id.toString()))
+                                            else -> repairModel()
                                         }
                                     }
                                 }
@@ -366,13 +387,24 @@ internal fun CollaborationSheet(
                         }
                     }
                 }
-                TextButton(
-                    enabled = !busy,
-                    onClick = {
-                        onDismiss()
-                        nav.navigate(Screen.SettingSubagentPresets())
-                    },
-                ) { Text(stringResource(R.string.subagent_library_page_title)) }
+                val libraryButton: @Composable () -> Unit = {
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = {
+                            onDismiss()
+                            nav.navigate(Screen.SettingSubagentPresets())
+                        },
+                    ) { Text(stringResource(R.string.subagent_library_page_title)) }
+                }
+                if (repairs.isEmpty()) libraryButton()
+                repairs.forEachIndexed { index, repair ->
+                    RepairRow(
+                        reason = repair.reason,
+                        editable = editable,
+                        additionalAction = if (index == repairs.lastIndex) libraryButton else null,
+                        onRepair = repair.onRepair,
+                    )
+                }
                 if (mode != CollaborationMode.SOLO) {
                     val fixed = config.stewardModelId
                     val model = fixed?.let(Uuid::parseOrNull)?.let { settings.findModelById(it) }
@@ -402,6 +434,31 @@ internal fun CollaborationSheet(
                     ActionRow(stringResource(R.string.collab_instructions), config.instructions, editable) {
                         editor = Editor.INSTRUCTIONS
                     }
+                }
+                if (mode != CollaborationMode.SOLO) {
+                    FormSwitch(
+                        stringResource(R.string.work_delegate, stringResource(
+                            if (mode == CollaborationMode.TRINE) R.string.board_steward_title else R.string.collab_assistant,
+                        )), config.companionSubagents, editable,
+                    ) { save(config.copy(companionSubagents = it)) }
+                }
+                if (mode != CollaborationMode.SOLO || enabled) {
+                    FormSwitch(stringResource(R.string.work_auto_wake), config.autoWake, editable) {
+                        save(config.copy(autoWake = it))
+                    }
+                    FormSwitch(stringResource(R.string.work_active_wake), config.activeWake, editable) {
+                        save(config.copy(activeWake = it))
+                    }
+                    if (!config.autoWake && !config.activeWake) Hint(stringResource(R.string.work_manual_only))
+                    FormSwitch(stringResource(R.string.work_peer), config.peerMessaging, editable) {
+                        save(config.copy(peerMessaging = it))
+                    }
+                    FormSwitch(stringResource(R.string.work_redispatch), config.allowRedispatch, editable) {
+                        save(config.copy(allowRedispatch = it))
+                    }
+                }
+                FormSwitch(stringResource(R.string.work_continue), config.autoContinue, editable) {
+                    save(config.copy(autoContinue = it))
                 }
                 if (explicit != null) {
                     TextButton(onClick = { save(null) }, enabled = editable) {
@@ -547,11 +604,10 @@ internal fun SubagentModelRow(label: String, id: String?, editable: Boolean, req
 }
 
 @Composable
-private fun PreviewSummary(route: CompanionRoute, preview: CompanionPreview, editable: Boolean, onRepair: (String?) -> Unit) {
+private fun PreviewSummary(route: CompanionRoute, preview: CompanionPreview, hasProblems: Boolean) {
     val fusion = route.mode == CollaborationMode.FUSION
     val entries = if (fusion) preview.tools else preview.names
-    val problems = preview.unavailable.filterKeys { it !in previewGlobalKeys }
-    if (entries.isEmpty() && problems.isEmpty()) {
+    if (entries.isEmpty() && !hasProblems) {
         if (fusion) Hint(stringResource(R.string.collab_preview_no_tools))
         else if (route.config.enabledSpecialistIds?.isEmpty() == true) Hint(stringResource(R.string.collab_preview_empty))
         else Hint(stringResource(R.string.collab_preview_count, 0))
@@ -574,33 +630,28 @@ private fun PreviewSummary(route: CompanionRoute, preview: CompanionPreview, edi
         )
     }
     if (expanded && entries.isNotEmpty()) Hint(entries.joinToString(" · "))
-    problems.entries.groupBy { it.value }.forEach { (reason, rows) ->
-        val roles = rows.mapNotNull { problem -> route.presets.find { it.key == problem.key } }
-        val names = roles.joinToString { it.name }
-        RepairRow(if (names.isBlank()) reason else "$names · $reason", editable) {
-            onRepair(roles.singleOrNull()?.id)
-        }
-    }
 }
 
 private val previewGlobalKeys = setOf("main", "companion", "agy", "workspace", "board", "*")
 
 @Composable
-private fun Choices(labels: List<String>, selectedIndex: Int, enabled: Boolean, onSelect: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        labels.forEachIndexed { index, label ->
-            val chosen = index == selectedIndex
-            Surface(
-                Modifier.weight(1f).selectable(chosen, enabled = enabled, role = Role.RadioButton) { onSelect(index) },
-                shape = MaterialTheme.shapes.medium,
-                color = if (chosen) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+private fun ModeChoices(selected: CollaborationMode?, enabled: Boolean, onSelect: (CollaborationMode) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().selectableGroup().height(IntrinsicSize.Min),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        CollaborationMode.entries.forEach { mode ->
+            ChoiceButton(
+                selected = mode == selected,
+                onClick = { onSelect(mode) },
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+                role = Role.RadioButton,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                height = 40.dp,
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                enabled = enabled,
             ) {
-                Text(
-                    if (chosen) "✓ $label" else label,
-                    Modifier.heightIn(min = 44.dp).padding(vertical = 12.dp, horizontal = 4.dp),
-                    style = MaterialTheme.typography.labelLarge,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                )
+                ConnectedChoiceLabel(mode.label, selected = mode == selected, icon = HugeIcons.Tick02)
             }
         }
     }
@@ -609,23 +660,27 @@ private fun Choices(labels: List<String>, selectedIndex: Int, enabled: Boolean, 
 @Composable
 private fun ActionRow(label: String, value: String, enabled: Boolean, onClick: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = enabled, onClick = onClick),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).alpha(if (enabled) 1f else .46f)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
     ) {
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.formLabel)
-        Text(
+        if (value.isNotBlank()) Text(
             value, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 17.sp),
+            textAlign = TextAlign.End,
         )
-        Text(" ›", style = MaterialTheme.typography.titleMedium)
+        GlyphIcon(Glyphs.Forward, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
 @Composable
-internal fun Hint(text: String, warning: Boolean = false) {
+internal fun Hint(text: String, warning: Boolean = false, modifier: Modifier = Modifier) {
     Text(
         text,
+        modifier = modifier,
         style = MaterialTheme.typography.bodySmall,
         color = if (warning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
     )

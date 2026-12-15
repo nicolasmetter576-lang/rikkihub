@@ -206,7 +206,8 @@ fun resolveBuiltinToolId(
     overrides: Map<String, ToolOverride> = emptyMap(),
 ): String {
     if (name in BuiltinToolCatalog.ids) return name
-    overrides.entries.firstOrNull { it.value.name == name }?.let { return it.key }
+    overrides.entries.firstOrNull { it.value.name == name && BuiltinToolCatalog[it.key]?.resolvedName(overrides) == name }
+        ?.let { return it.key }
     return name
 }
 

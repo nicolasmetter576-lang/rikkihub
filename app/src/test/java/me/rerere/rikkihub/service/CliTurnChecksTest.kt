@@ -21,6 +21,19 @@ class CliTurnChecksTest {
     private fun chinese(chars: Int) = "旅".repeat(chars)
 
     @Test
+    fun embeddedResultsShareTheActualMessageLimit() {
+        val result = buildJsonObject {
+            put("type", "resource")
+            put("resource", buildJsonObject {
+                put("uri", "rikkihub://results/chapter")
+                put("text", chinese(63_300) + "\n".repeat(100))
+            })
+        }
+        assertTrue(cliPromptOverCap(agy, "", listOf(result, cliTextBlock("开始"))) is CliPromptOverCap.Message)
+        assertNull(cliPromptOverCap(custom, "", listOf(result)))
+    }
+
+    @Test
     fun agyRefusesAMessageItWouldCutAndCountsEveryTextBlock() {
         // agy 1.5.24 kept 63,906 Chinese characters and cut at 64,062 (UTF-8 bytes ÷ 3 ≈ 64,000 tokens)
         assertNull(cliPromptOverCap(agy, "", listOf(cliTextBlock(chinese(63_000)))))

@@ -61,7 +61,6 @@
     <string name="specialist_preview_off">主会话本轮没有可直接调用的专家</string>
     <string name="specialist_preview_no_request">主会话本轮未开放求助</string>
     <string name="specialist_memory_review">审阅（%1$d）</string>
-    <string name="specialist_memory_time">剩余 %1$d 秒</string>
     <string name="specialist_memory_current">当前助手记忆</string>
     <string name="specialist_memory_global">全局记忆</string>
     <string name="specialist_memory_shared">此变更会影响所有使用全局记忆的助手。</string>

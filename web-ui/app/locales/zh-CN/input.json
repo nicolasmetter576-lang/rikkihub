@@ -122,6 +122,7 @@
     "editing_tip": "正在编辑消息，发送后会创建新分支",
     "cancel_edit": "取消编辑",
     "delete_attachment_failed": "删除附件失败",
+    "remove_attachment": "移除附件 {{name}}",
     "upload_image": "上传图片",
     "file_manager": "文件管理器",
     "upload_document": "上传文档",

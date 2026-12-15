@@ -64,7 +64,6 @@
     <string name="collab_status_access_changed">角色、权限或会话已改变，请重新提交</string>
     <string name="collab_status_tool_names">专家工具重名，请修改工具名称。</string>
     <string name="collab_status_approval">后台不能代替用户审批</string>
-    <string name="collab_status_sync_timeout">等待超过 150 秒，已取消这次求助</string>
     <string name="collab_status_busy">伴生任务正在运行，请稍后再试</string>
     <string name="collab_status_compress_cli">无法采用当前 agy 的模型和选项，未写入摘要</string>
     <string name="collab_status_no_messages">没有可压缩的新消息</string>

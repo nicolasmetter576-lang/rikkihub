@@ -154,6 +154,7 @@ class AgyBatch2Test {
             guardConfig = AgyGuardConfig(),
             stableSystemPrompt = "Main assistant prompt",
             projectedSubagents = projected,
+            allowNativeSubagents = true,
             usesSharedWorkspace = false,
             writeToDisk = true,
         )
@@ -166,8 +167,8 @@ class AgyBatch2Test {
             ),
             prepared.preview.subagentProjectionIssues,
         )
-        val criticFile = File(store.profileDir(cid.toString()), "config/agents/critic.md")
-        val collidingFile = File(store.profileDir(cid.toString()), "config/agents/local_custom.md")
+        val criticFile = File(prepared.profileMountSource, "config/agents/critic.md")
+        val collidingFile = File(prepared.profileMountSource, "config/agents/local_custom.md")
         assertTrue(criticFile.isFile)
         assertFalse("workspace .agents/agents/<name> must take precedence", collidingFile.exists())
         val criticMd = criticFile.readText()

@@ -23,6 +23,9 @@ internal data class CompanionActivity(
     val startedAt: Long,
     val active: List<String> = emptyList(),
     val queued: Int = 0,
+    val taskId: String? = null,
+    val ownerReplyId: String? = null,
+    val background: Boolean = false,
 )
 
 /** Only the host supplies the anchor, role, run paths and revision budget. */

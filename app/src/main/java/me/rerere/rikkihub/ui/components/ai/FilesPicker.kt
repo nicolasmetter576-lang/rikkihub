@@ -1,5 +1,13 @@
 package me.rerere.rikkihub.ui.components.ai
 
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.finish
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.LocalIndication
+import me.rerere.rikkihub.ui.components.ui.keySurface
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import me.rerere.hugeicons.stroke.File02
@@ -35,7 +43,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
@@ -48,7 +56,7 @@ import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.cardGroupDividerColor
 import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.VerticalDivider
@@ -63,7 +71,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -160,6 +167,7 @@ internal fun FilesPicker(
     val toaster = LocalToaster.current
     val noQubaguRules = stringResource(R.string.qubagu_no_rules)
     val isCliSession = conversation.cliSession != null
+    val face = LocalFinishes.current
 
     Column(
         modifier = Modifier
@@ -179,8 +187,10 @@ internal fun FilesPicker(
             if (showActions) {
                 Surface(
                     shape = RoundedCornerShape(CardGroupCorner),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier.amoledOutline(RoundedCornerShape(CardGroupCorner)),
+                    color = Color.Transparent,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.finish(face.group, MaterialTheme.shapes.medium, rim = face.rim, light = face.light)
+                        .amoledOutline(MaterialTheme.shapes.medium),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val actions = buildList {
@@ -211,10 +221,11 @@ internal fun FilesPicker(
             } else {
                 Surface(
                     shape = RoundedCornerShape(CardGroupCorner),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    color = Color.Transparent,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(CardGroupCorner))
+                        .finish(face.group, MaterialTheme.shapes.medium, rim = face.rim, light = face.light)
                         .amoledOutline(RoundedCornerShape(CardGroupCorner))
                         .clickable { showActions = true }
                         .testTag("files_picker_context_breakdown"),
@@ -358,8 +369,7 @@ internal fun FilesPicker(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(groupShape)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .finish(face.group, groupShape, rim = face.rim, light = face.light)
                     .amoledOutline(groupShape),
             ) {
                 var hasPreviousRow = false
@@ -683,13 +693,13 @@ private fun AttachmentGrid(
     actions: List<AttachmentAction>,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(CardGroupCorner)
+    val shape = MaterialTheme.shapes.medium
+    val face = LocalFinishes.current
     val dividerColor = cardGroupDividerColor()
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .finish(face.group, shape, rim = face.rim, light = face.light)
             .amoledOutline(shape),
     ) {
         val rows = actions.chunked(ATTACHMENT_GRID_COLUMNS)
@@ -736,6 +746,9 @@ private fun AttachmentTile(
     onClick: () -> Unit = action.onClick,
 ) {
     val strong = LocalAmoledStrong.current
+    val face = LocalFinishes.current
+    val press = remember { MutableInteractionSource() }
+    val pressed by press.collectIsPressedAsState()
     val checked = action.checked == true
     val colorScheme = MaterialTheme.colorScheme
     // 强劲模式底色保持纯黑，用主色图标文字和极轻底色表示「开着」
@@ -750,6 +763,7 @@ private fun AttachmentTile(
         when {
             !action.enabled -> colorScheme.onSurface.copy(alpha = 0.38f)
             checked && strong -> colorScheme.primary
+            checked && face.control != null -> face.actionInk
             checked -> colorScheme.onPrimaryContainer
             else -> colorScheme.onSurface
         }
@@ -758,9 +772,17 @@ private fun AttachmentTile(
     Box(
         modifier = modifier
             .heightIn(min = 64.dp)
-            .background(containerColor)
+            .then(
+                if (face.control == null || strong) Modifier.background(containerColor)
+                else Modifier.keySurface(
+                    if (checked) face.action else colorScheme.surfaceContainerHigh, RectangleShape,
+                    pressed || checked, surface = face.control.takeUnless { checked },
+                )
+            )
             .then(if (action.testTag != null) Modifier.testTag(action.testTag) else Modifier)
             .combinedClickable(
+                interactionSource = press,
+                indication = LocalIndication.current,
                 enabled = action.enabled,
                 onClick = onClick,
                 onLongClick = action.onLongClick,
@@ -775,12 +797,9 @@ private fun AttachmentTile(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Icon(
-                imageVector = action.icon,
-                contentDescription = null,
-                modifier = Modifier.size(22.dp),
-                tint = contentColor,
-            )
+            val glyph = Glyphs.moreByLabel[action.label]
+            if (glyph != null) GlyphIcon(glyph, null, tint = contentColor, size = 24.dp)
+            else Icon(action.icon, null, Modifier.size(24.dp), contentColor)
             Text(
                 text = stringResource(action.label),
                 color = contentColor,

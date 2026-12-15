@@ -1,12 +1,13 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.components.ui.switchItem
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.hooks.NEW_CHAT_ON_ASSISTANT_SWITCH
 import android.os.Build
 import me.rerere.rikkihub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkihub.ui.components.ui.permission.PermissionNotification
 import me.rerere.rikkihub.ui.components.ui.permission.rememberPermissionState
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,10 +18,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Slider
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -37,7 +38,6 @@ import me.rerere.rikkihub.data.datastore.DisplaySetting
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.hooks.rememberSharedPreferenceBoolean
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import kotlin.math.roundToInt
@@ -66,18 +66,16 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(stringResource(R.string.setting_page_preferences_general))
                 },
                 navigationIcon = {
                     BackButton()
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor
+        containerColor = LocalFinishes.current.linen
     ) { contentPadding ->
         LazyColumn(
             state = rememberSettingSearchListState(),
@@ -97,146 +95,102 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                 CardGroup(
                     modifier = Modifier.padding(horizontal = AppSpacing.xxs),
                 ) {
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_create_new_conversation_on_start_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_create_new_conversation_on_start_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = createNewConversationOnStart,
-                                onCheckedChange = { createNewConversationOnStart = it }
-                            )
-                        },
+                        checked = createNewConversationOnStart,
+                        onCheckedChange = { createNewConversationOnStart = it },
                         searchKey = R.string.setting_display_page_create_new_conversation_on_start_title,
                     )
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_create_new_conversation_on_assistant_switch_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_create_new_conversation_on_assistant_switch_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = createNewConversationOnAssistantSwitch,
-                                onCheckedChange = { createNewConversationOnAssistantSwitch = it }
-                            )
-                        },
+                        checked = createNewConversationOnAssistantSwitch,
+                        onCheckedChange = { createNewConversationOnAssistantSwitch = it },
                         searchKey = R.string.setting_display_page_create_new_conversation_on_assistant_switch_title,
                     )
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_send_on_enter_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_send_on_enter_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.sendOnEnter,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(sendOnEnter = it))
-                                }
-                            )
+                        checked = displaySetting.sendOnEnter,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(sendOnEnter = it))
                         },
                         searchKey = R.string.setting_display_page_send_on_enter_title,
                     )
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_show_message_jumper_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_show_message_jumper_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.showMessageJumper,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(showMessageJumper = it))
-                                }
-                            )
+                        checked = displaySetting.showMessageJumper,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(showMessageJumper = it))
                         },
                         searchKey = R.string.setting_display_page_show_message_jumper_title,
                     )
                     if (displaySetting.showMessageJumper) {
-                        item(
+                        switchItem(
                             headlineContent = { Text(stringResource(R.string.setting_display_page_message_jumper_position_title)) },
                             supportingContent = { Text(stringResource(R.string.setting_display_page_message_jumper_position_desc)) },
-                            trailingContent = {
-                                Switch(
-                                    checked = displaySetting.messageJumperOnLeft,
-                                    onCheckedChange = {
-                                        updateDisplaySetting(displaySetting.copy(messageJumperOnLeft = it))
-                                    }
-                                )
+                            checked = displaySetting.messageJumperOnLeft,
+                            onCheckedChange = {
+                                updateDisplaySetting(displaySetting.copy(messageJumperOnLeft = it))
                             },
                             searchKey = R.string.setting_display_page_message_jumper_position_title,
                         )
                     }
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_enable_auto_scroll_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_enable_auto_scroll_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.enableAutoScroll,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(enableAutoScroll = it))
-                                }
-                            )
+                        checked = displaySetting.enableAutoScroll,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(enableAutoScroll = it))
                         },
                         searchKey = R.string.setting_display_page_enable_auto_scroll_title,
                     )
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_use_app_icon_style_loading_indicator_title)) },
                         supportingContent = {
                             Text(stringResource(R.string.setting_display_page_use_app_icon_style_loading_indicator_desc))
                         },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.useAppIconStyleLoadingIndicator,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(useAppIconStyleLoadingIndicator = it))
-                                }
-                            )
+                        checked = displaySetting.useAppIconStyleLoadingIndicator,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(useAppIconStyleLoadingIndicator = it))
                         },
                         searchKey = R.string.setting_display_page_use_app_icon_style_loading_indicator_title,
                     )
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_enable_blur_effect_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_enable_blur_effect_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.enableBlurEffect,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(enableBlurEffect = it))
-                                }
-                            )
+                        checked = displaySetting.enableBlurEffect,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(enableBlurEffect = it))
                         },
                         searchKey = R.string.setting_display_page_enable_blur_effect_title,
                     )
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_enable_message_generation_haptic_effect_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_enable_message_generation_haptic_effect_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.enableMessageGenerationHapticEffect,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(enableMessageGenerationHapticEffect = it))
-                                }
-                            )
+                        checked = displaySetting.enableMessageGenerationHapticEffect,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(enableMessageGenerationHapticEffect = it))
                         },
                         searchKey = R.string.setting_display_page_enable_message_generation_haptic_effect_title,
                     )
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_skip_crop_image_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_skip_crop_image_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.skipCropImage,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(skipCropImage = it))
-                                }
-                            )
+                        checked = displaySetting.skipCropImage,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(skipCropImage = it))
                         },
                         searchKey = R.string.setting_display_page_skip_crop_image_title,
                     )
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_paste_long_text_as_file_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_paste_long_text_as_file_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.pasteLongTextAsFile,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(pasteLongTextAsFile = it))
-                                }
-                            )
+                        checked = displaySetting.pasteLongTextAsFile,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(pasteLongTextAsFile = it))
                         },
                         searchKey = R.string.setting_display_page_paste_long_text_as_file_title,
                     )
@@ -263,16 +217,12 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                             searchKey = R.string.setting_display_page_paste_long_text_threshold_title,
                         )
                     }
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_volume_key_scroll_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_volume_key_scroll_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.enableVolumeKeyScroll,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(enableVolumeKeyScroll = it))
-                                }
-                            )
+                        checked = displaySetting.enableVolumeKeyScroll,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(enableVolumeKeyScroll = it))
                         },
                         searchKey = R.string.setting_display_page_volume_key_scroll_title,
                     )
@@ -313,6 +263,7 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                         supportingContent = { Text(stringResource(R.string.setting_display_page_notification_message_generated_desc)) },
                         trailingContent = {
                             Switch(
+                                contentDescription = stringResource(R.string.setting_display_page_notification_message_generated),
                                 checked = displaySetting.enableNotificationOnMessageGeneration,
                                 onCheckedChange = {
                                     if (it && !permissionState.allPermissionsGranted) {
@@ -325,16 +276,12 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                         searchKey = R.string.setting_display_page_notification_message_generated,
                     )
                     if (displaySetting.enableNotificationOnMessageGeneration) {
-                        item(
+                        switchItem(
                             headlineContent = { Text(stringResource(R.string.setting_display_page_live_update_notification)) },
                             supportingContent = { Text(stringResource(R.string.setting_display_page_live_update_notification_desc)) },
-                            trailingContent = {
-                                Switch(
-                                    checked = displaySetting.enableLiveUpdateNotification,
-                                    onCheckedChange = {
-                                        updateDisplaySetting(displaySetting.copy(enableLiveUpdateNotification = it))
-                                    }
-                                )
+                            checked = displaySetting.enableLiveUpdateNotification,
+                            onCheckedChange = {
+                                updateDisplaySetting(displaySetting.copy(enableLiveUpdateNotification = it))
                             },
                             searchKey = R.string.setting_display_page_live_update_notification,
                         )
@@ -377,55 +324,39 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                         },
                         searchKey = R.string.setting_tts_page_default_playback_speed,
                     )
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_tts_only_read_quoted_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_tts_only_read_quoted_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.ttsOnlyReadQuoted,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(ttsOnlyReadQuoted = it))
-                                }
-                            )
+                        checked = displaySetting.ttsOnlyReadQuoted,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(ttsOnlyReadQuoted = it))
                         },
                         searchKey = R.string.setting_display_page_tts_only_read_quoted_title,
                     )
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_tts_read_outside_brackets_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_tts_read_outside_brackets_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.ttsOnlyReadOutsideBrackets,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(ttsOnlyReadOutsideBrackets = it))
-                                }
-                            )
+                        checked = displaySetting.ttsOnlyReadOutsideBrackets,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(ttsOnlyReadOutsideBrackets = it))
                         },
                         searchKey = R.string.setting_display_page_tts_read_outside_brackets_title,
                     )
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_auto_play_tts_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_auto_play_tts_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.autoPlayTTSAfterGeneration,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(autoPlayTTSAfterGeneration = it))
-                                }
-                            )
+                        checked = displaySetting.autoPlayTTSAfterGeneration,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(autoPlayTTSAfterGeneration = it))
                         },
                         searchKey = R.string.setting_display_page_auto_play_tts_title,
                     )
-                    item(
+                    switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_voice_listen_while_replying_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_voice_listen_while_replying_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.voiceModeListenWhileReplying,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(voiceModeListenWhileReplying = it))
-                                }
-                            )
+                        checked = displaySetting.voiceModeListenWhileReplying,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(voiceModeListenWhileReplying = it))
                         },
                         searchKey = R.string.setting_display_page_voice_listen_while_replying_title,
                     )

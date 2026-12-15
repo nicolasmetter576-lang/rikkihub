@@ -1,23 +1,14 @@
 package me.rerere.rikkihub.ui.components.ui
 
-import kotlinx.coroutines.delay
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.runtime.withFrameNanos
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.core.Animatable
-import androidx.compose.foundation.relocation.bringIntoViewRequester
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import androidx.compose.foundation.layout.heightIn
-import me.rerere.rikkihub.ui.theme.AppSpacing
+import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.foundation.clickable
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,12 +16,18 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CardColors
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItemColors
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalContentColor
@@ -39,30 +36,111 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEachIndexed
+import kotlinx.coroutines.delay
+import me.rerere.rikkihub.ui.theme.AccentMark
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
+import me.rerere.rikkihub.ui.theme.AppSpacing
+import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.theme.amoledOutline
+import me.rerere.rikkihub.ui.theme.finish
 
-internal val CardGroupCorner = 12.dp
+internal val CardGroupCorner = 8.dp
+
+@Composable
+internal fun Card(
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+    enabled: Boolean = true,
+    shape: Shape = MaterialTheme.shapes.medium,
+    colors: CardColors = CardDefaults.cardColors(),
+    border: BorderStroke? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val face = LocalFinishes.current
+    val scheme = MaterialTheme.colorScheme
+    val color = if (enabled) colors.containerColor else colors.disabledContainerColor
+    val ink = if (enabled) colors.contentColor else colors.disabledContentColor
+    val neutral = when (color) {
+        scheme.surface, scheme.surfaceBright, scheme.surfaceContainer, scheme.surfaceContainerLow,
+        scheme.surfaceContainerHighest, scheme.surfaceContainerHigh, scheme.surfaceContainerLowest -> true
+        else -> false
+    }
+    val source = if (onClick != null) remember { MutableInteractionSource() } else null
+    val body: @Composable () -> Unit = {
+        val finish = when {
+            face.control == null || color.alpha == 0f || !enabled -> Modifier
+            source != null && source.collectIsPressedAsState().value ->
+                Modifier.keySurface(color, shape, pressed = true)
+            else -> {
+                val fill = if (neutral) face.group else Brush.verticalGradient(
+                    listOf(lerp(color, face.paper, .15f), color),
+                )
+                Modifier.finish(fill, shape, light = face.light)
+            }
+        }
+        Column(modifier = finish, content = content)
+    }
+    val rim = border ?: when {
+        color.alpha == 0f || !neutral -> null
+        LocalAmoledStrong.current -> amoledOutlineBorder()
+        face.rim.alpha > 0f -> BorderStroke(.65.dp, face.rim)
+        else -> null
+    }
+    if (onClick == null) {
+        Surface(
+            modifier = modifier, shape = shape, color = color, contentColor = ink,
+            border = rim, content = body,
+        )
+    } else {
+        Surface(
+            onClick = onClick, modifier = modifier, shape = shape, enabled = enabled,
+            color = color, contentColor = ink, border = rim, content = body, interactionSource = source,
+        )
+    }
+}
+
+@Composable
+internal fun OutlinedCard(
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+    enabled: Boolean = true,
+    shape: Shape = MaterialTheme.shapes.medium,
+    colors: CardColors = CardDefaults.outlinedCardColors(),
+    border: BorderStroke? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val outline = border ?: amoledOutlineBorder() ?: BorderStroke(
+        .75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (enabled) .74f else .38f),
+    )
+    Card(modifier, onClick, enabled, shape, colors, outline, content)
+}
 
 private data class CardGroupItem(
     val onClick: (() -> Unit)?,
@@ -174,18 +252,14 @@ fun CardGroupScope.switchItem(
     searchKey: Int? = null,
     headlineContent: @Composable () -> Unit,
 ) = item(
-    onClick = if (enabled) {
-        { onCheckedChange(!checked) }
-    } else null,
-    modifier = modifier,
+    modifier = modifier.toggleable(checked, enabled, Role.Switch, onValueChange = onCheckedChange),
     supportingContent = supportingContent,
     leadingContent = leadingContent,
     trailingContent = {
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             enabled = enabled,
-            modifier = Modifier.scale(0.86f),
         )
     },
     searchKey = searchKey,
@@ -215,9 +289,8 @@ internal val CardGroupDividerThickness = 0.6.dp
 @Composable
 internal fun cardGroupDividerColor(): Color =
     if (LocalAmoledStrong.current) MaterialTheme.colorScheme.outlineVariant
-    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = .32f)
 
-// 列表项开头带圆形底色的图标
 @Composable
 fun CardGroupIcon(
     icon: ImageVector,
@@ -235,8 +308,8 @@ fun CardGroupIcon(
     )
     Box(
         modifier = modifier
-            .size(40.dp)
-            .background(animatedContainerColor, CircleShape),
+            .size(32.dp)
+            .keySurface(animatedContainerColor, MaterialTheme.shapes.small, pressed = false),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
@@ -254,20 +327,13 @@ fun CardGroupValue(
     text: String,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
-        modifier = modifier,
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-    ) {
-        Text(
-            text = text,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-            // 等宽数字，拖动滑块时标签宽度不跳
-            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-            maxLines = 1,
-        )
-    }
+    Text(
+        text = text,
+        modifier = modifier.padding(vertical = 3.dp),
+        color = MaterialTheme.colorScheme.primary,
+        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+        maxLines = 1,
+    )
 }
 
 @Composable
@@ -279,7 +345,8 @@ private fun CardGroupFormItem(
         modifier = item.modifier
             .fillMaxWidth()
             .settingSearchReveal(item.searchKey),
-        color = CustomColors.listItemColors.containerColor,
+        color = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(
             modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = 9.dp),
@@ -332,7 +399,7 @@ private fun CardGroupListItem(item: CardGroupItem) {
         supportingContent = item.supportingContent,
         leadingContent = item.leadingContent,
         trailingContent = item.trailingContent,
-        colors = item.colors ?: CustomColors.listItemColors,
+        colors = item.colors ?: ListItemDefaults.colors(containerColor = Color.Transparent),
     )
 }
 
@@ -450,21 +517,23 @@ fun CardGroup(
     scope.content()
 
     Column(modifier = modifier) {
+        val face = LocalFinishes.current
         if (title != null) {
-            CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
-                ProvideTextStyle(MaterialTheme.typography.titleSmallEmphasized.copy(fontSize = 13.sp, lineHeight = 17.sp)) {
-                    Box(modifier = Modifier.padding(start = 4.dp, top = 4.dp, bottom = 5.dp)) {
-                        title()
-                    }
+            CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant) {
+                Row(
+                    modifier = Modifier.padding(start = 4.dp, top = 4.dp, bottom = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (face.rim.alpha == 0f) AccentMark()
+                    ProvideTextStyle(MaterialTheme.typography.titleSmallEmphasized.copy(fontSize = 12.sp, lineHeight = 17.sp), title)
                 }
             }
         }
-        // 整组一张卡：外圈圆角裁出，项与项紧贴、中间一条细分隔线；AMOLED 强劲模式下再描一圈边
-        val shape = RoundedCornerShape(CardGroupCorner)
+        val shape = MaterialTheme.shapes.medium
         Column(
             modifier = Modifier
-                .clip(shape)
-                .background(CustomColors.listItemColors.containerColor)
+                .finish(face.group, shape, rim = face.rim, light = face.light)
                 .amoledOutline(shape)
         ) {
             scope.items.fastForEachIndexed { index, item ->

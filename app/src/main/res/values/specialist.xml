@@ -61,7 +61,6 @@
     <string name="specialist_preview_off">No specialists available to the main chat this turn</string>
     <string name="specialist_preview_no_request">The main chat cannot ask for help this turn</string>
     <string name="specialist_memory_review">Review (%1$d)</string>
-    <string name="specialist_memory_time">%1$d s left</string>
     <string name="specialist_memory_current">Assistant memory</string>
     <string name="specialist_memory_global">Global memory</string>
     <string name="specialist_memory_shared">This change affects all assistants using global memory.</string>

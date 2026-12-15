@@ -1,6 +1,6 @@
 package me.rerere.rikkihub.ui.pages.assistant.detail
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
@@ -29,21 +29,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.ElevatedCard
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -124,18 +120,16 @@ fun AssistantPromptPage(id: String) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(stringResource(R.string.assistant_page_tab_prompt))
                 },
                 navigationIcon = {
                     BackButton()
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         AssistantPromptContent(
             innerPadding = innerPadding,
@@ -178,6 +172,7 @@ private fun AssistantPromptContent(
                 },
                 tail = {
                     Switch(
+                        contentDescription = stringResource(R.string.assistant_page_tavern_mode),
                         checked = assistant.tavernMode,
                         onCheckedChange = { onUpdate(assistant.copy(tavernMode = it)) }
                     )
@@ -209,6 +204,7 @@ private fun AssistantPromptContent(
                 },
                 tail = {
                     Switch(
+                        contentDescription = stringResource(R.string.assistant_page_allow_conversation_system_prompt),
                         checked = assistant.allowConversationSystemPrompt,
                         onCheckedChange = {
                             onUpdate(
@@ -235,6 +231,7 @@ private fun AssistantPromptContent(
                 },
                 tail = {
                     Switch(
+                        contentDescription = stringResource(R.string.assistant_page_allow_conversation_prompt_injection),
                         checked = assistant.allowConversationPromptInjection,
                         onCheckedChange = {
                             onUpdate(

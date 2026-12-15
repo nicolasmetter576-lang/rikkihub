@@ -1,6 +1,6 @@
 package me.rerere.rikkihub.ui.pages.history
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Pin
 import me.rerere.hugeicons.stroke.PinOff
@@ -22,9 +22,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.pages.chat.ConfirmChatRemoval
+import me.rerere.rikkihub.ui.components.ui.Checkbox
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -39,8 +39,7 @@ import androidx.compose.material3.SwipeToDismissBoxDefaults
 import androidx.compose.material3.SwipeToDismissBoxState
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -81,7 +80,8 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
     val navController = LocalNavController.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-    var showDeleteAllDialog by remember { mutableStateOf(false) }
+    var removing by remember { mutableStateOf<List<Conversation>?>(null) }
+    var confirmAll by remember { mutableStateOf(false) }
 
     val conversations by vm.conversations.collectAsStateWithLifecycle()
 
@@ -99,18 +99,21 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
     val snackMessageDeleted = stringResource(R.string.history_page_conversation_deleted)
     val snackMessageDeletedMany = stringResource(R.string.history_page_conversations_deleted)
     val snackMessageUndo = stringResource(R.string.history_page_undo)
-    fun delete(targets: List<Conversation>) {
+    val conflict = stringResource(R.string.work_conflict)
+    fun delete(targets: List<Conversation>, discard: Boolean) {
         if (targets.isEmpty()) return
-        vm.deleteConversations(targets)
-        scope.launch {
-            val result = snackbarHostState.showSnackbar(
-                message = if (targets.size == 1) snackMessageDeleted else snackMessageDeletedMany.format(targets.size),
-                actionLabel = snackMessageUndo,
-                withDismissAction = true,
-                duration = SnackbarDuration.Long,
-            )
-            if (result == SnackbarResult.ActionPerformed) {
-                vm.undoDelete(targets.map { it.id })
+        vm.deleteConversations(targets, discard) { deleted ->
+            scope.launch {
+                if (deleted.isNotEmpty()) {
+                    val result = snackbarHostState.showSnackbar(
+                        message = if (deleted.size == 1) snackMessageDeleted else snackMessageDeletedMany.format(deleted.size),
+                        actionLabel = snackMessageUndo,
+                        withDismissAction = true,
+                        duration = SnackbarDuration.Long,
+                    )
+                    if (result == SnackbarResult.ActionPerformed) vm.undoDelete(deleted)
+                }
+                if (deleted.size != targets.size) snackbarHostState.showSnackbar(conflict)
             }
         }
     }
@@ -118,7 +121,7 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
     Scaffold(
         topBar = {
             val selected = selectedIds
-            TopAppBar(
+            AppTopBar(
                 title = {
                     if (selected != null) {
                         Text(stringResource(R.string.history_page_selected_count, selected.size))
@@ -148,7 +151,7 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
                         IconButton(
                             enabled = selected.isNotEmpty(),
                             onClick = {
-                                delete(conversations.filter { it.id in selected })
+                                removing = conversations.filter { it.id in selected }
                                 selectedIds = null
                             }
                         ) {
@@ -172,18 +175,17 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
                         }
                         IconButton(
                             onClick = {
-                                showDeleteAllDialog = true
+                                confirmAll = true
+                                removing = conversations
                             }
                         ) {
                             Icon(HugeIcons.Delete01, contentDescription = stringResource(R.string.history_page_delete_all))
                         }
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
         snackbarHost = {
             SnackbarHost(hostState = snackbarHostState)
         }
@@ -208,7 +210,7 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
                     onLongClick = {
                         if (selected == null) selectedIds = setOf(conversation.id)
                     },
-                    onDelete = { delete(listOf(conversation)) },
+                    onDelete = { removing = listOf(conversation) },
                     onTogglePin = { vm.togglePinStatus(conversation.id) },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -218,29 +220,15 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
         }
     }
 
-    if (showDeleteAllDialog) {
-        AlertDialog(
-            onDismissRequest = { showDeleteAllDialog = false },
-            title = { Text(stringResource(R.string.history_page_delete_all_conversations)) },
-            text = { Text(stringResource(R.string.history_page_delete_all_confirmation)) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        vm.deleteAllConversations()
-                        showDeleteAllDialog = false
-                    }
-                ) {
-                    Text(stringResource(R.string.history_page_delete))
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { showDeleteAllDialog = false }
-                ) {
-                    Text(stringResource(R.string.history_page_cancel))
-                }
-            }
-        )
+    removing?.let { targets ->
+        fun close() {
+            removing = null
+            confirmAll = false
+        }
+        ConfirmChatRemoval(targets, alwaysConfirm = confirmAll, onDismiss = ::close) { discard ->
+            close()
+            delete(targets, discard)
+        }
     }
 }
 

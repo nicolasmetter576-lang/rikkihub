@@ -1,3 +1,4 @@
+import { AppearanceIcon } from "~/components/appearance-icon";
 import * as React from "react";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -509,7 +510,7 @@ export function ExtensionPickerButton({
           {isUpdating ? (
             <LoaderCircle className="size-4 animate-spin" />
           ) : (
-            <PackageIcon className="size-4" />
+            <AppearanceIcon slot="tool/box" fallback={PackageIcon} className="size-4" />
           )}
           {selectedCount > 0 ? (
             <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">

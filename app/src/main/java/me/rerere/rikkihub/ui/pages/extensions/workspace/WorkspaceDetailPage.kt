@@ -1,12 +1,14 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
+import me.rerere.rikkihub.ui.components.ui.BottomTabs
+import me.rerere.rikkihub.ui.components.ui.BottomTab
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import androidx.compose.ui.graphics.vector.ImageVector
 import me.rerere.hugeicons.stroke.BookOpen01
 import me.rerere.rikkihub.ui.components.ui.switchItem
@@ -43,21 +45,17 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
+import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -89,14 +87,16 @@ import me.rerere.rikkihub.data.workspace.WorkspaceTransferState
 import me.rerere.rikkihub.Screen
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.ai.tools.resolvedName
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
 import me.rerere.rikkihub.data.ai.tools.workspaceToolApprovalItemsFor
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.RadioButton
+import me.rerere.rikkihub.ui.components.ui.RadioButton
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.rememberBottomSheetState
@@ -111,7 +111,6 @@ import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalSettings
 import kotlin.uuid.Uuid
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.ui.theme.formLabel
 import me.rerere.rikkihub.utils.fileSizeToString
@@ -217,7 +216,7 @@ fun WorkspaceDetailPage(id: String) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = {
                     Text(
                         text = state.workspace?.name ?: stringResource(R.string.workspace_detail_title),
@@ -239,14 +238,12 @@ fun WorkspaceDetailPage(id: String) {
                         }
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
         bottomBar = {
-            NavigationBar {
+            BottomTabs {
                 tabs.forEachIndexed { index, tab ->
-                    NavigationBarItem(
+                    BottomTab(
                         selected = pagerState.currentPage == index,
                         label = { Text(stringResource(tab.label)) },
                         icon = { Icon(tab.icon, contentDescription = null) },
@@ -255,7 +252,7 @@ fun WorkspaceDetailPage(id: String) {
                 }
             }
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         HorizontalPager(
             state = pagerState,
@@ -725,7 +722,7 @@ private fun WorkspaceBasicPage(
                                         SegmentedButton(
                                             selected = workspace.mode == option,
                                             onClick = { onModeChange(option) },
-                                            shape = SegmentedButtonDefaults.itemShape(index, modeOptions.size),
+                                            shape = segmentShape(index, modeOptions.size),
                                             icon = {},
                                             contentPadding = PaddingValues(horizontal = 6.dp),
                                         ) {
@@ -756,7 +753,7 @@ private fun WorkspaceBasicPage(
                                         SegmentedButton(
                                             selected = workspace.resolvedCodemodeMode == option,
                                             onClick = { onCodemodeModeChange(option) },
-                                            shape = SegmentedButtonDefaults.itemShape(index, codemodeOptions.size),
+                                            shape = segmentShape(index, codemodeOptions.size),
                                             icon = {},
                                             contentPadding = PaddingValues(horizontal = 6.dp),
                                         ) {
@@ -806,7 +803,7 @@ private fun WorkspaceBasicPage(
                                         SegmentedButton(
                                             selected = workspace.bookPromptLanguage == language.id,
                                             onClick = { onBookPromptLanguageChange(language) },
-                                            shape = SegmentedButtonDefaults.itemShape(index, BookPromptLanguage.entries.size),
+                                            shape = segmentShape(index, BookPromptLanguage.entries.size),
                                         ) {
                                             Text(
                                                 stringResource(
@@ -826,6 +823,7 @@ private fun WorkspaceBasicPage(
                     supportingContent = { Text(stringResource(R.string.workspace_detail_first_message_snapshot_desc)) },
                     trailingContent = {
                         Switch(
+                            contentDescription = stringResource(R.string.workspace_detail_first_message_snapshot),
                             checked = workspace?.firstMessageFileSnapshot == true,
                             onCheckedChange = onFirstMessageFileSnapshotChange,
                             enabled = workspace != null,
@@ -917,6 +915,7 @@ private fun WorkspaceBasicPage(
                         supportingContent = { Text(BuiltinToolIds.SUBAGENT) },
                         trailingContent = {
                             Switch(
+                                contentDescription = stringResource(R.string.dispatch_legacy_tool),
                                 checked = subagentEnabled,
                                 onCheckedChange = { onToolEnablementChange(BuiltinToolIds.SUBAGENT, it) },
                             )
@@ -961,6 +960,7 @@ private fun WorkspaceBasicPage(
                         supportingContent = { Text(stringResource(R.string.workspace_detail_compatibility_mode_desc)) },
                         trailingContent = {
                             Switch(
+                                contentDescription = stringResource(R.string.workspace_detail_compatibility_mode),
                                 checked = workspace?.shellCompatibilityMode ?: false,
                                 onCheckedChange = onShellCompatibilityModeChange,
                                 enabled = workspace != null,
@@ -1141,7 +1141,7 @@ private fun WorkspaceToolEnablementGroup(
         } else {
             WorkspaceToolEnablement.idsFor(workspace?.mode ?: WorkspaceMode.NORMAL).filterNot { it == BuiltinToolIds.SUBAGENT }.forEach { toolId ->
                 // 显示 Override 后的当前 wire 名 (没 Override 时即默认名 = stable id)
-                val wireName = overrides[toolId]?.name?.trim().orEmpty().ifBlank { toolId }
+                val wireName = BuiltinToolCatalog.require(toolId).resolvedName(overrides)
                 item(
                     headlineContent = { Text(workspaceToolLabel(toolId)) },
                     supportingContent = { Text(wireName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -1401,6 +1401,7 @@ private fun WorkspaceSubagentGroup(
             supportingContent = { Text(stringResource(R.string.workspace_detail_subagent_allow_context_desc)) },
             trailingContent = {
                 Switch(
+                    contentDescription = stringResource(R.string.workspace_detail_subagent_allow_context),
                     checked = workspace?.subagentAllowContext == true,
                     onCheckedChange = onSubagentAllowContextChange,
                     enabled = workspace != null,

@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.components.ai
 
+import me.rerere.rikkihub.ui.components.ui.FilterChip
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -16,9 +17,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -173,14 +174,14 @@ internal fun MediaFileInputRow(
             actions = { page ->
                 val current = images.getOrNull(page)
                 if (current != null && (originalAllowed || current.originalDetail)) {
-                    androidx.compose.material3.FilterChip(
+                    FilterChip(
                         selected = current.originalDetail,
                         onClick = {
                             val replacement = current.copy(originalDetail = !current.originalDetail)
                             state.messageContent = state.messageContent.map { if (it === current) replacement else it }
                             previewing = replacement
                         },
-                        label = { Text(stringResource(R.string.codex_original), color = Color.White) },
+                        label = { Text(stringResource(R.string.codex_original)) },
                     )
                 }
                 IconButton(

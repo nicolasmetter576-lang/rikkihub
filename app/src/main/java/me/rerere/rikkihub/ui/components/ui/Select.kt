@@ -1,6 +1,5 @@
 package me.rerere.rikkihub.ui.components.ui
 
-import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -10,16 +9,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
-import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExposedDropdownMenu
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -30,14 +25,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEach
-import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.ArrowDown01
-import me.rerere.hugeicons.stroke.ArrowUp01
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 
 @Composable
 fun <T> Select(
@@ -58,17 +58,22 @@ fun <T> Select(
         onExpandedChange = { expanded = it }
     ) {
         Surface(
-            tonalElevation = 4.dp,
-            shape = RoundedCornerShape(50),
-            border = amoledOutlineBorder(),
+            color = Color.Transparent,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            shape = MaterialTheme.shapes.small,
             modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(4.dp))
-                    .clickable { expanded = true }
-                    .padding(vertical = 8.dp, horizontal = 16.dp),
+                    .heightIn(min = 36.dp)
+                    .keySurface(
+                        MaterialTheme.colorScheme.surfaceContainerHigh,
+                        MaterialTheme.shapes.small,
+                        pressed = expanded,
+                        surface = LocalFinishes.current.control,
+                    )
+                    .padding(vertical = 6.dp, horizontal = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -79,10 +84,7 @@ fun <T> Select(
                     modifier = Modifier.weight(1f)
                 )
                 trailing()
-                Icon(
-                    imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                    contentDescription = "expand"
-                )
+                GlyphIcon(if (expanded) Glyphs.Collapse else Glyphs.Expand, size = 15.dp)
             }
         }
         ExposedDropdownMenu(
@@ -90,16 +92,26 @@ fun <T> Select(
             onDismissRequest = {
                 expanded = false
             },
+            shape = MaterialTheme.shapes.medium,
+            containerColor = LocalFinishes.current.paper,
             border = amoledOutlineBorder(),
         ) {
             options.fastForEach { option ->
+                val current = option == selectedOption
                 DropdownMenuItem(
+                    modifier = Modifier.semantics { selected = current },
                     onClick = {
                         onOptionSelected(option)
                         expanded = false
                     },
                     text = {
-                        Text(text = optionToString(option), maxLines = 1)
+                        Text(
+                            text = optionToString(option),
+                            style = if (current) MaterialTheme.typography.bodyMediumEmphasized else MaterialTheme.typography.bodyMedium,
+                            color = if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     },
                     leadingIcon = optionLeading?.let {
                         { it(option) }
@@ -144,10 +156,7 @@ fun <T> SelectTextField(
                 .onGloballyPositioned { anchorWidth = it.size.width },
             trailingIcon = {
                 IconButton(onClick = { expanded = !expanded }) {
-                    Icon(
-                        imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                        contentDescription = "expand"
-                    )
+                    GlyphIcon(if (expanded) Glyphs.Collapse else Glyphs.Expand, size = 15.dp)
                 }
             }
         )

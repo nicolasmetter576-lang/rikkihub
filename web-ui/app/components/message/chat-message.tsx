@@ -1,3 +1,4 @@
+import { AppearanceIcon } from "~/components/appearance-icon";
 import * as React from "react";
 import { CodexDetail } from "../input/codex-controls";
 import type { TFunction } from "i18next";
@@ -5,7 +6,6 @@ import { useTranslation } from "react-i18next";
 
 import {
   AlertCircle,
-  ArrowDown,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -13,7 +13,6 @@ import {
   FileDown,
   GitFork,
   Layers,
-  Pencil,
   RefreshCw,
   Repeat,
   Star,
@@ -186,7 +185,7 @@ export function getNerdStats(
 
   items.push({
     key: "context",
-    icon: <Layers className="size-3" />,
+    icon: <AppearanceIcon slot="action/layers" fallback={Layers} className="size-3" />,
     label:
       last && last.cachedTokens > 0
         ? t("chat_message.usage_context_cached", {
@@ -198,14 +197,14 @@ export function getNerdStats(
 
   items.push({
     key: "completion",
-    icon: <ArrowDown className="size-3" />,
+    icon: <AppearanceIcon slot="action/output" className="size-3" />,
     label: t("chat_message.usage_output", { tokens: outputTokens !== null ? formatNumber(outputTokens) : unknown }),
   });
 
   if (tps !== null) {
     items.push({
       key: "speed",
-      icon: <Zap className="size-3" />,
+      icon: <AppearanceIcon slot="action/zap" fallback={Zap} className="size-3" />,
       label: t(estimated ? "chat_message.usage_speed_estimated" : "chat_message.tokens_per_second", { value: tps.toFixed(1) }),
     });
   }
@@ -472,7 +471,7 @@ const ChatMessageActionsRow = React.memo(
           type="button"
           variant="ghost"
         >
-          <Copy className="size-3.5" />
+          <AppearanceIcon slot="action/copy" fallback={Copy} className="size-3.5" />
         </Button>
 
         {canEdit && (
@@ -487,7 +486,7 @@ const ChatMessageActionsRow = React.memo(
             type="button"
             variant="ghost"
           >
-            <Pencil className="size-3.5" />
+            <AppearanceIcon slot="action/edit" className="size-3.5" />
           </Button>
         )}
 
@@ -540,7 +539,7 @@ const ChatMessageActionsRow = React.memo(
             type="button"
             variant="ghost"
           >
-            <RefreshCw className={cn("size-3.5", regenerating && "animate-spin")} />
+            <AppearanceIcon slot="action/rotate_cw" fallback={RefreshCw} className={cn("size-3.5", regenerating && "animate-spin")} />
           </Button>
         )}
 
@@ -557,7 +556,7 @@ const ChatMessageActionsRow = React.memo(
               type="button"
               variant="ghost"
             >
-              <ChevronLeft className="size-3.5" />
+              <AppearanceIcon slot="action/chevron_left" fallback={ChevronLeft} className="size-3.5" />
             </Button>
             <span className="text-[11px] text-muted-foreground">
               {node.selectIndex + 1}/{node.messages.length}
@@ -573,7 +572,7 @@ const ChatMessageActionsRow = React.memo(
               type="button"
               variant="ghost"
             >
-              <ChevronRight className="size-3.5" />
+              <AppearanceIcon slot="action/chevron_right" fallback={ChevronRight} className="size-3.5" />
             </Button>
           </>
         )}
@@ -588,12 +587,12 @@ const ChatMessageActionsRow = React.memo(
               type="button"
               variant="ghost"
             >
-              <Ellipsis className="size-3.5" />
+              <AppearanceIcon slot="action/ellipsis" fallback={Ellipsis} className="size-3.5" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align={alignRight ? "end" : "start"}>
             {onOpenContextUsage && <DropdownMenuItem onSelect={() => onOpenContextUsage(message.id)}>
-              <Layers className="size-3.5" />
+              <AppearanceIcon slot="action/layers" fallback={Layers} className="size-3.5" />
               {t("chat_message.usage_open_breakdown")}
             </DropdownMenuItem>}
             <DropdownMenuItem
@@ -689,7 +688,7 @@ const ChatMessageNerdLineRow = React.memo(
       <div
         title={details}
         className={cn(
-          "flex w-full flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground/50",
+          "flex w-full flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground",
           alignRight ? "justify-end" : "justify-start",
         )}
       >
@@ -781,6 +780,7 @@ export const ChatMessage = React.memo(
           <div className={cn("flex w-full", isUser ? "justify-end" : "justify-start")}>
             <div
               data-message-bubble
+              data-author={isUser ? "user" : "assistant"}
               className={cn(
                 "flex flex-col gap-2 text-sm",
                 isUser ? "max-w-[85%] rounded-xl bg-muted px-3.5 py-2.5" : "w-full",

@@ -1,3 +1,4 @@
+import { AppearanceIcon } from "~/components/appearance-icon";
 import * as React from "react";
 
 import { useMutation } from "@tanstack/react-query";
@@ -165,29 +166,21 @@ export function SearchPickerButton({ codex, disabled = false, className }: Searc
         <Button
           type="button"
           aria-label={t("search.title")}
-          title={t("search.title")}
+          title={searchEnabled && currentService ? getServiceLabel(currentService, t) : t("search.title")}
+          aria-pressed={checked}
           variant="ghost"
           size="sm"
           disabled={!canUse || loading}
           className={cn(
             "h-8 rounded-full px-2 text-muted-foreground hover:text-foreground",
-            checked && "text-primary hover:bg-primary/10",
+            checked && "text-primary bg-primary/10 ring-1 ring-primary/60",
             className,
           )}
         >
           {toggleSearchEnabledMutation.isPending || toggleBuiltInSearchMutation.isPending ? (
             <LoaderCircle className="size-4 animate-spin" />
-          ) : searchEnabled && currentService ? (
-            <AIIcon
-              name={getServiceLabel(currentService, t)}
-              size={16}
-              className="bg-transparent"
-              imageClassName="h-full w-full"
-            />
-          ) : builtInSearchEnabled ? (
-            <Search className="size-4" />
           ) : (
-            <Earth className="size-4" />
+            <AppearanceIcon slot="tool/globe" fallback={builtInSearchEnabled ? Search : Earth} className="size-4" />
           )}
         </Button>
       </PopoverTrigger>
@@ -225,7 +218,7 @@ export function SearchPickerButton({ codex, disabled = false, className }: Searc
             <>
               <div className="flex items-center gap-3 py-1">
                 <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted">
-                  <Earth className="size-4" />
+                  <AppearanceIcon slot="tool/globe" fallback={Earth} className="size-4" />
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="text-sm font-medium">{t("search.web_title")}</div>

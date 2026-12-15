@@ -1,7 +1,8 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.components.ui.AppBarAction
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -29,19 +30,19 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Card
-import androidx.compose.material3.Checkbox
+import me.rerere.rikkihub.ui.components.ui.Card
+import me.rerere.rikkihub.ui.components.ui.Checkbox
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -810,7 +811,7 @@ fun WorkspaceDeviceFilesPanel(
                         }
                     }
                     if (editing.validBaseline && canRevert) {
-                        TextButton(onClick = {
+                        AppBarAction(onClick = {
                             vm.revertEditor()
                             toaster.show(revertedMessage, type = ToastType.Info)
                         }) { Text(stringResource(R.string.workspace_editor_revert)) }
@@ -822,7 +823,7 @@ fun WorkspaceDeviceFilesPanel(
                         Icon(HugeIcons.FloppyDisk, contentDescription = stringResource(R.string.common_save))
                     }
                 },
-            ) else TopAppBar(
+            ) else AppTopBar(
                 title = {
                     Text(
                         text = state.alias.ifBlank { stringResource(R.string.workspace_device_title) },
@@ -836,11 +837,9 @@ fun WorkspaceDeviceFilesPanel(
                         Icon(HugeIcons.Refresh01, contentDescription = null)
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
         if (editing != null) {
             // VM state initialized on load ONLY; source-only observer updates String model.

@@ -3,6 +3,9 @@ package me.rerere.rikkihub.web.routes
 import io.ktor.server.routing.Route
 import io.ktor.server.sse.heartbeat
 import io.ktor.server.sse.sse
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
@@ -20,6 +23,8 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.web.WebAuthConfig
+import me.rerere.rikkihub.web.canAccessConversationDetails
 import me.rerere.rikkihub.web.projectSettingsForWeb
 import me.rerere.rikkihub.web.dto.ConversationListInvalidateEvent
 import me.rerere.rikkihub.web.dto.FolderListEvent
@@ -50,6 +55,7 @@ fun Route.eventsRoutes(
     /** Creator conversation ids whose proposals changed; pushed as the `creator_proposals` event. */
     creatorProposalChanges: kotlinx.coroutines.flow.Flow<String>? = null,
     acpSessionManager: AcpSessionManager? = null,
+    authConfigProvider: (() -> WebAuthConfig)? = null,
 ) {
     sse("/events") {
         heartbeat {
@@ -199,7 +205,16 @@ fun Route.eventsRoutes(
             }
             ?.distinctUntilChanged { a, b -> a.json.substringBefore(",\"timestamp\"") == b.json.substringBefore(",\"timestamp\"") }
             ?: emptyFlow()
+        // Room emits an initial invalidation on each new subscription, including reconnects.
+        val workEvents = chatService.work?.ledger?.observeChanges()?.conflate()?.transform {
+            val config = authConfigProvider?.invoke() ?: return@transform
+            if (call.canAccessConversationDetails(config)) {
+                emit(EventPayload("work_changed", """{"revision":${System.currentTimeMillis()}}"""))
+                delay(250)
+            }
+        } ?: emptyFlow()
         merge(
+            workEvents,
             settingsEvents,
             conversationListEvents,
             folderEvents,

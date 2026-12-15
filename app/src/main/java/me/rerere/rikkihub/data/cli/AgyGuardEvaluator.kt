@@ -49,6 +49,7 @@ data class AgyGuardEvalContext(
     val allowedMcpToolNames: Set<String> = emptySet(),
     /** Absolute guest paths (files or folders) that read tools may open even under [usesSharedWorkspace] (board process sessions). */
     val readablePaths: List<String> = emptyList(),
+    val skillRoot: File? = null,
     /** Effective allowed subagent `TypeName` set (lowercase matched). */
     val allowedSubagents: Set<String> = emptySet(),
     /** Extra container mount targets exposed to this session (`/upload`, `/skills`, `/tool_outputs`, etc.). */
@@ -132,22 +133,34 @@ object AgyGuardEvaluator {
     )
 
     /** 原生子代理和主会话共用 hook。身份发生变化后，旧配置不得继续执行工具。 */
-    suspend fun evaluateCurrent(payload: JsonObject, ctx: AgyGuardEvalContext): JsonObject {
-        val current = ctx.isProjectionCurrent ?: return evaluate(payload, ctx)
+    suspend fun evaluateCurrent(
+        payload: JsonObject,
+        ctx: AgyGuardEvalContext,
+        tools: Map<String, BridgeTool> = emptyMap(),
+    ): JsonObject {
+        val current = ctx.isProjectionCurrent
         val event = payload.str("hookEventName") ?: payload.str("hook_event_name")
         if (event == "SessionStart") return handleSessionStart(ctx)
+        if (event == "Stop" || event == "PreInvocation" || event == "PostToolUse") return JsonObject(emptyMap())
         val authorized = try {
-            current()
+            current?.invoke() ?: true
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             false
         }
-        if (authorized) return evaluate(payload, ctx)
-        return buildJsonObject {
+        if (!authorized) return buildJsonObject {
             put("decision", "deny")
             put("reason", "工作区代理或权限已经改变，请在新一轮对话中重新派发任务。")
         }
+        val result = evaluate(payload, ctx)
+        if (tools.isEmpty() || event != "PreToolUse" || result.str("decision") != "deny") return result
+        // Only attach public, live tool definitions to the reply. Guard logs retain the original reason.
+        val call = payload.obj("toolCall") ?: return result
+        val hint = AcpLocalBridge.discoveryHint(
+            call.str("name") ?: return result, call.obj("args") ?: return result, ctx.mcpServerName, tools,
+        ) ?: return result
+        return JsonObject(result + ("reason" to JsonPrimitive(hint)))
     }
 
     /** Evaluates one hook JSON payload from `agy` and returns the JSON response object. */
@@ -197,14 +210,16 @@ object AgyGuardEvaluator {
             }
         }
 
-        // Master switch off (never bypasses shared-workspace pure-chat isolation).
-        if (!ctx.config.enabled && !ctx.usesSharedWorkspace) {
-            return allowJson()
-        }
+        if (nameLower == "read_file" && argPath(args) in ctx.readablePaths &&
+            argPath(args)?.startsWith("$AGY_PROFILE_GUEST_DIR/result-") == true
+        ) return allowJson()
 
-        // 1. Shared container pure-chat iron curtain: only authorized rikkihub-mcp bridge calls (and reads of the session's own
-        // readable paths) may pass.
+        // A shared main chat can opt into the three non-filesystem built-ins. Background sessions
+        // have their own server name and may only use their authorized bridge and readable paths.
         if (ctx.usesSharedWorkspace) {
+            if (ctx.mcpServerName == AcpLocalBridge.SERVER_NAME && nameLower in ctx.allowedBuiltinTools &&
+                (nameLower == "search_web" || nameLower == "ask_question" || nameLower == "update_steps")
+            ) return allowJson()
             if (nameLower in MCP_CALL_TOOLS && isAuthorizedRikkihubMcpCall(args, ctx)) {
                 return allowJson()
             }
@@ -239,18 +254,21 @@ object AgyGuardEvaluator {
             }
         }
 
-        val customAllowed = ctx.config.customAllowedTools
-            .asSequence()
-            .map { it.trim().lowercase() }
-            .filter { it.isNotEmpty() }
-            .toSet()
-
-        // 3. Tool blocklist / whitelist check.
-        if (nameLower !in customAllowed) {
-            val blockedReason = checkToolAllowed(nameLower, toolName, ctx)
-            if (blockedReason != null) {
-                return deny(blockedReason, toolName)
-            }
+        // A custom guard exception may relax platform restrictions, never the role's effective tool set.
+        val required = when (nameLower) {
+            in READ_TOOLS, in SEARCH_OR_LIST_TOOLS -> "read_file"
+            in WRITE_ONLY_TOOLS -> "write_file"
+            in EDIT_ONLY_TOOLS -> "edit_file"
+            in SEARCH_WEB_TOOLS -> "search_web"
+            "run_command", "ask_question", "update_steps", in AGY_SUBAGENT_TOOLS -> nameLower
+            else -> null
+        }
+        if (required != null && required !in ctx.allowedBuiltinTools) {
+            return deny("当前角色没有启用工具 `$toolName`。", toolName)
+        }
+        if (!ctx.config.enabled) return allowJson()
+        if (ctx.config.customAllowedTools.none { it.trim().equals(nameLower, ignoreCase = true) }) {
+            checkToolAllowed(nameLower, toolName, ctx)?.let { return deny(it, toolName) }
         }
 
         // 4. Subagent whitelist check.
@@ -328,30 +346,6 @@ object AgyGuardEvaluator {
         if (nameLower.startsWith("mcp_")) {
             return "守卫已拦截未授权的外部 MCP 工具 `$rawName`。"
         }
-        if (nameLower in SEARCH_WEB_TOOLS && "search_web" !in ctx.allowedBuiltinTools) {
-            return "当前助手未开启联网搜索，已拦截 `$rawName`。"
-        }
-        if (nameLower == "ask_question" && "ask_question" !in ctx.allowedBuiltinTools) {
-            return "当前守卫配置未启用 `ask_question`，请直接在回复中向用户提问。"
-        }
-        if (nameLower == "update_steps" && "update_steps" !in ctx.allowedBuiltinTools) {
-            return "当前守卫配置未启用 `update_steps`。"
-        }
-        if (nameLower in READ_TOOLS && "read_file" !in ctx.allowedBuiltinTools) {
-            return "当前工作区未启用文件读取工具，已拦截 `$rawName`。"
-        }
-        if (nameLower in WRITE_ONLY_TOOLS && "write_file" !in ctx.allowedBuiltinTools) {
-            return "当前工作区未启用文件写入工具，已拦截 `$rawName`。"
-        }
-        if (nameLower in EDIT_ONLY_TOOLS && "edit_file" !in ctx.allowedBuiltinTools) {
-            return "当前工作区未启用文件编辑工具，已拦截 `$rawName`。"
-        }
-        if (nameLower == "run_command" && "run_command" !in ctx.allowedBuiltinTools) {
-            return "当前工作区未启用终端命令工具，已拦截 `$rawName`。"
-        }
-        if (nameLower in AGY_SUBAGENT_TOOLS && nameLower !in ctx.allowedBuiltinTools) {
-            return "当前工作区未启用子代理工具，已拦截 `$rawName`。"
-        }
         return null
     }
 
@@ -363,6 +357,17 @@ object AgyGuardEvaluator {
         ) ?: return null
         val guestPath = normalizeGuestPath(rawPath, cwd)
 
+        val skillPath = CliSkills.NATIVE_GUEST_DIR
+        if (guestPath.startsWith("$skillPath/") && ctx.skillRoot != null) {
+            val file = File(ctx.skillRoot, guestPath.removePrefix("$skillPath/"))
+            return if (file.isFile && file.canonicalFile == file.absoluteFile.normalize()) null
+            else "此技能文件不在当前角色的投影中。"
+        }
+        if (isGuestSubpath(guestPath, "/root/.gemini/mcp") ||
+            isGuestSubpath(guestPath, "${AgyProfileStore.CONTAINER_ANTIGRAVITY_CLI_DIR}/mcp") ||
+            isGuestSubpath(guestPath, "/root/.gemini/antigravity/mcp")
+        ) return "共享目录中的定义无法确认属于本轮。"
+
         // Unconditional protection of RikkiHub's isolated agy profile & runtime.env (hookToken).
         if (isProtectedRuntimePath(guestPath) || isProtectedRuntimePath(rawPath)) {
             return "守卫禁止读取 RikkiHub 内部运行时目录（$AGY_PROFILE_GUEST_DIR）。"
@@ -373,13 +378,10 @@ object AgyGuardEvaluator {
             checkSharedRuntimeSensitivePath(guestPath, ctx)?.let { return it }
         }
 
-        // Explicit read allowances: .antihistory, .rkskills and rikkihub-mcp schemas.
-        if (isGuestSubpath(guestPath, CliHistory.GUEST_DIR) ||
-            isGuestSubpath(guestPath, CliSkills.GUEST_DIR) ||
-            guestPath.contains("/mcp/${ctx.mcpServerName}/")
-        ) {
-            return null
-        }
+        if (isGuestSubpath(guestPath, CliHistory.GUEST_DIR)) return null
+        if (isGuestSubpath(guestPath, CliSkills.GUEST_DIR) ||
+            isGuestSubpath(guestPath, "/skills") || isGuestSubpath(guestPath, "/builtin_skills")
+        ) return "技能文件仅在当前角色启用的目录中可用。"
 
         if (!ctx.config.allowBoundaries.builtinSkillPluginRead) {
             if (guestPath.contains("/builtin/skills/")) {
@@ -1008,7 +1010,7 @@ object AgyGuardEvaluator {
 
     private fun allowJson(): JsonObject = buildJsonObject { put("decision", "allow") }
 
-    private fun argPath(args: JsonObject): String? =
+    internal fun argPath(args: JsonObject): String? =
         argString(args, "Path", "TargetFile", "AbsolutePath", "path", "file_path", "targetFile", "absolutePath")
 
     private fun argString(args: JsonObject, vararg keys: String): String? {

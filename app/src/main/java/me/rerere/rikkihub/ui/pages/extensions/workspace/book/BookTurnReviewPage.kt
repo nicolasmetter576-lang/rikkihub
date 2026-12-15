@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace.book
 
+import me.rerere.rikkihub.ui.components.ui.AppBarAction
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -17,18 +19,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -66,7 +68,6 @@ import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.AppTopBarHeight
-import me.rerere.rikkihub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
@@ -131,7 +132,8 @@ fun BookTurnReviewPage(workspaceId: String, conversationId: String, messageId: S
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            AppTopBar(
+                expandedHeight = AppTopBarHeight,
                 title = {
                     Column {
                         Text(stringResource(R.string.book_turn_title), maxLines = 1)
@@ -143,18 +145,16 @@ fun BookTurnReviewPage(workspaceId: String, conversationId: String, messageId: S
                 actions = {
                     if (state.busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                     if (reviewing) {
-                        TextButton(
+                        AppBarAction(
                             onClick = { if (state.rejectCount > 0) confirmComplete = true else vm.complete() },
                             enabled = !state.busy,
                             modifier = Modifier.testTag("book-turn-done"),
                         ) { Text(completeLabel) }
                     }
                 },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when {
@@ -434,14 +434,14 @@ private fun Choice(rejected: Boolean, enabled: Boolean, onToggle: () -> Unit) {
             selected = !rejected,
             onClick = { if (rejected) onToggle() },
             enabled = enabled,
-            shape = SegmentedButtonDefaults.itemShape(0, 2),
+            shape = segmentShape(0, 2),
             icon = {},
         ) { Text(stringResource(R.string.book_turn_accept), style = MaterialTheme.typography.labelMedium) }
         SegmentedButton(
             selected = rejected,
             onClick = { if (!rejected) onToggle() },
             enabled = enabled,
-            shape = SegmentedButtonDefaults.itemShape(1, 2),
+            shape = segmentShape(1, 2),
             icon = {},
         ) { Text(stringResource(R.string.book_turn_reject), style = MaterialTheme.typography.labelMedium) }
     }

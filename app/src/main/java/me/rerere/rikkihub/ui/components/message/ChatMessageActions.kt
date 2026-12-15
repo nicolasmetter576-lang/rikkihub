@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -14,14 +16,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import androidx.compose.material3.ProvideTextStyle
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -34,47 +34,48 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.util.Locale
 import kotlinx.datetime.toJavaLocalDateTime
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.hugeicons.stroke.Clean
-import androidx.compose.ui.platform.testTag
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.BookOpen01
-import me.rerere.hugeicons.stroke.Copy01
+import me.rerere.hugeicons.stroke.Clean
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Edit01
 import me.rerere.hugeicons.stroke.FavouriteCircle
 import me.rerere.hugeicons.stroke.GitFork
-import me.rerere.hugeicons.stroke.MoreVertical
-import me.rerere.hugeicons.stroke.Refresh03
+import me.rerere.hugeicons.stroke.FolderOpen
 import me.rerere.hugeicons.stroke.Share04
 import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.hugeicons.stroke.TextFont
 import me.rerere.hugeicons.stroke.TextSelection
-import me.rerere.hugeicons.stroke.Translate
 import me.rerere.hugeicons.stroke.TransactionHistory
-import me.rerere.hugeicons.stroke.VolumeHigh
+import me.rerere.hugeicons.stroke.Translate
 import me.rerere.hugeicons.stroke.WebDesign01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.ui.components.ui.CardGroupCorner
 import me.rerere.rikkihub.ui.components.ui.CardGroupDivider
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalTTSState
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.utils.copyMessageToClipboard
 import me.rerere.rikkihub.utils.extractQuotedContentAsText
 import me.rerere.rikkihub.utils.removeBracketedContent
 import me.rerere.rikkihub.utils.toLocalString
 import me.rerere.rikkihub.utils.toMessageTimeString
-import java.util.Locale
 
 @Composable
 fun ColumnScope.ChatMessageActionButtons(
@@ -97,8 +98,8 @@ fun ColumnScope.ChatMessageActionButtons(
     ) {
         val actionIconColor = MaterialTheme.colorScheme.onSurfaceVariant
 
-        Icon(
-            imageVector = HugeIcons.Copy01,
+        GlyphIcon(
+            icon = Glyphs.Copy,
             contentDescription = stringResource(R.string.copy),
             modifier = Modifier
                 .clip(CircleShape)
@@ -108,8 +109,8 @@ fun ColumnScope.ChatMessageActionButtons(
             tint = actionIconColor
         )
 
-        Icon(
-            imageVector = HugeIcons.Refresh03,
+        GlyphIcon(
+            icon = Glyphs.Retry,
             contentDescription = stringResource(R.string.regenerate),
             modifier = Modifier
                 .clip(CircleShape)
@@ -129,10 +130,7 @@ fun ColumnScope.ChatMessageActionButtons(
             val tts = LocalTTSState.current
             val isSpeaking by tts.isSpeaking.collectAsStateWithLifecycle()
             val isAvailable by tts.isAvailable.collectAsStateWithLifecycle()
-            Icon(
-                imageVector = if (isSpeaking) HugeIcons.StopCircle else HugeIcons.VolumeHigh,
-                contentDescription = stringResource(R.string.tts),
-                modifier = Modifier
+            val speaker = Modifier
                     .clip(CircleShape)
                     .clickable(
                         enabled = isAvailable,
@@ -155,14 +153,16 @@ fun ColumnScope.ChatMessageActionButtons(
                         }
                     )
                     .padding(8.dp)
-                    .size(16.dp),
-                tint = if (isAvailable) actionIconColor else actionIconColor.copy(alpha = 0.38f)
-            )
+                    .size(16.dp)
+            val label = stringResource(R.string.tts)
+            val tint = if (isAvailable) actionIconColor else actionIconColor.copy(alpha = .38f)
+            if (isSpeaking) Icon(HugeIcons.StopCircle, label, speaker, tint)
+            else GlyphIcon(Glyphs.Speak, label, speaker, tint)
 
             // Translation button
             if (onTranslate != null) {
-                Icon(
-                    imageVector = HugeIcons.Translate,
+                GlyphIcon(
+                    icon = Glyphs.Translate,
                     contentDescription = stringResource(R.string.translate),
                     modifier = Modifier
                         .clip(CircleShape)
@@ -180,8 +180,8 @@ fun ColumnScope.ChatMessageActionButtons(
             }
         }
 
-        Icon(
-            imageVector = HugeIcons.MoreVertical,
+        GlyphIcon(
+            icon = Glyphs.Actions,
             contentDescription = stringResource(R.string.more_options),
             modifier = Modifier
                 .clip(CircleShape)
@@ -261,6 +261,7 @@ fun ChatMessageActionsSheet(
     onQubagu: (() -> Unit)? = null,
     onOpenContextRecords: (() -> Unit)? = null,
     onEditTitle: (() -> Unit)? = null,
+    onSaveDocument: (() -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
     ModalBottomSheet(
@@ -291,6 +292,9 @@ fun ChatMessageActionsSheet(
             if (onEditTitle != null) {
                 add(MessageSheetAction(HugeIcons.TextFont, stringResource(R.string.chat_message_edit_title), onEditTitle))
             }
+            if (hasTextContent && onSaveDocument != null) add(MessageSheetAction(
+                HugeIcons.FolderOpen, stringResource(R.string.work_save), onSaveDocument, testTag = "message-action-save-work",
+            ))
             add(MessageSheetAction(HugeIcons.Share04, stringResource(R.string.share), onShare))
             add(MessageSheetAction(HugeIcons.GitFork, stringResource(R.string.create_fork), onFork))
             if (onToggleFavorite != null) {
@@ -310,6 +314,7 @@ fun ChatMessageActionsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp)
                 .padding(bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),

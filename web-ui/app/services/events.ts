@@ -10,6 +10,7 @@ import { ApiError, sse } from "~/services/api";
  * @see app/src/main/java/me/rerere/rikkihub/web/routes/EventsRoutes.kt
  */
 
+export const EVENT_WORK_CHANGED = "work_changed";
 export const EVENT_SETTINGS = "settings";
 export const EVENT_CONVERSATION_LIST_INVALIDATE = "conversation_list_invalidate";
 export const EVENT_FOLDERS = "folders";

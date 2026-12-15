@@ -35,6 +35,8 @@ import type {
   CredentialRotationStrategy,
   CredentialRuntimeStatus,
   CredentialStatusResponse,
+  GoogleProviderProfile,
+  ProviderProfile,
   TestCredentialResponse,
 } from "@overlay/types/settings";
 
@@ -99,16 +101,93 @@ function useCredentialStatuses(providerId: string, refreshSignal: number) {
   return { statuses, nowMs, anyActiveCooldown, resetting, resetAll, refresh: fetchStatuses };
 }
 
+type CredentialTarget = Pick<ProviderProfile, "type" | "baseUrl" | "customHeaders"> &
+  Pick<GoogleProviderProfile, "vertexAI" | "useServiceAccount" | "location">;
+
+function useCredentialTest(
+  providerId: string,
+  items: (ApiKeyDraftItem | VertexServiceAccountDraftItem)[],
+  expectedTarget: CredentialTarget | null,
+  refresh: () => Promise<void>,
+) {
+  const { t } = useTranslation("settings");
+  const [testingId, setTestingId] = React.useState<string | null>(null);
+  const [testResult, setTestResult] = React.useState<{ item: typeof items[number]; ok: boolean } | null>(null);
+  const request = React.useRef<AbortController | null>(null);
+  const targetKey = JSON.stringify(expectedTarget);
+  React.useLayoutEffect(() => {
+    setTestResult(null);
+    setTestingId(null);
+    return () => {
+      request.current?.abort();
+      request.current = null;
+    };
+  }, [providerId, items, targetKey]);
+
+  const test = async (item: typeof items[number]) => {
+    if (!expectedTarget || request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setTestingId(item.id);
+    setTestResult(null);
+    try {
+      const credential = "key" in item
+        ? { type: "api_key", ...(item.keyTouched ? { key: item.key } : {}) }
+        : {
+            type: "service_account",
+            projectId: item.projectId,
+            serviceAccountEmail: item.serviceAccountEmail,
+            location: item.location,
+            ...(item.privateKeyTouched ? { privateKey: item.privateKey } : {}),
+          };
+      const res = await api.post<TestCredentialResponse>(`providers/${providerId}/credentials/test`, {
+        ...credential,
+        credentialId: item.id,
+        expectedTarget,
+      }, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (res.error === "TARGET_CHANGED") {
+        toast.warning(t("providers.credentials.target_changed"));
+        return;
+      }
+      if (res.ok && expectedTarget.type === "google" && res.modelCount === 0) {
+        toast.warning(t("providers.credentials.test_inconclusive"));
+        return;
+      }
+      setTestResult({ item, ok: res.ok });
+      if (res.ok) {
+        toast.success(t("providers.credentials.test_ok"));
+        await refresh();
+      } else {
+        toast.error(t("providers.credentials.test_failed", { error: res.error ?? "Unknown error" }));
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) reportSettingsError(error, t("common.save_failed"));
+    } finally {
+      if (request.current === controller) {
+        request.current = null;
+        setTestingId(null);
+      }
+    }
+  };
+  return { testingId, testResult, test };
+}
+
 function StatusBadge({
   enabled,
+  configured,
+  tested,
   status,
   nowMs,
 }: {
   enabled: boolean;
+  configured: boolean;
+  tested?: boolean;
   status?: CredentialRuntimeStatus;
   nowMs: number;
 }) {
   const { t } = useTranslation("settings");
+  if (!configured) return <Badge variant="outline">{t("providers.credentials.status_empty")}</Badge>;
   if (!enabled) {
     return <Badge variant="outline">{t("common.disabled")}</Badge>;
   }
@@ -122,7 +201,8 @@ function StatusBadge({
       </Badge>
     );
   }
-  return <Badge variant="secondary">{t("providers.credentials.status_healthy")}</Badge>;
+  if (tested === false) return <Badge variant="destructive">{t("providers.credentials.status_error")}</Badge>;
+  return <Badge variant="secondary">{t(tested ? "providers.credentials.status_verified" : "providers.credentials.status_unverified")}</Badge>;
 }
 
 export function RotationStrategyField({
@@ -151,9 +231,18 @@ export function RotationStrategyField({
   );
 }
 
+function hasKey(item: ApiKeyDraftItem): boolean {
+  return item.key.trim().length > 0 || (!item.keyTouched && item.keyConfigured);
+}
+
+function newApiKey(): ApiKeyDraftItem {
+  return { id: makeCredentialId(), label: "", enabled: true, key: "", keyConfigured: false, keyPreview: "", keyTouched: true };
+}
+
 export function ApiKeysPoolEditor({
   providerId,
   items,
+  expectedTarget,
   rotationStrategy,
   refreshSignal,
   disabled,
@@ -162,6 +251,7 @@ export function ApiKeysPoolEditor({
 }: {
   providerId: string;
   items: ApiKeyDraftItem[];
+  expectedTarget: CredentialTarget | null;
   rotationStrategy: CredentialRotationStrategy;
   refreshSignal: number;
   disabled?: boolean;
@@ -173,9 +263,11 @@ export function ApiKeysPoolEditor({
     useCredentialStatuses(providerId, refreshSignal);
   const [batchOpen, setBatchOpen] = React.useState(false);
   const [batchText, setBatchText] = React.useState("");
-  const [testingId, setTestingId] = React.useState<string | null>(null);
+  const { testingId, testResult, test } = useCredentialTest(providerId, items, expectedTarget, refresh);
 
-  const enabledCount = items.filter((item) => item.enabled && (item.keyConfigured || item.key.trim().length > 0)).length;
+  const [emptyKey, setEmptyKey] = React.useState(newApiKey);
+  const enabledCount = items.filter(item => item.enabled && hasKey(item)).length;
+  const multiple = items.length > 1;
 
   const updateItem = (id: string, patch: Partial<ApiKeyDraftItem>) => {
     onChangeItems(items.map((item) => (item.id === id ? { ...item, ...patch } : item)));
@@ -203,167 +295,83 @@ export function ApiKeysPoolEditor({
     setBatchOpen(false);
   };
 
-  const testKey = async (item: ApiKeyDraftItem) => {
-    setTestingId(item.id);
-    try {
-      const res = await api.post<TestCredentialResponse>(`providers/${providerId}/credentials/test`, {
-        type: "api_key",
-        credentialId: item.id,
-        ...(item.keyTouched ? { key: item.key } : {}),
-      });
-      if (res.ok) {
-        toast.success(t("providers.credentials.test_ok"));
-        await refresh();
-      } else {
-        toast.error(t("providers.credentials.test_failed", { error: res.error ?? "Unknown error" }));
-      }
-    } catch (error) {
-      reportSettingsError(error, t("common.save_failed"));
-    } finally {
-      setTestingId(null);
-    }
-  };
-
   return (
-    <div className="space-y-3 rounded-xl border p-3 md:col-span-2">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <p className="text-sm font-medium">
-            {t("providers.credentials.api_key_pool_title", { enabled: enabledCount, total: items.length })}
-          </p>
-          <p className="text-xs text-muted-foreground">{t("providers.credentials.save_required_hint")}</p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          {anyActiveCooldown ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={resetting || disabled}
-              onClick={() => void resetAll()}
-            >
-              <RotateCcw className="size-3.5" />
-              {t("providers.credentials.reset_cooldown")}
-            </Button>
-          ) : null}
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={disabled}
-            onClick={() => setBatchOpen(true)}
-          >
-            <Copy className="size-3.5" />
-            {t("providers.credentials.batch_paste")}
+    <div className={multiple ? "space-y-2 md:col-span-2" : "min-w-0 space-y-1.5"}>
+      <div className="flex flex-wrap items-center gap-1">
+        <span className="mr-auto text-sm font-medium">
+          {multiple
+            ? t("providers.credentials.api_key_pool_title", { enabled: enabledCount, total: items.length })
+            : t("providers.fields.api_key")}
+        </span>
+        {anyActiveCooldown && (
+          <Button type="button" size="xs" variant="outline" disabled={resetting || disabled} onClick={() => void resetAll()}>
+            <RotateCcw />{t("providers.credentials.reset_cooldown")}
           </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={disabled}
-            onClick={() =>
-              onChangeItems([
-                ...items,
-                {
-                  id: makeCredentialId(),
-                  label: "",
-                  enabled: true,
-                  key: "",
-                  keyConfigured: false,
-                  keyPreview: "",
-                  keyTouched: true,
-                },
-              ])
-            }
-          >
-            <Plus className="size-3.5" />
-            {t("providers.credentials.add_key")}
-          </Button>
-        </div>
+        )}
+        <Button type="button" size="icon-xs" variant="ghost" aria-label={t("providers.credentials.batch_paste")}
+          title={t("providers.credentials.batch_paste")} disabled={disabled} onClick={() => setBatchOpen(true)}>
+          <Copy />
+        </Button>
+        <Button type="button" size="icon-xs" variant="ghost" aria-label={t("providers.credentials.add_key")}
+          title={t("providers.credentials.add_key")} disabled={disabled} onClick={() => onChangeItems([...items, newApiKey()])}>
+          <Plus />
+        </Button>
       </div>
-
-      {items.length > 1 ? (
-        <RotationStrategyField
-          value={rotationStrategy}
-          disabled={disabled}
-          onChange={onChangeStrategy}
-        />
-      ) : null}
-
-      {items.length === 0 ? (
-        <p className="text-xs text-muted-foreground">{t("providers.credentials.empty_keys")}</p>
-      ) : (
-        <div className="space-y-2">
-          {items.map((item, index) => (
-            <div key={item.id} className="space-y-2 rounded-lg border p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-medium">
-                    {item.label.trim() || item.keyPreview || `Key #${index + 1}`}
-                  </span>
-                  {item.label.trim() && item.keyPreview ? (
-                    <span className="font-mono text-xs text-muted-foreground">{item.keyPreview}</span>
-                  ) : null}
-                  <StatusBadge enabled={item.enabled} status={statuses[item.id]} nowMs={nowMs} />
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    disabled={disabled || testingId !== null || (!item.keyConfigured && !item.key.trim())}
-                    onClick={() => void testKey(item)}
-                  >
-                    <FlaskConical className="size-3.5" />
-                    {testingId === item.id ? "..." : t("providers.credentials.test")}
-                  </Button>
-                  <Switch
-                    checked={item.enabled}
-                    disabled={disabled}
-                    onCheckedChange={(enabled) => updateItem(item.id, { enabled })}
-                  />
-                  <Button
-                    type="button"
-                    size="icon-sm"
-                    variant="ghost"
-                    disabled={disabled}
-                    onClick={() => onChangeItems(items.filter((entry) => entry.id !== item.id))}
-                  >
-                    <Trash2 className="size-4" />
-                  </Button>
-                </div>
-              </div>
-
-              <div className="grid gap-2 md:grid-cols-2">
-                <Input
-                  placeholder={t("providers.credentials.label_placeholder")}
-                  value={item.label}
-                  disabled={disabled}
-                  onChange={(event) => updateItem(item.id, { label: event.target.value })}
-                />
-                <Input
-                  type="password"
-                  autoComplete="off"
-                  placeholder={
-                    item.keyConfigured && !item.keyTouched
-                      ? item.keyPreview || "••••••••"
-                      : t("providers.fields.api_key")
-                  }
-                  value={item.key}
-                  disabled={disabled}
-                  onChange={(event) =>
-                    updateItem(item.id, {
-                      key: event.target.value,
-                      keyTouched: true,
-                      keyPreview: maskApiKeyPreview(event.target.value),
-                    })
-                  }
-                />
-              </div>
-            </div>
-          ))}
-        </div>
+      {multiple && (
+        <RotationStrategyField value={rotationStrategy} disabled={disabled} onChange={onChangeStrategy} />
       )}
+      {(items.length ? items : [emptyKey]).map((item, index) => (
+        <div key={multiple ? item.id : "single"} className={multiple ? "flex flex-wrap items-center gap-2 border-t py-2" : "space-y-1"}>
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            {multiple && <span className="text-xs tabular-nums text-muted-foreground">#{index + 1}</span>}
+            <Input
+              className="min-w-0 flex-1"
+              type="password"
+              autoComplete="off"
+              aria-label={t("providers.fields.api_key") + " " + (index + 1)}
+              placeholder={item.keyConfigured && !item.keyTouched ? item.keyPreview || "••••••••" : t("providers.fields.api_key")}
+              value={item.key}
+              disabled={disabled}
+              onChange={event => {
+                const key = event.target.value;
+                const next = { key, keyTouched: true, keyPreview: maskApiKeyPreview(key) };
+                if (items.length) updateItem(item.id, next);
+                else {
+                  onChangeItems([{ ...emptyKey, ...next }]);
+                  setEmptyKey(newApiKey());
+                }
+              }}
+            />
+            {multiple && (
+              <Input className="w-1/3" placeholder={t("providers.credentials.label_placeholder")} value={item.label}
+                disabled={disabled} onChange={event => updateItem(item.id, { label: event.target.value })} />
+            )}
+          </div>
+          {items.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusBadge enabled={item.enabled} configured={hasKey(item)}
+                tested={testResult?.item === item ? testResult.ok : undefined}
+                status={item.keyTouched ? undefined : statuses[item.id]} nowMs={nowMs} />
+              {!multiple && (
+                <Input className="h-7 min-w-16 flex-1 border-0 bg-transparent px-1 text-xs shadow-none"
+                  placeholder={t("providers.credentials.label_placeholder")} value={item.label} disabled={disabled}
+                  onChange={event => updateItem(item.id, { label: event.target.value })} />
+              )}
+              <Button type="button" size="xs" variant="ghost" disabled={disabled || !expectedTarget || testingId !== null || !hasKey(item)}
+                onClick={() => void test(item)}>
+                <FlaskConical />{testingId === item.id ? "…" : t("providers.credentials.test")}
+              </Button>
+              <Switch checked={item.enabled} disabled={disabled} aria-label={t("common.enabled") + " " + (index + 1)}
+                onCheckedChange={enabled => updateItem(item.id, { enabled })} />
+              <Button type="button" size="icon-xs" variant="ghost" disabled={disabled}
+                aria-label={t("common.delete") + " " + (index + 1)}
+                onClick={() => onChangeItems(items.filter(entry => entry.id !== item.id))}>
+                <Trash2 />
+              </Button>
+            </div>
+          )}
+        </div>
+      ))}
 
       <Dialog open={batchOpen} onOpenChange={setBatchOpen}>
         <DialogContent>
@@ -396,6 +404,7 @@ export function VertexServiceAccountsEditor({
   providerId,
   defaultLocation,
   items,
+  expectedTarget,
   rotationStrategy,
   refreshSignal,
   disabled,
@@ -405,6 +414,7 @@ export function VertexServiceAccountsEditor({
   providerId: string;
   defaultLocation: string;
   items: VertexServiceAccountDraftItem[];
+  expectedTarget: CredentialTarget | null;
   rotationStrategy: CredentialRotationStrategy;
   refreshSignal: number;
   disabled?: boolean;
@@ -421,14 +431,14 @@ export function VertexServiceAccountsEditor({
     item: VertexServiceAccountDraftItem;
     isNew: boolean;
   } | null>(null);
-  const [testingId, setTestingId] = React.useState<string | null>(null);
+  const { testingId, testResult, test } = useCredentialTest(providerId, items, expectedTarget, refresh);
 
   const enabledCount = items.filter(
     (item) =>
       item.enabled &&
       item.projectId.trim().length > 0 &&
       item.serviceAccountEmail.trim().length > 0 &&
-      (item.privateKeyConfigured || item.privateKey.trim().length > 0),
+      ((!item.privateKeyTouched && item.privateKeyConfigured) || item.privateKey.trim().length > 0),
   ).length;
 
   const applyImported = (imported: VertexServiceAccountDraftItem[], skippedCount: number) => {
@@ -456,34 +466,6 @@ export function VertexServiceAccountsEditor({
       }
     }
     applyImported(allAccounts, skipped);
-  };
-
-  const testAccount = async (item: VertexServiceAccountDraftItem) => {
-    setTestingId(item.id);
-    try {
-      const res = await api.post<TestCredentialResponse>(`providers/${providerId}/credentials/test`, {
-        type: "service_account",
-        credentialId: item.id,
-        ...(item.privateKeyTouched
-          ? {
-              projectId: item.projectId,
-              serviceAccountEmail: item.serviceAccountEmail,
-              privateKey: item.privateKey,
-              location: item.location,
-            }
-          : {}),
-      });
-      if (res.ok) {
-        toast.success(t("providers.credentials.test_ok"));
-        await refresh();
-      } else {
-        toast.error(t("providers.credentials.test_failed", { error: res.error ?? "Unknown error" }));
-      }
-    } catch (error) {
-      reportSettingsError(error, t("common.save_failed"));
-    } finally {
-      setTestingId(null);
-    }
   };
 
   return (
@@ -590,7 +572,10 @@ export function VertexServiceAccountsEditor({
                       <span className="truncate text-sm font-medium">
                         {item.label.trim() || item.projectId.trim() || `SA #${index + 1}`}
                       </span>
-                      <StatusBadge enabled={item.enabled} status={statuses[item.id]} nowMs={nowMs} />
+                      <StatusBadge enabled={item.enabled} configured={Boolean(item.projectId.trim() && item.serviceAccountEmail.trim() &&
+                        (item.privateKey.trim() || (!item.privateKeyTouched && item.privateKeyConfigured)))}
+                        tested={testResult?.item === item ? testResult.ok : undefined}
+                        status={item.privateKeyTouched ? undefined : statuses[item.id]} nowMs={nowMs} />
                     </div>
                     <p className="truncate font-mono text-xs text-muted-foreground">
                       {item.projectId || "-"} · {effectiveLocation}
@@ -607,11 +592,11 @@ export function VertexServiceAccountsEditor({
                       variant="ghost"
                       disabled={
                         disabled ||
-                        testingId !== null ||
+                        !expectedTarget || testingId !== null ||
                         !item.serviceAccountEmail.trim() ||
-                        (!item.privateKeyConfigured && !item.privateKey.trim())
+                        ((!item.privateKeyConfigured || item.privateKeyTouched) && !item.privateKey.trim())
                       }
-                      onClick={() => void testAccount(item)}
+                      onClick={() => void test(item)}
                     >
                       <FlaskConical className="size-3.5" />
                       {testingId === item.id ? "..." : t("providers.credentials.test")}

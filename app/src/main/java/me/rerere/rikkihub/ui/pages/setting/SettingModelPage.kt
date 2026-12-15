@@ -1,7 +1,10 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.components.ui.BottomTabs
+import me.rerere.rikkihub.ui.components.ui.BottomTab
+import me.rerere.rikkihub.ui.components.ui.switchItem
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
-import me.rerere.rikkihub.ui.theme.AppTopBarHeight
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -12,19 +15,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.material3.BottomAppBar
-import androidx.compose.material3.Icon
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import me.rerere.rikkihub.data.ai.ModelsDevUpdater
 import org.koin.compose.koinInject
 import java.text.DateFormat
 import java.util.Date
-import androidx.compose.material3.TopAppBar
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
@@ -44,7 +44,7 @@ import me.rerere.hugeicons.stroke.AiBrain01
 import me.rerere.hugeicons.stroke.AiEditing
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,7 +62,6 @@ import me.rerere.rikkihub.ui.components.ai.ReasoningButton
 import me.rerere.rikkihub.ui.components.ai.rememberModelListState
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
-import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import kotlin.uuid.Uuid
@@ -75,26 +74,22 @@ fun SettingModelPage(vm: SettingVM = koinViewModel()) {
     val scope = rememberCoroutineScope()
 
     Scaffold(
-        containerColor = CustomColors.topBarColors.containerColor,
+        containerColor = LocalFinishes.current.linen,
         topBar = {
-            TopAppBar(
+            AppTopBar(
                 title = { Text(stringResource(R.string.setting_model_page_title)) },
                 navigationIcon = { BackButton() },
-                colors = CustomColors.topBarColors,
-                expandedHeight = AppTopBarHeight,
             )
         },
         bottomBar = {
-            BottomAppBar(
-                containerColor = CustomColors.cardColorsOnSurfaceContainer.containerColor
-            ) {
-                NavigationBarItem(
+            BottomTabs {
+                BottomTab(
                     selected = pagerState.currentPage == 0,
                     onClick = { scope.launch { pagerState.animateScrollToPage(0) } },
                     icon = { Icon(HugeIcons.AiBrain01, null) },
                     label = { Text(stringResource(R.string.setting_model_page_tab_model)) }
                 )
-                NavigationBarItem(
+                BottomTab(
                     selected = pagerState.currentPage == 1,
                     onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
                     icon = { Icon(HugeIcons.AiEditing, null) },
@@ -233,28 +228,20 @@ private fun SuggestionSettingItem(
     }
 
     CardGroup {
-        item(
+        switchItem(
             headlineContent = { Text(stringResource(R.string.setting_model_page_enable_auto_title)) },
-            trailingContent = {
-                Switch(
-                    checked = settings.enableAutoTitle,
-                    onCheckedChange = {
-                        vm.updateSettings { latest -> latest.copy(enableAutoTitle = it) }
-                    }
-                )
+            checked = settings.enableAutoTitle,
+            onCheckedChange = {
+                vm.updateSettings { latest -> latest.copy(enableAutoTitle = it) }
             },
             searchKey = R.string.setting_model_page_enable_auto_title,
         )
-        item(
+        switchItem(
             headlineContent = { Text(stringResource(R.string.setting_model_page_enable_deepseek_title)) },
             supportingContent = { Text(stringResource(R.string.setting_model_page_deepseek_title_desc)) },
-            trailingContent = {
-                Switch(
-                    checked = settings.enableDeepSeekTitle,
-                    onCheckedChange = {
-                        vm.updateSettings { latest -> latest.copy(enableDeepSeekTitle = it) }
-                    }
-                )
+            checked = settings.enableDeepSeekTitle,
+            onCheckedChange = {
+                vm.updateSettings { latest -> latest.copy(enableDeepSeekTitle = it) }
             },
             searchKey = R.string.setting_model_page_enable_deepseek_title,
         )
@@ -292,15 +279,11 @@ private fun SuggestionSettingItem(
                 )
             }
         }
-        item(
+        switchItem(
             headlineContent = { Text(stringResource(R.string.setting_model_page_enable_suggestion)) },
-            trailingContent = {
-                Switch(
-                    checked = settings.enableSuggestion,
-                    onCheckedChange = {
-                        vm.updateSettings { latest -> latest.copy(enableSuggestion = it) }
-                    }
-                )
+            checked = settings.enableSuggestion,
+            onCheckedChange = {
+                vm.updateSettings { latest -> latest.copy(enableSuggestion = it) }
             },
             searchKey = R.string.setting_model_page_enable_suggestion,
         )

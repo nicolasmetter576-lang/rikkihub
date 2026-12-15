@@ -27,6 +27,7 @@ import me.rerere.rikkihub.data.db.dao.FavoriteDAO
 import me.rerere.rikkihub.data.db.dao.ManagedFileDAO
 import me.rerere.rikkihub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkihub.data.db.dao.OperationReceiptDAO
+import me.rerere.rikkihub.data.db.dao.WorkDAO
 import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.db.entity.FavoriteEntity
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
@@ -510,6 +511,7 @@ class ConversationIncrementalPersistTest {
         // After retention TTL expires -> orphanLog deleted, sharedForkLog preserved!
         val afterExpiry = System.currentTimeMillis() + ConversationRepository.RETENTION_TTL_MILLIS + 5_000L
         assertEquals(1, env.repo.purgeExpiredDeletedConversations(now = afterExpiry))
+        assertEquals(listOf(deletedConv.id.toString()), env.purgedWork)
         assertFalse("Unreferenced subagent log must be deleted after physical purge", orphanLog.exists())
         assertTrue("Subagent log still referenced by forked conversation must be preserved", sharedForkLog.exists())
     }
@@ -982,6 +984,7 @@ class ConversationIncrementalPersistTest {
 
         private val txFrame = ThreadLocal.withInitial { TxFrame() }
 
+        val purgedWork = mutableListOf<String>()
         val database: AppDatabase = object : AppDatabase() {
             override val transactionExecutor: Executor get() = txPool
 
@@ -1051,6 +1054,16 @@ class ConversationIncrementalPersistTest {
             override fun boardDao() = error("unused")
             override fun codexDialogDao(): me.rerere.rikkihub.data.codex.CodexDialogDao = error("unused")
             override fun boardStewardDao() = error("unused")
+            override fun workDao(): WorkDAO = Proxy.newProxyInstance(
+                WorkDAO::class.java.classLoader, arrayOf(WorkDAO::class.java),
+            ) { _, method, args ->
+                when (method.name) {
+                    "deleteTasks" -> { purgedWork += args!![0] as String; Unit }
+                    "clearReferences" -> Unit
+                    "ownedVersions", "unfinished" -> emptyList<Any>()
+                    else -> error("Unexpected WorkDAO.${method.name}")
+                }
+            } as WorkDAO
         }
 
         val repo: ConversationRepository by lazy {
