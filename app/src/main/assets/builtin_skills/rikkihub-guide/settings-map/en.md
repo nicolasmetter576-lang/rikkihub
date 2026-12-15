@@ -245,4 +245,6 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Rotate local certificate
 - About & Licenses
   - App Version
+  - Check for updates
+  - Auto-check for updates [switch]
   - Open-Source Licenses

@@ -52,6 +52,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -67,7 +68,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
@@ -99,6 +104,7 @@ import me.rerere.rikkihub.data.sync.LocalSnapshotService
 import me.rerere.rikkihub.data.sync.RestoreOutcome
 import me.rerere.rikkihub.data.sync.RestoreReceipt
 import me.rerere.rikkihub.data.sync.RestoreSource
+import me.rerere.rikkihub.data.update.AppUpdateChecker
 import me.rerere.rikkihub.ui.activity.SafeModeActivity
 import me.rerere.rikkihub.ui.components.ui.TTSController
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
@@ -205,11 +211,14 @@ import me.rerere.rikkihub.ui.pages.translator.TranslatorPage
 import me.rerere.rikkihub.ui.pages.webview.WebViewPage
 import me.rerere.rikkihub.ui.theme.RikkihubTheme
 import me.rerere.rikkihub.utils.CrashHandler
+import me.rerere.rikkihub.utils.openUrl
 import me.rerere.rikkihub.utils.openUsageAccessSettings
 import okhttp3.OkHttpClient
 import org.koin.android.ext.android.inject
 import org.koin.compose.koinInject
+import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import androidx.lifecycle.lifecycleScope
 import me.rerere.rikkihub.ui.pages.setting.SettingMediaPage
@@ -529,11 +538,46 @@ class RouteActivity : ComponentActivity() {
         val deviceStateStore = koinInject<BackupDeviceStateStore>()
         val snapshotService = koinInject<LocalSnapshotService>()
         val backupManager = koinInject<BackupManager>()
+        val appScope = koinInject<AppScope>()
+        val updateChecker = koinInject<AppUpdateChecker>()
+        val lifecycleOwner = LocalLifecycleOwner.current
         val context = androidx.compose.ui.platform.LocalContext.current
         val appUiScope = rememberCoroutineScope()
         var pendingReceipt by remember { mutableStateOf<RestoreReceipt?>(null) }
         var canUndoPendingReceipt by remember { mutableStateOf(false) }
         var showUndoRestartDialog by remember { mutableStateOf(false) }
+
+        DisposableEffect(lifecycleOwner, updateChecker) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_START) {
+                    appScope.launch(Dispatchers.IO) {
+                        updateChecker.checkIfDue()
+                    }
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+        LaunchedEffect(lifecycleOwner, updateChecker) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                updateChecker.pendingPrompt.collect { release ->
+                    if (release != null) {
+                        updateChecker.consumePrompt(release)
+                        val openRelease = { context.openUrl(release.url) }
+                        toastState.show(
+                            message = context.getString(R.string.update_available_notification, release.displayVersion),
+                            type = ToastType.Info,
+                            duration = 8.seconds,
+                            action = ToastAction(
+                                label = context.getString(R.string.update_notification_action),
+                                onClick = openRelease,
+                            ),
+                            onClick = openRelease,
+                        )
+                    }
+                }
+            }
+        }
 
         LaunchedEffect(deviceStateStore) {
             val receipt = deviceStateStore.reloadReceipt()

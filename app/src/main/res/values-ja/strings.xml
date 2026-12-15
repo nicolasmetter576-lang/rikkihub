@@ -1728,6 +1728,16 @@
   <string name="screenshot_projection_notification_title">画面を取得しています</string>
   <string name="screenshot_projection_notification_text">取得後に自動終了します</string>
   <string name="about_app_version">アプリバージョン</string>
+  <string name="about_check_update">アップデートを確認</string>
+  <string name="about_check_update_desc">GitHub で最新リリースを確認</string>
+  <string name="about_check_update_checking">アップデートを確認中…</string>
+  <string name="about_check_update_latest">最新バージョンです</string>
+  <string name="about_check_update_available">新しいバージョン %1$s があります（タップして GitHub を開く）</string>
+  <string name="about_check_update_failed">確認に失敗しました。タップして再試行</string>
+  <string name="about_auto_check_update">アップデートを自動確認</string>
+  <string name="about_auto_check_update_desc">毎日初回起動時に GitHub の新しいリリースを確認</string>
+  <string name="update_available_notification">新しいバージョン %1$s があります</string>
+  <string name="update_notification_action">表示</string>
   <string name="about_project_source">プロジェクトのソースコード</string>
   <string name="about_license_upstream_desc">%1$s 2.5.1 をベースに独自に開発した非公式版です。\n© re-ovo および %1$s の貢献者 · AGPL-3.0</string>
   <string name="about_project_license">アプリのライセンスとクレジット</string>

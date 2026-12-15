@@ -245,4 +245,6 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 轮换本地证书
 - 关于与开源许可
   - 应用版本
+  - 检查更新
+  - 自动检查更新 [switch]
   - 开源许可

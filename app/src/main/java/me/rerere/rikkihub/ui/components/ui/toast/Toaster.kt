@@ -108,7 +108,12 @@ fun Toaster(
                     ToastContent(
                         item = item,
                         onClick = {
-                            if (item.type == ToastType.Error) {
+                            if (!item.visibleState.targetState) return@ToastContent
+                            val customClick = item.onClick
+                            if (customClick != null) {
+                                state.dismiss(item)
+                                customClick()
+                            } else if (item.type == ToastType.Error) {
                                 scope.launch {
                                     try {
                                         clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Error", item.message)))
@@ -211,8 +216,9 @@ private fun ToastContent(
             item.action?.let { action ->
                 androidx.compose.material3.TextButton(
                     onClick = {
-                        action.onClick()
+                        if (!item.visibleState.targetState) return@TextButton
                         onDismiss()
+                        action.onClick()
                     },
                     colors = androidx.compose.material3.ButtonDefaults.textButtonColors(contentColor = colors.content),
                 ) { Text(action.label, style = MaterialTheme.typography.labelLarge) }

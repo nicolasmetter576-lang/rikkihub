@@ -47,4 +47,21 @@ class ToasterStateTest {
         val visible = toaster.items.filter { it.visibleState.targetState }
         assertTrue(visible.map { it.message } == listOf("saved"))
     }
+
+    @Test
+    fun `clickable toast retains its click callback and action`() {
+        var clicked = 0
+        toaster.show(
+            message = "Update available: v2.124.0",
+            type = ToastType.Info,
+            duration = 5000.milliseconds,
+            action = ToastAction("View") { clicked += 10 },
+            onClick = { clicked += 1 },
+        )
+
+        val item = toaster.items.single()
+        item.onClick?.invoke()
+        item.action?.onClick?.invoke()
+        assertTrue(clicked == 11)
+    }
 }

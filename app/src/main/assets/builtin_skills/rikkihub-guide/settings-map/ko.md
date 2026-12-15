@@ -245,4 +245,6 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 로컬 인증서 교체
 - 정보 및 라이선스
   - 앱 버전
+  - 업데이트 확인
+  - 업데이트 자동 확인 [switch]
   - 오픈소스 라이선스

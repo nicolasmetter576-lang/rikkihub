@@ -1726,6 +1726,7 @@ data class DisplaySetting(
     val collapseLongUserMessages: Boolean = false,
     val collapseLongUserMessageChars: Int = 500,
     val updateCheckDisabledUntilEpochMillis: Long = 0L,
+    val autoCheckUpdate: Boolean = true,
     val showMessageJumper: Boolean = true,
     val messageJumperOnLeft: Boolean = false,
     val fontSizeRatio: Float = 1.0f,

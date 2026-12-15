@@ -9,8 +9,11 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import me.rerere.rikkihub.ui.components.ui.AppTopBar
@@ -18,25 +21,36 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Link01
 import me.rerere.rikkihub.BuildConfig
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.datastore.DisplaySetting
+import me.rerere.rikkihub.data.update.AppUpdateChecker
+import me.rerere.rikkihub.data.update.UpdateCheckStatus
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.SearchableText
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
+import me.rerere.rikkihub.ui.components.ui.switchItem
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.utils.openUrl
 import me.rerere.rikkihub.utils.plus
+import org.koin.androidx.compose.koinViewModel
+import org.koin.compose.koinInject
 
 private enum class Notice(
     val path: String,
@@ -53,10 +67,20 @@ private enum class Notice(
 }
 
 @Composable
-fun SettingAboutPage() {
+fun SettingAboutPage(vm: SettingVM = koinViewModel()) {
     val context = LocalContext.current
     val upstream = stringResource(R.string.about_upstream_name)
     val list = rememberSettingSearchListState()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    var displaySetting by remember(settings) { mutableStateOf(settings.displaySetting) }
+    fun updateDisplaySetting(next: DisplaySetting) {
+        val previous = displaySetting
+        displaySetting = next
+        vm.updateDisplaySettings(previous, next)
+    }
+    val updateChecker = koinInject<AppUpdateChecker>()
+    val updateStatus by updateChecker.status.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
     var selected by rememberSaveable { mutableStateOf<Notice?>(null) }
     val notice = selected
     val close = { selected = null }
@@ -102,6 +126,52 @@ fun SettingAboutPage() {
                     ) {
                         Text(stringResource(R.string.about_app_version))
                     }
+                    item(
+                        onClick = when (val status = updateStatus) {
+                            UpdateCheckStatus.Checking -> null
+                            is UpdateCheckStatus.Available -> ({ context.openUrl(status.release.url) })
+                            else -> ({ scope.launch { updateChecker.checkNow() } })
+                        },
+                        supportingContent = {
+                            when (val status = updateStatus) {
+                                UpdateCheckStatus.Idle -> Text(stringResource(R.string.about_check_update_desc))
+                                UpdateCheckStatus.Checking -> Text(stringResource(R.string.about_check_update_checking))
+                                is UpdateCheckStatus.UpToDate -> Text(stringResource(R.string.about_check_update_latest))
+                                is UpdateCheckStatus.Available -> Text(
+                                    text = stringResource(
+                                        R.string.about_check_update_available,
+                                        status.release.displayVersion,
+                                    ),
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                UpdateCheckStatus.Failed -> Text(
+                                    text = stringResource(R.string.about_check_update_failed),
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        },
+                        trailingContent = when (updateStatus) {
+                            UpdateCheckStatus.Checking -> {
+                                { CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp) }
+                            }
+                            is UpdateCheckStatus.Available -> {
+                                { Icon(HugeIcons.Link01, null) }
+                            }
+                            else -> null
+                        },
+                        searchKey = R.string.about_check_update,
+                    ) {
+                        Text(stringResource(R.string.about_check_update))
+                    }
+                    switchItem(
+                        headlineContent = { Text(stringResource(R.string.about_auto_check_update)) },
+                        supportingContent = { Text(stringResource(R.string.about_auto_check_update_desc)) },
+                        checked = displaySetting.autoCheckUpdate,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(autoCheckUpdate = it))
+                        },
+                        searchKey = R.string.about_auto_check_update,
+                    )
                     item(
                         onClick = { context.openUrl("https://github.com/nicolasmetter576-lang/rikkihub") },
                         supportingContent = { Text("nicolasmetter576-lang/rikkihub") },

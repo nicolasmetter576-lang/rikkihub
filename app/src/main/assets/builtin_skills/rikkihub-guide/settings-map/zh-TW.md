@@ -245,4 +245,6 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 輪替本機憑證
 - 關於與開源授權
   - 應用程式版本
+  - 檢查更新
+  - 自動檢查更新 [switch]
   - 開源授權

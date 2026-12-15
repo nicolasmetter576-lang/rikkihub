@@ -1765,6 +1765,16 @@
   <string name="screenshot_projection_notification_title">正在截取屏幕画面</string>
   <string name="screenshot_projection_notification_text">完成后自动停止</string>
   <string name="about_app_version">应用版本</string>
+  <string name="about_check_update">检查更新</string>
+  <string name="about_check_update_desc">从 GitHub 检查最新版本</string>
+  <string name="about_check_update_checking">正在检查更新…</string>
+  <string name="about_check_update_latest">已是最新版本</string>
+  <string name="about_check_update_available">发现新版本 %1$s，点击前往 GitHub</string>
+  <string name="about_check_update_failed">检查失败，点击重试</string>
+  <string name="about_auto_check_update">自动检查更新</string>
+  <string name="about_auto_check_update_desc">每天首次打开时自动检查 GitHub 新版本</string>
+  <string name="update_available_notification">发现新版本 %1$s</string>
+  <string name="update_notification_action">查看</string>
   <string name="about_project_source">项目源码</string>
   <string name="about_license_upstream_desc">基于 %1$s 2.5.1 的非官方版本\n© re-ovo 与 %1$s 贡献者 · AGPL-3.0</string>
   <string name="about_project_license">应用许可与署名</string>

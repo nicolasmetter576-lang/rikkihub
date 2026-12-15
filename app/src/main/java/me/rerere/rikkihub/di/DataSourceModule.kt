@@ -7,6 +7,7 @@ import me.rerere.rikkihub.data.ai.book.BookAliasFinder
 import me.rerere.rikkihub.data.ai.ModelsDevUpdater
 import me.rerere.rikkihub.data.ai.QuotaTracker
 import me.rerere.rikkihub.data.ai.UsageRecorder
+import me.rerere.rikkihub.data.update.AppUpdateChecker
 import android.content.Context
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
@@ -335,6 +336,18 @@ val dataSourceModule = module {
     }
 
     single { ModelsDevUpdater(get()) { get<OkHttpClient>().newChildClient() } }
+
+    single {
+        val context = get<Context>()
+        val prefs = context.getSharedPreferences("app_update", Context.MODE_PRIVATE)
+        val settingsStore = get<SettingsStore>()
+        AppUpdateChecker(
+            createClient = { get<OkHttpClient>().newChildClient() },
+            isAutoCheckEnabled = { settingsStore.settingsSnapshot().displaySetting.autoCheckUpdate },
+            readLastCheckedDay = { prefs.getLong("last_checked_day", Long.MIN_VALUE) },
+            writeLastCheckedDay = { day -> prefs.edit().putLong("last_checked_day", day).apply() },
+        )
+    }
 
     single<OkHttpClient> {
         val settingsStore: SettingsStore = get()

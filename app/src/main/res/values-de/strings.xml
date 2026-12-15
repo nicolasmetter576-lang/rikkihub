@@ -2933,6 +2933,16 @@
   <string name="screenshot_projection_notification_title">Bildschirm wird erfasst</string>
   <string name="screenshot_projection_notification_text">Stoppt nach der Aufnahme automatisch</string>
   <string name="about_app_version">App-Version</string>
+  <string name="about_check_update">Nach Updates suchen</string>
+  <string name="about_check_update_desc">Auf GitHub nach einer neueren Version suchen</string>
+  <string name="about_check_update_checking">Suche nach Updates…</string>
+  <string name="about_check_update_latest">Bereits auf dem neuesten Stand</string>
+  <string name="about_check_update_available">Neue Version %1$s verfügbar · Tippen, um GitHub zu öffnen</string>
+  <string name="about_check_update_failed">Prüfung fehlgeschlagen. Zum Wiederholen tippen.</string>
+  <string name="about_auto_check_update">Automatisch nach Updates suchen</string>
+  <string name="about_auto_check_update_desc">Beim ersten Öffnen des Tages auf GitHub nach Updates suchen</string>
+  <string name="update_available_notification">Update verfügbar: %1$s</string>
+  <string name="update_notification_action">Öffnen</string>
   <string name="about_project_source">Quellcode des Projekts</string>
   <string name="about_license_upstream_desc">Diese inoffizielle Version basiert auf %1$s 2.5.1 und wird unabhängig gepflegt.\n© re-ovo und Mitwirkende von %1$s · AGPL-3.0</string>
   <string name="about_project_license">App-Lizenz und Urheber</string>

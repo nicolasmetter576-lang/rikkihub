@@ -37,8 +37,9 @@ class ToasterState internal constructor(
         type: ToastType = ToastType.Normal,
         duration: Duration = DefaultDuration,
         action: ToastAction? = null,
+        onClick: (() -> Unit)? = null,
     ) {
-        val item = add(message, type, action)
+        val item = add(message, type, action, onClick)
         item.job = scope.launch {
             delay(duration)
             dismiss(item)
@@ -51,8 +52,19 @@ class ToasterState internal constructor(
         return ToastHandle { dismiss(item) }
     }
 
-    private fun add(message: String, type: ToastType, action: ToastAction? = null): ToastItem {
-        val item = ToastItem(id = nextId.getAndIncrement(), message = message, type = type, action = action)
+    private fun add(
+        message: String,
+        type: ToastType,
+        action: ToastAction? = null,
+        onClick: (() -> Unit)? = null,
+    ): ToastItem {
+        val item = ToastItem(
+            id = nextId.getAndIncrement(),
+            message = message,
+            type = type,
+            action = action,
+            onClick = onClick,
+        )
         items.add(item)
         // 超出可见数量时让最早的先退出
         items.filter { it.visibleState.targetState }
@@ -88,6 +100,7 @@ internal class ToastItem(
     val message: String,
     val type: ToastType,
     val action: ToastAction? = null,
+    val onClick: (() -> Unit)? = null,
 ) {
     val visibleState = MutableTransitionState(false).apply { targetState = true }
     var job: Job? = null

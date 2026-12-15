@@ -1728,6 +1728,16 @@
   <string name="screenshot_projection_notification_title">正在擷取螢幕畫面</string>
   <string name="screenshot_projection_notification_text">完成後自動停止</string>
   <string name="about_app_version">應用程式版本</string>
+  <string name="about_check_update">檢查更新</string>
+  <string name="about_check_update_desc">從 GitHub 檢查最新版本</string>
+  <string name="about_check_update_checking">正在檢查更新…</string>
+  <string name="about_check_update_latest">已是最新版本</string>
+  <string name="about_check_update_available">發現新版本 %1$s，點擊前往 GitHub</string>
+  <string name="about_check_update_failed">檢查失敗，點擊重試</string>
+  <string name="about_auto_check_update">自動檢查更新</string>
+  <string name="about_auto_check_update_desc">每天首次開啟時自動檢查 GitHub 新版本</string>
+  <string name="update_available_notification">發現新版本 %1$s</string>
+  <string name="update_notification_action">檢視</string>
   <string name="about_project_source">專案原始碼</string>
   <string name="about_license_upstream_desc">基於 %1$s 2.5.1 的非官方版本\n© re-ovo 與 %1$s 貢獻者 · AGPL-3.0</string>
   <string name="about_project_license">應用程式授權與署名</string>

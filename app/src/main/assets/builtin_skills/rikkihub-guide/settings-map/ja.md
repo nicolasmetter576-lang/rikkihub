@@ -245,4 +245,6 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - ローカル証明書を更新
 - アプリ情報とライセンス
   - アプリバージョン
+  - アップデートを確認
+  - アップデートを自動確認 [switch]
   - オープンソースライセンス

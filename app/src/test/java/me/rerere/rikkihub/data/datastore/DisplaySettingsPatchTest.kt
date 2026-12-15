@@ -62,4 +62,18 @@ class DisplaySettingsPatchTest {
         assertTrue(patched.workspaceReaderVolumeKeys)
         assertEquals(1.25f, patched.fontSizeRatio)
     }
+
+    @Test fun autoCheckUpdateDefaultsOnRoundTripsAndPatchesCleanly() {
+        assertTrue(DisplaySetting().autoCheckUpdate)
+        assertTrue(Json.decodeFromString<DisplaySetting>("{}").autoCheckUpdate)
+
+        val disabled = DisplaySetting(autoCheckUpdate = false)
+        assertEquals(disabled, Json.decodeFromString<DisplaySetting>(Json.encodeToString(disabled)))
+
+        val previous = DisplaySetting()
+        val latest = previous.copy(fontSizeRatio = 1.15f)
+        val patched = applyDisplaySettingsPatch(latest, previous, previous.copy(autoCheckUpdate = false))
+        assertFalse(patched.autoCheckUpdate)
+        assertEquals(1.15f, patched.fontSizeRatio)
+    }
 }

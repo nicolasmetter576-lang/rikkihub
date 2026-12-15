@@ -1728,6 +1728,16 @@
   <string name="screenshot_projection_notification_title">Захват экрана</string>
   <string name="screenshot_projection_notification_text">Автоматически остановится после захвата</string>
   <string name="about_app_version">Версия приложения</string>
+  <string name="about_check_update">Проверить обновления</string>
+  <string name="about_check_update_desc">Проверить наличие новой версии на GitHub</string>
+  <string name="about_check_update_checking">Проверка обновлений…</string>
+  <string name="about_check_update_latest">Установлена последняя версия</string>
+  <string name="about_check_update_available">Доступна новая версия %1$s · Нажмите, чтобы открыть GitHub</string>
+  <string name="about_check_update_failed">Не удалось проверить. Нажмите для повтора.</string>
+  <string name="about_auto_check_update">Автопроверка обновлений</string>
+  <string name="about_auto_check_update_desc">Проверять новые релизы на GitHub при первом открытии за день</string>
+  <string name="update_available_notification">Доступно обновление: %1$s</string>
+  <string name="update_notification_action">Открыть</string>
   <string name="about_project_source">Исходный код проекта</string>
   <string name="about_license_upstream_desc">Неофициальная версия на основе %1$s 2.5.1. Развивается независимо.\n© re-ovo и участники проекта %1$s · AGPL-3.0</string>
   <string name="about_project_license">Лицензия приложения и авторы</string>

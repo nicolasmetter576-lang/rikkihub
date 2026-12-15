@@ -1728,6 +1728,16 @@
   <string name="screenshot_projection_notification_title">화면을 캡처하는 중</string>
   <string name="screenshot_projection_notification_text">캡처 후 자동으로 종료됩니다</string>
   <string name="about_app_version">앱 버전</string>
+  <string name="about_check_update">업데이트 확인</string>
+  <string name="about_check_update_desc">GitHub에서 최신 릴리스 확인</string>
+  <string name="about_check_update_checking">업데이트 확인 중…</string>
+  <string name="about_check_update_latest">이미 최신 버전입니다</string>
+  <string name="about_check_update_available">새 버전 %1$s 사용 가능 · 탭하여 GitHub 열기</string>
+  <string name="about_check_update_failed">확인에 실패했습니다. 탭하여 다시 시도</string>
+  <string name="about_auto_check_update">업데이트 자동 확인</string>
+  <string name="about_auto_check_update_desc">매일 처음 열 때 GitHub 새 버전 확인</string>
+  <string name="update_available_notification">새 버전 %1$s 출시</string>
+  <string name="update_notification_action">보기</string>
   <string name="about_project_source">프로젝트 소스 코드</string>
   <string name="about_license_upstream_desc">%1$s 2.5.1을 기반으로 독립적으로 개발한 비공식 버전입니다.\n© re-ovo 및 %1$s 기여자 · AGPL-3.0</string>
   <string name="about_project_license">앱 라이선스 및 저작자</string>

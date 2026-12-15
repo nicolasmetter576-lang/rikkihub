@@ -1771,6 +1771,16 @@
   <string name="screenshot_projection_notification_title">Capturing screen</string>
   <string name="screenshot_projection_notification_text">Stops automatically after capture</string>
   <string name="about_app_version">App Version</string>
+  <string name="about_check_update">Check for updates</string>
+  <string name="about_check_update_desc">Check GitHub for a newer release</string>
+  <string name="about_check_update_checking">Checking for updates…</string>
+  <string name="about_check_update_latest">Already up to date</string>
+  <string name="about_check_update_available">New version %1$s available · Tap to open GitHub</string>
+  <string name="about_check_update_failed">Check failed. Tap to retry.</string>
+  <string name="about_auto_check_update">Auto-check for updates</string>
+  <string name="about_auto_check_update_desc">Check GitHub once on your first open each day</string>
+  <string name="update_available_notification">Update available: %1$s</string>
+  <string name="update_notification_action">View</string>
   <string name="about_project_source">Project source</string>
   <string name="about_upstream_name" translatable="false">RikkaHub</string>
   <string name="about_license_upstream_desc">Based on %1$s 2.5.1. This is an independently maintained, unofficial version.\n© re-ovo and %1$s contributors · AGPL-3.0</string>

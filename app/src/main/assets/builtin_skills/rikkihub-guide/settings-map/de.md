@@ -245,4 +245,6 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Lokales Zertifikat erneuern
 - Über & Lizenzen
   - App-Version
+  - Nach Updates suchen
+  - Automatisch nach Updates suchen [switch]
   - Open-Source-Lizenzen
